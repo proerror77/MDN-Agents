@@ -487,8 +487,8 @@ pub(crate) fn enqueue_memory_loop_job(
 
 impl AppState {
     /// Admission and claim share the memory write lock or the Postgres session lock.
-    /// Running windows never count as consumed. A busy sender retries the same durable
-    /// events, and after a pause the next window includes any unacknowledged prefix.
+    /// An exact queued/running window acknowledges delivery, not consumption. Only
+    /// completed windows advance the cursor, so a pause retains any unfinished prefix.
     pub(crate) async fn project_readonly_wake(
         &self,
         event: &crate::SessionEvent,
@@ -504,7 +504,6 @@ impl AppState {
                     .get(&id)
                     .ok_or_else(|| AppError::not_found("session not found"))?;
                 let mut cursor = None;
-                let mut running = false;
                 let mut covered = false;
                 for job in store
                     .session_loop_jobs
@@ -512,17 +511,22 @@ impl AppState {
                     .filter(|job| job.session_id == id)
                 {
                     match job.status {
-                        SessionLoopJobStatus::Running => running = true,
                         SessionLoopJobStatus::Completed => {
                             cursor = max_optional_i64(cursor, job.processed_event_seq)
                         }
-                        SessionLoopJobStatus::Queued => {
+                        SessionLoopJobStatus::Queued | SessionLoopJobStatus::Running => {
                             covered |= job
-                                .pending_event_seq_end
-                                .is_some_and(|end| end >= event.seq)
+                                .pending_event_seq_start
+                                .is_some_and(|start| start <= event.seq)
+                                && job
+                                    .pending_event_seq_end
+                                    .is_some_and(|end| end >= event.seq);
                         }
                         SessionLoopJobStatus::Failed => {}
                     }
+                }
+                if covered || cursor.is_some_and(|seq| seq >= event.seq) {
+                    return Ok(());
                 }
                 if !matches!(
                     session.status,
@@ -531,9 +535,6 @@ impl AppState {
                         | crate::SessionStatus::Running
                 ) {
                     return Err(busy());
-                }
-                if covered || cursor.is_some_and(|seq| seq >= event.seq) {
-                    return if running { Err(busy()) } else { Ok(()) };
                 }
                 let job = queued_loop_job(
                     id,
@@ -544,35 +545,29 @@ impl AppState {
                     Some(event.seq),
                     cursor,
                 );
-                let queued = enqueue_memory_loop_job(&mut store, job);
-                if running {
-                    return Err(busy());
-                }
-                queued.id
+                enqueue_memory_loop_job(&mut store, job).id
             }
             StoreBackend::Postgres(pool) => {
                 let mut tx = pool.begin().await?;
                 sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::uuid::text || ':' || $2::uuid::text, 0))")
                     .bind(tenant).bind(id).execute(&mut *tx).await?;
                 let available:bool=sqlx::query_scalar(
-                    "SELECT status IN ('idle','rescheduling') FROM sessions WHERE tenant_id=$1 AND id=$2 FOR SHARE")
+                    "SELECT status IN ('idle','rescheduling','running') FROM sessions WHERE tenant_id=$1 AND id=$2 FOR SHARE")
                     .bind(tenant).bind(id).fetch_one(&mut *tx).await?;
-                let (running, cursor, queued): (bool, Option<i64>, Option<i64>) = sqlx::query_as(
-                    "SELECT COUNT(*) FILTER (WHERE status='running') > 0,
-                            MAX(processed_event_seq) FILTER (WHERE status='completed'),
-                            MAX(pending_event_seq_end) FILTER (WHERE status='queued')
+                let (covered, cursor): (bool, Option<i64>) = sqlx::query_as(
+                    "SELECT COUNT(*) FILTER (WHERE status IN ('queued','running')
+                               AND $3 BETWEEN pending_event_seq_start AND pending_event_seq_end) > 0,
+                            MAX(processed_event_seq) FILTER (WHERE status='completed')
                      FROM session_loop_jobs WHERE tenant_id=$1 AND session_id=$2",
                 )
-                .bind(tenant)
-                .bind(id)
-                .fetch_one(&mut *tx)
-                .await?;
-                if !available || running {
-                    return Err(busy());
-                }
-                if max_optional_i64(cursor, queued).is_some_and(|seq| seq >= event.seq) {
+                .bind(tenant).bind(id).bind(event.seq)
+                .fetch_one(&mut *tx).await?;
+                if covered || cursor.is_some_and(|seq| seq >= event.seq) {
                     tx.commit().await?;
                     return Ok(());
+                }
+                if !available {
+                    return Err(busy());
                 }
                 let job_id:Uuid=sqlx::query_scalar(
                     "INSERT INTO session_loop_jobs

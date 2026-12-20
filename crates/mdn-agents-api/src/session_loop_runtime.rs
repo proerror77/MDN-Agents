@@ -1907,12 +1907,14 @@ async fn run_provider_harness_with_pricing(
         return Err(dispatch_error.into_app_error());
     }
 
+    let readonly = context.readonly_wake.is_some();
     let response = match async {
-        if context.readonly_wake.is_some() {
+        if readonly {
             Box::pin(crate::readonly_wake::validate_context(
                 state, &context, provider,
             ))
             .await?;
+            return provider.complete_readonly_wake(state, context).await;
         }
         provider.complete(context).await
     }
@@ -1920,8 +1922,8 @@ async fn run_provider_harness_with_pricing(
     {
         Ok(response) => response,
         Err(error) => {
-            let unbilled =
-                crate::budget_ledger_runtime::provider_error_is_confirmed_unbilled(&error);
+            let unbilled = (readonly && crate::readonly_wake::is_paused(&error))
+                || crate::budget_ledger_runtime::provider_error_is_confirmed_unbilled(&error);
             let _ = budget_reservation
                 .settle_error(state, unbilled, Some(error.status.as_u16().to_string()))
                 .await;
@@ -3492,6 +3494,16 @@ pub(crate) async fn run_session_loop_inner(
     }
 
     let active_task_grant = match active_task_grant {
+        // Only this restricted, bound flow reserves its turn after ledger admission
+        // immediately before provider dispatch. Ordinary sessions are unchanged.
+        Some((run, grant))
+            if crate::readonly_wake::is_timed_per_wake(&grant)
+                && crate::readonly_wake::configured(
+                    &state.agent_version_for_session(id).await?,
+                ) =>
+        {
+            Some((run, grant))
+        }
         Some((run, grant)) => {
             let reserved = match state.reserve_task_grant_turn(grant.id).await {
                 Ok(grant) => grant,

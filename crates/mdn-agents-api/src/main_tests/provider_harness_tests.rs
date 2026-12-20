@@ -7054,7 +7054,7 @@ fn readonly_wake_only_expiring_zero_capability_roots_can_idle_between_executions
 async fn readonly_wake_consumes_consecutive_deliveries_and_coalesced_windows() {
     Box::pin(exercise_readonly_wake(
         harness_test_session().await.0,
-        false,
+        WakeScenario::Consecutive,
     ))
     .await;
 }
@@ -7062,7 +7062,21 @@ async fn readonly_wake_consumes_consecutive_deliveries_and_coalesced_windows() {
 #[cfg(unix)]
 #[tokio::test]
 async fn readonly_wake_running_pause_and_retry_preserve_cursor() {
-    Box::pin(exercise_readonly_wake(harness_test_session().await.0, true)).await;
+    Box::pin(exercise_readonly_wake(
+        harness_test_session().await.0,
+        WakeScenario::Pause,
+    ))
+    .await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn readonly_wake_unknown_dispatch_cannot_rebill_or_double_charge_turn() {
+    Box::pin(exercise_readonly_wake(
+        harness_test_session().await.0,
+        WakeScenario::Unknown,
+    ))
+    .await;
 }
 
 #[cfg(unix)]
@@ -7082,11 +7096,20 @@ async fn postgres_readonly_wake_running_pause_and_retry_preserve_cursor() {
         .unwrap();
     state.tenant_id = tenant;
     state.execution_queue = ExecutionQueue::postgres(pool.clone(), tenant);
-    Box::pin(exercise_readonly_wake(state, true)).await;
+    Box::pin(exercise_readonly_wake(state, WakeScenario::Pause)).await;
 }
 
 #[cfg(unix)]
-async fn exercise_readonly_wake(state: AppState, test_pause: bool) {
+#[derive(PartialEq)]
+enum WakeScenario {
+    Consecutive,
+    Pause,
+    Unknown,
+}
+
+#[cfg(unix)]
+async fn exercise_readonly_wake(state: AppState, scenario: WakeScenario) {
+    let test_pause = scenario == WakeScenario::Pause;
     use std::os::unix::fs::PermissionsExt;
     let _env = env_lock().lock().unwrap_or_else(|e| e.into_inner());
     let _key = EnvVarGuard::set("MDN_AGENTS_TEST_FOUNDRY_WAKE_KEY", "isolated-test");
@@ -7176,7 +7199,7 @@ async fn exercise_readonly_wake(state: AppState, test_pause: bool) {
             input_schema_ref: None,
             output_schema_ref: None,
             step_graph: json!({}),
-            handoff_rules: json!({"root_task_grant":{"max_turns":13}}),
+            handoff_rules: json!({"root_task_grant":{"max_turns": if test_pause {4} else {13}}}),
             execution_strategy: "native_steps".to_string(),
             runtime_adapter: None,
             runtime_mode: None,
@@ -7303,14 +7326,62 @@ async fn exercise_readonly_wake(state: AppState, test_pause: bool) {
             .start_session_loop_job(queued.id, "fixture")
             .await
             .unwrap();
+        if scenario == WakeScenario::Unknown {
+            // A reply without usage may already have been billed. Re-entering the
+            // same in-flight window must neither send again nor debit another turn.
+            let first = crate::readonly_wake::OFFLINE_REPLY
+                .scope(missing_usage, Box::pin(run_session_loop(&state, &running)))
+                .await;
+            assert!(first.is_err());
+            assert_eq!(state.get_task_grant(grant).await.unwrap().turns_used, 1);
+            assert_eq!(send(vec![event(start)]).await, (StatusCode::OK, body));
+            let second = crate::readonly_wake::OFFLINE_REPLY
+                .scope(
+                    |_| panic!("unknown dispatch was retried"),
+                    Box::pin(run_session_loop(&state, &running)),
+                )
+                .await;
+            assert!(
+                second.as_ref().is_err_and(crate::readonly_wake::is_paused),
+                "{second:?}"
+            );
+            assert_eq!(state.get_task_grant(grant).await.unwrap().turns_used, 1);
+            let readback: Value = serde_json::from_slice(&fs::read(&ledger).unwrap()).unwrap();
+            assert_eq!(readback["entries"].as_array().unwrap().len(), 1);
+            assert_eq!(readback["entries"][0]["status"], "reserved");
+            assert!(
+                !state
+                    .list_events(id)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|event| event.event_type == "foundry.wake.consumed")
+            );
+            return;
+        }
         if test_pause && start == 101 {
             let cursor = running.processed_event_seq.unwrap();
             let a = body[0]["seq"].as_i64().unwrap();
             assert!(cursor < a);
-            // A holds the claim. B must remain durable, but cannot be acknowledged or claimed.
-            assert_eq!(
-                send(vec![event(102)]).await.0,
-                StatusCode::SERVICE_UNAVAILABLE
+            // Hold A across more than the bridge retry limit. The first B and every
+            // redelivery must acknowledge the same durable event without claiming it.
+            let (status, accepted) = send(vec![event(102)]).await;
+            assert_eq!(status, StatusCode::OK, "{accepted}");
+            for _ in 0..4 {
+                assert_eq!(
+                    send(vec![event(102)]).await,
+                    (StatusCode::OK, accepted.clone())
+                );
+                assert_eq!(send(vec![event(101)]).await, (StatusCode::OK, body.clone()));
+            }
+            assert_eq!(state.get_task_grant(grant).await.unwrap().turns_used, 1);
+            assert!(
+                state
+                    .list_events(id)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .all(|e| e.seq < a || e.event_type != "foundry.wake.consumed")
             );
             let jobs = state.list_session_loop_jobs_for_session(id).await.unwrap();
             let waiting = jobs
@@ -7331,6 +7402,13 @@ async fn exercise_readonly_wake(state: AppState, test_pause: bool) {
             );
             let held = std::fs::File::open(&lock).unwrap();
             held.try_lock().unwrap();
+            assert_eq!(
+                send(vec![event(102)]).await,
+                (StatusCode::OK, accepted.clone())
+            );
+            let mut collision = event(102);
+            collision["payload"]["summary"] = json!("different");
+            assert_eq!(send(vec![collision]).await.0, StatusCode::BAD_REQUEST);
             let outcome = crate::readonly_wake::OFFLINE_REPLY
                 .scope(reply, Box::pin(run_session_loop(&state, &running)))
                 .await;
@@ -7355,9 +7433,14 @@ async fn exercise_readonly_wake(state: AppState, test_pause: bool) {
             );
             assert_eq!(send(vec![event(99)]).await.0, StatusCode::FORBIDDEN);
             assert_eq!(
-                send(vec![event(102)]).await.0,
+                send(vec![event(102)]).await,
+                (StatusCode::OK, accepted.clone())
+            );
+            assert_eq!(
+                send(vec![event(103)]).await.0,
                 StatusCode::SERVICE_UNAVAILABLE
             );
+            assert_eq!(state.get_task_grant(grant).await.unwrap().turns_used, 1);
             assert_eq!(
                 state.get_session(id).await.unwrap().status,
                 SessionStatus::RequiresAction
@@ -7417,6 +7500,77 @@ async fn exercise_readonly_wake(state: AppState, test_pause: bool) {
             assert_eq!(receipts, vec![json!(pending[0].id), json!(pending[1].id)]);
             let readback: Value = serde_json::from_slice(&fs::read(&ledger).unwrap()).unwrap();
             assert_eq!(readback["entries"].as_array().unwrap().len(), 3);
+            assert_eq!(state.get_task_grant(grant).await.unwrap().turns_used, 3);
+            assert_eq!(send(vec![event(102)]).await, (StatusCode::OK, accepted));
+            // The fourth and final turn must remain usable on a pre-dispatch lock miss.
+            let (status, last) = send(vec![event(103)]).await;
+            assert_eq!(status, StatusCode::OK, "{last}");
+            let claim_last = || async {
+                let jobs = state.list_session_loop_jobs_for_session(id).await.unwrap();
+                let job = jobs
+                    .iter()
+                    .find(|j| j.status == SessionLoopJobStatus::Queued)
+                    .unwrap();
+                state.start_session_loop_job(job.id, "last").await.unwrap()
+            };
+            let running = claim_last().await;
+            let held = std::fs::File::open(&lock).unwrap();
+            held.try_lock().unwrap();
+            let outcome = crate::readonly_wake::OFFLINE_REPLY
+                .scope(
+                    |_| panic!("ledger lock miss must precede dispatch"),
+                    Box::pin(run_session_loop(&state, &running)),
+                )
+                .await;
+            drop(held);
+            assert!(outcome.as_ref().is_err_and(crate::readonly_wake::is_paused));
+            let paused = Box::pin(settle_session_loop_attempt(
+                &state, &running, "last", &outcome, None,
+            ))
+            .await
+            .unwrap();
+            assert_eq!(paused.session.status, SessionStatus::RequiresAction);
+            assert_eq!(state.get_task_grant(grant).await.unwrap().turns_used, 3);
+            set_managed_session_status(&state, id, SessionStatus::Idle, "last turn resume")
+                .await
+                .unwrap();
+            assert_eq!(send(vec![event(103)]).await, (StatusCode::OK, last.clone()));
+            let running = claim_last().await;
+            let outcome = crate::readonly_wake::OFFLINE_REPLY
+                .scope(reply, Box::pin(run_session_loop(&state, &running)))
+                .await;
+            assert_eq!(outcome.as_ref().unwrap().status, SessionStatus::Idle);
+            let settled = Box::pin(settle_session_loop_attempt(
+                &state, &running, "last", &outcome, None,
+            ))
+            .await
+            .unwrap();
+            assert_eq!(settled.job.processed_event_seq, last[0]["seq"].as_i64());
+            assert_eq!(state.get_task_grant(grant).await.unwrap().turns_used, 4);
+            assert_eq!(send(vec![event(103)]).await, (StatusCode::OK, last.clone()));
+            assert_eq!(send(vec![event(104)]).await.0, StatusCode::CONFLICT);
+            let log = state.list_events(id).await.unwrap();
+            assert_eq!(
+                log.iter()
+                    .filter(|e| e.event_type == "foundry.wake.consumed"
+                        && e.payload["event_id"] == last[0]["id"])
+                    .count(),
+                1
+            );
+            assert_eq!(
+                log.iter()
+                    .filter(|e| e.event_type == "llm.response")
+                    .count(),
+                4
+            );
+            assert!(
+                !state
+                    .list_session_loop_jobs_for_session(id)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|job| job.status == SessionLoopJobStatus::Queued)
+            );
             return;
         }
         let outcome = crate::readonly_wake::OFFLINE_REPLY

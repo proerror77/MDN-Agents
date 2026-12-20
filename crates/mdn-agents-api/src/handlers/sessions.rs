@@ -581,14 +581,15 @@ async fn send_session_events(
         authorize_foundry_change_wake_ingress(&principal)?;
         let version = state.agent_version_for_session(id).await?;
         if crate::readonly_wake::configured(&version) {
-            let b = crate::readonly_wake::binding(state.current_tenant_id(), &version)?;
+            let (b, grant, paused) =
+                crate::readonly_wake::authorized_ingress(&state, id, &version).await?;
             for event in &input.events {
                 if event.event_type != "foundry.ontology_changes" {
                     return Err(AppError::forbidden("only ontology changes are accepted"));
                 }
                 b.ingress(&principal.subject_id, &event.payload)?;
             }
-            wake = Some(crate::readonly_wake::authorized(&state, id, &version).await?);
+            wake = Some((b, grant, paused));
         } else {
             crate::readonly_wake::ensure_not_bridge(&principal.subject_id)?;
         }
@@ -604,7 +605,7 @@ async fn send_session_events(
     let single_event = input.events.len() == 1;
     // Validate every Foundry change-wake item upfront so a malformed item in a
     // coalesced batch rejects cleanly with 400 before persisting earlier items.
-    let mut keys = Vec::new();
+    let mut wake_batch = Vec::new();
     for (event, body_key) in input.events.iter().zip(body_idempotency_keys.iter()) {
         if is_foundry_change_wake_event(&event.event_type) {
             let (key, payload) = validate_and_canonicalize_foundry_change_wake(
@@ -618,13 +619,22 @@ async fn send_session_events(
                 },
             )?;
             if wake.is_some() {
-                crate::readonly_wake::check_payload(payload, &principal.subject_id)?;
-                keys.push(key);
+                let payload = crate::readonly_wake::check_payload(payload, &principal.subject_id)?;
+                wake_batch.push((key, payload));
             }
         }
     }
-    if let Some((b, grant)) = &wake {
-        Box::pin(crate::readonly_wake::preflight(&state, b, grant, &keys)).await?;
+    if let Some((b, grant, paused)) = &wake
+        && let Some(accepted) = Box::pin(crate::readonly_wake::preflight(
+            &state,
+            b,
+            grant,
+            *paused,
+            &wake_batch,
+        ))
+        .await?
+    {
+        return Ok(Json(accepted));
     }
     let mut stored_events = Vec::new();
     for (event, body_key) in input.events.into_iter().zip(body_idempotency_keys) {
@@ -670,8 +680,8 @@ async fn send_session_events(
         }
         stored_events.push(stored);
     }
-    // Project once, after the whole batch is durable. A conflict leaves the original
-    // event IDs and reservations available to the sender's idempotent retry.
+    // Acknowledge the durable batch only after projection. Model consumption is
+    // recorded independently by the worker, never inferred from this HTTP response.
     if wake.is_some()
         && let Some(last) = stored_events.iter().max_by_key(|event| event.seq)
     {

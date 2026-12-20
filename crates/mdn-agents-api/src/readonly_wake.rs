@@ -206,11 +206,23 @@ pub(crate) async fn issue(
     Ok(())
 }
 
-pub(crate) async fn authorized(
+async fn authorized(
     state: &AppState,
     id: Uuid,
     v: &AgentVersion,
 ) -> Result<(Binding, TaskGrant), AppError> {
+    let (binding, grant, paused) = authorized_ingress(state, id, v).await?;
+    if paused {
+        return Err(busy());
+    }
+    Ok((binding, grant))
+}
+
+pub(crate) async fn authorized_ingress(
+    state: &AppState,
+    id: Uuid,
+    v: &AgentVersion,
+) -> Result<(Binding, TaskGrant, bool), AppError> {
     let b = binding(state.current_tenant_id(), v)?;
     let s = state.get_session(id).await?;
     let (r, g) = active_task_grant_for_session(state, id)
@@ -246,10 +258,7 @@ pub(crate) async fn authorized(
     {
         return Err(deny());
     }
-    if s.status == SessionStatus::RequiresAction {
-        return Err(busy());
-    }
-    Ok((b, g))
+    Ok((b, g, s.status == SessionStatus::RequiresAction))
 }
 
 impl Binding {
@@ -584,7 +593,7 @@ fn ledger_dir() -> Result<std::path::PathBuf, AppError> {
         .ok_or_else(paused)
 }
 
-pub(crate) fn check_payload(mut payload: Value, subject: &str) -> Result<(), AppError> {
+pub(crate) fn check_payload(mut payload: Value, subject: &str) -> Result<Value, AppError> {
     payload["source_subject"] = json!(subject);
     if serde_json::to_vec(&payload)?.len() > MAX_HARNESS_FOUNDRY_CHANGE_PAYLOAD_BYTES
         || !["types", "links", "geofence_transitions"]
@@ -595,7 +604,7 @@ pub(crate) fn check_payload(mut payload: Value, subject: &str) -> Result<(), App
             "read-only wake requires a complete bounded event with evidence",
         ));
     }
-    Ok(())
+    Ok(payload)
 }
 
 // Persist capacity before acknowledging delivery. A process interruption may
@@ -634,26 +643,87 @@ pub(crate) fn admit(
     }).map_err(|err| if is_paused(&err) {err} else {paused()})
 }
 
+// When admission is unavailable, only an exact, already accepted replay may
+// bypass it. Event persistence alone is insufficient: require a covering worker
+// window or the verified consumption receipt for this grant and event.
+async fn accepted_replay(
+    state: &AppState,
+    id: Uuid,
+    grant: Uuid,
+    batch: &[(String, Value)],
+) -> Result<Option<Vec<SessionEvent>>, AppError> {
+    let events = state.list_events(id).await?;
+    let jobs = state.list_session_loop_jobs_for_session(id).await?;
+    let mut accepted = Vec::with_capacity(batch.len());
+    for (key, payload) in batch {
+        let expected = derive_foundry_wake_event_id(id, key);
+        let Some(event) = events.iter().find(|event| event.id == expected) else {
+            return Ok(None);
+        };
+        crate::store_events::validate_idempotent_event_identity(
+            event,
+            "system",
+            None,
+            id,
+            "foundry.ontology_changes",
+            payload,
+        )?;
+        let pending = jobs.iter().any(|job| {
+            matches!(
+                job.status,
+                SessionLoopJobStatus::Queued | SessionLoopJobStatus::Running
+            ) && job
+                .pending_event_seq_start
+                .is_some_and(|start| start <= event.seq)
+                && job
+                    .pending_event_seq_end
+                    .is_some_and(|end| end >= event.seq)
+        });
+        let consumed = events.iter().any(|receipt| {
+            receipt.event_type == "foundry.wake.consumed"
+                && receipt.payload["event_id"] == json!(expected)
+                && receipt.payload["grant_id"] == json!(grant)
+                && receipt.payload["consumed"] == true
+        });
+        if !pending && !consumed {
+            return Ok(None);
+        }
+        accepted.push(event.clone());
+    }
+    Ok(Some(accepted))
+}
+
 pub(crate) async fn preflight(
     state: &AppState,
     b: &Binding,
     g: &TaskGrant,
-    keys: &[String],
-) -> Result<(), AppError> {
-    let defaults = state.policy_defaults_for_task_grant(g).await?;
-    if let Err(e) = ledger_dir().and_then(|dir| admit(&dir, b, g, defaults.max_turns, keys)) {
+    paused: bool,
+    batch: &[(String, Value)],
+) -> Result<Option<Vec<SessionEvent>>, AppError> {
+    let id = g.session_id.ok_or_else(deny)?;
+    let admission = if paused {
+        Err(busy())
+    } else {
+        let defaults = state.policy_defaults_for_task_grant(g).await?;
+        let keys: Vec<_> = batch.iter().map(|(key, _)| key.clone()).collect();
+        ledger_dir().and_then(|dir| admit(&dir, b, g, defaults.max_turns, &keys))
+    };
+    if let Err(e) = admission {
+        if let Some(accepted) = accepted_replay(state, id, g.id, batch).await? {
+            return Ok(Some(accepted));
+        }
         state
             .append_event(
                 "system",
                 Some(g.id),
-                g.session_id.ok_or_else(deny)?,
+                id,
                 "foundry.wake.not_admitted",
-                json!({"consumed":false,"reason":"admission_unavailable","event_count":keys.len()}),
+                json!({"consumed":false,"reason":"admission_unavailable","event_count":batch.len()}),
             )
             .await?;
         return Err(e);
     }
-    Ok(())
+    Ok(None)
 }
 
 fn reserve(
@@ -832,8 +902,12 @@ pub(crate) async fn complete(
     endpoint: &str,
     ctx: &HarnessContext,
     body: Value,
+    live: Option<&AppState>,
 ) -> Result<ProviderResponse, AppError> {
-    if key.trim().is_empty() || endpoint != "https://api.deepseek.com/v1/chat/completions" {
+    if ctx.task_grant_id.is_some() != live.is_some()
+        || key.trim().is_empty()
+        || endpoint != "https://api.deepseek.com/v1/chat/completions"
+    {
         return Err(deny());
     }
     let b = ctx.readonly_wake.as_ref().ok_or_else(deny)?;
@@ -856,7 +930,15 @@ pub(crate) async fn complete(
             Ok(format!("{:x}", Sha256::digest(key.as_bytes())))
         })
         .collect::<Result<Vec<_>, AppError>>()?;
+    // First atomically claim this exact event in the campaign ledger. A busy
+    // ledger has not dispatched anything and must not burn the last grant turn.
+    // Once claimed, an interrupted/unknown dispatch can never charge a second turn.
     reserve(&dir, b, &wire, &events, ctx.task_grant_id)?;
+    if let Some(state) = live {
+        state
+            .reserve_task_grant_turn(ctx.task_grant_id.ok_or_else(deny)?)
+            .await?;
+    }
     #[cfg(test)]
     if let Ok(raw) = OFFLINE_REPLY.try_with(|reply| reply(&wire)) {
         return response(&raw, limit, event);

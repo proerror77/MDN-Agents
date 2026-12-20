@@ -106,6 +106,16 @@ pub(crate) trait ProviderClient: Send + Sync {
         None
     }
 
+    async fn complete_readonly_wake(
+        &self,
+        _state: &crate::AppState,
+        _context: HarnessContext,
+    ) -> Result<ProviderResponse, AppError> {
+        Err(AppError::forbidden(
+            "provider does not support read-only wake dispatch",
+        ))
+    }
+
     async fn complete(&self, context: HarnessContext) -> Result<ProviderResponse, AppError>;
 }
 
@@ -808,6 +818,24 @@ impl ProviderClient for OpenAiCompatibleProviderClient {
         Some(&self.model)
     }
 
+    async fn complete_readonly_wake(
+        &self,
+        state: &crate::AppState,
+        context: HarnessContext,
+    ) -> Result<ProviderResponse, AppError> {
+        let endpoint = format!("{}/v1/chat/completions", self.base_url);
+        let (body, _) = self.request_body(&context)?;
+        crate::readonly_wake::complete(
+            &self.client,
+            &self.api_key,
+            &endpoint,
+            &context,
+            body,
+            Some(state),
+        )
+        .await
+    }
+
     async fn complete(&self, context: HarnessContext) -> Result<ProviderResponse, AppError> {
         let endpoint = format!("{}/v1/chat/completions", self.base_url);
         let (mut body, wire_to_canonical) = self.request_body(&context)?;
@@ -818,6 +846,7 @@ impl ProviderClient for OpenAiCompatibleProviderClient {
                 &endpoint,
                 &context,
                 body,
+                None,
             )
             .await;
         }
