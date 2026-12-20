@@ -485,91 +485,88 @@ pub(crate) fn enqueue_memory_loop_job(
     job
 }
 
-impl AppState {
-    /// Admission and claim share the memory write lock or the Postgres session lock.
-    /// An exact queued/running window acknowledges delivery, not consumption. Only
-    /// completed windows advance the cursor, so a pause retains any unfinished prefix.
-    pub(crate) async fn project_readonly_wake(
-        &self,
-        event: &crate::SessionEvent,
-    ) -> Result<(), AppError> {
-        let tenant = self.current_tenant_id();
-        let id = event.session_id;
-        use crate::readonly_wake::busy;
-        let job_id = match &self.store {
-            StoreBackend::Memory(inner) => {
-                let mut store = inner.write().await;
-                let session = store
-                    .sessions
-                    .get(&id)
-                    .ok_or_else(|| AppError::not_found("session not found"))?;
-                let mut cursor = None;
-                let mut covered = false;
-                for job in store
-                    .session_loop_jobs
-                    .values()
-                    .filter(|job| job.session_id == id)
-                {
-                    match job.status {
-                        SessionLoopJobStatus::Completed => {
-                            cursor = max_optional_i64(cursor, job.processed_event_seq)
-                        }
-                        SessionLoopJobStatus::Queued | SessionLoopJobStatus::Running => {
-                            covered |= job
-                                .pending_event_seq_start
-                                .is_some_and(|start| start <= event.seq)
-                                && job
-                                    .pending_event_seq_end
-                                    .is_some_and(|end| end >= event.seq);
-                        }
-                        SessionLoopJobStatus::Failed => {}
-                    }
-                }
-                if covered || cursor.is_some_and(|seq| seq >= event.seq) {
-                    return Ok(());
-                }
-                if !matches!(
-                    session.status,
-                    crate::SessionStatus::Idle
-                        | crate::SessionStatus::Rescheduling
-                        | crate::SessionStatus::Running
-                ) {
-                    return Err(busy());
-                }
-                let job = queued_loop_job(
-                    id,
-                    session.environment_id,
-                    Some(event.id),
-                    &event.event_type,
-                    Some(cursor.unwrap_or(0) + 1),
-                    Some(event.seq),
-                    cursor,
-                );
-                enqueue_memory_loop_job(&mut store, job).id
+pub(crate) fn project_wake_memory(
+    store: &mut crate::store_backend::MemoryStore,
+    event: &crate::SessionEvent,
+) -> Result<Option<Uuid>, AppError> {
+    use crate::readonly_wake::busy;
+    let id = event.session_id;
+    let session = store
+        .sessions
+        .get(&id)
+        .ok_or_else(|| AppError::not_found("session not found"))?;
+    let mut cursor = None;
+    let mut covered = false;
+    for job in store
+        .session_loop_jobs
+        .values()
+        .filter(|job| job.session_id == id)
+    {
+        match job.status {
+            SessionLoopJobStatus::Completed => {
+                cursor = max_optional_i64(cursor, job.processed_event_seq)
             }
-            StoreBackend::Postgres(pool) => {
-                let mut tx = pool.begin().await?;
-                sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::uuid::text || ':' || $2::uuid::text, 0))")
-                    .bind(tenant).bind(id).execute(&mut *tx).await?;
-                let available:bool=sqlx::query_scalar(
+            SessionLoopJobStatus::Queued | SessionLoopJobStatus::Running => {
+                covered |= job
+                    .pending_event_seq_start
+                    .is_some_and(|start| start <= event.seq)
+                    && job
+                        .pending_event_seq_end
+                        .is_some_and(|end| end >= event.seq);
+            }
+            SessionLoopJobStatus::Failed => {}
+        }
+    }
+    if covered || cursor.is_some_and(|seq| seq >= event.seq) {
+        return Ok(None);
+    }
+    if !matches!(
+        session.status,
+        crate::SessionStatus::Idle
+            | crate::SessionStatus::Rescheduling
+            | crate::SessionStatus::Running
+    ) {
+        return Err(busy());
+    }
+    let job = queued_loop_job(
+        id,
+        session.environment_id,
+        Some(event.id),
+        &event.event_type,
+        Some(cursor.unwrap_or(0) + 1),
+        Some(event.seq),
+        cursor,
+    );
+    Ok(Some(enqueue_memory_loop_job(store, job).id))
+}
+
+pub(crate) async fn project_wake_tx(
+    conn: &mut sqlx::PgConnection,
+    tenant: Uuid,
+    event: &crate::SessionEvent,
+) -> Result<Option<Uuid>, AppError> {
+    use crate::readonly_wake::busy;
+    let id = event.session_id;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::uuid::text || ':' || $2::uuid::text, 0))")
+                    .bind(tenant).bind(id).execute(&mut *conn).await?;
+    let available:bool=sqlx::query_scalar(
                     "SELECT status IN ('idle','rescheduling','running') FROM sessions WHERE tenant_id=$1 AND id=$2 FOR SHARE")
-                    .bind(tenant).bind(id).fetch_one(&mut *tx).await?;
-                let (covered, cursor): (bool, Option<i64>) = sqlx::query_as(
+                    .bind(tenant).bind(id).fetch_one(&mut *conn).await?;
+    let (covered, cursor): (bool, Option<i64>) = sqlx::query_as(
                     "SELECT COUNT(*) FILTER (WHERE status IN ('queued','running')
                                AND $3 BETWEEN pending_event_seq_start AND pending_event_seq_end) > 0,
                             MAX(processed_event_seq) FILTER (WHERE status='completed')
                      FROM session_loop_jobs WHERE tenant_id=$1 AND session_id=$2",
                 )
                 .bind(tenant).bind(id).bind(event.seq)
-                .fetch_one(&mut *tx).await?;
-                if covered || cursor.is_some_and(|seq| seq >= event.seq) {
-                    tx.commit().await?;
-                    return Ok(());
-                }
-                if !available {
-                    return Err(busy());
-                }
-                let job_id:Uuid=sqlx::query_scalar(
+                .fetch_one(&mut *conn).await?;
+    if covered || cursor.is_some_and(|seq| seq >= event.seq) {
+        return Ok(None);
+    }
+    if !available {
+        return Err(busy());
+    }
+    let job_id:Uuid=sqlx::query_scalar(
                     "INSERT INTO session_loop_jobs
                          (id,tenant_id,session_id,environment_id,trigger_event_id,reason,
                           pending_event_seq_start,pending_event_seq_end,processed_event_seq)
@@ -583,10 +580,74 @@ impl AppState {
                      RETURNING id")
                     .bind(tenant).bind(id).bind(Uuid::new_v4()).bind(event.id).bind(&event.event_type)
                     .bind(cursor.unwrap_or(0)+1).bind(event.seq).bind(cursor)
-                    .fetch_one(&mut *tx).await?;
-                tx.commit().await?;
-                job_id
+                    .fetch_one(&mut *conn).await?;
+    Ok(Some(job_id))
+}
+
+impl AppState {
+    /// Admission and claim share the memory write lock or the Postgres session lock.
+    /// An exact queued/running window acknowledges delivery, not consumption. Only
+    /// completed windows advance the cursor, so a pause retains any unfinished prefix.
+    pub(crate) async fn project_readonly_wake(
+        &self,
+        event: &crate::SessionEvent,
+    ) -> Result<(), AppError> {
+        let tenant = self.current_tenant_id();
+        let id = event.session_id;
+        // A repair projection of an existing event can race the same revocation as HTTP ingress.
+        let version = self.agent_version_for_session(id).await?;
+        let (_, expected, _) = crate::readonly_wake::authorized_ingress(self, id, &version).await?;
+        let defaults = self.policy_defaults_for_task_grant(&expected).await?;
+        let denied = || AppError::forbidden("read-only wake grant is no longer active");
+        let check = |run: &crate::WorkflowRun, grant: &crate::TaskGrant| {
+            if run.root_task_grant_id != Some(expected.id)
+                || run.primary_session_id != id
+                || grant.session_id != Some(id)
+                || grant.workflow_run_id != run.id
+                || !crate::readonly_wake::is_timed_per_wake(grant)
+                || crate::store_workflows::task_grant_runtime_denial_with_defaults(
+                    grant,
+                    Utc::now(),
+                    &defaults,
+                )
+                .is_some()
+            {
+                return Err(denied());
             }
+            Ok(())
+        };
+        let job_id = match &self.store {
+            StoreBackend::Memory(inner) => {
+                let mut store = inner.write().await;
+                check(
+                    store
+                        .workflow_runs
+                        .get(&expected.workflow_run_id)
+                        .ok_or_else(denied)?,
+                    store.task_grants.get(&expected.id).ok_or_else(denied)?,
+                )?;
+                project_wake_memory(&mut store, event)?
+            }
+            StoreBackend::Postgres(pool) => {
+                let mut tx = pool.begin().await?;
+                sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::uuid::text || ':' || $2::uuid::text, 0))")
+                    .bind(tenant).bind(id).execute(&mut *tx).await?;
+                let (run, _, grant) = crate::store_workflows::lock_wake_rows(
+                    &mut tx,
+                    tenant,
+                    expected.workflow_run_id,
+                    id,
+                    expected.id,
+                )
+                .await?;
+                check(&run, &grant)?;
+                let result = project_wake_tx(&mut tx, tenant, event).await?;
+                tx.commit().await?;
+                result
+            }
+        };
+        let Some(job_id) = job_id else {
+            return Ok(());
         };
         notify_state_work_available(self, "session_loop", job_id).await;
         self.append_event(
