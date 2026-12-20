@@ -576,17 +576,19 @@ async fn send_session_events(
         .events
         .iter()
         .any(|event| is_foundry_change_wake_event(&event.event_type));
+    let mut wake = None;
     if has_foundry_wake {
         authorize_foundry_change_wake_ingress(&principal)?;
         let version = state.agent_version_for_session(id).await?;
         if crate::readonly_wake::configured(&version) {
-            let (b, _) = crate::readonly_wake::authorized(&state, id, &version).await?;
+            let (b, grant) = crate::readonly_wake::authorized(&state, id, &version).await?;
             for event in &input.events {
                 if event.event_type != "foundry.ontology_changes" {
                     return Err(AppError::forbidden("only ontology changes are accepted"));
                 }
                 b.ingress(&principal.subject_id, &event.payload)?;
             }
+            wake = Some((b, grant));
         } else {
             crate::readonly_wake::ensure_not_bridge(&principal.subject_id)?;
         }
@@ -602,9 +604,10 @@ async fn send_session_events(
     let single_event = input.events.len() == 1;
     // Validate every Foundry change-wake item upfront so a malformed item in a
     // coalesced batch rejects cleanly with 400 before persisting earlier items.
+    let mut keys = Vec::new();
     for (event, body_key) in input.events.iter().zip(body_idempotency_keys.iter()) {
         if is_foundry_change_wake_event(&event.event_type) {
-            validate_and_canonicalize_foundry_change_wake(
+            let (key, payload) = validate_and_canonicalize_foundry_change_wake(
                 &event.event_type,
                 &event.payload,
                 body_key.as_deref(),
@@ -614,7 +617,14 @@ async fn send_session_events(
                     None
                 },
             )?;
+            if wake.is_some() {
+                crate::readonly_wake::check_payload(payload, &principal.subject_id)?;
+                keys.push(key);
+            }
         }
+    }
+    if let Some((b, grant)) = wake {
+        Box::pin(crate::readonly_wake::preflight(&state, &b, &grant, &keys)).await?;
     }
     let mut stored_events = Vec::new();
     for (event, body_key) in input.events.into_iter().zip(body_idempotency_keys) {

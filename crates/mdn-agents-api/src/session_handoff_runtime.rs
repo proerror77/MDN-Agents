@@ -131,7 +131,7 @@ fn parse_non_negative_commit_digits<'a>(
     Ok(digits)
 }
 
-fn compare_decimal_uint(left: &str, right: &str) -> std::cmp::Ordering {
+pub(crate) fn compare_decimal_uint(left: &str, right: &str) -> std::cmp::Ordering {
     let left_trimmed = left.trim_start_matches('0');
     let right_trimmed = right.trim_start_matches('0');
     left_trimmed

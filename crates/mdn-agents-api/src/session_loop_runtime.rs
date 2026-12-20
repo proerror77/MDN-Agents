@@ -91,7 +91,7 @@ async fn native_connector_readbacks(
 pub(crate) const MAX_HARNESS_TOOL_RESULTS: usize = 10;
 pub(crate) const MAX_HARNESS_TOOL_RESULT_CONTENT_BYTES: usize = 16 * 1024;
 pub(crate) const MAX_HARNESS_FOUNDRY_CHANGES: usize = 10;
-const MAX_HARNESS_FOUNDRY_CHANGE_PAYLOAD_BYTES: usize = 8 * 1024;
+pub(crate) const MAX_HARNESS_FOUNDRY_CHANGE_PAYLOAD_BYTES: usize = 8 * 1024;
 const MAX_HARNESS_EXECUTION_EVENTS: usize = 10;
 const MAX_HARNESS_EXECUTION_EVENT_PAYLOAD_BYTES: usize = 8 * 1024;
 const MAX_HARNESS_EXECUTION_EVENTS_TOTAL_BYTES: usize = 32 * 1024;
@@ -971,13 +971,16 @@ pub(crate) async fn build_harness_context(
         pending_event_seq_start,
         pending_event_seq_end,
     );
-    let recent_foundry_changes = harness_recent_foundry_changes(
+    let mut recent_foundry_changes = harness_recent_foundry_changes(
         events,
         &in_window,
         pending_event_seq_start,
         pending_event_seq_end,
     );
 
+    if crate::readonly_wake::configured(&agent_version) {
+        recent_foundry_changes.retain(|event| event["in_pending_window"] == true);
+    }
     let mut custom_tool_any_truncated = false;
     let raw_custom_tool_results = context_events
         .iter()
@@ -3333,9 +3336,6 @@ pub(crate) async fn run_session_loop(
     state: &AppState,
     job: &SessionLoopJob,
 ) -> Result<Session, AppError> {
-    // The provider loop is a large future. Keep it off the inline worker's stack,
-    // especially when the deadline wrapper is nested inside lease renewal.
-    let work = Box::pin(run_session_loop_inner(state, job));
     let id = job.session_id;
     let session = state.get_session(id).await?;
     if session.origin == crate::types::session::SessionOriginKind::Workflow
@@ -3343,29 +3343,13 @@ pub(crate) async fn run_session_loop(
     {
         let v = state.agent_version_for_session(id).await?;
         if crate::readonly_wake::configured(&v) {
-            let (_, grant) = Box::pin(crate::readonly_wake::authorized(state, id, &v)).await?;
-            let policy = state.policy_for_session(id).await?;
-            let seconds = grant
-                .max_runtime_seconds
-                .unwrap_or_default()
-                .min(policy.defaults.max_runtime_seconds);
-            let remaining = grant
-                .expires_at
-                .map(|t| (t - Utc::now()).num_seconds())
-                .unwrap_or_default();
-            let timeout = u64::try_from(remaining.min(i64::from(seconds)))
-                .ok()
-                .filter(|s| *s > 0)
-                .ok_or_else(|| AppError::forbidden("read-only wake grant expired"))?;
-            return tokio::time::timeout(Duration::from_secs(timeout), work)
-                .await
-                .map_err(|_| AppError::forbidden("read-only wake execution timed out"))?;
+            return Box::pin(crate::readonly_wake::run_windows(state, job, &v)).await;
         }
     }
-    work.await
+    Box::pin(run_session_loop_inner(state, job)).await
 }
 
-async fn run_session_loop_inner(
+pub(crate) async fn run_session_loop_inner(
     state: &AppState,
     job: &SessionLoopJob,
 ) -> Result<Session, AppError> {

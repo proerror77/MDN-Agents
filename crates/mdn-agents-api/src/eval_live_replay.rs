@@ -681,6 +681,13 @@ pub(crate) async fn execute_and_grade_live_case(
     }
 
     let mut harness_context = build_live_eval_harness_context(case, agent_version);
+    if wake.is_some() {
+        let mut event = case.input["wake_event"].clone();
+        if let Some(map) = event.as_object_mut() {
+            map.insert("in_pending_window".to_string(), json!(true));
+            harness_context.recent_foundry_changes = vec![event];
+        }
+    }
     harness_context.readonly_wake = wake;
     let est_input_tokens = ((serde_json::to_string(&harness_context)
         .map(|s| s.len())

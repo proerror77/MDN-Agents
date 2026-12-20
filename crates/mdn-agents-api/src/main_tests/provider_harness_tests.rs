@@ -7048,3 +7048,278 @@ fn readonly_wake_only_expiring_zero_capability_roots_can_idle_between_executions
     exhausted.cost_usd_micros_used = 1;
     assert!(denied(&exhausted));
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn readonly_wake_consumes_consecutive_deliveries_and_coalesced_windows() {
+    use std::os::unix::fs::PermissionsExt;
+    let _env = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _key = EnvVarGuard::set("MDN_AGENTS_TEST_FOUNDRY_WAKE_KEY", "isolated-test");
+    let _allowed = EnvVarGuard::set("MDN_AGENTS_FOUNDRY_WAKE_ALLOWED_SUBJECTS", "test-bridge");
+    let (state, seed) = harness_test_session().await;
+    let agent_id = seed.agent_id;
+    let version = seed.agent_version_id.unwrap();
+    let now = Utc::now();
+    let subscription = Uuid::new_v4();
+    let mut bindings = json!([{
+        "tenant_id":state.current_tenant_id(),"agent_version_id":version,"session_id":null,
+        "ontology":"MDNCompany","source_subject":"test-bridge","subscriptions":[{"id":subscription,"conversation_id":"queue","after":"100"}]
+    }]);
+    let _bootstrap = EnvVarGuard::set("MDN_AGENTS_READONLY_WAKE_BINDINGS", &bindings.to_string());
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("fixture/campaign-budget");
+    fs::create_dir_all(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let ledger = dir.join("ledger.json");
+    let lock = dir.join("meter.lock");
+    fs::write(&lock, b"").unwrap();
+    let initial = json!({"campaign":"fixture","openingNanoUSD":0,"ceilingNanoUSD":5_000_000_000u64,"entries":[]});
+    fs::write(&ledger, initial.to_string()).unwrap();
+    for path in [&ledger, &lock] {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let _ledger = EnvVarGuard::set("MDN_AGENTS_READONLY_WAKE_LEDGER", dir.to_str().unwrap());
+    state
+        .create_provider(CreateProviderRecord {
+            name: "deepseek".into(),
+            provider_type: "openai_compatible".into(),
+            base_url: Some("https://api.deepseek.com".into()),
+            default_model: Some("deepseek-flash".into()),
+            config: json!({"api_key_env":"MDN_AGENTS_TEST_FOUNDRY_WAKE_KEY"}),
+        })
+        .await
+        .unwrap();
+    let StoreBackend::Memory(inner) = &state.store else {
+        unreachable!()
+    };
+    {
+        let mut db = inner.write().await;
+        let v = db
+            .agent_versions
+            .get_mut(&agent_id)
+            .unwrap()
+            .iter_mut()
+            .find(|v| v.id == version)
+            .unwrap();
+        v.provider = "deepseek".into();
+        v.model = "deepseek-flash".into();
+        v.tools.clear();
+        v.tool_names.clear();
+        v.mcp_server_ids.clear();
+        v.skill_ids.clear();
+        v.workflow_pack_ids.clear();
+        v.runtime_profile_id = None;
+        v.runtime_config = json!({"readonly_wake":"MDNCompany"});
+        let release:AgentRelease=serde_json::from_value(json!({
+            "id":Uuid::new_v4(),"agent_id":agent_id,"agent_version_id":version,"environment":"production",
+            "status":"promoted","min_score":1.0,"automation_policy":{},"created_at":now
+        })).unwrap();
+        db.agent_releases.insert(release.id, release);
+    }
+    let definition = state
+        .create_workflow_definition(WorkflowDefinition {
+            id: Uuid::new_v4(),
+            pack_installation_id: None,
+            pack_id: None,
+            pack_version: None,
+            name: "Provider harness TaskGrant".to_string(),
+            entrypoint: format!("provider-harness-{}", Uuid::new_v4()),
+            trigger_type: "manual".to_string(),
+            default_agent_id: agent_id,
+            default_environment_id: None,
+            input_schema_ref: None,
+            output_schema_ref: None,
+            step_graph: json!({}),
+            handoff_rules: json!({"root_task_grant":{"max_turns":13}}),
+            execution_strategy: "native_steps".to_string(),
+            runtime_adapter: None,
+            runtime_mode: None,
+            runtime_capability_contract: json!({}),
+            event_ingestion_policy: default_event_ingestion_policy(),
+            approval_policy_ref: None,
+            eval_gate_refs: Vec::new(),
+            release_state: "released".to_string(),
+            created_at: now,
+            updated_at: now,
+            archived_at: None,
+        })
+        .await
+        .expect("create provider harness workflow definition");
+
+    let run = Box::pin(create_workflow_run_from_definition(
+        &state,
+        &definition,
+        "classify".into(),
+        json!({}),
+        json!({}),
+    ))
+    .await
+    .unwrap();
+    let id = run.primary_session_id;
+    let grant = run.root_task_grant_id.unwrap();
+    let app = build_router(state.clone());
+    let send = |list: Vec<Value>| {
+        request_value(
+            app.clone(),
+            json_request_with_headers(
+                "POST",
+                &format!("/api/sessions/{id}/events"),
+                json!({"events":list}),
+                &[
+                    ("x-mdn-agents-subject", "test-bridge"),
+                    ("x-mdn-agents-roles", "operator"),
+                ],
+            ),
+        )
+    };
+    let event = |seq: u32| {
+        sample_foundry_ontology_changes_event(
+            subscription,
+            "queue",
+            &seq.to_string(),
+            &(seq + 1).to_string(),
+            &format!("test-{seq}"),
+            None,
+        )
+        .1
+    };
+    assert_eq!(send(vec![event(100)]).await.0, StatusCode::FORBIDDEN);
+    bindings[0]["session_id"] = json!(Uuid::new_v4());
+    {
+        let _wrong = EnvVarGuard::set("MDN_AGENTS_READONLY_WAKE_BINDINGS", &bindings.to_string());
+        assert_eq!(send(vec![event(100)]).await.0, StatusCode::FORBIDDEN);
+    }
+    bindings[0]["session_id"] = json!(id);
+    let _bound = EnvVarGuard::set("MDN_AGENTS_READONLY_WAKE_BINDINGS", &bindings.to_string());
+    assert_eq!(send(vec![event(99)]).await.0, StatusCode::FORBIDDEN);
+    let mut oversized = event(100);
+    oversized["payload"]["summary"] = json!("x".repeat(8192));
+    assert_eq!(
+        send(vec![event(100), oversized]).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    let held = std::fs::File::open(&lock).unwrap();
+    held.try_lock().unwrap();
+    assert_eq!(send(vec![event(100)]).await.0, StatusCode::CONFLICT);
+    drop(held);
+    let mut full = initial.clone();
+    full["openingNanoUSD"] = json!(5_000_000_000u64);
+    fs::write(&ledger, full.to_string()).unwrap();
+    assert_eq!(send(vec![event(100)]).await.0, StatusCode::CONFLICT);
+    fs::write(&ledger, initial.to_string()).unwrap();
+    assert!(
+        !state
+            .list_events(id)
+            .await
+            .unwrap()
+            .iter()
+            .any(|e| is_foundry_change_wake_event(&e.event_type))
+    );
+    fn reply(wire: &[u8]) -> Value {
+        let request: Value = serde_json::from_slice(wire).unwrap();
+        assert!(request.get("tools").is_none());
+        let turn: Value =
+            serde_json::from_str(request["messages"][1]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(turn["event"]["payload"]["types"][0], "Order");
+        let decision = json!({"event_id":turn["event"]["event_id"],"decision":"review","reason_code":"object_changed","evidence":"Order","actions":[]});
+        json!({"model":"deepseek-flash","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":decision.to_string()}}],
+            "usage":{"prompt_tokens":500,"completion_tokens":60,"total_tokens":560}})
+    }
+    for (start, end) in [(100, 101), (101, 102), (102, 113)] {
+        let (status, body) = send((start..end).map(event).collect()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let queued = state
+            .list_session_loop_jobs_for_session(id)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|j| j.status == SessionLoopJobStatus::Queued)
+            .unwrap();
+        let running = state
+            .start_session_loop_job(queued.id, "fixture")
+            .await
+            .unwrap();
+        let outcome = crate::readonly_wake::OFFLINE_REPLY
+            .scope(reply, Box::pin(run_session_loop(&state, &running)))
+            .await;
+        assert_eq!(outcome.as_ref().unwrap().status, SessionStatus::Idle);
+        let settled = Box::pin(settle_session_loop_attempt(
+            &state, &running, "fixture", &outcome, None,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(settled.job.status, SessionLoopJobStatus::Completed);
+        assert_eq!(
+            settled.job.processed_event_seq,
+            running.pending_event_seq_end
+        );
+        let log = state.list_events(id).await.unwrap();
+        for e in body.as_array().unwrap() {
+            let receipt = log
+                .iter()
+                .find(|x| {
+                    x.event_type == "foundry.wake.consumed" && x.payload["event_id"] == e["id"]
+                })
+                .unwrap();
+            assert_eq!(receipt.payload["grant_id"], json!(grant));
+            let message = log
+                .iter()
+                .find(|x| json!(x.id) == receipt.payload["reply_id"])
+                .unwrap();
+            let content: Value =
+                serde_json::from_str(message.payload["message"].as_str().unwrap()).unwrap();
+            assert_eq!(content["event_id"], e["id"]);
+            assert_eq!(content["evidence"], "Order");
+        }
+    }
+    assert_eq!(send(vec![event(113)]).await.0, StatusCode::CONFLICT);
+    let current = state.get_task_grant(grant).await.unwrap();
+    assert_eq!(current.turns_used, 13);
+    assert_eq!(current.tool_calls_used, 0);
+    assert_eq!(
+        state.get_session(id).await.unwrap().status,
+        SessionStatus::Idle
+    );
+    let readback: Value = serde_json::from_slice(&fs::read(&ledger).unwrap()).unwrap();
+    assert_eq!(readback["entries"].as_array().unwrap().len(), 13);
+    // Simulate admission racing an unavailable meter at execution time.
+    // The worker must retain the previous cursor and leave the grant recoverable.
+    let queued = state
+        .enqueue_session_loop_job_from(id, None, "paused fixture", None)
+        .await
+        .unwrap();
+    let running = state
+        .start_session_loop_job(queued.id, "fixture")
+        .await
+        .unwrap();
+    let pause = crate::readonly_wake::admit(
+        &dir,
+        &crate::readonly_wake::binding(
+            state.current_tenant_id(),
+            &state.agent_version_for_session(id).await.unwrap(),
+        )
+        .unwrap(),
+        &current,
+        13,
+        &["extra".into()],
+    )
+    .unwrap_err();
+    assert!(crate::readonly_wake::is_paused(&pause));
+    let paused = Box::pin(settle_session_loop_attempt(
+        &state,
+        &running,
+        "fixture",
+        &Err(pause),
+        None,
+    ))
+    .await
+    .unwrap();
+    assert_eq!(paused.session.status, SessionStatus::RequiresAction);
+    assert_eq!(paused.job.processed_event_seq, running.processed_event_seq);
+    assert_eq!(state.get_task_grant(grant).await.unwrap().status, "active");
+    assert!(state.list_events(id).await.unwrap().iter().any(|e|e.event_type=="foundry.wake.paused" && e.payload["window_consumed"]==false));
+}
