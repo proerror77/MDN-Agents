@@ -841,7 +841,7 @@ fn workflow_pack_lifecycle_audit(
     )
 }
 
-async fn insert_audit_log_tx(
+pub(crate) async fn insert_audit_log_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     tenant_id: Uuid,
     audit_log: &AuditLog,

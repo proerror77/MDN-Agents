@@ -3334,6 +3334,133 @@ impl AppState {
         }
     }
 
+    /// Serialize against grant reservations and record the transition in the same write.
+    /// Keep the workflow, session, and any other grants intact.
+    pub(crate) async fn revoke_readonly_wake_grant(
+        &self,
+        grant_id: Uuid,
+        run_id: Uuid,
+        session_id: Uuid,
+        version: &AgentVersion,
+        principal: &crate::Principal,
+    ) -> Result<TaskGrant, AppError> {
+        let tenant = self.current_tenant_id();
+        let denied = || AppError::forbidden("expected dedicated read-only wake root grant");
+        let validate = |run: &WorkflowRun, session: &crate::Session, grant: &TaskGrant| {
+            if principal.tenant_id != tenant
+                || run.root_task_grant_id != Some(grant_id)
+                || run.primary_session_id != session_id
+                || run.execution_strategy != "native_steps"
+                || run.runtime_adapter.is_some()
+                || session.origin != crate::types::session::SessionOriginKind::Workflow
+                || session.agent_version_id != Some(version.id)
+                || session.agent_id != version.agent_id
+                || session.target_ontology.as_deref()
+                    != version.runtime_config["readonly_wake"].as_str()
+                || grant.workflow_run_id != run_id
+                || grant.session_id != Some(session_id)
+                || grant.grantee_agent_id != Some(version.agent_id)
+                || !crate::readonly_wake::is_timed_per_wake(grant)
+                || !matches!(grant.status.as_str(), "active" | "revoked")
+            {
+                return Err(denied());
+            }
+            Ok(())
+        };
+        let audit = |grant: &TaskGrant| {
+            crate::new_audit_log(
+                Some(session_id),
+                "user",
+                Uuid::parse_str(&principal.subject_id).ok(),
+                "task_grant.readonly_wake_revoked",
+                "task_grant",
+                Some(grant_id),
+                json!({
+                    "task_grant_id": grant_id,
+                    "workflow_run_id": run_id,
+                    "issuer_subject": grant.issuer_subject,
+                    "requested_by": principal.subject_id,
+                    "status": "revoked",
+                }),
+            )
+        };
+        match &self.store {
+            StoreBackend::Memory(inner) => {
+                if tenant != self.configured_tenant_id() {
+                    return Err(denied());
+                }
+                let mut store = inner.write().await;
+                let run = store.workflow_runs.get(&run_id).ok_or_else(denied)?;
+                let session = store.sessions.get(&session_id).ok_or_else(denied)?;
+                let mut grant = store
+                    .task_grants
+                    .get(&grant_id)
+                    .cloned()
+                    .ok_or_else(denied)?;
+                validate(run, session, &grant)?;
+                if grant.status == "active" {
+                    let log = audit(&grant);
+                    grant.status = "revoked".into();
+                    grant.updated_at = log.created_at;
+                    store.task_grants.insert(grant_id, grant.clone());
+                    store.audit_logs.insert(log.id, log);
+                }
+                Ok(grant)
+            }
+            StoreBackend::Postgres(pool) => {
+                let mut tx = pool.begin().await?;
+                let run = workflow_run_from_row(
+                    sqlx::query(&format!(
+                        "SELECT {WORKFLOW_RUN_COLUMNS} FROM workflow_runs
+                     WHERE tenant_id = $1 AND id = $2 FOR UPDATE"
+                    ))
+                    .bind(tenant)
+                    .bind(run_id)
+                    .fetch_optional(&mut *tx)
+                    .await?
+                    .ok_or_else(denied)?,
+                )?;
+                let session = crate::store_rows::session_from_row(sqlx::query(
+                    "SELECT id, agent_id, agent_version_id, environment_id, title, status, fde_mode, mcp_server_id, target_ontology, origin, origin_ref, created_at, updated_at
+                     FROM sessions WHERE tenant_id = $1 AND id = $2 FOR SHARE"
+                ).bind(tenant).bind(session_id).fetch_optional(&mut *tx).await?.ok_or_else(denied)?)?;
+                let mut grant = task_grant_from_row(
+                    sqlx::query(&format!(
+                        "SELECT {TASK_GRANT_COLUMNS} FROM task_grants
+                     WHERE tenant_id = $1 AND id = $2 FOR UPDATE"
+                    ))
+                    .bind(tenant)
+                    .bind(grant_id)
+                    .fetch_optional(&mut *tx)
+                    .await?
+                    .ok_or_else(denied)?,
+                )?;
+                validate(&run, &session, &grant)?;
+                if grant.status == "active" {
+                    let log = audit(&grant);
+                    grant = task_grant_from_row(
+                        sqlx::query(&format!(
+                            "UPDATE task_grants SET status = 'revoked', updated_at = $3
+                         WHERE tenant_id = $1 AND id = $2 AND status = 'active'
+                         RETURNING {TASK_GRANT_COLUMNS}"
+                        ))
+                        .bind(tenant)
+                        .bind(grant_id)
+                        .bind(log.created_at)
+                        .fetch_one(&mut *tx)
+                        .await?,
+                    )?;
+                    crate::store_workflow_pack_lifecycle::insert_audit_log_tx(
+                        &mut tx, tenant, &log,
+                    )
+                    .await?;
+                }
+                tx.commit().await?;
+                Ok(grant)
+            }
+        }
+    }
+
     pub(crate) async fn update_task_grant_status(
         &self,
         grant_id: Uuid,

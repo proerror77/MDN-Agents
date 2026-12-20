@@ -116,6 +116,22 @@ pub(crate) fn require_bound_sender(principal: &Principal, session: Uuid) -> Resu
     Ok(())
 }
 
+pub(crate) fn require_revocation_binding(
+    tenant: Uuid,
+    version: &AgentVersion,
+    session: Uuid,
+) -> Result<(), AppError> {
+    // A failed bootstrap may have issued a grant before the session was pinned.
+    // A binding pinned to a different session never authorizes revocation.
+    if binding(tenant, version)?
+        .session_id
+        .is_some_and(|id| id != session)
+    {
+        return Err(deny());
+    }
+    Ok(())
+}
+
 pub(crate) fn ensure_not_bridge(subject: &str) -> Result<(), AppError> {
     match std::env::var("MDN_AGENTS_READONLY_WAKE_BINDINGS") {
         Ok(raw)

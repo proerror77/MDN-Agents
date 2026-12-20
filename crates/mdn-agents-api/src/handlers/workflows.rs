@@ -112,6 +112,10 @@ pub(crate) fn router() -> Router<AppState> {
             get(list_workflow_task_grants).post(create_workflow_task_grant),
         )
         .route("/api/task-grants/{id}", get(get_task_grant))
+        .route(
+            "/api/task-grants/{id}/revoke-readonly-wake",
+            post(revoke_readonly_wake),
+        )
         .route("/api/task-board", get(get_task_board))
         .route("/api/agents/{id}/inbox", get(get_agent_inbox))
 }
@@ -1758,6 +1762,47 @@ async fn get_task_grant(
     )
     .await?;
     Ok(Json(grant))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RevokeReadonlyWake {
+    workflow_run_id: Uuid,
+    session_id: Uuid,
+}
+
+async fn revoke_readonly_wake(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+    Json(input): Json<RevokeReadonlyWake>,
+) -> Result<Json<TaskGrant>, AppError> {
+    let principal = crate::request_auth::authorized_resource_principal(
+        &state,
+        &headers,
+        Permission::SessionsWrite,
+        "session",
+        Some(input.session_id),
+    )
+    .await?;
+    crate::readonly_wake::ensure_not_bridge(&principal.subject_id)?;
+    let version = state.agent_version_for_session(input.session_id).await?;
+    crate::readonly_wake::require_revocation_binding(
+        state.current_tenant_id(),
+        &version,
+        input.session_id,
+    )?;
+    Ok(Json(
+        state
+            .revoke_readonly_wake_grant(
+                id,
+                input.workflow_run_id,
+                input.session_id,
+                &version,
+                &principal,
+            )
+            .await?,
+    ))
 }
 
 async fn create_workflow_task_grant(
