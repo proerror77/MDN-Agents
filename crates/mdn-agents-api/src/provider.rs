@@ -99,6 +99,11 @@ pub(crate) trait ProviderClient: Send + Sync {
         None
     }
 
+    // Capped replay needs the final request including the system contract and tool schemas.
+    fn prompt_token_ceiling(&self, _context: &HarnessContext) -> Option<i64> {
+        None
+    }
+
     async fn complete(&self, context: HarnessContext) -> Result<ProviderResponse, AppError>;
 }
 
@@ -111,6 +116,7 @@ pub(crate) struct OpenAiCompatibleProviderClient {
     client: reqwest::Client,
     max_output_tokens: u32,
     max_prompt_bytes: usize,
+    single_dispatch: bool,
 }
 
 #[async_trait]
@@ -567,6 +573,63 @@ fn shared_openai_provider_http_client() -> Result<reqwest::Client, AppError> {
 }
 
 impl OpenAiCompatibleProviderClient {
+    pub(crate) fn with_single_dispatch(mut self, single: bool) -> Self {
+        self.single_dispatch = single;
+        self
+    }
+
+    fn request_body(
+        &self,
+        context: &HarnessContext,
+    ) -> Result<(Value, BTreeMap<String, String>), AppError> {
+        let (tools, wire_to_canonical) = encode_openai_wire_tools(provider_tool_schemas(
+            &context.provider_tool_names,
+            context.step_output.as_ref(),
+            context.handoff_result_schema.as_ref(),
+        ));
+        let system_prompt = render_harness_system_prompt(&context.system_prompt);
+        let effective_max_tokens = context
+            .max_output_tokens
+            .map(|limit| limit.min(self.max_output_tokens))
+            .unwrap_or(self.max_output_tokens)
+            .clamp(1, crate::policy::HARD_CEILING_MAX_OUTPUT_TOKENS);
+        let effective_max_prompt_bytes = context
+            .max_context_bytes
+            .map(|limit| limit.min(self.max_prompt_bytes))
+            .unwrap_or(self.max_prompt_bytes)
+            .max(1024);
+        let serialized_context = serde_json::to_string(context)?;
+        let prompt_bytes = serialized_context.len().saturating_add(system_prompt.len());
+        if prompt_bytes > effective_max_prompt_bytes {
+            return Err(AppError::bad_request(format!(
+                "provider prompt context exceeded byte budget ({prompt_bytes} > {effective_max_prompt_bytes})"
+            )));
+        }
+        let messages = vec![
+            json!({"role": "system", "content": system_prompt}),
+            json!({
+                "role": "user",
+                "content": serialized_context,
+            }),
+        ];
+        let mut body = json!({
+            "model": self.model,
+            "messages": messages,
+            "max_tokens": effective_max_tokens,
+            "stream": true,
+            "stream_options": {
+                "include_usage": true
+            },
+        });
+        if tools.as_array().is_some_and(|values| !values.is_empty()) {
+            body["tools"] = tools;
+            body["tool_choice"] = json!("auto");
+        } else {
+            body["tool_choice"] = json!("none");
+        }
+        Ok((body, wire_to_canonical))
+    }
+
     pub(crate) fn from_parts(
         base_url: impl Into<String>,
         api_key: impl Into<String>,
@@ -597,6 +660,7 @@ impl OpenAiCompatibleProviderClient {
             client,
             max_output_tokens: crate::policy::DEFAULT_POLICY_MAX_OUTPUT_TOKENS,
             max_prompt_bytes: crate::policy::DEFAULT_POLICY_MAX_CONTEXT_BYTES,
+            single_dispatch: false,
         })
     }
 
@@ -721,57 +785,21 @@ impl ProviderClient for OpenAiCompatibleProviderClient {
         "openai-compatible-http"
     }
 
+    fn prompt_token_ceiling(&self, context: &HarnessContext) -> Option<i64> {
+        // Budget one token per serialized UTF-8 byte plus chat framing overhead.
+        let (body, _) = self.request_body(context).ok()?;
+        i64::try_from(serde_json::to_vec(&body).ok()?.len())
+            .ok()?
+            .checked_add(128)
+    }
+
     fn model(&self) -> Option<&str> {
         Some(&self.model)
     }
 
     async fn complete(&self, context: HarnessContext) -> Result<ProviderResponse, AppError> {
         let endpoint = format!("{}/v1/chat/completions", self.base_url);
-        let (tools, wire_to_canonical) = encode_openai_wire_tools(provider_tool_schemas(
-            &context.provider_tool_names,
-            context.step_output.as_ref(),
-            context.handoff_result_schema.as_ref(),
-        ));
-        let system_prompt = render_harness_system_prompt(&context.system_prompt);
-        let effective_max_tokens = context
-            .max_output_tokens
-            .map(|limit| limit.min(self.max_output_tokens))
-            .unwrap_or(self.max_output_tokens)
-            .clamp(1, crate::policy::HARD_CEILING_MAX_OUTPUT_TOKENS);
-        let effective_max_prompt_bytes = context
-            .max_context_bytes
-            .map(|limit| limit.min(self.max_prompt_bytes))
-            .unwrap_or(self.max_prompt_bytes)
-            .max(1024);
-        let serialized_context = serde_json::to_string(&context)?;
-        let prompt_bytes = serialized_context.len().saturating_add(system_prompt.len());
-        if prompt_bytes > effective_max_prompt_bytes {
-            return Err(AppError::bad_request(format!(
-                "provider prompt context exceeded byte budget ({prompt_bytes} > {effective_max_prompt_bytes})"
-            )));
-        }
-        let messages = vec![
-            json!({"role": "system", "content": system_prompt}),
-            json!({
-                "role": "user",
-                "content": serialized_context,
-            }),
-        ];
-        let mut body = json!({
-            "model": self.model,
-            "messages": messages,
-            "max_tokens": effective_max_tokens,
-            "stream": true,
-            "stream_options": {
-                "include_usage": true
-            },
-        });
-        if tools.as_array().is_some_and(|values| !values.is_empty()) {
-            body["tools"] = tools;
-            body["tool_choice"] = json!("auto");
-        } else {
-            body["tool_choice"] = json!("none");
-        }
+        let (mut body, wire_to_canonical) = self.request_body(&context)?;
         let mut response = self
             .client
             .post(&endpoint)
@@ -823,7 +851,8 @@ impl ProviderClient for OpenAiCompatibleProviderClient {
         }
 
         // If an OpenAI-compatible shim rejects `stream_options` with HTTP 400, retry once without `stream_options`.
-        if status == reqwest::StatusCode::BAD_REQUEST
+        if !self.single_dispatch
+            && status == reqwest::StatusCode::BAD_REQUEST
             && String::from_utf8_lossy(&bytes)
                 .to_ascii_lowercase()
                 .contains("stream_options")
