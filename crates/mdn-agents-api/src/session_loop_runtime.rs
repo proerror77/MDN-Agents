@@ -3039,6 +3039,14 @@ pub(crate) async fn project_session_event_to_loop_from(
     let Some(reason) = session_loop_reason_for_event(&event.event_type) else {
         return Ok(None);
     };
+    if is_foundry_change_wake_event(&event.event_type)
+        && crate::readonly_wake::configured(
+            &state.agent_version_for_session(event.session_id).await?,
+        )
+    {
+        Box::pin(state.project_readonly_wake(event)).await?;
+        return Ok(None);
+    }
     if event.event_type == "tool.result"
         && event.payload.get("origin").and_then(Value::as_str) == Some("session_loop")
         && matches!(

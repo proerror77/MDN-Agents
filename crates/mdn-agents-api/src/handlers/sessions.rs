@@ -581,14 +581,14 @@ async fn send_session_events(
         authorize_foundry_change_wake_ingress(&principal)?;
         let version = state.agent_version_for_session(id).await?;
         if crate::readonly_wake::configured(&version) {
-            let (b, grant) = crate::readonly_wake::authorized(&state, id, &version).await?;
+            let b = crate::readonly_wake::binding(state.current_tenant_id(), &version)?;
             for event in &input.events {
                 if event.event_type != "foundry.ontology_changes" {
                     return Err(AppError::forbidden("only ontology changes are accepted"));
                 }
                 b.ingress(&principal.subject_id, &event.payload)?;
             }
-            wake = Some((b, grant));
+            wake = Some(crate::readonly_wake::authorized(&state, id, &version).await?);
         } else {
             crate::readonly_wake::ensure_not_bridge(&principal.subject_id)?;
         }
@@ -623,8 +623,8 @@ async fn send_session_events(
             }
         }
     }
-    if let Some((b, grant)) = wake {
-        Box::pin(crate::readonly_wake::preflight(&state, &b, &grant, &keys)).await?;
+    if let Some((b, grant)) = &wake {
+        Box::pin(crate::readonly_wake::preflight(&state, b, grant, &keys)).await?;
     }
     let mut stored_events = Vec::new();
     for (event, body_key) in input.events.into_iter().zip(body_idempotency_keys) {
@@ -665,10 +665,17 @@ async fn send_session_events(
             Some(&principal),
         )
         .await?;
-        if !replayed || session_accepts_worker_execution(&state, id).await? {
+        if wake.is_none() && (!replayed || session_accepts_worker_execution(&state, id).await?) {
             project_session_event_to_loop(&state, &stored).await?;
         }
         stored_events.push(stored);
+    }
+    // Project once, after the whole batch is durable. A conflict leaves the original
+    // event IDs and reservations available to the sender's idempotent retry.
+    if wake.is_some()
+        && let Some(last) = stored_events.iter().max_by_key(|event| event.seq)
+    {
+        Box::pin(state.project_readonly_wake(last)).await?;
     }
     Ok(Json(stored_events))
 }

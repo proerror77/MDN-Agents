@@ -486,6 +486,127 @@ pub(crate) fn enqueue_memory_loop_job(
 }
 
 impl AppState {
+    /// Admission and claim share the memory write lock or the Postgres session lock.
+    /// Running windows never count as consumed. A busy sender retries the same durable
+    /// events, and after a pause the next window includes any unacknowledged prefix.
+    pub(crate) async fn project_readonly_wake(
+        &self,
+        event: &crate::SessionEvent,
+    ) -> Result<(), AppError> {
+        let tenant = self.current_tenant_id();
+        let id = event.session_id;
+        use crate::readonly_wake::busy;
+        let job_id = match &self.store {
+            StoreBackend::Memory(inner) => {
+                let mut store = inner.write().await;
+                let session = store
+                    .sessions
+                    .get(&id)
+                    .ok_or_else(|| AppError::not_found("session not found"))?;
+                let mut cursor = None;
+                let mut running = false;
+                let mut covered = false;
+                for job in store
+                    .session_loop_jobs
+                    .values()
+                    .filter(|job| job.session_id == id)
+                {
+                    match job.status {
+                        SessionLoopJobStatus::Running => running = true,
+                        SessionLoopJobStatus::Completed => {
+                            cursor = max_optional_i64(cursor, job.processed_event_seq)
+                        }
+                        SessionLoopJobStatus::Queued => {
+                            covered |= job
+                                .pending_event_seq_end
+                                .is_some_and(|end| end >= event.seq)
+                        }
+                        SessionLoopJobStatus::Failed => {}
+                    }
+                }
+                if !matches!(
+                    session.status,
+                    crate::SessionStatus::Idle
+                        | crate::SessionStatus::Rescheduling
+                        | crate::SessionStatus::Running
+                ) {
+                    return Err(busy());
+                }
+                if covered || cursor.is_some_and(|seq| seq >= event.seq) {
+                    return if running { Err(busy()) } else { Ok(()) };
+                }
+                let job = queued_loop_job(
+                    id,
+                    session.environment_id,
+                    Some(event.id),
+                    &event.event_type,
+                    Some(cursor.unwrap_or(0) + 1),
+                    Some(event.seq),
+                    cursor,
+                );
+                let queued = enqueue_memory_loop_job(&mut store, job);
+                if running {
+                    return Err(busy());
+                }
+                queued.id
+            }
+            StoreBackend::Postgres(pool) => {
+                let mut tx = pool.begin().await?;
+                sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::uuid::text || ':' || $2::uuid::text, 0))")
+                    .bind(tenant).bind(id).execute(&mut *tx).await?;
+                let available:bool=sqlx::query_scalar(
+                    "SELECT status IN ('idle','rescheduling') FROM sessions WHERE tenant_id=$1 AND id=$2 FOR SHARE")
+                    .bind(tenant).bind(id).fetch_one(&mut *tx).await?;
+                let (running, cursor, queued): (bool, Option<i64>, Option<i64>) = sqlx::query_as(
+                    "SELECT COUNT(*) FILTER (WHERE status='running') > 0,
+                            MAX(processed_event_seq) FILTER (WHERE status='completed'),
+                            MAX(pending_event_seq_end) FILTER (WHERE status='queued')
+                     FROM session_loop_jobs WHERE tenant_id=$1 AND session_id=$2",
+                )
+                .bind(tenant)
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await?;
+                if !available || running {
+                    return Err(busy());
+                }
+                if max_optional_i64(cursor, queued).is_some_and(|seq| seq >= event.seq) {
+                    tx.commit().await?;
+                    return Ok(());
+                }
+                let job_id:Uuid=sqlx::query_scalar(
+                    "INSERT INTO session_loop_jobs
+                         (id,tenant_id,session_id,environment_id,trigger_event_id,reason,
+                          pending_event_seq_start,pending_event_seq_end,processed_event_seq)
+                     SELECT $3,$1,$2,environment_id,$4,$5,$6,$7,$8 FROM sessions
+                     WHERE tenant_id=$1 AND id=$2
+                     ON CONFLICT (tenant_id,session_id) WHERE status='queued'
+                     DO UPDATE SET trigger_event_id=EXCLUDED.trigger_event_id,
+                         pending_event_seq_start=EXCLUDED.pending_event_seq_start,
+                         pending_event_seq_end=GREATEST(session_loop_jobs.pending_event_seq_end,EXCLUDED.pending_event_seq_end),
+                         processed_event_seq=EXCLUDED.processed_event_seq
+                     RETURNING id")
+                    .bind(tenant).bind(id).bind(Uuid::new_v4()).bind(event.id).bind(&event.event_type)
+                    .bind(cursor.unwrap_or(0)+1).bind(event.seq).bind(cursor)
+                    .fetch_one(&mut *tx).await?;
+                tx.commit().await?;
+                job_id
+            }
+        };
+        notify_state_work_available(self, "session_loop", job_id).await;
+        self.append_event(
+            "system",
+            Some(job_id),
+            id,
+            "session.loop.queued",
+            serde_json::json!({
+                "session_loop_job_id":job_id,"reason":event.event_type,"status":"queued"
+            }),
+        )
+        .await?;
+        Ok(())
+    }
+
     pub(crate) async fn enqueue_session_loop_job(
         &self,
         session_id: Uuid,
@@ -1171,6 +1292,20 @@ impl AppState {
                         .session_loop_jobs
                         .get(&id)
                         .ok_or_else(|| AppError::not_found("session loop job not found"))?;
+                    if let Some(s) = store.sessions.get(&job.session_id)
+                        && s.status == crate::SessionStatus::RequiresAction
+                        && store
+                            .agent_versions
+                            .get(&s.agent_id)
+                            .is_some_and(|versions| {
+                                versions.iter().any(|v| {
+                                    Some(v.id) == s.agent_version_id
+                                        && crate::readonly_wake::configured(v)
+                                })
+                            })
+                    {
+                        return Err(AppError::not_found("read-only wake is paused"));
+                    }
                     let terminal = store.sessions.get(&job.session_id).is_some_and(|session| {
                         matches!(
                             session.status,
@@ -1283,6 +1418,13 @@ impl AppState {
                             .ok_or_else(|| AppError::not_found("session loop job not found"))?;
                         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::uuid::text || ':' || $2::uuid::text, 0))")
                             .bind(self.current_tenant_id()).bind(session_id).execute(&mut *tx).await?;
+                        let paused: bool = sqlx::query_scalar(
+                            "SELECT EXISTS (SELECT 1 FROM sessions s
+                             JOIN agent_versions v ON v.id=s.agent_version_id AND v.agent_id=s.agent_id
+                             WHERE s.tenant_id=$1 AND s.id=$2 AND s.status='requires_action'
+                               AND v.runtime_config ? 'readonly_wake')")
+                            .bind(self.current_tenant_id()).bind(session_id).fetch_one(&mut *tx).await?;
+                        if paused {return Err(AppError::not_found("read-only wake is paused"));}
                         let pending: bool = sqlx::query_scalar(crate::store_session_threads::SESSION_PENDING_ACTIONS_SQL)
                             .bind(self.current_tenant_id()).bind(session_id).fetch_one(&mut *tx).await?;
                         if pending { return Err(AppError::not_found("session is waiting for a tool action or approval")); }

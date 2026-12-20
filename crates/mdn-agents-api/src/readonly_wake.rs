@@ -139,7 +139,10 @@ pub(crate) fn target(
         return Ok(target);
     }
     let b = binding(tenant, v)?;
-    if origin != SessionOriginKind::Workflow || target.as_ref().is_some_and(|t| *t != b.ontology) {
+    if b.session_id.is_some()
+        || origin != SessionOriginKind::Workflow
+        || target.as_ref().is_some_and(|t| *t != b.ontology)
+    {
         return Err(deny());
     }
     Ok(Some(b.ontology))
@@ -227,7 +230,10 @@ pub(crate) async fn authorized(
         || r.runtime_adapter.is_some()
         || !matches!(
             s.status,
-            SessionStatus::Idle | SessionStatus::Running | SessionStatus::Rescheduling
+            SessionStatus::Idle
+                | SessionStatus::Running
+                | SessionStatus::Rescheduling
+                | SessionStatus::RequiresAction
         )
         || r.completed_at.is_some()
         || !matches!(r.status.as_str(), "running" | "queued" | "pending")
@@ -239,6 +245,9 @@ pub(crate) async fn authorized(
             .await?
     {
         return Err(deny());
+    }
+    if s.status == SessionStatus::RequiresAction {
+        return Err(busy());
     }
     Ok((b, g))
 }
@@ -486,7 +495,17 @@ struct LedgerEntry {
 
 const PAUSED: &str = "read-only wake paused before consumption";
 pub(crate) fn is_paused(err: &AppError) -> bool {
-    err.status == axum::http::StatusCode::CONFLICT && err.message == PAUSED
+    matches!(
+        err.status,
+        axum::http::StatusCode::CONFLICT | axum::http::StatusCode::SERVICE_UNAVAILABLE
+    ) && err.message == PAUSED
+}
+// The Foundry bridge treats 409 as permanent. Preserve its cursor on transient contention.
+pub(crate) fn busy() -> AppError {
+    AppError {
+        status: axum::http::StatusCode::SERVICE_UNAVAILABLE,
+        ..paused()
+    }
 }
 fn paused() -> AppError {
     AppError::conflict(PAUSED)
@@ -520,7 +539,7 @@ fn update_ledger(
         }
     }
     let lock = File::open(lock_path).map_err(|_| deny())?;
-    lock.try_lock().map_err(|_| deny())?;
+    lock.try_lock().map_err(|_| busy())?;
     let mut ledger: Ledger =
         serde_json::from_slice(&fs::read(&path).map_err(|_| deny())?).map_err(|_| deny())?;
     if ledger.ceiling_nano_usd != CAP_NANO_USD
@@ -612,7 +631,7 @@ pub(crate) fn admit(
             }))?);
         }
         Ok(())
-    }).map_err(|_|paused())
+    }).map_err(|err| if is_paused(&err) {err} else {paused()})
 }
 
 pub(crate) async fn preflight(

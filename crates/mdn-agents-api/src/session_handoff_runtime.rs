@@ -884,6 +884,12 @@ pub(crate) async fn session_accepts_worker_execution(
     session_id: Uuid,
 ) -> Result<bool, AppError> {
     let session = state.get_session(session_id).await?;
+    if session.status == SessionStatus::RequiresAction
+        && session.target_ontology.is_some()
+        && crate::readonly_wake::configured(&state.agent_version_for_session(session_id).await?)
+    {
+        return Ok(false);
+    }
     Ok(matches!(
         session.status,
         SessionStatus::Idle

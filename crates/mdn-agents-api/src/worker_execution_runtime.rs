@@ -123,7 +123,10 @@ pub(crate) async fn settle_session_loop_attempt(
         let session = state.get_session(id).await?;
         if matches!(
             session.status,
-            SessionStatus::Idle | SessionStatus::Running | SessionStatus::Rescheduling
+            SessionStatus::Idle
+                | SessionStatus::Running
+                | SessionStatus::Rescheduling
+                | SessionStatus::RequiresAction
         ) && crate::readonly_wake::configured(&state.agent_version_for_session(id).await?)
         {
             let session = set_managed_session_status(

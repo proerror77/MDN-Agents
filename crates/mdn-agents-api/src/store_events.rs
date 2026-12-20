@@ -852,6 +852,25 @@ impl AppState {
                 .fetch_one(&mut *tx)
                 .await?;
                 let event = event_from_row(row)?;
+                // The general event trigger (0095) also fires for subscription events.
+                // It treats in-flight ends as projected. For read-only wakes no worker
+                // may see that provisional cursor, including between insert and HTTP
+                // projection. We still hold the same advisory lock as job claim.
+                sqlx::query(
+                    "WITH acknowledged AS (
+                         SELECT MAX(processed_event_seq) AS cursor
+                         FROM session_loop_jobs WHERE tenant_id=$1 AND session_id=$2 AND status='completed'
+                     )
+                     UPDATE session_loop_jobs AS job
+                     SET processed_event_seq=acknowledged.cursor,
+                         pending_event_seq_start=COALESCE(acknowledged.cursor,0)+1
+                     FROM acknowledged, sessions s JOIN agent_versions v
+                       ON v.id=s.agent_version_id AND v.agent_id=s.agent_id
+                     WHERE s.tenant_id=$1 AND s.id=$2 AND v.runtime_config ? 'readonly_wake'
+                       AND job.tenant_id=$1 AND job.session_id=$2
+                       AND job.status='queued' AND job.trigger_event_id=$3")
+                    .bind(tenant_id).bind(session_id).bind(event_id)
+                    .execute(&mut *tx).await?;
                 sqlx::query(
                     "INSERT INTO audit_logs
                         (id, tenant_id, session_id, actor_type, actor_id, action, resource_type, resource_id, details, created_at)
