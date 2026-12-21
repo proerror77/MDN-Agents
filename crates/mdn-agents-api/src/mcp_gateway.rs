@@ -71,6 +71,7 @@ const FORBIDDEN_PLAINTEXT_SECRET_KEYS_NORMALIZED: &[&str] = &[
 const MDN_FOUNDRY_ONTOLOGY_ARG_TOOLS: &[&str] = &[
     "describe_ontology",
     "query_ontology",
+    "query_ontology_sql",
     "evaluate_ontology",
     "stream_ontology_function",
     "apply_ontology_action",
@@ -2717,6 +2718,44 @@ mod tests {
                 )
                 .await
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn query_ontology_sql_supports_wire_level_pinned_ontology_enforcement() {
+        let cfg = super::StreamableHttpMcpServerConfig {
+            endpoint: "http://127.0.0.1:4781/mcp".to_string(),
+            health_url: None,
+            auth_secret_ref: None,
+            timeout_seconds: 15,
+            discovery_mode: super::McpDiscoveryMode::All,
+            pinned_ontology: Some("MondayV3".to_string()),
+            pinned_organization_id: None,
+        };
+        let injected = super::apply_streamable_http_scope_pinning(
+            &cfg,
+            "query_ontology_sql",
+            &json!({ "query": "SELECT count(*) FROM \"TradingMandate\"" }),
+        )
+        .expect("query_ontology_sql must inherit pinned_ontology");
+        assert_eq!(injected["ontology"], "MondayV3");
+
+        let matching = super::apply_streamable_http_scope_pinning(
+            &cfg,
+            "query_ontology_sql",
+            &json!({ "ontology": "MondayV3", "query": "SELECT 1" }),
+        )
+        .expect("matching ontology must be allowed");
+        assert_eq!(matching["ontology"], "MondayV3");
+
+        assert!(
+            super::apply_streamable_http_scope_pinning(
+                &cfg,
+                "query_ontology_sql",
+                &json!({ "ontology": "OtherOntology", "query": "SELECT 1" }),
+            )
+            .is_err(),
+            "mismatched ontology must be rejected"
         );
     }
 }
