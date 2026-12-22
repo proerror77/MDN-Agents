@@ -72,6 +72,8 @@ async fn create_mcp_server_record(
                     "query_ontology",
                     "query_ontology_sql",
                     "apply_ontology_action",
+                    "ontology_create_branch",
+                    "ontology_analyze_change_impact",
                     "ontology_publish_workflow",
                     "ontology_run_published_workflow",
                     "ontology_save_rule",
@@ -313,6 +315,79 @@ async fn oag_strict_admission_blocks_non_oag_tools_static_override_and_unpinned_
     )
     .await;
     assert_eq!(oag_agent.mcp_server_ids, vec![pinned_foundry.id]);
+
+    // 5b. FDE agent declaring Foundry MCP tools allowlisted on its bound governed MCP server is admitted;
+    //     unallowlisted non-dotted tools are rejected.
+    let fde_agent: Agent = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/agents",
+            json!({
+                "name": "compliant-fde-oag-agent",
+                "kind": "worker",
+                "provider": "mock",
+                "model": "mock-model",
+                "team_id": team.id,
+                "tools": ["ontology_create_branch", "ontology_analyze_change_impact"],
+                "mcp_server_ids": [pinned_foundry.id],
+                "release_state": "active"
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(fde_agent.mcp_server_ids, vec![pinned_foundry.id]);
+
+    let (status, body) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/agents",
+            json!({
+                "name": "unlisted-mcp-tool-agent",
+                "kind": "worker",
+                "provider": "mock",
+                "model": "mock-model",
+                "team_id": team.id,
+                "tools": ["unlisted_rogue_tool"],
+                "mcp_server_ids": [pinned_foundry.id],
+                "release_state": "active"
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("oag_disallowed_builtin_tools"),
+        "{body}"
+    );
+
+    // 5c. Pure zero-tool active agent (no tools, no MCP) is admitted without blocking prompt-only workflows.
+    let zero_tool_agent: Agent = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/agents",
+            json!({
+                "name": "zero-tool-compliance-agent",
+                "kind": "worker",
+                "provider": "mock",
+                "model": "mock-model",
+                "team_id": team.id,
+                "tools": [],
+                "mcp_server_ids": [],
+                "release_state": "active"
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert!(zero_tool_agent.tools.is_empty());
 
     // 6. Optional require_foundry_agent_core_profile rejects /mcp/admin and allows /mcp/agent-core
     let mut strict_profile = OagPolicy::strict();

@@ -276,36 +276,6 @@ pub(crate) async fn enforce_agent_admission(
         return Ok(());
     }
 
-    let disallowed_tools: Vec<String> = tools
-        .iter()
-        .filter(|tool| !oag.allows_builtin_tool(tool))
-        .cloned()
-        .collect();
-    if !disallowed_tools.is_empty() {
-        return handle_violation(
-            state,
-            &oag,
-            None,
-            "system",
-            "agent",
-            agent_id,
-            stage,
-            OagViolation {
-                code: "oag_disallowed_builtin_tools",
-                reason: format!(
-                    "OAG lane forbids non-OAG tools: {}",
-                    disallowed_tools.join(", ")
-                ),
-                lane,
-                details: json!({
-                    "disallowed_tools": disallowed_tools,
-                    "allowed_builtin_tools": oag.allowed_builtin_tools,
-                }),
-            },
-        )
-        .await;
-    }
-
     if !oag.allow_policy_read_override && has_static_ontology_read_override(tool_policy) {
         return handle_violation(
             state,
@@ -325,9 +295,54 @@ pub(crate) async fn enforce_agent_admission(
         .await;
     }
 
+    let disallowed_dot_tools: Vec<String> = tools
+        .iter()
+        .filter(|tool| {
+            let trimmed = tool.trim();
+            !trimmed.is_empty() && trimmed.contains('.') && !oag.allows_builtin_tool(trimmed)
+        })
+        .cloned()
+        .collect();
+    if !disallowed_dot_tools.is_empty() {
+        return handle_violation(
+            state,
+            &oag,
+            None,
+            "system",
+            "agent",
+            agent_id,
+            stage,
+            OagViolation {
+                code: "oag_disallowed_builtin_tools",
+                reason: format!(
+                    "OAG lane forbids non-OAG tools: {}",
+                    disallowed_dot_tools.join(", ")
+                ),
+                lane,
+                details: json!({
+                    "disallowed_tools": disallowed_dot_tools,
+                    "allowed_builtin_tools": oag.allowed_builtin_tools,
+                }),
+            },
+        )
+        .await;
+    }
+
+    let non_builtin_tools: Vec<String> = tools
+        .iter()
+        .filter(|tool| {
+            let trimmed = tool.trim();
+            !trimmed.is_empty() && !oag.allows_builtin_tool(trimmed)
+        })
+        .cloned()
+        .collect();
+    let has_any_tool = tools.iter().any(|tool| !tool.trim().is_empty());
+
+    let mut bound_foundry_servers: Vec<McpServerRecord> = Vec::new();
     if oag.require_foundry_pinned_mcp {
-        let requires_mcp_binding =
-            tools.iter().any(|tool| tool.trim() == "mcp.call") || release_state == "active";
+        let requires_mcp_binding = tools.iter().any(|tool| tool.trim() == "mcp.call")
+            || !non_builtin_tools.is_empty()
+            || (release_state == "active" && has_any_tool);
         if requires_mcp_binding && mcp_server_ids.is_empty() {
             return handle_violation(
                 state,
@@ -386,6 +401,54 @@ pub(crate) async fn enforce_agent_admission(
                 )
                 .await;
             }
+            bound_foundry_servers.push(server);
+        }
+    } else {
+        for server_id in mcp_server_ids {
+            if let Ok(server) = state.get_mcp_server_by_id(*server_id).await
+                && server.status == "active"
+            {
+                bound_foundry_servers.push(server);
+            }
+        }
+    }
+
+    if !non_builtin_tools.is_empty() {
+        let unallowlisted_tools: Vec<String> = non_builtin_tools
+            .into_iter()
+            .filter(|tool| {
+                let trimmed = tool.trim();
+                !bound_foundry_servers.iter().any(|server| {
+                    server
+                        .tool_allowlist
+                        .iter()
+                        .any(|allowed| allowed.trim() == trimmed)
+                })
+            })
+            .collect();
+        if !unallowlisted_tools.is_empty() {
+            return handle_violation(
+                state,
+                &oag,
+                None,
+                "system",
+                "agent",
+                agent_id,
+                stage,
+                OagViolation {
+                    code: "oag_disallowed_builtin_tools",
+                    reason: format!(
+                        "OAG lane forbids non-OAG tools: {}",
+                        unallowlisted_tools.join(", ")
+                    ),
+                    lane,
+                    details: json!({
+                        "disallowed_tools": unallowlisted_tools,
+                        "allowed_builtin_tools": oag.allowed_builtin_tools,
+                    }),
+                },
+            )
+            .await;
         }
     }
 
