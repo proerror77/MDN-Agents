@@ -1206,9 +1206,25 @@ pub(crate) async fn build_provider_context_packet(
     let task_grant_id = active_task_grant.as_ref().map(|(_, grant)| grant.id);
     let mut context_task_grant = active_task_grant.as_ref().map(|(_, grant)| grant.clone());
     let agent_version = state.agent_version_for_session(session_id).await?;
-    let mut provider_tool_names = provider_tool_names_for_grant_and_agent_version(
+    let agent = state.get_agent(agent_version.agent_id).await?;
+    let policy = state.policy_for_session(session_id).await?;
+    let oag = policy.effective_oag_policy();
+    let lane = crate::oag_policy::execution_lane_for_agent(&agent, Some(&agent_version))?;
+    if context_task_grant.is_none()
+        && lane == crate::policy::ExecutionLane::Oag
+        && oag.mode != crate::policy::OagMode::Off
+        && oag.require_task_grant_in_oag
+    {
+        crate::oag_policy::record_oag_session_loop_grant_violation(
+            state, &policy, session_id, &agent,
+        )
+        .await?;
+    }
+    let mut provider_tool_names = provider_tool_names_for_session_policy(
         context_task_grant.as_ref(),
+        &agent,
         &agent_version,
+        &policy,
     );
     let mut packet = if let Some((_, grant)) = active_task_grant.as_ref() {
         if let Some(context_packet_id) = grant.context_packet_id {
@@ -1297,9 +1313,11 @@ pub(crate) async fn build_provider_context_packet(
             record_task_grant_checked(state, &grant, session_id, "session_loop.context_packet")
                 .await?;
             context_task_grant = Some(grant);
-            provider_tool_names = provider_tool_names_for_grant_and_agent_version(
+            provider_tool_names = provider_tool_names_for_session_policy(
                 context_task_grant.as_ref(),
+                &agent,
                 &agent_version,
+                &policy,
             );
         }
         if refresh_requested {
@@ -1359,6 +1377,39 @@ pub(crate) async fn build_provider_context_packet(
         Some(rendered),
         provider_tool_names,
     ))
+}
+
+pub(crate) fn provider_tool_names_for_session_policy(
+    grant: Option<&TaskGrant>,
+    agent: &Agent,
+    agent_version: &AgentVersion,
+    policy: &PolicyConfig,
+) -> Vec<String> {
+    let mut names = provider_tool_names_for_grant_and_agent_version(grant, agent_version);
+    if names.is_empty() {
+        return names;
+    }
+    let oag = policy.effective_oag_policy();
+    if oag.mode != crate::policy::OagMode::Strict {
+        return names;
+    }
+    let lane = crate::oag_policy::execution_lane_for_agent(agent, Some(agent_version))
+        .unwrap_or(crate::policy::ExecutionLane::Oag);
+    match lane {
+        crate::policy::ExecutionLane::CodingSandbox => {
+            if !oag.allow_coding_sandbox_lane {
+                names.retain(|tool| tool == "complete_task");
+            }
+        }
+        crate::policy::ExecutionLane::Oag => {
+            if grant.is_none() && oag.require_task_grant_in_oag {
+                names.retain(|tool| tool == "complete_task");
+            } else {
+                names.retain(|tool| tool == "complete_task" || oag.allows_builtin_tool(tool));
+            }
+        }
+    }
+    names
 }
 
 pub(crate) fn provider_tool_names_for_grant_and_agent_version(

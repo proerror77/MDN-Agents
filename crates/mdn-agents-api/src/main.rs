@@ -84,6 +84,7 @@ mod handlers;
 mod http_shell;
 mod mcp_gateway;
 mod native_connectors;
+mod oag_policy;
 mod observability;
 mod observability_runtime;
 mod ontology_read_guard;

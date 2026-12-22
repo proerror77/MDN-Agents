@@ -354,6 +354,50 @@ pub(crate) async fn run_claimed_execution_job(
         )
         .await;
     }
+    // Choke point D (TOCTOU defense): re-evaluate current OagPolicy before running any approved job.
+    {
+        let current_policy = state.policy_for_session(job.session_id).await?;
+        let session = state.get_session(job.session_id).await?;
+        let agent = state.get_agent(session.agent_id).await?;
+        let agent_version = state.agent_version_for_session(job.session_id).await.ok();
+        let scoped_server = if tool_call.tool_name == "mcp.call" {
+            if let Ok(req) = serde_json::from_value::<McpCallRequest>(tool_call.args.clone()) {
+                state
+                    .mcp_server_for_session_tool(job.session_id, &req.server, &req.tool)
+                    .await
+                    .ok()
+                    .flatten()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Err(error) = crate::oag_policy::enforce_runtime_tool_invocation(
+            state,
+            &current_policy,
+            job.session_id,
+            &agent,
+            agent_version.as_ref(),
+            &tool_call.tool_name,
+            &tool_call.args,
+            scoped_server.as_ref(),
+            "execution_worker_revalidation",
+            "worker",
+            Some(tool_call.id),
+        )
+        .await
+        {
+            return retry_or_fail_started_execution_job(
+                state,
+                job,
+                None,
+                error,
+                json!({"stage": "oag_policy_revalidation"}),
+            )
+            .await;
+        }
+    }
     if tool_call.normalized_args_hash.is_some() {
         let commit_token = match state.approval_commit_token_for_approval(approval.id).await {
             Ok(token) => token,
@@ -1174,7 +1218,18 @@ async fn execute_approved_mcp_call(
         .mcp_server_for_session_tool(approval.session_id, &request.server, &request.tool)
         .await?;
 
-    if crate::mcp_gateway::is_ontology_write_action_tool(&request.tool) {
+    let current_policy = state.policy_for_session(approval.session_id).await?;
+    let current_oag = current_policy.effective_oag_policy();
+    let fail_closed_write = current_oag.mode == crate::policy::OagMode::Strict
+        && current_oag.fail_closed_write_classification;
+    let discovered_annotations = scoped_server.as_ref().and_then(|server| {
+        crate::mcp_gateway::discovered_tool_annotations_from_server(server, &request.tool)
+    });
+    if crate::mcp_gateway::is_ontology_mutating_mcp_tool(
+        &request.tool,
+        discovered_annotations.as_ref(),
+        fail_closed_write,
+    ) {
         let session = state.get_session(approval.session_id).await?;
         let agent = state.get_agent(session.agent_id).await?;
         let agent_version = state
@@ -1373,7 +1428,8 @@ async fn finish_finalizing_execution_job(
     let failed = job.last_error.is_some();
     let committed_known_failure = details["stage"] == "tool_known_failure"
         && reconcile_durable_tool_outcome(state, job).await? == DurableToolOutcome::Failure;
-    let retryable_failure = failed && !committed_known_failure;
+    let non_retryable_policy_failure = details["stage"] == "oag_policy_revalidation";
+    let retryable_failure = failed && !committed_known_failure && !non_retryable_policy_failure;
     let terminal_failure = failed && (!retryable_failure || job.attempt_count >= job.max_attempts);
     let queue_backend = state.execution_queue.backend_kind();
     let mut finalizing = job.clone();

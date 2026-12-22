@@ -84,6 +84,8 @@ mod finance_controller_tests;
 mod github_security_tests;
 #[path = "main_tests/migration_tests.rs"]
 mod migration_tests;
+#[path = "main_tests/oag_enforcement_tests.rs"]
+mod oag_enforcement_tests;
 #[path = "main_tests/policy_runtime_tests.rs"]
 mod policy_runtime_tests;
 #[path = "main_tests/session_interaction_tests.rs"]
@@ -648,14 +650,6 @@ Stage 2 is not complete.
             .evidence_scripts
             .contains(&"./scripts/live-connector-production-semantics-gate.sh".to_string())
     );
-    assert!(
-        live_connector_semantics
-            .required_artifacts
-            .contains(&"live-connector-production-semantics/tmall-top/summary.json".to_string())
-    );
-    assert!(live_connector_semantics.required_artifacts.contains(
-        &"live-connector-production-semantics/amazon-selling-partner-api/summary.json".to_string()
-    ));
     assert!(live_connector_semantics.required_artifacts.contains(
         &"live-connector-production-semantics/github-connector/summary.json".to_string()
     ));
@@ -1329,11 +1323,6 @@ fn enterprise_product_readiness_reports_customer_grade_blockers() {
         .find(|lane| lane.id == "live-connector-production")
         .expect("live connector lane");
     assert_eq!(live_connectors.status, "blocked");
-    assert!(
-        live_connectors
-            .evidence_scripts
-            .contains(&"./scripts/verify-ecommerce-tmall-context-os.sh".to_string())
-    );
     assert!(
         live_connectors
             .evidence_scripts
@@ -4920,7 +4909,7 @@ async fn production_handoff_uses_promoted_target_version_runtime_snapshot() {
             system_prompt: "promoted specialist v1".to_string(),
             runtime_config: json!({}),
             tools: vec!["file.read".to_string()],
-            tool_policy: json!({"revision": "v1"}),
+            tool_policy: json!({"revision": "v1", "execution_lane": "coding_sandbox"}),
             mcp_server_ids: Vec::new(),
             skill_ids: Vec::new(),
             workflow_pack_ids: Vec::new(),
@@ -4958,7 +4947,7 @@ async fn production_handoff_uses_promoted_target_version_runtime_snapshot() {
                 }
             }),
             tools: vec!["file.read".to_string()],
-            tool_policy: json!({}),
+            tool_policy: json!({"execution_lane": "coding_sandbox"}),
             mcp_server_ids: Vec::new(),
             skill_ids: Vec::new(),
             workflow_pack_ids: Vec::new(),
@@ -9112,21 +9101,14 @@ async fn pack_marketplace_and_wizard_are_operator_ready() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|pack| { pack["id"] == "ai-governance" })
+            .any(|pack| { pack["id"] == "aip-evolve" })
     );
     assert!(
-        marketplace["packs"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|pack| { pack["id"] == "ecommerce-tmall" })
-    );
-    assert!(
-        marketplace["packs"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|pack| { pack["id"] == "legal" })
+        !marketplace["packs"].as_array().unwrap().iter().any(|pack| {
+            pack["id"] == "ai-governance"
+                || pack["id"] == "ecommerce-tmall"
+                || pack["id"] == "legal"
+        })
     );
 
     let wizard: Value = request_json(
@@ -9134,7 +9116,7 @@ async fn pack_marketplace_and_wizard_are_operator_ready() {
         json_request_with_headers(
             "POST",
             "/api/workflow-packs/config-wizard/plan",
-            json!({"manifest_path": "packs/ai-governance/package.yaml"}),
+            json!({"manifest_path": "packs/aip-evolve/package.yaml"}),
             &admin_headers,
         ),
     )
@@ -9869,47 +9851,47 @@ async fn memory_governance_filters_objects_to_visible_sessions() {
 fn workflow_pack_explicit_step_graph_inherits_manifest_handoff_governance() {
     let manifest_path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
-        .join("packs/ai-governance/package.yaml");
+        .join("packs/aip-evolve/package.yaml");
     let manifest_input = std::fs::read_to_string(manifest_path).expect("fixture manifest");
     let manifest = workflow_pack::WorkflowPackManifest::from_yaml_str(&manifest_input)
         .expect("manifest parses");
     let workflow = manifest
         .workflows
         .iter()
-        .find(|workflow| workflow.id == "profile-onboarding")
-        .expect("profile onboarding workflow");
+        .find(|workflow| workflow.id == "aip-evolve-workflow")
+        .expect("aip-evolve workflow");
     let workflow_file: WorkflowPackWorkflowFile = serde_yaml::from_str(
         r#"
-id: profile-onboarding
-entry_agent: reader
+id: aip-evolve-workflow
+entry_agent: orchestrator
 step_graph:
   source: explicit_test_graph
   steps:
     - key: collect
       type: agent
-      agent_ref: reader
+      agent_ref: orchestrator
       start: true
-    - key: analyze
+    - key: evaluate
       type: shell
-      agent_ref: analyzer
+      agent_ref: evaluation
       depends_on: [collect]
       risk_level: low
       approval_required: false
     - key: draft
       type: agent
-      agent_ref: writer
-      depends_on: [analyze]
+      agent_ref: proposal-writing
+      depends_on: [evaluate]
       risk_level: low
       approval_required: false
 steps:
-  - agent: reader
-  - agent: analyzer
-    task: classify onboarding risk
-    output_schema: schemas/company_profile.schema.json
+  - agent: orchestrator
+  - agent: evaluation
+    task: evaluate trial variants
+    output_schema: schemas/evolve_evidence.schema.json
     required_profiles: [company]
     required_schemas: [company-profile]
-    skills: [ai-impact-assessment]
-  - agent: writer
+    skills: [evolve-trial-scoring]
+  - agent: proposal-writing
 "#,
     )
     .expect("workflow file parses");
@@ -9920,21 +9902,21 @@ steps:
     assert_eq!(graph["source"], json!("explicit_test_graph"));
     assert_eq!(
         graph["steps"][1]["handoff_source_agent_ref"],
-        json!("reader")
+        json!("orchestrator")
     );
     assert_eq!(graph["steps"][1]["risk_level"], json!("medium"));
     assert_eq!(graph["steps"][1]["approval_required"], json!(false));
     assert_eq!(graph["steps"][1]["type"], json!("agent"));
-    assert_eq!(graph["steps"][1]["task"], json!("classify onboarding risk"));
+    assert_eq!(graph["steps"][1]["task"], json!("evaluate trial variants"));
     assert_eq!(graph["steps"][1]["required_profiles"], json!(["company"]));
     assert_eq!(
         graph["steps"][1]["required_schemas"],
         json!(["company-profile"])
     );
-    assert_eq!(graph["steps"][1]["skills"], json!(["ai-impact-assessment"]));
+    assert_eq!(graph["steps"][1]["skills"], json!(["evolve-trial-scoring"]));
     assert_eq!(
         graph["steps"][2]["handoff_source_agent_ref"],
-        json!("analyzer")
+        json!("evaluation")
     );
     assert_eq!(graph["steps"][2]["risk_level"], json!("high"));
     assert_eq!(graph["steps"][2]["approval_required"], json!(true));
@@ -9955,7 +9937,7 @@ steps:
 fn workflow_pack_root_tool_scope_includes_reachable_handoff_agents() {
     let manifest_path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
-        .join("packs/ai-governance/package.yaml");
+        .join("packs/aip-evolve/package.yaml");
     let manifest_input = std::fs::read_to_string(manifest_path).expect("fixture manifest");
     let manifest = workflow_pack::WorkflowPackManifest::from_yaml_str(&manifest_input)
         .expect("manifest parses");
@@ -9967,9 +9949,9 @@ fn workflow_pack_root_tool_scope_includes_reachable_handoff_agents() {
     let workflow_file: WorkflowPackWorkflowFile = serde_yaml::from_str(
         r#"
 id: profile-onboarding
-entry_agent: reader
+entry_agent: analysis
 steps:
-  - agent: reader
+  - agent: analysis
 "#,
     )
     .expect("workflow file parses");
@@ -9978,16 +9960,14 @@ steps:
     let read = tool_scope["read"].as_array().expect("read tool scope");
     let write = tool_scope["write"].as_array().expect("write tool scope");
 
-    assert!(read.contains(&json!("file.read")));
+    assert!(read.contains(&json!("semantic_object.fetch")));
     assert!(read.contains(&json!("semantic_object.search")));
     assert!(write.contains(&json!("artifact.create")));
 }
 
 #[test]
 fn workflow_pack_external_write_scope_materializes_connector_grant() {
-    let package_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .join("packs/ecommerce-tmall");
+    let package_dir = synthetic_domain_pack_dir();
     let manifest_input =
         std::fs::read_to_string(package_dir.join("package.yaml")).expect("fixture manifest");
     let manifest = workflow_pack::WorkflowPackManifest::from_yaml_str(&manifest_input)
@@ -10010,13 +9990,14 @@ fn workflow_pack_external_write_scope_materializes_connector_grant() {
         &package_dir,
     )
     .expect("handoff rules");
+    let _ = fs::remove_dir_all(&package_dir);
     let root_grant = &rules["root_task_grant"];
 
     assert_eq!(root_grant["connector_scope"]["mode"], json!("commit_write"));
     assert!(
         root_grant["connector_scope"]["allowed_connector_ids"]
             .as_array()
-            .is_some_and(|ids| ids.contains(&json!("tmall-top")))
+            .is_some_and(|ids| ids.contains(&json!("ops-native")))
     );
     assert!(
         root_grant["connector_scope"]["allowed_tool_names"]
@@ -10037,7 +10018,7 @@ fn workflow_pack_external_write_scope_materializes_connector_grant() {
         root_grant["connector_scope"]["native_operation_bindings"]
             .as_array()
             .is_some_and(|bindings| bindings.contains(&json!({
-                "connector_id": "tmall-top",
+                "connector_id": "ops-native",
                 "operation": "refund-agree",
                 "side_effect_class": "marketplace_refund_write"
             })))
@@ -10050,9 +10031,7 @@ fn workflow_pack_external_write_scope_materializes_connector_grant() {
 
 #[test]
 fn workflow_pack_external_write_scope_respects_agent_action_scope() {
-    let package_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .join("packs/ecommerce-tmall");
+    let package_dir = synthetic_domain_pack_dir();
     let manifest_input =
         std::fs::read_to_string(package_dir.join("package.yaml")).expect("fixture manifest");
     let mut manifest = workflow_pack::WorkflowPackManifest::from_yaml_str(&manifest_input)
@@ -10060,8 +10039,8 @@ fn workflow_pack_external_write_scope_respects_agent_action_scope() {
     let executor_index = manifest
         .agents
         .iter()
-        .position(|agent| agent.id == "tmall-executor")
-        .expect("tmall executor");
+        .position(|agent| agent.id == "domain-executor")
+        .expect("domain executor");
     manifest.agents[executor_index].native_connector_actions = vec!["refund-agree".to_string()];
     let workflow = manifest
         .workflows
@@ -10089,7 +10068,7 @@ fn workflow_pack_external_write_scope_respects_agent_action_scope() {
     assert_eq!(
         root_grant["connector_scope"]["native_operation_bindings"],
         json!([{
-            "connector_id": "tmall-top",
+            "connector_id": "ops-native",
             "operation": "refund-agree",
             "side_effect_class": "marketplace_refund_write"
         }])
@@ -10112,12 +10091,12 @@ fn workflow_pack_external_write_scope_respects_agent_action_scope() {
         "root_task_grant": {
             "connector_scope": {
                 "mode": "commit_write",
-                "allowed_connector_ids": ["tmall-top"],
+                "allowed_connector_ids": ["ops-native"],
                 "allowed_tool_names": ["refund-refuse"],
                 "tenant_scope": {},
                 "side_effect_classes": ["marketplace_refund_write"],
                 "native_operation_bindings": [{
-                    "connector_id": "tmall-top",
+                    "connector_id": "ops-native",
                     "operation": "refund-refuse",
                     "side_effect_class": "marketplace_refund_write"
                 }]
@@ -10132,6 +10111,7 @@ fn workflow_pack_external_write_scope_respects_agent_action_scope() {
         &package_dir,
     )
     .expect_err("explicit root connector scope cannot expand agent action scope");
+    let _ = fs::remove_dir_all(&package_dir);
     assert!(
         error
             .message
@@ -10167,9 +10147,9 @@ async fn workflow_pack_session_interaction_pins_the_agent_contract() {
     let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
     state.seed_demo_agent().await.unwrap();
     let app = build_router(state.clone());
-    let manifest = ai_governance_update_manifest_path_string("0.1.1");
+    let manifest = aip_evolve_update_manifest_path_string("0.1.1");
     let fixture = Path::new(&manifest).parent().unwrap();
-    let path = fixture.join("agents/reader.agent.yaml");
+    let path = fixture.join("agents/analysis.agent.yaml");
     let source = fs::read_to_string(&path).unwrap();
     let contract = json!({
         "states":["awaiting","ready"], "initial_state":"awaiting",
@@ -10205,11 +10185,11 @@ async fn workflow_pack_session_interaction_pins_the_agent_contract() {
     let agents = state.list_agents().await.unwrap();
     let reader = agents
         .iter()
-        .find(|a| a.name == "AI Governance Pack / reader")
+        .find(|a| a.name == "AIP Evolve Agent Fleet Pack / analysis")
         .unwrap();
     let writer = agents
         .iter()
-        .find(|a| a.name == "AI Governance Pack / writer")
+        .find(|a| a.name == "AIP Evolve Agent Fleet Pack / proposal-writing")
         .unwrap();
     assert!(
         state
@@ -10257,20 +10237,20 @@ async fn workflow_pack_skills_reach_pinned_provider_input_and_reject_invalid_sou
     let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
     state.seed_demo_agent().await.expect("seed agent");
     let app = build_router(state.clone());
-    let manifest_path = ai_governance_update_manifest_path_string("0.1.1");
+    let manifest_path = aip_evolve_update_manifest_path_string("0.1.1");
     let package_dir = Path::new(&manifest_path).parent().unwrap();
-    let workflow_path = package_dir.join("workflows/ai-use-case-triage.workflow.yaml");
+    let workflow_path = package_dir.join("workflows/profile-onboarding.workflow.yaml");
     let workflow = fs::read_to_string(&workflow_path).unwrap();
     fs::write(
         &workflow_path,
         workflow.replacen(
-            "  - agent: reader",
-            "  - agent: reader\n    skills: [ai-use-case-triage, ai-use-case-triage]",
+            "  - agent: analysis",
+            "  - agent: analysis\n    skills: [evolve-workflow-analysis, evolve-workflow-analysis]",
             1,
         ),
     )
     .unwrap();
-    let skill_path = package_dir.join("skills/ai-use-case-triage/skill.md");
+    let skill_path = package_dir.join("skills/evolve-workflow-analysis/skill.md");
     let original = fs::read_to_string(&skill_path).unwrap();
     let installed: WorkflowPackInstallation = request_json(
         app.clone(),
@@ -10297,10 +10277,10 @@ async fn workflow_pack_skills_reach_pinned_provider_input_and_reject_invalid_sou
         .await
         .unwrap()
         .into_iter()
-        .find(|agent| agent.name == "AI Governance Pack / reader")
-        .expect("materialized reader");
+        .find(|agent| agent.name == "AIP Evolve Agent Fleet Pack / analysis")
+        .expect("materialized analysis");
     let version = state.current_agent_version(agent.id).await.unwrap();
-    assert_eq!(version.skill_ids, vec!["ai-use-case-triage"]);
+    assert_eq!(version.skill_ids, vec!["evolve-workflow-analysis"]);
     assert!(version.system_prompt.contains(&original));
     assert_eq!(
         version.runtime_config["workflow_pack"]["skills"][0]["source_digest"],
@@ -10338,13 +10318,13 @@ async fn workflow_pack_skills_reach_pinned_provider_input_and_reject_invalid_sou
         .await
         .unwrap();
     assert!(
-        refreshed["reader"]
+        refreshed["analysis"]
             .version
             .system_prompt
             .contains("Changed skill")
     );
     assert_ne!(
-        refreshed["reader"].version.runtime_config["workflow_pack"]["skills"][0]["source_digest"],
+        refreshed["analysis"].version.runtime_config["workflow_pack"]["skills"][0]["source_digest"],
         version.runtime_config["workflow_pack"]["skills"][0]["source_digest"]
     );
 
@@ -10384,7 +10364,10 @@ async fn workflow_pack_skills_reach_pinned_provider_input_and_reject_invalid_sou
     for invalid in ["null", "42", "[42]", "[unknown-skill]", "[\"\"]"] {
         fs::write(
             &workflow_path,
-            valid_workflow.replace("[ai-use-case-triage, ai-use-case-triage]", invalid),
+            valid_workflow.replace(
+                "[evolve-workflow-analysis, evolve-workflow-analysis]",
+                invalid,
+            ),
         )
         .unwrap();
         assert!(
@@ -10399,7 +10382,7 @@ async fn workflow_pack_skills_reach_pinned_provider_input_and_reject_invalid_sou
     {
         fs::remove_file(&workflow_path).unwrap();
         std::os::unix::fs::symlink(
-            ai_governance_pack_dir().join("workflows/ai-use-case-triage.workflow.yaml"),
+            aip_evolve_pack_dir().join("workflows/profile-onboarding.workflow.yaml"),
             &workflow_path,
         )
         .unwrap();
@@ -10459,17 +10442,18 @@ async fn workflow_pack_skills_reach_pinned_provider_input_and_reject_invalid_sou
         workflow_pack_materialize_agents(&state, &installed)
             .await
             .is_ok(),
-        "four 64 KiB skills fit the agent budget"
+        "per-agent skill budgets within 256 KiB succeed"
     );
-    let mut oversized_installation = installed.clone();
-    oversized_installation.manifest["skills"]
-        .as_array_mut()
-        .unwrap()
-        .push(json!({
-            "id": "extra-skill", "path": "skills/ai-use-case-triage/skill.md", "required": true,
-        }));
-    fs::write(&workflow_path, workflow.replacen("  - agent: reader", "  - agent: reader\n    skills: [ai-use-case-triage, ai-impact-assessment, vendor-ai-review, policy-monitor, extra-skill]", 1)).unwrap();
-    let error = match workflow_pack_materialize_agents(&state, &oversized_installation).await {
+    fs::write(
+        &workflow_path,
+        workflow.replacen(
+            "  - agent: analysis",
+            "  - agent: analysis\n    skills: [evolve-workflow-analysis, evolve-fixture-test-creation, evolve-model-clearance-selection, evolve-prompt-engineering, evolve-trial-scoring]",
+            1,
+        ),
+    )
+    .unwrap();
+    let error = match workflow_pack_materialize_agents(&state, &installed).await {
         Ok(_) => panic!("aggregate skill content must be bounded"),
         Err(error) => error,
     };
@@ -10483,7 +10467,7 @@ async fn workflow_pack_install_stage_and_release_are_gate_checked_and_audited() 
     let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
     state.seed_demo_agent().await.expect("seed demo agent");
     let app = build_router(state.clone());
-    let manifest_path = ai_governance_manifest_path_string();
+    let manifest_path = aip_evolve_manifest_path_string();
     let report: workflow_pack::WorkflowPackValidationReport = request_json(
         app.clone(),
         json_request_with_headers(
@@ -10494,10 +10478,10 @@ async fn workflow_pack_install_stage_and_release_are_gate_checked_and_audited() 
         ),
     )
     .await;
-    assert_eq!(report.pack_id, "ai-governance");
+    assert_eq!(report.pack_id, "aip-evolve");
     assert_eq!(report.required_eval_gate_count, 2);
 
-    let manifest_path = ai_governance_manifest_path_string();
+    let manifest_path = aip_evolve_manifest_path_string();
     let installed: WorkflowPackInstallation = request_json(
         app.clone(),
         json_request_with_headers(
@@ -10508,7 +10492,7 @@ async fn workflow_pack_install_stage_and_release_are_gate_checked_and_audited() 
         ),
     )
     .await;
-    assert_eq!(installed.pack_id, "ai-governance");
+    assert_eq!(installed.pack_id, "aip-evolve");
     assert_eq!(installed.kind, "WorkflowPack");
     assert_eq!(installed.status, "installed");
     assert_eq!(installed.eval_gate_status, "pending");
@@ -10588,16 +10572,16 @@ async fn workflow_pack_install_stage_and_release_are_gate_checked_and_audited() 
         .as_str()
         .expect("workflow definition target id")
         .to_string();
-    let policy_monitor_binding = staged_bindings
+    let evolve_workflow_binding = staged_bindings
         .iter()
         .find(|binding| {
             binding["binding_type"] == json!("workflow")
-                && binding["binding_key"] == json!("policy-monitor")
+                && binding["binding_key"] == json!("aip-evolve-workflow")
         })
-        .expect("policy monitor workflow binding");
-    let policy_monitor_definition_id = policy_monitor_binding["target_id"]
+        .expect("aip-evolve workflow binding");
+    let evolve_workflow_definition_id = evolve_workflow_binding["target_id"]
         .as_str()
-        .expect("policy monitor workflow definition target id")
+        .expect("aip-evolve workflow definition target id")
         .to_string();
     assert!(staged_bindings.iter().any(|binding| {
         binding["binding_type"] == json!("workflow")
@@ -10606,7 +10590,7 @@ async fn workflow_pack_install_stage_and_release_are_gate_checked_and_audited() 
             && binding["target_id"].as_str().is_some()
             && binding["status"] == json!("staged")
             && binding["source_path"] == json!("workflows/profile-onboarding.workflow.yaml")
-            && binding["materialized_payload"]["entry_agent"] == json!("reader")
+            && binding["materialized_payload"]["entry_agent"] == json!("analysis")
             && binding["materialized_payload"]["workflow_definition_id"] == binding["target_id"]
             && binding["materialized_payload"]["step_count"] == json!(3)
             && binding["materialized_payload"]["source_digest"]
@@ -10617,7 +10601,7 @@ async fn workflow_pack_install_stage_and_release_are_gate_checked_and_audited() 
         app.clone(),
         Request::builder()
             .uri(format!(
-                "/api/workflow-definitions/{profile_onboarding_definition_id}"
+                "/api/workflow-definitions/{evolve_workflow_definition_id}"
             ))
             .header("x-mdn-agents-roles", "admin")
             .body(Body::empty())
@@ -10628,95 +10612,98 @@ async fn workflow_pack_install_stage_and_release_are_gate_checked_and_audited() 
         staged_workflow_definition["pack_installation_id"],
         json!(installed.id)
     );
-    assert_eq!(
-        staged_workflow_definition["pack_id"],
-        json!("ai-governance")
-    );
+    assert_eq!(staged_workflow_definition["pack_id"], json!("aip-evolve"));
     assert_eq!(
         staged_workflow_definition["entrypoint"],
-        json!("profile-onboarding")
+        json!("aip-evolve-workflow")
     );
     assert_eq!(staged_workflow_definition["release_state"], json!("staged"));
     assert_eq!(
         staged_workflow_definition["step_graph"]["steps"][0]["workflow_agent_ref"],
-        json!("reader")
+        json!("orchestrator")
     );
-    let reader_binding = staged_bindings
+    let orchestrator_binding = staged_bindings
         .iter()
         .find(|binding| {
-            binding["binding_type"] == json!("agent") && binding["binding_key"] == json!("reader")
+            binding["binding_type"] == json!("agent")
+                && binding["binding_key"] == json!("orchestrator")
         })
-        .expect("reader agent binding");
-    let analyzer_binding = staged_bindings
+        .expect("orchestrator agent binding");
+    let analysis_binding = staged_bindings
         .iter()
         .find(|binding| {
-            binding["binding_type"] == json!("agent") && binding["binding_key"] == json!("analyzer")
+            binding["binding_type"] == json!("agent") && binding["binding_key"] == json!("analysis")
         })
-        .expect("analyzer agent binding");
+        .expect("analysis agent binding");
+    let evaluation_binding = staged_bindings
+        .iter()
+        .find(|binding| {
+            binding["binding_type"] == json!("agent")
+                && binding["binding_key"] == json!("evaluation")
+        })
+        .expect("evaluation agent binding");
     let writer_binding = staged_bindings
         .iter()
         .find(|binding| {
-            binding["binding_type"] == json!("agent") && binding["binding_key"] == json!("writer")
+            binding["binding_type"] == json!("agent")
+                && binding["binding_key"] == json!("proposal-writing")
         })
-        .expect("writer agent binding");
-    let reader_agent_id = reader_binding["materialized_payload"]["agent_id"]
+        .expect("proposal-writing agent binding");
+    let orchestrator_agent_id = orchestrator_binding["materialized_payload"]["agent_id"]
         .as_str()
-        .expect("reader agent id");
-    let analyzer_agent_id = analyzer_binding["materialized_payload"]["agent_id"]
+        .expect("orchestrator agent id");
+    let analysis_agent_id = analysis_binding["materialized_payload"]["agent_id"]
         .as_str()
-        .expect("analyzer agent id");
+        .expect("analysis agent id");
     let writer_agent_id = writer_binding["materialized_payload"]["agent_id"]
         .as_str()
-        .expect("writer agent id");
-    assert!(reader_binding["target_id"].as_str().is_some());
-    assert!(analyzer_binding["target_id"].as_str().is_some());
+        .expect("proposal-writing agent id");
+    assert!(orchestrator_binding["target_id"].as_str().is_some());
+    assert!(analysis_binding["target_id"].as_str().is_some());
+    assert!(evaluation_binding["target_id"].as_str().is_some());
     assert_eq!(
-        reader_binding["materialized_payload"]["agent_version_id"],
-        reader_binding["target_id"]
+        orchestrator_binding["materialized_payload"]["agent_version_id"],
+        orchestrator_binding["target_id"]
     );
     assert_eq!(
         staged_workflow_definition["default_agent_id"],
-        json!(reader_agent_id)
+        json!(orchestrator_agent_id)
     );
     assert_eq!(
         staged_workflow_definition["step_graph"]["steps"][0]["agent_id"],
-        json!(reader_agent_id)
+        json!(orchestrator_agent_id)
     );
     assert_eq!(
         staged_workflow_definition["step_graph"]["steps"][0]["agent_version_id"],
-        reader_binding["target_id"]
+        orchestrator_binding["target_id"]
     );
     assert_eq!(
         staged_workflow_definition["step_graph"]["steps"][1]["handoff_source_agent_ref"],
-        json!("reader")
+        json!("orchestrator")
     );
     assert_eq!(
         staged_workflow_definition["step_graph"]["steps"][1]["risk_level"],
-        json!("medium")
+        json!("low")
     );
     assert_eq!(
         staged_workflow_definition["step_graph"]["steps"][1]["approval_required"],
         json!(false)
     );
     assert_eq!(
-        staged_workflow_definition["step_graph"]["steps"][2]["handoff_source_agent_ref"],
-        json!("analyzer")
+        staged_workflow_definition["step_graph"]["steps"][6]["handoff_source_agent_ref"],
+        json!("evaluation")
     );
     assert_eq!(
-        staged_workflow_definition["step_graph"]["steps"][2]["risk_level"],
+        staged_workflow_definition["step_graph"]["steps"][6]["risk_level"],
         json!("high")
     );
     assert_eq!(
-        staged_workflow_definition["step_graph"]["steps"][2]["approval_required"],
+        staged_workflow_definition["step_graph"]["steps"][6]["approval_required"],
         json!(true)
     );
     let root_tool_scope =
         &staged_workflow_definition["handoff_rules"]["root_task_grant"]["tool_scope"];
-    for tool in [
-        "file.read",
-        "semantic_object.fetch",
-        "semantic_object.search",
-    ] {
+    for tool in ["semantic_object.fetch", "semantic_object.search"] {
         assert!(
             root_tool_scope["read"]
                 .as_array()
@@ -10746,19 +10733,19 @@ async fn workflow_pack_install_stage_and_release_are_gate_checked_and_audited() 
             "logical scope {logical_scope} must not leak into executable TaskGrant tools"
         );
     }
-    let reader_version: Value = request_json(
+    let orchestrator_version: Value = request_json(
         app.clone(),
         Request::builder()
-            .uri(format!("/api/agents/{reader_agent_id}/versions/1"))
+            .uri(format!("/api/agents/{orchestrator_agent_id}/versions/1"))
             .header("x-mdn-agents-roles", "admin")
             .body(Body::empty())
             .expect("valid request"),
     )
     .await;
-    let analyzer_version: Value = request_json(
+    let analysis_version: Value = request_json(
         app.clone(),
         Request::builder()
-            .uri(format!("/api/agents/{analyzer_agent_id}/versions/1"))
+            .uri(format!("/api/agents/{analysis_agent_id}/versions/1"))
             .header("x-mdn-agents-roles", "admin")
             .body(Body::empty())
             .expect("valid request"),
@@ -10774,12 +10761,12 @@ async fn workflow_pack_install_stage_and_release_are_gate_checked_and_audited() 
     )
     .await;
     assert!(
-        reader_version["tools"]
+        orchestrator_version["tools"]
             .as_array()
             .is_some_and(|tools| { tools.iter().any(|tool| tool == "semantic_object.search") })
     );
     assert!(
-        analyzer_version["tools"]
+        analysis_version["tools"]
             .as_array()
             .is_some_and(|tools| { tools.iter().any(|tool| tool == "semantic_object.search") })
     );
@@ -10790,14 +10777,14 @@ async fn workflow_pack_install_stage_and_release_are_gate_checked_and_audited() 
     );
     assert!(staged_bindings.iter().any(|binding| {
         binding["binding_type"] == json!("agent")
-            && binding["binding_key"] == json!("reader")
+            && binding["binding_key"] == json!("analysis")
             && binding["target_kind"] == json!("agent_version")
             && binding["status"] == json!("staged")
             && binding["materialized_payload"]["role"] == json!("reader")
     }));
     assert!(staged_bindings.iter().any(|binding| {
         binding["binding_type"] == json!("connector")
-            && binding["binding_key"] == json!("knowledge-base")
+            && binding["binding_key"] == json!("foundry-ontology-mcp")
             && binding["target_kind"] == json!("connector_definition")
             && binding["materialized_payload"]["kind"] == json!("mcp")
             && binding["materialized_payload"]["writes_enabled"] == json!(false)
@@ -10830,35 +10817,22 @@ async fn workflow_pack_install_stage_and_release_are_gate_checked_and_audited() 
             && object["spec"]["provider_specific_validation"] == json!("not_required")
     }));
     assert!(staged_runtime_objects.iter().any(|object| {
-        object["object_type"] == json!("schedule")
-            && object["runtime_kind"] == json!("semantic_synthesis_schedule")
-            && object["object_key"] == json!("workflow:policy-monitor:semantic-synthesis")
-            && object["status"] == json!("staged")
-            && object["spec"]["workflow_id"] == json!("policy-monitor")
-            && object["spec"]["workflow_definition_id"] == json!(policy_monitor_definition_id)
-            && object["spec"]["synthesis_type"] == json!("dreaming_synthesis")
-            && object["spec"]["session_selector"]["source"] == json!("completed_workflow_runs")
-            && object["spec"]["schedule_policy"]["interval_seconds"] == json!(86400)
-            && object["spec"]["durable_memory_candidates"][0]["proposed_object_key"]
-                == json!("memory:policy-monitor:scheduled-synthesis")
-    }));
-    assert!(staged_runtime_objects.iter().any(|object| {
         object["object_type"] == json!("connector_account")
             && object["runtime_kind"] == json!("generic_connector_account")
-            && object["object_key"] == json!("connector:knowledge-base:account")
+            && object["object_key"] == json!("connector:foundry-ontology-mcp:account")
             && object["status"] == json!("staged")
-            && object["spec"]["connector_id"] == json!("knowledge-base")
+            && object["spec"]["connector_id"] == json!("foundry-ontology-mcp")
             && object["spec"]["provider_specific_validation"]
                 == json!("deferred_to_connector_adapter")
     }));
     assert!(staged_runtime_objects.iter().any(|object| {
         object["object_type"] == json!("provider_deployment_handle")
             && object["runtime_kind"] == json!("generic_provider_deployment")
-            && object["object_key"] == json!("agent:reader:provider-deployment")
+            && object["object_key"] == json!("agent:orchestrator:provider-deployment")
             && object["status"] == json!("staged")
-            && object["spec"]["agent_ref"] == json!("reader")
-            && object["spec"]["agent_id"] == json!(reader_agent_id)
-            && object["spec"]["agent_version_id"] == reader_binding["target_id"]
+            && object["spec"]["agent_ref"] == json!("orchestrator")
+            && object["spec"]["agent_id"] == json!(orchestrator_agent_id)
+            && object["spec"]["agent_version_id"] == orchestrator_binding["target_id"]
             && object["spec"]["provider_specific_validation"]
                 == json!("deferred_to_provider_adapter")
     }));
@@ -10884,29 +10858,29 @@ async fn workflow_pack_install_stage_and_release_are_gate_checked_and_audited() 
     );
 
     let automated_release_installation_id = Uuid::new_v4();
-    let automated_releases = [
-        (reader_agent_id, reader_binding),
-        (analyzer_agent_id, analyzer_binding),
-        (writer_agent_id, writer_binding),
-    ]
-    .into_iter()
-    .map(|(agent_id, binding)| {
-        crate::store_releases::new_workflow_pack_agent_release(
-            automated_release_installation_id,
-            Uuid::parse_str(agent_id).expect("workflow pack agent UUID"),
-            Uuid::parse_str(
-                binding["target_id"]
-                    .as_str()
-                    .expect("workflow pack AgentVersion UUID"),
+    let automated_releases = staged_bindings
+        .iter()
+        .filter(|binding| binding["binding_type"] == json!("agent"))
+        .map(|binding| {
+            let agent_id = binding["materialized_payload"]["agent_id"]
+                .as_str()
+                .expect("workflow pack agent id");
+            crate::store_releases::new_workflow_pack_agent_release(
+                automated_release_installation_id,
+                Uuid::parse_str(agent_id).expect("workflow pack agent UUID"),
+                Uuid::parse_str(
+                    binding["target_id"]
+                        .as_str()
+                        .expect("workflow pack AgentVersion UUID"),
+                )
+                .expect("workflow pack AgentVersion UUID"),
+                "production",
+                "automated-pack-release",
+                &json!({"release_gate_id": "must-not-satisfy-independent-promotion"}),
+                Utc::now(),
             )
-            .expect("workflow pack AgentVersion UUID"),
-            "production",
-            "automated-pack-release",
-            &json!({"release_gate_id": "must-not-satisfy-independent-promotion"}),
-            Utc::now(),
-        )
-    })
-    .collect::<Vec<_>>();
+        })
+        .collect::<Vec<_>>();
     let StoreBackend::Memory(inner) = &state.store else {
         panic!("test requires memory store");
     };
@@ -10980,7 +10954,7 @@ async fn workflow_pack_install_stage_and_release_are_gate_checked_and_audited() 
                 "environment": "production",
                 "reason": "eval and policy gates passed",
                 "gate_evidence": {
-                    "eval_run_id": "eval-ai-governance-1",
+                    "eval_run_id": "eval-aip-evolve-1",
                     "release_gate_id": "pack-regression"
                 }
             }),
@@ -10992,33 +10966,33 @@ async fn workflow_pack_install_stage_and_release_are_gate_checked_and_audited() 
     assert_eq!(released.eval_gate_status, "passed");
     assert_eq!(released.release_gate_status, "passed");
     assert!(released.released_at.is_some());
-    let reader_releases: Vec<AgentRelease> = request_json(
+    let orchestrator_releases: Vec<AgentRelease> = request_json(
         app.clone(),
         Request::builder()
-            .uri(format!("/api/agents/{reader_agent_id}/releases"))
+            .uri(format!("/api/agents/{orchestrator_agent_id}/releases"))
             .header("x-mdn-agents-roles", "admin")
             .body(Body::empty())
             .expect("valid request"),
     )
     .await;
-    let reader_pack_version_id = Uuid::parse_str(
-        reader_binding["target_id"]
+    let orchestrator_pack_version_id = Uuid::parse_str(
+        orchestrator_binding["target_id"]
             .as_str()
-            .expect("reader binding target id"),
+            .expect("orchestrator binding target id"),
     )
-    .expect("reader AgentVersion UUID");
-    let reader_pack_release = reader_releases
+    .expect("orchestrator AgentVersion UUID");
+    let orchestrator_pack_release = orchestrator_releases
         .iter()
-        .find(|release| release.agent_version_id == reader_pack_version_id)
-        .expect("released pack reader AgentVersion promotion");
-    assert_eq!(reader_pack_release.environment, "production");
-    assert_eq!(reader_pack_release.status, "promoted");
+        .find(|release| release.agent_version_id == orchestrator_pack_version_id)
+        .expect("released pack orchestrator AgentVersion promotion");
+    assert_eq!(orchestrator_pack_release.environment, "production");
+    assert_eq!(orchestrator_pack_release.status, "promoted");
     assert_eq!(
-        reader_pack_release.automation_policy["source"],
+        orchestrator_pack_release.automation_policy["source"],
         json!("workflow_pack_release")
     );
     assert_eq!(
-        reader_pack_release.automation_policy["workflow_pack_installation_id"],
+        orchestrator_pack_release.automation_policy["workflow_pack_installation_id"],
         json!(installed.id)
     );
     let released_bindings: Vec<Value> = request_json(
@@ -11061,7 +11035,7 @@ async fn workflow_pack_install_stage_and_release_are_gate_checked_and_audited() 
         app.clone(),
         Request::builder()
             .uri(format!(
-                "/api/workflow-definitions/{profile_onboarding_definition_id}"
+                "/api/workflow-definitions/{evolve_workflow_definition_id}"
             ))
             .header("x-mdn-agents-roles", "admin")
             .body(Body::empty())
@@ -11077,52 +11051,52 @@ async fn workflow_pack_install_stage_and_release_are_gate_checked_and_audited() 
     assert_eq!(
         workflow_definition_agent_version_id(
             &released_definition_model,
-            Uuid::parse_str(reader_agent_id).expect("reader agent UUID")
+            Uuid::parse_str(orchestrator_agent_id).expect("orchestrator agent UUID")
         )
-        .expect("pinned reader version"),
+        .expect("pinned orchestrator version"),
         Some(
             Uuid::parse_str(
-                reader_binding["target_id"]
+                orchestrator_binding["target_id"]
                     .as_str()
-                    .expect("reader version id")
+                    .expect("orchestrator version id")
             )
-            .expect("reader version UUID")
+            .expect("orchestrator version UUID")
         )
     );
-    let reader_version_two: Value = request_json(
+    let orchestrator_version_two: Value = request_json(
         app.clone(),
         json_request_with_headers(
             "POST",
-            &format!("/api/agents/{reader_agent_id}/versions"),
+            &format!("/api/agents/{orchestrator_agent_id}/versions"),
             json!({
-                "provider": reader_version["provider"],
-                "model": reader_version["model"],
-                "runtime_profile_id": reader_version["runtime_profile_id"],
+                "provider": orchestrator_version["provider"],
+                "model": orchestrator_version["model"],
+                "runtime_profile_id": orchestrator_version["runtime_profile_id"],
                 "system_prompt": format!(
                     "{}\nNew draft instructions that must not affect the released workflow.",
-                    reader_version["system_prompt"].as_str().unwrap_or_default()
+                    orchestrator_version["system_prompt"].as_str().unwrap_or_default()
                 ),
-                "tools": reader_version["tools"],
-                "runtime_config": reader_version["runtime_config"],
-                "approval_policy": reader_version["approval_policy"],
-                "mcp_server_ids": reader_version["mcp_server_ids"],
-                "skill_ids": reader_version["skill_ids"],
-                "workflow_pack_ids": reader_version["workflow_pack_ids"],
-                "remote_computer_profile": reader_version["remote_computer_profile"],
-                "semantic_scopes": reader_version["semantic_scopes"]
+                "tools": orchestrator_version["tools"],
+                "runtime_config": orchestrator_version["runtime_config"],
+                "approval_policy": orchestrator_version["approval_policy"],
+                "mcp_server_ids": orchestrator_version["mcp_server_ids"],
+                "skill_ids": orchestrator_version["skill_ids"],
+                "workflow_pack_ids": orchestrator_version["workflow_pack_ids"],
+                "remote_computer_profile": orchestrator_version["remote_computer_profile"],
+                "semantic_scopes": orchestrator_version["semantic_scopes"]
             }),
             &[("x-mdn-agents-roles", "admin")],
         ),
     )
     .await;
-    assert_eq!(reader_version_two["version"], json!(2));
+    assert_eq!(orchestrator_version_two["version"], json!(2));
     let released_pack_run: Value = request_json(
         app.clone(),
         json_request_with_headers(
             "POST",
             "/api/workflow-runs",
             json!({
-                "workflow_definition_id": profile_onboarding_definition_id,
+                "workflow_definition_id": evolve_workflow_definition_id,
                 "title": "start released pack workflow"
             }),
             &[("x-mdn-agents-roles", "operator")],
@@ -11131,7 +11105,7 @@ async fn workflow_pack_install_stage_and_release_are_gate_checked_and_audited() 
     .await;
     assert_eq!(
         released_pack_run["workflow_definition_id"],
-        json!(profile_onboarding_definition_id)
+        json!(evolve_workflow_definition_id)
     );
     assert_eq!(released_pack_run["status"], json!("queued"));
     let workflow_run_id = released_pack_run["id"].as_str().expect("workflow run id");
@@ -11148,17 +11122,17 @@ async fn workflow_pack_install_stage_and_release_are_gate_checked_and_audited() 
     )
     .await;
     assert_eq!(
-        primary_session["agent_version_id"], reader_binding["target_id"],
+        primary_session["agent_version_id"], orchestrator_binding["target_id"],
         "released workflow must run the AgentVersion pinned during staging"
     );
     assert_ne!(
         primary_session["agent_version_id"],
-        reader_version_two["id"]
+        orchestrator_version_two["id"]
     );
     let root_task_grant_id = released_pack_run["root_task_grant_id"]
         .as_str()
         .expect("root task grant id");
-    let reader_context: ContextPacket = request_json(
+    let orchestrator_context: ContextPacket = request_json(
         app.clone(),
         Request::builder()
             .method("POST")
@@ -11169,93 +11143,127 @@ async fn workflow_pack_install_stage_and_release_are_gate_checked_and_audited() 
     )
     .await;
     assert!(
-        reader_context
+        orchestrator_context
             .agent
             .tools
             .iter()
             .any(|tool| tool == "semantic_object.search")
     );
     assert!(
-        !reader_context
+        !orchestrator_context
             .agent
             .tools
             .iter()
             .any(|tool| tool == "artifact.create"),
-        "root delegation ceiling must not expand the pinned reader AgentVersion"
+        "root delegation ceiling must not expand the pinned orchestrator AgentVersion"
     );
-    let initial_steps: Vec<Value> = request_json(
-        app.clone(),
-        Request::builder()
-            .uri(format!("/api/workflow-runs/{workflow_run_id}/steps"))
-            .header("x-mdn-agents-roles", "operator")
-            .body(Body::empty())
-            .expect("valid request"),
-    )
-    .await;
-    let reader_step = initial_steps
-        .iter()
-        .find(|step| step["step_key"] == json!("reader"))
-        .expect("reader workflow step");
-    assert_eq!(reader_step["agent_id"], json!(reader_agent_id));
-    assert_eq!(reader_step["session_id"], json!(primary_session_id));
-    let reader_step_id = reader_step["id"].as_str().expect("reader step id");
-    let _: Value = request_json(
-        app.clone(),
-        json_request_with_headers(
-            "PATCH",
-            &format!("/api/workflow-step-runs/{reader_step_id}"),
-            json!({"status": "completed", "output_payload": {"summary": "read"}}),
-            &[("x-mdn-agents-roles", "operator")],
-        ),
-    )
-    .await;
-    let advanced_steps: Vec<Value> = request_json(
-        app.clone(),
-        Request::builder()
-            .uri(format!("/api/workflow-runs/{workflow_run_id}/steps"))
-            .header("x-mdn-agents-roles", "operator")
-            .body(Body::empty())
-            .expect("valid request"),
-    )
-    .await;
-    let analyzer_step = advanced_steps
-        .iter()
-        .find(|step| step["step_key"] == json!("analyzer"))
-        .expect("analyzer workflow step");
-    assert_eq!(analyzer_step["agent_id"], json!(analyzer_agent_id));
-    assert_eq!(
-        analyzer_step["agent_version_id"],
-        analyzer_binding["target_id"]
-    );
-    assert_ne!(analyzer_step["session_id"], json!(primary_session_id));
-    assert_ne!(analyzer_step["task_grant_id"], json!(root_task_grant_id));
-    let analyzer_grant_id = analyzer_step["task_grant_id"]
-        .as_str()
-        .expect("analyzer task grant id");
-    let analyzer_grant: Value = request_json(
-        app.clone(),
-        Request::builder()
-            .uri(format!("/api/task-grants/{analyzer_grant_id}"))
-            .header("x-mdn-agents-roles", "operator")
-            .body(Body::empty())
-            .expect("valid request"),
-    )
-    .await;
-    assert_eq!(analyzer_grant["parent_grant_id"], json!(root_task_grant_id));
-    assert_eq!(analyzer_grant["grantee_agent_id"], json!(analyzer_agent_id));
-    assert_eq!(analyzer_grant["risk_level"], json!("medium"));
-
-    let analyzer_step_id = analyzer_step["id"].as_str().expect("analyzer step id");
-    let _: Value = request_json(
-        app.clone(),
-        json_request_with_headers(
-            "PATCH",
-            &format!("/api/workflow-step-runs/{analyzer_step_id}"),
-            json!({"status": "completed", "output_payload": {"assessment": "draft"}}),
-            &[("x-mdn-agents-roles", "operator")],
-        ),
-    )
-    .await;
+    // Advance through the governed steps until high-risk handoff to proposal-writing blocks for approval.
+    let step_sequence = [
+        "orchestrator",
+        "analyze-workflow-baseline",
+        "build-validation-suite",
+        "propose-cleared-models",
+        "synthesize-prompt-candidates",
+        "evaluate-trial-variants",
+    ];
+    for (idx, step_key) in step_sequence.iter().enumerate() {
+        let current_steps: Vec<Value> = request_json(
+            app.clone(),
+            Request::builder()
+                .uri(format!("/api/workflow-runs/{workflow_run_id}/steps"))
+                .header("x-mdn-agents-roles", "operator")
+                .body(Body::empty())
+                .expect("valid request"),
+        )
+        .await;
+        let step = current_steps
+            .iter()
+            .find(|step| step["step_key"] == json!(step_key))
+            .unwrap_or_else(|| panic!("missing workflow step {step_key}"));
+        if idx == 0 {
+            assert_eq!(step["agent_id"], json!(orchestrator_agent_id));
+            assert_eq!(step["session_id"], json!(primary_session_id));
+        } else if idx == 1 {
+            assert_eq!(step["agent_id"], json!(analysis_agent_id));
+            assert_eq!(step["agent_version_id"], analysis_binding["target_id"]);
+            assert_ne!(step["session_id"], json!(primary_session_id));
+            assert_ne!(step["task_grant_id"], json!(root_task_grant_id));
+            let analysis_grant_id = step["task_grant_id"]
+                .as_str()
+                .expect("analysis task grant id");
+            let analysis_grant: Value = request_json(
+                app.clone(),
+                Request::builder()
+                    .uri(format!("/api/task-grants/{analysis_grant_id}"))
+                    .header("x-mdn-agents-roles", "operator")
+                    .body(Body::empty())
+                    .expect("valid request"),
+            )
+            .await;
+            assert_eq!(analysis_grant["parent_grant_id"], json!(root_task_grant_id));
+            assert_eq!(analysis_grant["grantee_agent_id"], json!(analysis_agent_id));
+            assert_eq!(analysis_grant["risk_level"], json!("low"));
+        }
+        let step_id = step["id"].as_str().expect("step id");
+        let output_payload = match *step_key {
+            "orchestrator" => json!({
+                "result": {
+                    "target": {
+                        "mcp_server_id": Uuid::new_v4().to_string(),
+                        "workflow_id": "wf-1",
+                        "base_revision": 1
+                    },
+                    "goal": {
+                        "kind": "reduce_latency",
+                        "text": "reduce latency while preserving accuracy"
+                    },
+                    "validation": {
+                        "kind": "representative_cases",
+                        "count": 3
+                    },
+                    "limits": {
+                        "allowed_models": [{"provider": "openai", "name": "gpt-5"}],
+                        "allowed_prompt_fields": ["systemPrompt"],
+                        "max_iterations": 2,
+                        "max_cases": 5,
+                        "max_spend_usd": 5.0
+                    }
+                }
+            }),
+            "evaluate-trial-variants" => json!({
+                "result": {
+                    "overall_passed": true,
+                    "evolve_run_id": Uuid::new_v4().to_string(),
+                    "workflow_id": "wf-1",
+                    "base_revision": "1",
+                    "engine_objective": "minimize_latency",
+                    "baseline_metrics": {"score": 0.7},
+                    "per_variant": [],
+                    "per_case": [],
+                    "confidence": {
+                        "tier": "high",
+                        "sample_size": 3,
+                        "blocked_cases_total": 0,
+                        "rationale": "all representative cases passed"
+                    },
+                    "limitations": [],
+                    "blocked_cases_count": 0,
+                    "trial_receipt_digests": ["sha256:abc"]
+                }
+            }),
+            _ => json!({"summary": format!("completed {step_key}")}),
+        };
+        let _: Value = request_json(
+            app.clone(),
+            json_request_with_headers(
+                "PATCH",
+                &format!("/api/workflow-step-runs/{step_id}"),
+                json!({"status": "completed", "output_payload": output_payload}),
+                &[("x-mdn-agents-roles", "operator")],
+            ),
+        )
+        .await;
+    }
     let approval_blocked_steps: Vec<Value> = request_json(
         app.clone(),
         Request::builder()
@@ -11267,8 +11275,8 @@ async fn workflow_pack_install_stage_and_release_are_gate_checked_and_audited() 
     .await;
     let writer_step = approval_blocked_steps
         .iter()
-        .find(|step| step["step_key"] == json!("writer"))
-        .expect("writer handoff approval step");
+        .find(|step| step["step_key"] == json!("draft-workflow-revision-proposal"))
+        .expect("proposal-writing handoff approval step");
     assert_eq!(writer_step["agent_id"], json!(writer_agent_id));
     assert_eq!(writer_step["agent_version_id"], writer_binding["target_id"]);
     assert_eq!(writer_step["status"], json!("requires_action"));
@@ -11294,7 +11302,7 @@ async fn workflow_pack_install_stage_and_release_are_gate_checked_and_audited() 
             "POST",
             &format!("/api/workflow-runs/{workflow_run_id}/steps"),
             json!({
-                "step_key": "writer",
+                "step_key": "draft-workflow-revision-proposal",
                 "step_type": "agent",
                 "status": "queued"
             }),
@@ -11381,7 +11389,7 @@ async fn workflow_pack_install_stage_and_release_are_gate_checked_and_audited() 
     assert_eq!(approval_blocked_run["status"], json!("requires_action"));
     assert_eq!(
         released.gate_evidence["evidence"]["eval_run_id"],
-        json!("eval-ai-governance-1")
+        json!("eval-aip-evolve-1")
     );
 
     let installations: Vec<WorkflowPackInstallation> = request_json(
@@ -11407,7 +11415,7 @@ async fn workflow_pack_install_stage_and_release_are_gate_checked_and_audited() 
             json!({
                 "reason": "release gate regression",
                 "gate_evidence": {
-                    "rollback_run_id": "rollback-ai-governance-1"
+                    "rollback_run_id": "rollback-aip-evolve-1"
                 }
             }),
             &[("x-mdn-agents-roles", "admin")],
@@ -11418,31 +11426,31 @@ async fn workflow_pack_install_stage_and_release_are_gate_checked_and_audited() 
     assert_eq!(rolled_back.eval_gate_status, "passed");
     assert_eq!(rolled_back.release_gate_status, "passed");
     assert_eq!(rolled_back.released_at, released.released_at);
-    let reader_releases_after_rollback: Vec<AgentRelease> = request_json(
+    let orchestrator_releases_after_rollback: Vec<AgentRelease> = request_json(
         app.clone(),
         Request::builder()
-            .uri(format!("/api/agents/{reader_agent_id}/releases"))
+            .uri(format!("/api/agents/{orchestrator_agent_id}/releases"))
             .header("x-mdn-agents-roles", "admin")
             .body(Body::empty())
             .expect("valid request"),
     )
     .await;
-    assert!(reader_releases_after_rollback.iter().any(|release| {
-        release.id == reader_pack_release.id && release.status == "rolled_back"
+    assert!(orchestrator_releases_after_rollback.iter().any(|release| {
+        release.id == orchestrator_pack_release.id && release.status == "rolled_back"
     }));
     assert_eq!(
         rolled_back.gate_evidence["release"]["evidence"]["eval_run_id"],
-        json!("eval-ai-governance-1")
+        json!("eval-aip-evolve-1")
     );
     assert_eq!(
         rolled_back.gate_evidence["rollback"]["evidence"]["rollback_run_id"],
-        json!("rollback-ai-governance-1")
+        json!("rollback-aip-evolve-1")
     );
     let rolled_back_workflow_definition: Value = request_json(
         app.clone(),
         Request::builder()
             .uri(format!(
-                "/api/workflow-definitions/{profile_onboarding_definition_id}"
+                "/api/workflow-definitions/{evolve_workflow_definition_id}"
             ))
             .header("x-mdn-agents-roles", "admin")
             .body(Body::empty())
@@ -11459,7 +11467,7 @@ async fn workflow_pack_install_stage_and_release_are_gate_checked_and_audited() 
             "POST",
             "/api/workflow-runs",
             json!({
-                "workflow_definition_id": profile_onboarding_definition_id,
+                "workflow_definition_id": evolve_workflow_definition_id,
                 "title": "blocked rolled back pack workflow"
             }),
             &[("x-mdn-agents-roles", "operator")],
@@ -11471,14 +11479,14 @@ async fn workflow_pack_install_stage_and_release_are_gate_checked_and_audited() 
         start_after_rollback_error["error"].as_str(),
         Some("workflow run requires a released workflow definition")
     );
-    let retired_reader = state
-        .get_agent(Uuid::parse_str(reader_agent_id).expect("reader agent UUID"))
+    let retired_orchestrator = state
+        .get_agent(Uuid::parse_str(orchestrator_agent_id).expect("orchestrator agent UUID"))
         .await
-        .expect("retired pack reader remains inspectable");
-    assert_eq!(retired_reader.release_state, "disabled");
+        .expect("retired pack orchestrator remains inspectable");
+    assert_eq!(retired_orchestrator.release_state, "disabled");
     let error = state
         .create_session(CreateSession {
-            agent_id: retired_reader.id,
+            agent_id: retired_orchestrator.id,
             environment_id: None,
             title: "rolled back pack agent must not run".to_string(),
             message: None,
@@ -11487,7 +11495,7 @@ async fn workflow_pack_install_stage_and_release_are_gate_checked_and_audited() 
         .expect_err("rolled back pack agent must be disabled");
     assert_eq!(error.message, "agent is disabled");
 
-    let update_manifest_path = ai_governance_update_manifest_path_string("0.1.1");
+    let update_manifest_path = aip_evolve_update_manifest_path_string("0.1.1");
     let updated: WorkflowPackInstallation = request_json(
         app.clone(),
         json_request_with_headers(
@@ -11502,7 +11510,7 @@ async fn workflow_pack_install_stage_and_release_are_gate_checked_and_audited() 
     )
     .await;
     assert_ne!(updated.id, installed.id);
-    assert_eq!(updated.pack_id, "ai-governance");
+    assert_eq!(updated.pack_id, "aip-evolve");
     assert_eq!(updated.kind, "WorkflowPack");
     assert_eq!(updated.version, "0.1.1");
     assert_eq!(updated.status, "installed");
@@ -11555,7 +11563,7 @@ async fn workflow_pack_install_stage_and_release_are_gate_checked_and_audited() 
             "/api/semantic-sources",
             json!({
                 "source_type": "workflow_pack",
-                "source_uri": "pack://ai-governance/0.1.0",
+                "source_uri": "pack://aip-evolve/0.1.0",
                 "display_name": "Archived workflow pack source",
                 "owner_type": "workflow_pack_installation",
                 "owner_id": installed.id
@@ -11723,7 +11731,7 @@ async fn workflow_pack_release_migrates_legacy_staged_agent_bindings() {
         json_request_with_headers(
             "POST",
             "/api/workflow-packs/install",
-            json!({"manifest_path": ai_governance_manifest_path_string()}),
+            json!({"manifest_path": aip_evolve_manifest_path_string()}),
             &[("x-mdn-agents-roles", "admin")],
         ),
     )
@@ -11910,7 +11918,7 @@ async fn workflow_pack_release_failure_is_atomic() {
         json_request_with_headers(
             "POST",
             "/api/workflow-packs/install",
-            json!({"manifest_path": ai_governance_manifest_path_string()}),
+            json!({"manifest_path": aip_evolve_manifest_path_string()}),
             &[("x-mdn-agents-roles", "admin")],
         ),
     )
@@ -12045,23 +12053,25 @@ async fn workflow_pack_release_failure_is_atomic() {
 }
 
 #[tokio::test]
-async fn ecommerce_tmall_pack_stages_semantic_context_os_contract() {
+async fn domain_pack_stages_semantic_context_os_contract() {
     let app = test_app().await;
+    let package_dir = synthetic_domain_pack_dir();
+    let manifest_path = package_dir.join("package.yaml").display().to_string();
     let installed: WorkflowPackInstallation = request_json(
         app.clone(),
         json_request_with_headers(
             "POST",
             "/api/workflow-packs/install",
-            json!({"manifest_path": ecommerce_tmall_manifest_path_string()}),
+            json!({"manifest_path": manifest_path}),
             &[("x-mdn-agents-roles", "admin")],
         ),
     )
     .await;
-    assert_eq!(installed.pack_id, "ecommerce-tmall");
+    assert_eq!(installed.pack_id, "synthetic-domain");
     assert_eq!(installed.kind, "DomainPack");
     assert_eq!(
         installed.manifest["semantic_scopes"]["domain_scope"],
-        json!("ecommerce")
+        json!("operations")
     );
 
     let staged: WorkflowPackInstallation = request_json(
@@ -12069,7 +12079,7 @@ async fn ecommerce_tmall_pack_stages_semantic_context_os_contract() {
         json_request_with_headers(
             "POST",
             &format!("/api/workflow-packs/installations/{}/stage", installed.id),
-            json!({"reason": "tmall semantic context os verification"}),
+            json!({"reason": "domain pack semantic context os verification"}),
             &[("x-mdn-agents-roles", "admin")],
         ),
     )
@@ -12097,11 +12107,11 @@ async fn ecommerce_tmall_pack_stages_semantic_context_os_contract() {
         .expect("customer service workflow binding");
     assert_eq!(
         customer_service_binding["materialized_payload"]["semantic_scopes"]["domain_scope"],
-        json!("ecommerce")
+        json!("operations")
     );
     assert_eq!(
         customer_service_binding["materialized_payload"]["semantic_scopes"]["workflow_scope"],
-        json!("tmall")
+        json!("fulfillment")
     );
     assert_eq!(
         customer_service_binding["materialized_payload"]["semantic_scopes"]["lane_scope"],
@@ -12143,14 +12153,14 @@ async fn ecommerce_tmall_pack_stages_semantic_context_os_contract() {
     assert!(runtime_objects.iter().any(|object| {
         object["runtime_kind"] == json!("workflow_schedule")
             && object["object_key"] == json!("workflow:customer-service-conversation:schedule")
-            && object["spec"]["semantic_scopes"]["domain_scope"] == json!("ecommerce")
+            && object["spec"]["semantic_scopes"]["domain_scope"] == json!("operations")
             && object["spec"]["semantic_scopes"]["lane_scope"] == json!("customer-service")
     }));
     assert!(runtime_objects.iter().any(|object| {
         object["runtime_kind"] == json!("action_contract")
             && object["object_key"] == json!("action:submit-review-explanation:contract")
-            && object["spec"]["object_type"] == json!("tmall_review")
-            && object["spec"]["connector_id"] == json!("tmall-top")
+            && object["spec"]["object_type"] == json!("ops_review")
+            && object["spec"]["connector_id"] == json!("ops-native")
             && object["spec"]["operation_id"] == json!("review-explanation-submit")
             && object["spec"]["approval"]["approval_commit_token_required"] == json!(true)
     }));
@@ -12171,13 +12181,13 @@ async fn ecommerce_tmall_pack_stages_semantic_context_os_contract() {
                     "workflow_pack:{}:workflow:customer-service-conversation",
                     installed.id
                 )
-            && object.semantic_scopes["domain_scope"] == json!("ecommerce")
+            && object.semantic_scopes["domain_scope"] == json!("operations")
             && object.semantic_scopes["lane_scope"] == json!("customer-service")
     }));
     assert!(semantic_objects.iter().any(|object| {
         object.object_type == "connector"
-            && object.object_key == format!("workflow_pack:{}:connector:tmall-top", installed.id)
-            && object.semantic_scopes["workflow_scope"] == json!("tmall")
+            && object.object_key == format!("workflow_pack:{}:connector:ops-native", installed.id)
+            && object.semantic_scopes["workflow_scope"] == json!("fulfillment")
     }));
     let submit_review_action = semantic_objects
         .iter()
@@ -12210,7 +12220,7 @@ async fn ecommerce_tmall_pack_stages_semantic_context_os_contract() {
     let semantic_workbench: Value = request_json(
         app.clone(),
         Request::builder()
-            .uri("/api/semantic-workbench?domain_scope=ecommerce&workflow_scope=tmall")
+            .uri("/api/semantic-workbench?domain_scope=operations&workflow_scope=fulfillment")
             .header("x-mdn-agents-roles", "admin")
             .body(Body::empty())
             .expect("valid request"),
@@ -12230,10 +12240,10 @@ async fn ecommerce_tmall_pack_stages_semantic_context_os_contract() {
             json!({
                 "eval_gate_status": "passed",
                 "release_gate_status": "passed",
-                "reason": "tmall context os contract passed",
+                "reason": "domain context os contract passed",
                 "gate_evidence": {
-                    "eval_run_id": "eval-tmall-semantic-1",
-                    "release_gate_id": "tmall-context-os"
+                    "eval_run_id": "eval-domain-semantic-1",
+                    "release_gate_id": "domain-context-os"
                 }
             }),
             &[("x-mdn-agents-roles", "admin")],
@@ -12249,7 +12259,7 @@ async fn ecommerce_tmall_pack_stages_semantic_context_os_contract() {
             "/api/workflow-runs",
             json!({
                 "workflow_definition_id": workflow_definition_id,
-                "title": "tmall customer service semantic context"
+                "title": "domain customer service semantic context"
             }),
             &[("x-mdn-agents-roles", "operator")],
         ),
@@ -12273,8 +12283,8 @@ async fn ecommerce_tmall_pack_stages_semantic_context_os_contract() {
     .await;
     assert!(grants.iter().any(|grant| {
         grant["id"] == json!(root_task_grant_id)
-            && grant["semantic_scopes"]["domain_scope"] == json!("ecommerce")
-            && grant["semantic_scopes"]["workflow_scope"] == json!("tmall")
+            && grant["semantic_scopes"]["domain_scope"] == json!("operations")
+            && grant["semantic_scopes"]["workflow_scope"] == json!("fulfillment")
             && grant["semantic_scopes"]["lane_scope"] == json!("customer-service")
     }));
 
@@ -12288,6 +12298,7 @@ async fn ecommerce_tmall_pack_stages_semantic_context_os_contract() {
             .expect("valid request"),
     )
     .await;
+    let _ = fs::remove_dir_all(&package_dir);
     assert_eq!(
         context_packet.semantic_scopes["lane_scope"],
         json!("customer-service")
@@ -12321,123 +12332,6 @@ async fn ecommerce_tmall_pack_stages_semantic_context_os_contract() {
             .iter()
             .any(|source| source.source_type == "semantic_source")
     );
-}
-
-#[tokio::test]
-async fn ecommerce_expansion_packs_stage_semantic_context_os_skeletons() {
-    let app = test_app().await;
-    for (pack_id, workflow_scope, expected_action) in [
-        ("ecommerce-core", "core", None),
-        ("ecommerce-taobao", "taobao", Some("submit-review-reply")),
-        (
-            "ecommerce-xiaohongshu",
-            "xiaohongshu",
-            Some("reply-shop-comment"),
-        ),
-        ("ecommerce-xianyu", "xianyu", Some("send-chat-message")),
-        ("ecommerce-tiktok-shop", "tiktok-shop", Some("reply-review")),
-        ("ecommerce-amazon", "amazon", Some("update-listing-content")),
-    ] {
-        let installed: WorkflowPackInstallation = request_json(
-            app.clone(),
-            json_request_with_headers(
-                "POST",
-                "/api/workflow-packs/install",
-                json!({"manifest_path": ecommerce_manifest_path_string(pack_id)}),
-                &[("x-mdn-agents-roles", "admin")],
-            ),
-        )
-        .await;
-        assert_eq!(installed.pack_id, pack_id);
-        assert_eq!(installed.kind, "DomainPack");
-        assert_eq!(
-            installed.manifest["semantic_scopes"]["workflow_scope"],
-            json!(workflow_scope)
-        );
-
-        let staged: WorkflowPackInstallation = request_json(
-            app.clone(),
-            json_request_with_headers(
-                "POST",
-                &format!("/api/workflow-packs/installations/{}/stage", installed.id),
-                json!({"reason": "ecommerce expansion semantic skeleton verification"}),
-                &[("x-mdn-agents-roles", "admin")],
-            ),
-        )
-        .await;
-        assert_eq!(staged.status, "staged");
-
-        let runtime_objects: Vec<Value> = request_json(
-            app.clone(),
-            Request::builder()
-                .uri(format!(
-                    "/api/workflow-packs/installations/{}/runtime-objects",
-                    installed.id
-                ))
-                .header("x-mdn-agents-roles", "admin")
-                .body(Body::empty())
-                .expect("valid request"),
-        )
-        .await;
-        assert!(
-            runtime_objects.iter().any(|object| {
-                object["runtime_kind"] == json!("workflow_schedule")
-                    && object["object_key"] == json!("workflow:connector-readiness:schedule")
-                    && object["spec"]["semantic_scopes"]["domain_scope"] == json!("ecommerce")
-                    && object["spec"]["semantic_scopes"]["workflow_scope"] == json!(workflow_scope)
-            }),
-            "{pack_id} should materialize connector-readiness workflow schedule"
-        );
-        if let Some(action_id) = expected_action {
-            assert!(
-                runtime_objects.iter().any(|object| {
-                    object["runtime_kind"] == json!("action_contract")
-                        && object["object_key"] == json!(format!("action:{action_id}:contract"))
-                        && object["spec"]["approval"]["payload_digest_required"] == json!(true)
-                }),
-                "{pack_id} should materialize ActionType {action_id}"
-            );
-        }
-
-        let semantic_objects: Vec<SemanticObject> = request_json(
-            app.clone(),
-            Request::builder()
-                .uri("/api/semantic-objects")
-                .header("x-mdn-agents-roles", "admin")
-                .body(Body::empty())
-                .expect("valid request"),
-        )
-        .await;
-        assert!(
-            semantic_objects.iter().any(|object| {
-                object.object_type == "workflow"
-                    && object.object_key
-                        == format!(
-                            "workflow_pack:{}:workflow:connector-readiness",
-                            installed.id
-                        )
-            }),
-            "{pack_id} should project connector-readiness workflow semantic object"
-        );
-
-        let semantic_workbench: Value = request_json(
-            app.clone(),
-            Request::builder()
-                .uri(format!(
-                    "/api/semantic-workbench?domain_scope=ecommerce&workflow_scope={workflow_scope}"
-                ))
-                .header("x-mdn-agents-roles", "admin")
-                .body(Body::empty())
-                .expect("valid request"),
-        )
-        .await;
-        assert!(
-            semantic_workbench["graph"]["node_count"]
-                .as_u64()
-                .is_some_and(|count| count >= 3),
-            "{pack_id} should appear in semantic workbench"
-        );
-    }
 }
 
 #[tokio::test]
@@ -19130,7 +19024,7 @@ async fn workflow_pack_onboarding_assessment_reports_blocked_and_ready_states() 
         json_request_with_headers(
             "POST",
             "/api/workflow-packs/install",
-            json!({"manifest_path": ai_governance_manifest_path_string()}),
+            json!({"manifest_path": aip_evolve_manifest_path_string()}),
             &[("x-mdn-agents-roles", "admin")],
         ),
     )
@@ -19148,13 +19042,13 @@ async fn workflow_pack_onboarding_assessment_reports_blocked_and_ready_states() 
                 "profiles": [
                     {
                         "id": "company",
-                        "content": ai_governance_profile_template("profiles/company.md")
+                        "content": aip_evolve_profile_template("profiles/company.md")
                     }
                 ],
                 "connectors": [
                     {
-                        "id": "knowledge-base",
-                        "available_permissions": ["document.search"],
+                        "id": "foundry-ontology-mcp",
+                        "available_permissions": ["ontology.workflow.read"],
                         "provenance_attested": false,
                         "tenant_id": "",
                         "workspace_id": "workspace-demo",
@@ -19186,12 +19080,12 @@ async fn workflow_pack_onboarding_assessment_reports_blocked_and_ready_states() 
     );
     assert_eq!(blocked.connector_requirement_count, 1);
     assert_eq!(blocked.ready_connector_count, 0);
-    assert_eq!(blocked.connector_blockers[0].id, "knowledge-base");
+    assert_eq!(blocked.connector_blockers[0].id, "foundry-ontology-mcp");
     assert_eq!(blocked.connector_blockers[0].status, "blocked");
     assert!(
         blocked.connector_blockers[0]
             .blockers
-            .contains(&"missing permission document.read".to_string())
+            .contains(&"missing permission ontology.model.clearance.read".to_string())
     );
     assert!(
         blocked
@@ -19224,7 +19118,7 @@ async fn workflow_pack_onboarding_assessment_reports_blocked_and_ready_states() 
                         },
                         {
                             "id": "connector-map",
-                            "content": "connectors:\n  knowledge-base:\n    scope: tenant\n    required_permissions:\n      - document.search\n      - document.read\n    source_system: confluence\n"
+                            "content": "connectors:\n  foundry-ontology-mcp:\n    scope: tenant\n    required_permissions:\n      - ontology.workflow.read\n      - ontology.model.clearance.read\n      - ontology.trial.execute\n      - ontology.candidate.stage\n    source_system: foundry\n"
                         },
                         {
                             "id": "risk-policy",
@@ -19280,8 +19174,13 @@ async fn workflow_pack_onboarding_assessment_reports_blocked_and_ready_states() 
             json!({
                 "connectors": [
                     {
-                        "id": "knowledge-base",
-                        "available_permissions": ["document.search", "document.read"],
+                        "id": "foundry-ontology-mcp",
+                        "available_permissions": [
+                            "ontology.workflow.read",
+                            "ontology.model.clearance.read",
+                            "ontology.trial.execute",
+                            "ontology.candidate.stage"
+                        ],
                         "provenance_attested": true,
                         "tenant_id": "tenant-demo",
                         "workspace_id": "workspace-demo",
@@ -19391,7 +19290,7 @@ async fn workflow_pack_connector_quality_assessment_reports_blocked_and_ready_st
         json_request_with_headers(
             "POST",
             "/api/workflow-packs/install",
-            json!({"manifest_path": ai_governance_manifest_path_string()}),
+            json!({"manifest_path": aip_evolve_manifest_path_string()}),
             &[("x-mdn-agents-roles", "admin")],
         ),
     )
@@ -19408,7 +19307,7 @@ async fn workflow_pack_connector_quality_assessment_reports_blocked_and_ready_st
                 json!({
                     "connectors": [
                         {
-                            "id": "knowledge-base",
+                            "id": "foundry-ontology-mcp",
                             "team_id": team.id,
                             "server_id": mcp_server.id,
                             "tool_name": "search",
@@ -19417,10 +19316,10 @@ async fn workflow_pack_connector_quality_assessment_reports_blocked_and_ready_st
                                     "object_id": "kb-1",
                                     "retrieved_at": (Utc::now() - chrono::Duration::hours(200)).to_rfc3339(),
                                     "metadata": {
-                                        "source_id": "page-1"
+                                        "workflow_id": "wf-1"
                                     },
                                     "content": {
-                                        "title": "Vendor policy page"
+                                        "trial_results": "stale trial"
                                     }
                                 }
                             ]
@@ -19435,7 +19334,7 @@ async fn workflow_pack_connector_quality_assessment_reports_blocked_and_ready_st
     assert_eq!(blocked.status, "blocked");
     assert_eq!(blocked.connector_requirement_count, 1);
     assert_eq!(blocked.ready_connector_count, 0);
-    assert_eq!(blocked.connector_results[0].id, "knowledge-base");
+    assert_eq!(blocked.connector_results[0].id, "foundry-ontology-mcp");
     assert_eq!(blocked.connector_results[0].sample_count, 1);
     assert_eq!(blocked.connector_results[0].passing_sample_count, 0);
     assert_eq!(blocked.connector_results[0].bound_team_id, Some(team.id));
@@ -19467,13 +19366,13 @@ async fn workflow_pack_connector_quality_assessment_reports_blocked_and_ready_st
         blocked.connector_results[0]
             .blockers
             .iter()
-            .any(|blocker| blocker.contains("missing metadata field reference"))
+            .any(|blocker| blocker.contains("missing metadata field base_revision"))
     );
     assert!(
         blocked.connector_results[0]
             .blockers
             .iter()
-            .any(|blocker| blocker.contains("missing content field snippet"))
+            .any(|blocker| blocker.contains("missing content field clearance_decision"))
     );
 
     let ready: WorkflowPackConnectorQualityAssessment = request_json(
@@ -19487,7 +19386,7 @@ async fn workflow_pack_connector_quality_assessment_reports_blocked_and_ready_st
             json!({
                 "connectors": [
                     {
-                        "id": "knowledge-base",
+                        "id": "foundry-ontology-mcp",
                         "team_id": team.id,
                         "server_id": mcp_server.id,
                         "tool_name": "search",
@@ -19495,15 +19394,15 @@ async fn workflow_pack_connector_quality_assessment_reports_blocked_and_ready_st
                             {
                                 "object_id": "kb-2",
                                 "retrieved_at": Utc::now().to_rfc3339(),
-                                "citation_url": "https://kb.example/policy/vendor-ai",
+                                "citation_url": "https://foundry.example/trials/rcpt-2",
                                 "metadata": {
-                                    "source_id": "page-2",
-                                    "reference": "KB-2026-05",
-                                    "retrieval_actor": "connector-pilot"
+                                    "workflow_id": "wf-2",
+                                    "base_revision": "1",
+                                    "receipt_digest": "sha256:receipt-2"
                                 },
                                 "content": {
-                                    "title": "Vendor AI policy",
-                                    "snippet": "Grounded source with retained provenance."
+                                    "trial_results": "2/2 cases passed",
+                                    "clearance_decision": "cleared"
                                 }
                             }
                         ]
@@ -19545,14 +19444,16 @@ async fn workflow_pack_connector_quality_assessment_reports_blocked_and_ready_st
 }
 
 #[tokio::test]
-async fn ecommerce_tmall_connector_quality_checks_account_secrets_and_lane_readiness() {
+async fn domain_pack_connector_quality_checks_account_secrets_and_lane_readiness() {
     let app = test_app().await;
+    let package_dir = synthetic_domain_pack_dir();
+    let manifest_path = package_dir.join("package.yaml").display().to_string();
     let installed: WorkflowPackInstallation = request_json(
         app.clone(),
         json_request_with_headers(
             "POST",
             "/api/workflow-packs/install",
-            json!({"manifest_path": ecommerce_tmall_manifest_path_string()}),
+            json!({"manifest_path": manifest_path}),
             &[("x-mdn-agents-roles", "admin")],
         ),
     )
@@ -19562,10 +19463,10 @@ async fn ecommerce_tmall_connector_quality_checks_account_secrets_and_lane_readi
         json!({
             "connectors": [
                 {
-                    "id": "tmall-top",
+                    "id": "ops-native",
                     "tenant_binding": {
-                        "tenant_id": "tenant-tmall-1",
-                        "workspace_id": "workspace-tmall-1",
+                        "tenant_id": "tenant-ops-1",
+                        "workspace_id": "workspace-ops-1",
                         "shop_id": "shop-1001",
                         "seller_nick": "mando-flagship"
                     },
@@ -19573,9 +19474,9 @@ async fn ecommerce_tmall_connector_quality_checks_account_secrets_and_lane_readi
                         {
                             "object_id": "trade-1",
                             "retrieved_at": Utc::now().to_rfc3339(),
-                            "citation_url": "https://eco.taobao.com/router/rest?request_id=req-1",
+                            "citation_url": "https://ops.example/api?request_id=req-1",
                             "metadata": {
-                                "api_name": "taobao.trades.sold.get",
+                                "api_name": "ops.trades.list",
                                 "shop_id": "shop-1001",
                                 "retrieved_at": Utc::now().to_rfc3339(),
                                 "request_id": "req-1"
@@ -19589,9 +19490,9 @@ async fn ecommerce_tmall_connector_quality_checks_account_secrets_and_lane_readi
                         {
                             "object_id": "review-1",
                             "retrieved_at": Utc::now().to_rfc3339(),
-                            "citation_url": "https://eco.taobao.com/router/rest?request_id=req-2",
+                            "citation_url": "https://ops.example/api?request_id=req-2",
                             "metadata": {
-                                "api_name": "tmall.traderate.feeds.get",
+                                "api_name": "ops.reviews.list",
                                 "shop_id": "shop-1001",
                                 "retrieved_at": Utc::now().to_rfc3339(),
                                 "request_id": "req-2"
@@ -19605,9 +19506,9 @@ async fn ecommerce_tmall_connector_quality_checks_account_secrets_and_lane_readi
                         {
                             "object_id": "item-1",
                             "retrieved_at": Utc::now().to_rfc3339(),
-                            "citation_url": "https://eco.taobao.com/router/rest?request_id=req-3",
+                            "citation_url": "https://ops.example/api?request_id=req-3",
                             "metadata": {
-                                "api_name": "taobao.item.seller.get",
+                                "api_name": "ops.items.get",
                                 "shop_id": "shop-1001",
                                 "retrieved_at": Utc::now().to_rfc3339(),
                                 "request_id": "req-3"
@@ -19666,7 +19567,7 @@ async fn ecommerce_tmall_connector_quality_checks_account_secrets_and_lane_readi
                     ]
                 }
             ],
-            "reason": "tmall connector account readiness"
+            "reason": "domain connector account readiness"
         })
     };
 
@@ -19685,7 +19586,7 @@ async fn ecommerce_tmall_connector_quality_checks_account_secrets_and_lane_readi
     .await;
     assert_eq!(blocked.status, "blocked");
     let blocked_result = &blocked.connector_results[0];
-    assert_eq!(blocked_result.id, "tmall-top");
+    assert_eq!(blocked_result.id, "ops-native");
     assert_eq!(
         blocked_result.tenant_binding_status.as_deref(),
         Some("ready")
@@ -19693,20 +19594,24 @@ async fn ecommerce_tmall_connector_quality_checks_account_secrets_and_lane_readi
     assert_eq!(blocked_result.credential_status.as_deref(), Some("blocked"));
     assert!(
         blocked_result.secret_ref_statuses.iter().any(|secret| {
-            secret.reference == "TMALL_TOP_SESSION" && secret.status == "blocked"
+            secret.reference == "OPS_NATIVE_SESSION" && secret.status == "blocked"
         })
     );
     assert!(
         blocked
             .blockers
             .iter()
-            .any(|blocker| blocker.contains("TMALL_TOP_APP_KEY"))
+            .any(|blocker| blocker.contains("OPS_NATIVE_APP_KEY"))
     );
 
     for (name, path, key) in [
-        ("TMALL_TOP_APP_KEY", "connectors/tmall-top", "app_key"),
-        ("TMALL_TOP_APP_SECRET", "connectors/tmall-top", "app_secret"),
-        ("TMALL_TOP_SESSION", "connectors/tmall-top", "session"),
+        ("OPS_NATIVE_APP_KEY", "connectors/ops-native", "app_key"),
+        (
+            "OPS_NATIVE_APP_SECRET",
+            "connectors/ops-native",
+            "app_secret",
+        ),
+        ("OPS_NATIVE_SESSION", "connectors/ops-native", "session"),
     ] {
         let _: SecretRecord = request_json(
             app.clone(),
@@ -19769,6 +19674,7 @@ async fn ecommerce_tmall_connector_quality_checks_account_secrets_and_lane_readi
         ),
     )
     .await;
+    let _ = fs::remove_dir_all(&package_dir);
     assert_eq!(ready.status, "ready");
     assert_eq!(ready.ready_connector_count, 1);
     assert_eq!(ready.connector_results[0].status, "ready");
@@ -34341,57 +34247,33 @@ fn test_workspace_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.mdn-agents/test-workspaces")
 }
 
-fn ai_governance_manifest_path_string() -> String {
+fn aip_evolve_manifest_path_string() -> String {
     std::fs::canonicalize(
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../..")
-            .join("packs/ai-governance/package.yaml"),
+            .join("packs/aip-evolve/package.yaml"),
     )
-    .expect("AI governance manifest exists")
+    .expect("AIP Evolve manifest exists")
     .display()
     .to_string()
 }
 
-fn ecommerce_tmall_manifest_path_string() -> String {
+fn aip_evolve_pack_dir() -> PathBuf {
     std::fs::canonicalize(
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../..")
-            .join("packs/ecommerce-tmall/package.yaml"),
+            .join("packs/aip-evolve"),
     )
-    .expect("ecommerce Tmall manifest exists")
-    .display()
-    .to_string()
+    .expect("AIP Evolve pack exists")
 }
 
-fn ecommerce_manifest_path_string(pack_id: &str) -> String {
-    std::fs::canonicalize(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../..")
-            .join("packs")
-            .join(pack_id)
-            .join("package.yaml"),
-    )
-    .expect("ecommerce manifest exists")
-    .display()
-    .to_string()
+fn aip_evolve_profile_template(path: &str) -> String {
+    std::fs::read_to_string(aip_evolve_pack_dir().join(path))
+        .expect("AIP Evolve profile template exists")
 }
 
-fn ai_governance_pack_dir() -> PathBuf {
-    std::fs::canonicalize(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../..")
-            .join("packs/ai-governance"),
-    )
-    .expect("AI governance pack exists")
-}
-
-fn ai_governance_profile_template(path: &str) -> String {
-    std::fs::read_to_string(ai_governance_pack_dir().join(path))
-        .expect("AI governance profile template exists")
-}
-
-fn ai_governance_update_manifest_path_string(version: &str) -> String {
-    let source_dir = ai_governance_pack_dir();
+fn aip_evolve_update_manifest_path_string(version: &str) -> String {
+    let source_dir = aip_evolve_pack_dir();
     let target_dir = test_workspace_root()
         .join("workflow-pack-updates")
         .join(Uuid::new_v4().to_string());
@@ -34407,6 +34289,517 @@ fn ai_governance_update_manifest_path_string(version: &str) -> String {
         .expect("updated manifest exists")
         .display()
         .to_string()
+}
+
+fn synthetic_domain_pack_dir() -> PathBuf {
+    let root = test_workspace_root()
+        .join("synthetic-domain-packs")
+        .join(Uuid::new_v4().to_string());
+    for sub in [
+        "agents",
+        "workflows",
+        "connectors",
+        "actions",
+        "profiles",
+        "policies",
+        "schemas",
+        "skills/domain-ops",
+        "evals",
+    ] {
+        fs::create_dir_all(root.join(sub)).expect("create domain pack subdir");
+    }
+    fs::write(
+        root.join("package.yaml"),
+        r#"schema_version: workflowpack.mdn-agents.dev/v1
+kind: DomainPack
+id: synthetic-domain
+name: Synthetic Domain Pack
+version: 0.1.0
+description: Self-contained DomainPack fixture for semantic context, connector quality, and action scoping tests
+capabilities:
+  - customer-service
+  - after-sales
+semantic_scopes:
+  domain_scope: operations
+  workflow_scope: fulfillment
+  share_policy: isolated
+profiles:
+  - id: connector-map
+    path: profiles/connector_map.yaml
+    required: true
+skills:
+  - id: domain-ops
+    path: skills/domain-ops/skill.md
+    required: true
+schemas:
+  - id: handoff
+    path: schemas/handoff.schema.json
+    required: true
+workflows:
+  - id: customer-service-conversation
+    path: workflows/customer-service-conversation.workflow.yaml
+    entry_agent: domain-reader
+  - id: after-sales-triage
+    path: workflows/after-sales-triage.workflow.yaml
+    entry_agent: domain-executor
+  - id: profile-onboarding
+    path: workflows/profile-onboarding.workflow.yaml
+    entry_agent: domain-reader
+agents:
+  - id: domain-reader
+    path: agents/domain_reader.agent.yaml
+    role: reader
+    tool_scope:
+      read:
+        - connector.read
+  - id: domain-analyzer
+    path: agents/domain_analyzer.agent.yaml
+    role: analyzer
+    tool_scope:
+      read:
+        - profile.read
+        - schema.read
+  - id: domain-writer
+    path: agents/domain_writer.agent.yaml
+    role: writer
+    tool_scope:
+      read:
+        - profile.read
+      write:
+        - artifact.write
+  - id: domain-executor
+    path: agents/domain_executor.agent.yaml
+    role: executor
+    tool_scope:
+      read:
+        - connector.read
+      external_write:
+        - native.connector.call
+connectors:
+  - id: ops-native
+    kind: native
+    path: connectors/ops-native.yaml
+    required_permissions:
+      - ops.read
+      - ops.write
+    writes:
+      enabled: true
+      approval_required: true
+    provenance:
+      required: true
+    tenant_scope:
+      tenant_id: required
+      workspace_id: required
+    prompt_injection_boundary:
+      treat_results_as_data: true
+    data_quality:
+      min_sample_count: 3
+      max_age_hours: 168
+      citation_required: true
+      required_metadata_fields:
+        - api_name
+        - shop_id
+        - retrieved_at
+        - request_id
+      required_content_fields:
+        - object_type
+        - object_id
+        - summary
+actions:
+  - id: refund-agree
+    path: actions/refund-agree.action.yaml
+    required: true
+  - id: refund-refuse
+    path: actions/refund-refuse.action.yaml
+    required: true
+  - id: submit-review-explanation
+    path: actions/submit-review-explanation.action.yaml
+    required: true
+policies:
+  - id: tool-scope
+    path: policies/tool_scope.yaml
+    required: true
+evals:
+  - id: domain-regression
+    path: evals/golden.jsonl
+    gate:
+      required: true
+      min_score: 1.0
+  - id: profile-onboarding-regression
+    path: evals/onboarding.jsonl
+    gate:
+      required: true
+      min_score: 1.0
+release_gates:
+  - id: pack-regression
+    gate_type: eval
+    required: true
+onboarding:
+  workflow: profile-onboarding
+  required_profiles:
+    - connector-map
+  profile_schemas:
+    - id: connector-map-schema
+      path: schemas/connector_map.schema.json
+      required: true
+  eval: profile-onboarding-regression
+"#,
+    )
+    .expect("write synthetic domain package.yaml");
+    for (file, id, role) in [
+        ("agents/domain_reader.agent.yaml", "domain-reader", "reader"),
+        (
+            "agents/domain_analyzer.agent.yaml",
+            "domain-analyzer",
+            "analyzer",
+        ),
+        ("agents/domain_writer.agent.yaml", "domain-writer", "writer"),
+        (
+            "agents/domain_executor.agent.yaml",
+            "domain-executor",
+            "executor",
+        ),
+    ] {
+        fs::write(
+            root.join(file),
+            format!("id: {id}\nrole: {role}\ninstructions: Execute governed operations.\n"),
+        )
+        .expect("write agent yaml");
+    }
+    fs::write(
+        root.join("skills/domain-ops/skill.md"),
+        "# Domain Ops Skill\nOperate within governed connector and semantic boundaries.\n",
+    )
+    .expect("write skill md");
+    fs::write(
+        root.join("schemas/handoff.schema.json"),
+        r#"{"type":"object","properties":{"summary":{"type":"string"}},"required":["summary"]}"#,
+    )
+    .expect("write handoff schema");
+    fs::write(
+        root.join("schemas/connector_map.schema.json"),
+        r#"{"type":"object","properties":{"workflow_lanes":{"type":"object"}}}"#,
+    )
+    .expect("write connector_map schema");
+    for (file, id, lane, step_key, entry_agent) in [
+        (
+            "workflows/customer-service-conversation.workflow.yaml",
+            "customer-service-conversation",
+            "customer-service",
+            "handle-conversation",
+            "domain-reader",
+        ),
+        (
+            "workflows/after-sales-triage.workflow.yaml",
+            "after-sales-triage",
+            "after-sales",
+            "triage-refund",
+            "domain-executor",
+        ),
+        (
+            "workflows/profile-onboarding.workflow.yaml",
+            "profile-onboarding",
+            "onboarding",
+            "collect-profiles",
+            "domain-reader",
+        ),
+    ] {
+        fs::write(
+            root.join(file),
+            format!(
+                r#"id: {id}
+entry_agent: {entry_agent}
+semantic_scopes:
+  domain_scope: operations
+  workflow_scope: fulfillment
+  lane_scope: {lane}
+  share_policy: isolated
+observability:
+  expected_events:
+    - workflow.run.started
+    - workflow.step.started
+    - workflow.step.completed
+    - workflow.run.completed
+  required_evidence:
+    - session_events
+    - workflow_step_runs
+    - context_packet
+  budget:
+    max_turns: 8
+    max_tool_calls: 16
+    max_runtime_seconds: 300
+    max_cost_usd_micros: 1000000
+  failure_policy:
+    status_values: [completed, blocked, failed, approval_required]
+    report_fields: [completed_steps, failed_steps, evidence_gaps]
+steps:
+  - agent: {entry_agent}
+    observability:
+      step_key: {step_key}
+      expected_events: [workflow.step.started, workflow.step.completed]
+      required_evidence: [session_events, context_packet]
+"#
+            ),
+        )
+        .expect("write synthetic workflow yaml");
+    }
+    fs::write(
+        root.join("connectors/ops-native.yaml"),
+        r#"connectors:
+  - id: ops-native
+    type: native
+    provider: ops-native-provider
+    base_url: https://ops.example/api
+    adapter_contract:
+      adapter_id: ops-native-adapter
+      runtime: native.connector.call
+      implementation: mdn-agents.native_connectors.synthetic_ops
+      live_execution: approval_commit_only
+      dry_run_supported: true
+    auth:
+      type: session
+      required_secrets:
+        - OPS_NATIVE_APP_KEY
+        - OPS_NATIVE_APP_SECRET
+        - OPS_NATIVE_SESSION
+    read_operations:
+      - id: order-trade-list-read
+        api_name: ops.trades.list
+        permission: ops.read
+        object_types: [trade]
+        request_contract:
+          required_fields: [shop_id]
+        response_contract:
+          required_fields: [tid]
+          evidence_id_field: tid
+      - id: item-detail-read
+        api_name: ops.items.get
+        permission: ops.read
+        object_types: [item]
+        request_contract:
+          required_fields: [item_id]
+        response_contract:
+          required_fields: [item_id]
+          evidence_id_field: item_id
+      - id: review-feed-read
+        api_name: ops.reviews.list
+        permission: ops.read
+        object_types: [review]
+        request_contract:
+          required_fields: [shop_id]
+        response_contract:
+          required_fields: [review_id]
+          evidence_id_field: review_id
+      - id: refund-list-read
+        api_name: ops.refunds.list
+        permission: ops.read
+        object_types: [refund]
+        request_contract:
+          required_fields: [shop_id]
+        response_contract:
+          required_fields: [refund_id]
+          evidence_id_field: refund_id
+      - id: refund-detail-read
+        api_name: ops.refunds.get
+        permission: ops.read
+        object_types: [refund_detail]
+        request_contract:
+          required_fields: [refund_id]
+        response_contract:
+          required_fields: [refund_id]
+          evidence_id_field: refund_id
+    write_operations:
+      - id: picture-upload
+        api_name: ops.picture.upload
+        permission: ops.write
+        approval_required: true
+        request_contract:
+          required_fields: [image_name]
+          forbidden_fields: [buyer_private_data]
+        response_contract:
+          required_fields: [picture_id]
+      - id: refund-agree
+        api_name: ops.refund.agree
+        permission: ops.write
+        approval_required: true
+        request_contract:
+          required_fields: [refund_id]
+          forbidden_fields: [buyer_private_data]
+        response_contract:
+          required_fields: [success]
+      - id: refund-refuse
+        api_name: ops.refund.refuse
+        permission: ops.write
+        approval_required: true
+        request_contract:
+          required_fields: [refund_id]
+          forbidden_fields: [buyer_private_data]
+        response_contract:
+          required_fields: [success]
+      - id: review-explanation-submit
+        api_name: ops.review.explain
+        permission: ops.write
+        approval_required: true
+        request_contract:
+          required_fields: [review_id, reply]
+          forbidden_fields: [buyer_private_data]
+        response_contract:
+          required_fields: [success]
+    readiness_probes:
+      credential_probe:
+        required_secrets:
+          - OPS_NATIVE_APP_KEY
+          - OPS_NATIVE_APP_SECRET
+          - OPS_NATIVE_SESSION
+      tenant_scope_probe:
+        required_fields:
+          - tenant_id
+          - workspace_id
+          - shop_id
+          - seller_nick
+      permission_probe:
+        sample_read_operations:
+          - order-trade-list-read
+          - review-feed-read
+          - refund-list-read
+          - item-detail-read
+        status_values:
+          ready: all checks valid
+          degraded: optional write missing
+          blocked: required read or credential missing
+    approval_commit_binding:
+      required_for_write_operations: true
+      bind_fields:
+        - tenant_id
+        - workspace_id
+        - connector_id
+        - operation_id
+        - object_id
+        - payload_digest
+        - approval_commit_token
+    prompt_injection_boundary:
+      treat_results_as_data: true
+"#,
+    )
+    .expect("write connector yaml");
+    fs::write(
+        root.join("profiles/connector_map.yaml"),
+        r#"workflow_lanes:
+  content-production:
+    required_read_operations:
+      - item-detail-read
+    optional_read_operations: []
+    controlled_write_operations:
+      - picture-upload
+"#,
+    )
+    .expect("write connector_map.yaml");
+    fs::write(
+        root.join("actions/refund-agree.action.yaml"),
+        r#"id: refund-agree
+object_type: ops_refund
+connector_id: ops-native
+operation_id: refund-agree
+side_effect_class: marketplace_refund_write
+parameters:
+  - name: refund_id
+    required: true
+validations:
+  rules:
+    - refund_id must be present
+effects:
+  native_connector_call: native.connector.call
+  audit_event: ops.refund.agreed
+approval:
+  approval_required: true
+  approval_commit_token_required: true
+  payload_digest_required: true
+"#,
+    )
+    .expect("write refund-agree action");
+    fs::write(
+        root.join("actions/refund-refuse.action.yaml"),
+        r#"id: refund-refuse
+object_type: ops_refund
+connector_id: ops-native
+operation_id: refund-refuse
+side_effect_class: marketplace_refund_write
+parameters:
+  - name: refund_id
+    required: true
+validations:
+  rules:
+    - refund_id must be present
+effects:
+  native_connector_call: native.connector.call
+  audit_event: ops.refund.refused
+approval:
+  approval_required: true
+  approval_commit_token_required: true
+  payload_digest_required: true
+"#,
+    )
+    .expect("write refund-refuse action");
+    fs::write(
+        root.join("actions/submit-review-explanation.action.yaml"),
+        r#"id: submit-review-explanation
+object_type: ops_review
+connector_id: ops-native
+operation_id: review-explanation-submit
+side_effect_class: review_write
+parameters:
+  - name: review_id
+    required: true
+validations:
+  rules:
+    - review_id must be present
+effects:
+  native_connector_call: native.connector.call
+  audit_event: ops.review.explained
+approval:
+  approval_required: true
+  approval_commit_token_required: true
+  payload_digest_required: true
+"#,
+    )
+    .expect("write submit-review-explanation action");
+    fs::write(
+        root.join("policies/tool_scope.yaml"),
+        r#"roles:
+  reader:
+    read:
+      - connector.read
+    write: []
+  analyzer:
+    read:
+      - profile.read
+      - schema.read
+    write: []
+  writer:
+    read:
+      - profile.read
+    write:
+      - artifact.write
+    external_write: []
+  executor:
+    read:
+      - connector.read
+    external_write:
+      - native.connector.call
+"#,
+    )
+    .expect("write tool_scope.yaml");
+    fs::write(
+        root.join("evals/golden.jsonl"),
+        "{\"id\":\"case-1\",\"input\":\"check\",\"expected\":\"ok\"}\n",
+    )
+    .expect("write eval golden.jsonl");
+    fs::write(
+        root.join("evals/onboarding.jsonl"),
+        "{\"id\":\"onboarding-1\",\"input\":\"check\",\"expected\":\"ok\"}\n",
+    )
+    .expect("write eval onboarding.jsonl");
+    std::fs::canonicalize(root).expect("synthetic domain pack canonical path")
 }
 
 fn copy_dir_all(source: &Path, target: &Path) -> std::io::Result<()> {

@@ -1,3 +1,0 @@
-id: readiness-analyzer
-role: analyzer
-instructions: Analyze ecommerce connector readiness inputs and identify missing account, permission, webhook, or sample-read evidence.

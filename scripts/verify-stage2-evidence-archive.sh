@@ -2218,12 +2218,6 @@ verify_semantic_artifacts() {
     workflowpack-enterprise-lifecycle/summary.json
     enterprise-security-production-controls/summary.json
     observability-ops-production/summary.json
-    live-connector-production-semantics/tmall-top/summary.json
-    live-connector-production-semantics/taobao-open-platform/summary.json
-    live-connector-production-semantics/xiaohongshu-shop/summary.json
-    live-connector-production-semantics/xianyu-goofish/summary.json
-    live-connector-production-semantics/tiktok-shop-open-api/summary.json
-    live-connector-production-semantics/amazon-selling-partner-api/summary.json
     live-connector-production-semantics/github-connector/summary.json
     live-connector-production-semantics/lark-mcp/summary.json
     live-connector-production-semantics/feishu-mcp/summary.json
@@ -3678,12 +3672,6 @@ JSON
 }
 JSON
   for connector_id in \
-    tmall-top \
-    taobao-open-platform \
-    xiaohongshu-shop \
-    xianyu-goofish \
-    tiktok-shop-open-api \
-    amazon-selling-partner-api \
     github-connector \
     lark-mcp \
     feishu-mcp \

@@ -9,12 +9,6 @@ EVIDENCE_DIR="${EVIDENCE_DIR:-.mdn-agents/native-connector-production-readiness}
 ALLOW_BLOCKED="${ALLOW_BLOCKED:-0}"
 
 required_connectors=(
-  "tmall-top"
-  "taobao-open-platform"
-  "xiaohongshu-shop"
-  "xianyu-goofish"
-  "tiktok-shop-open-api"
-  "amazon-selling-partner-api"
   "github-connector"
   "lark-mcp"
   "feishu-mcp"

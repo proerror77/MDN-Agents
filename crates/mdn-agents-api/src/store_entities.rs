@@ -302,6 +302,20 @@ impl AppState {
         if let Some(runtime_profile_id) = agent.runtime_profile_id {
             self.get_agent_runtime_profile(runtime_profile_id).await?;
         }
+        let active_policy = self.active_policy().await?;
+        crate::oag_policy::enforce_agent_admission(
+            self,
+            &active_policy,
+            "agent_create_admission",
+            Some(agent.id),
+            &agent.kind,
+            &agent.tools,
+            &agent.tool_policy,
+            &input.runtime_config,
+            &agent.mcp_server_ids,
+            &agent.release_state,
+        )
+        .await?;
         let agent_version = AgentVersion {
             id: Uuid::new_v4(),
             agent_id: agent.id,
@@ -499,6 +513,20 @@ impl AppState {
             self.ensure_provider_model_allowed(team_id, provider, model)
                 .await?;
         }
+        let active_policy = self.active_policy().await?;
+        crate::oag_policy::enforce_agent_admission(
+            self,
+            &active_policy,
+            "agent_version_create_admission",
+            Some(agent.id),
+            &agent.kind,
+            &input.tools,
+            &input.approval_policy,
+            &input.runtime_config,
+            &input.mcp_server_ids,
+            &agent.release_state,
+        )
+        .await?;
         let runtime_profile_snapshot = self
             .agent_runtime_profile_snapshot(input.runtime_profile_id)
             .await?;
@@ -692,6 +720,20 @@ impl AppState {
             self.ensure_provider_model_allowed(team_id, provider, model)
                 .await?;
         }
+        let active_policy = self.active_policy().await?;
+        crate::oag_policy::enforce_agent_admission(
+            self,
+            &active_policy,
+            "agent_version_create_admission",
+            Some(agent.id),
+            &agent.kind,
+            &input.tools,
+            &input.approval_policy,
+            &input.runtime_config,
+            &input.mcp_server_ids,
+            &agent.release_state,
+        )
+        .await?;
         let runtime_profile_snapshot = self
             .agent_runtime_profile_snapshot(input.runtime_profile_id)
             .await?;
@@ -1341,6 +1383,16 @@ impl AppState {
         } else {
             validated_ontology
         };
+        let active_policy = self.active_policy().await?;
+        crate::oag_policy::enforce_session_admission(
+            self,
+            &active_policy,
+            &agent,
+            &agent_version,
+            mcp_server_id,
+            effective_ontology.as_deref(),
+        )
+        .await?;
         self.persist_session(
             input,
             agent_version,
@@ -1374,9 +1426,20 @@ impl AppState {
         agent_version_id: Uuid,
         origin: SessionOrigin,
     ) -> Result<Session, AppError> {
+        let agent = self.get_agent(input.agent_id).await?;
         let agent_version = self
             .runnable_pinned_agent_version(input.agent_id, agent_version_id, input.environment_id)
             .await?;
+        let active_policy = self.active_policy().await?;
+        crate::oag_policy::enforce_session_admission(
+            self,
+            &active_policy,
+            &agent,
+            &agent_version,
+            None,
+            None,
+        )
+        .await?;
         self.persist_session(input, agent_version, None, None, None, origin)
             .await
     }

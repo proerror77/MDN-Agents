@@ -659,7 +659,7 @@ fn build_stage2_evidence_requirements(_open_gaps: &[String]) -> Vec<Stage2Eviden
             title: "Live connector production semantics evidence",
             category: "enterprise_optional",
             required_for_stage2_production: false,
-            production_target: "Customer-grade ecommerce, SWE, Lark, and Feishu connector promotion evidence with sandbox/live separation, token lifecycle, rate limits, idempotency, reconciliation, webhook provenance, compensation policy, and secret redaction",
+            production_target: "Customer-grade SWE, Lark, and Feishu connector promotion evidence with sandbox/live separation, token lifecycle, rate limits, idempotency, reconciliation, webhook provenance, compensation policy, and secret redaction",
             evidence_scripts: vec!["./scripts/live-connector-production-semantics-gate.sh"],
             evidence_job_manifests: vec![
                 "deploy/stage2-evidence/live-connector-production-semantics-job.example.yaml",
@@ -668,12 +668,6 @@ fn build_stage2_evidence_requirements(_open_gaps: &[String]) -> Vec<Stage2Eviden
             validation_endpoints: vec!["./scripts/live-connector-production-semantics-gate.sh"],
             required_flags: vec![],
             required_artifacts: vec![
-                "live-connector-production-semantics/tmall-top/summary.json",
-                "live-connector-production-semantics/taobao-open-platform/summary.json",
-                "live-connector-production-semantics/xiaohongshu-shop/summary.json",
-                "live-connector-production-semantics/xianyu-goofish/summary.json",
-                "live-connector-production-semantics/tiktok-shop-open-api/summary.json",
-                "live-connector-production-semantics/amazon-selling-partner-api/summary.json",
                 "live-connector-production-semantics/github-connector/summary.json",
                 "live-connector-production-semantics/lark-mcp/summary.json",
                 "live-connector-production-semantics/feishu-mcp/summary.json",
@@ -681,7 +675,7 @@ fn build_stage2_evidence_requirements(_open_gaps: &[String]) -> Vec<Stage2Eviden
                 "live-connector-production-semantics/feishu-native/summary.json",
             ],
             required_evidence: vec![
-                "each promoted ecommerce, SWE, Lark/Feishu MCP, and Lark/Feishu native connector has customer-grade production semantics evidence",
+                "each promoted SWE, Lark/Feishu MCP, and Lark/Feishu native connector has customer-grade production semantics evidence",
                 "sandbox/live separation, token lifecycle, rate limits, idempotency, reconciliation, webhook provenance, compensation policy, approval commit boundary, and secret redaction are tested",
                 "connector evidence binds to production targets, versions, audit ids, support owners, immutable deployment archives, and logs",
             ],

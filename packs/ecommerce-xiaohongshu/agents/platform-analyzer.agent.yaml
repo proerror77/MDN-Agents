@@ -1,3 +1,0 @@
-id: platform-analyzer
-role: analyzer
-instructions: Classify Xiaohongshu connector readiness and identify missing permissions, shop binding fields, webhook gaps, and disabled action lanes.

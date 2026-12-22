@@ -5,7 +5,7 @@ BASE_URL="${BASE_URL:-http://127.0.0.1:8787}"
 SUBJECT="${MDN_AGENTS_WORKFLOW_PACK_GATE_SUBJECT:-workflow-pack-evidence-gate}"
 ROLES="${MDN_AGENTS_WORKFLOW_PACK_GATE_ROLES:-admin}"
 EVIDENCE_DIR="${EVIDENCE_DIR:-.mdn-agents/workflow-pack-evidence}"
-MANIFEST_PATH="${WORKFLOW_PACK_MANIFEST_PATH:-packs/ai-governance/package.yaml}"
+MANIFEST_PATH="${WORKFLOW_PACK_MANIFEST_PATH:-packs/aip-evolve/package.yaml}"
 UPDATE_MANIFEST_PATH="${WORKFLOW_PACK_UPDATE_MANIFEST_PATH:-}"
 UPDATE_VERSION="${WORKFLOW_PACK_UPDATE_VERSION:-0.1.1}"
 CONNECTOR_TEAM_ID="${WORKFLOW_PACK_CONNECTOR_TEAM_ID:-}"
@@ -504,11 +504,16 @@ ready_connector_quality_payload="$(jq -nc '{
           metadata: {
             source_id: $source_id,
             reference: $reference,
-            retrieval_actor: $retrieval_actor
+            retrieval_actor: $retrieval_actor,
+            workflow_id: $source_id,
+            base_revision: "1",
+            receipt_digest: $reference
           },
           content: {
             title: $title,
-            snippet: $snippet
+            snippet: $snippet,
+            trial_results: $title,
+            clearance_decision: $snippet
           }
         }
       ]
@@ -530,11 +535,16 @@ ready_connector_quality_payload="$(jq -nc '{
           metadata: {
             source_id: $source_id,
             reference: $reference,
-            retrieval_actor: $retrieval_actor
+            retrieval_actor: $retrieval_actor,
+            workflow_id: $source_id,
+            base_revision: "1",
+            receipt_digest: $reference
           },
           content: {
             title: $title,
-            snippet: $snippet
+            snippet: $snippet,
+            trial_results: $title,
+            clearance_decision: $snippet
           }
         }
       ]

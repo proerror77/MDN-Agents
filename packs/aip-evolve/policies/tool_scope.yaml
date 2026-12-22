@@ -7,7 +7,8 @@ roles:
   reader:
     read:
       - connector.read
-      - file.read
+      - profile.read
+      - schema.read
     write: []
   analyzer:
     read:

@@ -51,8 +51,6 @@ required_files=(
   scripts/approval-notification-evidence-gate.sh
   scripts/native-connector-production-readiness-gate.sh
   scripts/live-connector-production-semantics-gate.sh
-  scripts/verify-ecommerce-platform-closed-loop.sh
-  scripts/verify-ecommerce-tmall-context-os.sh
   scripts/verify-workflow-pack-manifest.sh
   scripts/workflow-pack-evidence-gate.sh
   scripts/workflowpack-enterprise-lifecycle-gate.sh

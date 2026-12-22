@@ -120,7 +120,8 @@ AGENT_ID="$(
       provider: "openai-compatible",
       model: "gpt-5.5-mini",
       runtime_profile_id: $profile_id,
-      tools: ["agent_cli.exec"]
+      tools: ["agent_cli.exec"],
+      tool_policy: {execution_lane: "coding_sandbox"}
     }')" \
     | jq -r '.id'
 )"

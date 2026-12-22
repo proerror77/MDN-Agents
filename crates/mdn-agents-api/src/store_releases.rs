@@ -399,6 +399,22 @@ impl AppState {
     ) -> Result<AgentRelease, AppError> {
         let (agent_version_id, environment, eval_run_id, score, min_score) =
             self.validate_agent_release_input(agent_id, &input).await?;
+        let agent = self.get_agent(agent_id).await?;
+        if let Some(agent_version) = self
+            .list_agent_versions(agent_id)
+            .await?
+            .into_iter()
+            .find(|v| v.id == agent_version_id)
+        {
+            let active_policy = self.active_policy().await?;
+            crate::oag_policy::enforce_agent_release_admission(
+                self,
+                &active_policy,
+                &agent,
+                &agent_version,
+            )
+            .await?;
+        }
         let now = Utc::now();
         let release = AgentRelease {
             id: Uuid::new_v4(),
@@ -546,6 +562,22 @@ impl AppState {
     ) -> Result<AgentRelease, AppError> {
         let (agent_version_id, environment, eval_run_id, score, min_score) =
             self.validate_agent_release_input(agent_id, &input).await?;
+        let agent = self.get_agent(agent_id).await?;
+        if let Some(agent_version) = self
+            .list_agent_versions(agent_id)
+            .await?
+            .into_iter()
+            .find(|v| v.id == agent_version_id)
+        {
+            let active_policy = self.active_policy().await?;
+            crate::oag_policy::enforce_agent_release_admission(
+                self,
+                &active_policy,
+                &agent,
+                &agent_version,
+            )
+            .await?;
+        }
         let now = Utc::now();
         let lookup = |key: &str| std::env::var(key).ok();
         let delivery_mode_enum =

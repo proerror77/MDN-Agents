@@ -344,106 +344,6 @@ struct NativeConnectorProductionSpec {
 fn native_connector_production_specs() -> Vec<NativeConnectorProductionSpec> {
     vec![
         NativeConnectorProductionSpec {
-            connector_id: "tmall-top",
-            provider: "alibaba-top",
-            manifest_path: "packs/ecommerce-tmall/connectors/tmall-top.yaml",
-            required_secret_refs: vec![
-                "TMALL_TOP_APP_KEY",
-                "TMALL_TOP_APP_SECRET",
-                "TMALL_TOP_SESSION",
-            ],
-            sandbox_base_url_env: "MDN_AGENTS_TMALL_TOP_SANDBOX_BASE_URL",
-            live_base_url_env: "MDN_AGENTS_TMALL_TOP_LIVE_BASE_URL",
-            token_refresh_controller_env: "MDN_AGENTS_TMALL_TOP_TOKEN_REFRESH_CONTROLLER_URL",
-            rate_limit_policy_env: "MDN_AGENTS_TMALL_TOP_RATE_LIMIT_POLICY",
-            reconciliation_controller_env: "MDN_AGENTS_TMALL_TOP_RECONCILIATION_CONTROLLER_URL",
-            webhook_ingestion_env: "MDN_AGENTS_TMALL_TOP_WEBHOOK_INGESTION_URL",
-            compensation_policy_env: "MDN_AGENTS_TMALL_TOP_COMPENSATION_POLICY",
-            deployment_evidence_archive_env: "MDN_AGENTS_TMALL_TOP_DEPLOYMENT_EVIDENCE_ARCHIVE",
-        },
-        NativeConnectorProductionSpec {
-            connector_id: "taobao-open-platform",
-            provider: "alibaba-top",
-            manifest_path: "packs/ecommerce-taobao/connectors/taobao-open-platform.yaml",
-            required_secret_refs: vec![
-                "TAOBAO_TOP_APP_KEY",
-                "TAOBAO_TOP_APP_SECRET",
-                "TAOBAO_TOP_SESSION",
-            ],
-            sandbox_base_url_env: "MDN_AGENTS_TAOBAO_TOP_SANDBOX_BASE_URL",
-            live_base_url_env: "MDN_AGENTS_TAOBAO_TOP_LIVE_BASE_URL",
-            token_refresh_controller_env: "MDN_AGENTS_TAOBAO_TOP_TOKEN_REFRESH_CONTROLLER_URL",
-            rate_limit_policy_env: "MDN_AGENTS_TAOBAO_TOP_RATE_LIMIT_POLICY",
-            reconciliation_controller_env: "MDN_AGENTS_TAOBAO_TOP_RECONCILIATION_CONTROLLER_URL",
-            webhook_ingestion_env: "MDN_AGENTS_TAOBAO_TOP_WEBHOOK_INGESTION_URL",
-            compensation_policy_env: "MDN_AGENTS_TAOBAO_TOP_COMPENSATION_POLICY",
-            deployment_evidence_archive_env: "MDN_AGENTS_TAOBAO_TOP_DEPLOYMENT_EVIDENCE_ARCHIVE",
-        },
-        NativeConnectorProductionSpec {
-            connector_id: "xiaohongshu-shop",
-            provider: "xiaohongshu-open-platform",
-            manifest_path: "packs/ecommerce-xiaohongshu/connectors/xiaohongshu-shop.yaml",
-            required_secret_refs: vec!["XHS_APP_ID", "XHS_APP_SECRET", "XHS_ACCESS_TOKEN"],
-            sandbox_base_url_env: "MDN_AGENTS_XHS_SANDBOX_BASE_URL",
-            live_base_url_env: "MDN_AGENTS_XHS_LIVE_BASE_URL",
-            token_refresh_controller_env: "MDN_AGENTS_XHS_TOKEN_REFRESH_CONTROLLER_URL",
-            rate_limit_policy_env: "MDN_AGENTS_XHS_RATE_LIMIT_POLICY",
-            reconciliation_controller_env: "MDN_AGENTS_XHS_RECONCILIATION_CONTROLLER_URL",
-            webhook_ingestion_env: "MDN_AGENTS_XHS_WEBHOOK_INGESTION_URL",
-            compensation_policy_env: "MDN_AGENTS_XHS_COMPENSATION_POLICY",
-            deployment_evidence_archive_env: "MDN_AGENTS_XHS_DEPLOYMENT_EVIDENCE_ARCHIVE",
-        },
-        NativeConnectorProductionSpec {
-            connector_id: "xianyu-goofish",
-            provider: "goofish-browser-session",
-            manifest_path: "packs/ecommerce-xianyu/connectors/xianyu-goofish.yaml",
-            required_secret_refs: vec!["XIANYU_SESSION_COOKIE", "XIANYU_DEVICE_ID"],
-            sandbox_base_url_env: "MDN_AGENTS_XIANYU_REPLAY_BASE_URL",
-            live_base_url_env: "MDN_AGENTS_XIANYU_LIVE_BASE_URL",
-            token_refresh_controller_env: "MDN_AGENTS_XIANYU_SESSION_REFRESH_CONTROLLER_URL",
-            rate_limit_policy_env: "MDN_AGENTS_XIANYU_RATE_LIMIT_POLICY",
-            reconciliation_controller_env: "MDN_AGENTS_XIANYU_RECONCILIATION_CONTROLLER_URL",
-            webhook_ingestion_env: "MDN_AGENTS_XIANYU_EVENT_INGESTION_URL",
-            compensation_policy_env: "MDN_AGENTS_XIANYU_COMPENSATION_POLICY",
-            deployment_evidence_archive_env: "MDN_AGENTS_XIANYU_DEPLOYMENT_EVIDENCE_ARCHIVE",
-        },
-        NativeConnectorProductionSpec {
-            connector_id: "tiktok-shop-open-api",
-            provider: "tiktok-shop-open-api",
-            manifest_path: "packs/ecommerce-tiktok-shop/connectors/tiktok-shop-open-api.yaml",
-            required_secret_refs: vec![
-                "TIKTOK_SHOP_APP_KEY",
-                "TIKTOK_SHOP_APP_SECRET",
-                "TIKTOK_SHOP_ACCESS_TOKEN",
-            ],
-            sandbox_base_url_env: "MDN_AGENTS_TIKTOK_SHOP_SANDBOX_BASE_URL",
-            live_base_url_env: "MDN_AGENTS_TIKTOK_SHOP_LIVE_BASE_URL",
-            token_refresh_controller_env: "MDN_AGENTS_TIKTOK_SHOP_TOKEN_REFRESH_CONTROLLER_URL",
-            rate_limit_policy_env: "MDN_AGENTS_TIKTOK_SHOP_RATE_LIMIT_POLICY",
-            reconciliation_controller_env: "MDN_AGENTS_TIKTOK_SHOP_RECONCILIATION_CONTROLLER_URL",
-            webhook_ingestion_env: "MDN_AGENTS_TIKTOK_SHOP_WEBHOOK_INGESTION_URL",
-            compensation_policy_env: "MDN_AGENTS_TIKTOK_SHOP_COMPENSATION_POLICY",
-            deployment_evidence_archive_env: "MDN_AGENTS_TIKTOK_SHOP_DEPLOYMENT_EVIDENCE_ARCHIVE",
-        },
-        NativeConnectorProductionSpec {
-            connector_id: "amazon-selling-partner-api",
-            provider: "amazon-sp-api",
-            manifest_path: "packs/ecommerce-amazon/connectors/amazon-selling-partner-api.yaml",
-            required_secret_refs: vec![
-                "AMAZON_SPAPI_ACCESS_TOKEN",
-                "AWS_ACCESS_KEY_ID",
-                "AWS_SECRET_ACCESS_KEY",
-            ],
-            sandbox_base_url_env: "MDN_AGENTS_AMAZON_SPAPI_SANDBOX_BASE_URL",
-            live_base_url_env: "MDN_AGENTS_AMAZON_SPAPI_LIVE_BASE_URL",
-            token_refresh_controller_env: "MDN_AGENTS_AMAZON_SPAPI_TOKEN_REFRESH_CONTROLLER_URL",
-            rate_limit_policy_env: "MDN_AGENTS_AMAZON_SPAPI_RATE_LIMIT_POLICY",
-            reconciliation_controller_env: "MDN_AGENTS_AMAZON_SPAPI_RECONCILIATION_CONTROLLER_URL",
-            webhook_ingestion_env: "MDN_AGENTS_AMAZON_SPAPI_WEBHOOK_INGESTION_URL",
-            compensation_policy_env: "MDN_AGENTS_AMAZON_SPAPI_COMPENSATION_POLICY",
-            deployment_evidence_archive_env: "MDN_AGENTS_AMAZON_SPAPI_DEPLOYMENT_EVIDENCE_ARCHIVE",
-        },
-        NativeConnectorProductionSpec {
             connector_id: "github-connector",
             provider: "github-rest-v3",
             manifest_path: "packs/swe-review/connectors/github-connector.yaml",
@@ -1747,20 +1647,14 @@ mod tests {
 
         assert_eq!(readiness.status, "blocked");
         assert!(!readiness.live_enabled);
-        assert_eq!(readiness.connector_count, 11);
+        assert_eq!(readiness.connector_count, 5);
         assert_eq!(readiness.ready_connector_count, 0);
-        assert_eq!(readiness.blocked_connector_count, 11);
+        assert_eq!(readiness.blocked_connector_count, 5);
         assert!(
             readiness
                 .connectors
                 .iter()
-                .any(|connector| connector.connector_id == "tmall-top")
-        );
-        assert!(
-            readiness
-                .connectors
-                .iter()
-                .any(|connector| connector.connector_id == "xianyu-goofish")
+                .any(|connector| connector.connector_id == "github-connector")
         );
         for enterprise_connector_id in ["lark-mcp", "feishu-mcp", "lark-native", "feishu-native"] {
             assert!(

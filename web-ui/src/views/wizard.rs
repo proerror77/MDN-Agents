@@ -59,7 +59,7 @@ pub(crate) fn WizardView(props: &WizardProps) -> Html {
                 .unwrap_or_else(|| {
                     cards
                         .iter()
-                        .find(|card| card.id.starts_with("ecommerce-"))
+                        .find(|card| card.id == "aip-evolve")
                         .or_else(|| cards.first())
                         .map(|card| card.id.clone())
                         .unwrap_or_default()
@@ -75,7 +75,7 @@ pub(crate) fn WizardView(props: &WizardProps) -> Html {
         });
     let fallback_pack_id = cards
         .iter()
-        .find(|card| card.id.starts_with("ecommerce-"))
+        .find(|card| card.id == "aip-evolve")
         .or_else(|| cards.first())
         .map(|card| card.id.clone())
         .unwrap_or_default();

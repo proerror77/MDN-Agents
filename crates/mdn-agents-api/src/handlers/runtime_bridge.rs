@@ -380,7 +380,10 @@ pub(crate) async fn scoped_bridge_tools_for_session_grant(
     task_grant: &TaskGrant,
 ) -> Result<Vec<Value>, AppError> {
     let agent_version = state.agent_version_for_session(session_id).await?;
+    let agent = state.get_agent(agent_version.agent_id).await?;
     let policy = state.policy_for_session(session_id).await?;
+    let oag = policy.effective_oag_policy();
+    let lane = crate::oag_policy::execution_lane_for_agent(&agent, Some(&agent_version))?;
 
     let mut tools = vec![json!({
         "name": "forge_context_read",
@@ -399,6 +402,20 @@ pub(crate) async fn scoped_bridge_tools_for_session_grant(
         // Permanently exclude nested harness execution tools.
         if matches!(*underlying_tool, "agent_cli.exec" | "codex.exec") {
             continue;
+        }
+        if oag.mode == crate::policy::OagMode::Strict {
+            match lane {
+                crate::policy::ExecutionLane::Oag => {
+                    if !oag.allows_builtin_tool(underlying_tool) {
+                        continue;
+                    }
+                }
+                crate::policy::ExecutionLane::CodingSandbox => {
+                    if !oag.allow_coding_sandbox_lane {
+                        continue;
+                    }
+                }
+            }
         }
         if !agent_version_tool_enabled(&agent_version, underlying_tool) {
             continue;
@@ -839,6 +856,38 @@ async fn handle_mcp_rpc(
             let agent_version = state
                 .agent_version_for_session(auth.token.session_id)
                 .await?;
+            let agent = state.get_agent(agent_version.agent_id).await?;
+            let pre_policy = state.policy_for_session(auth.token.session_id).await?;
+            let pre_scoped_server = if underlying_tool == "mcp.call" {
+                serde_json::from_value::<crate::McpCallRequest>(raw_args.clone())
+                    .ok()
+                    .map(|req| (req.server, req.tool))
+            } else {
+                None
+            };
+            let resolved_bridge_server = if let Some((srv, tool)) = pre_scoped_server {
+                state
+                    .mcp_server_for_session_tool(auth.token.session_id, &srv, &tool)
+                    .await
+                    .ok()
+                    .flatten()
+            } else {
+                None
+            };
+            crate::oag_policy::enforce_runtime_tool_invocation(
+                &state,
+                &pre_policy,
+                auth.token.session_id,
+                &agent,
+                Some(&agent_version),
+                underlying_tool,
+                &raw_args,
+                resolved_bridge_server.as_ref(),
+                "runtime_bridge_tools_call",
+                "runtime_bridge",
+                Some(auth.token.id),
+            )
+            .await?;
             if !agent_version_tool_enabled(&agent_version, underlying_tool)
                 || !task_grant_allows_tool(&auth.task_grant, underlying_tool)
             {

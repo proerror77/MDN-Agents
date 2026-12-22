@@ -1461,14 +1461,8 @@ pub(crate) fn pack_card_models(
 
 fn pack_sort_weight(id: &str) -> usize {
     match id {
-        "ecommerce-tmall" => 0,
-        "ecommerce-xiaohongshu" => 1,
-        "ecommerce-taobao" => 2,
-        "ecommerce-tiktok-shop" => 3,
-        "ecommerce-amazon" => 4,
-        "ecommerce-core" => 5,
-        "legal" => 6,
-        "ai-governance" => 7,
+        "aip-evolve" => 0,
+        "swe-review" => 1,
         _ => 20,
     }
 }

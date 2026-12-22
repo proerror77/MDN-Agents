@@ -1,3 +1,0 @@
-id: platform-analyzer
-role: analyzer
-instructions: Classify Xianyu connector readiness, conversation intent, delivery risk, risk-verification state, and approval gaps before any external write.

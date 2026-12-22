@@ -109,6 +109,15 @@ pub(crate) async fn issue_root_task_grant_for_workflow_run(
     }
     validate_task_grant_scope_objects(&grant)?;
     validate_task_grant_budgets(&grant)?;
+    let grantee_version = state.agent_version_for_session(session.id).await.ok();
+    crate::oag_policy::enforce_task_grant_admission(
+        state,
+        &policy,
+        &grantee_agent,
+        grantee_version.as_ref(),
+        &grant,
+    )
+    .await?;
     let grant = state.create_task_grant(grant).await?;
     record_task_grant_issued(state, &grant, run.primary_session_id).await?;
     Ok(grant)
