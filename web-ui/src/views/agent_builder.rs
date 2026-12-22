@@ -1897,7 +1897,7 @@ pub(crate) fn AgentBuilderView(props: &AgentBuilderProps) -> Html {
                                 <span>{ lang.text("Skill IDs (CSV)", "技能 ID（逗号分隔）") }</span>
                                 <input
                                     value={draft.skill_ids_csv.clone()}
-                                    placeholder="ecommerce-core/refund-triage, legal/clause-review"
+                                    placeholder="aip-evolve/evolve-workflow-analysis"
                                     oninput={{
                                         let draft = draft.clone();
                                         Callback::from(move |e: InputEvent| {

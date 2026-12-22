@@ -7,12 +7,6 @@ STATIC_ONLY="${STATIC_ONLY:-0}"
 ALLOW_BLOCKED="${ALLOW_BLOCKED:-0}"
 
 connectors=(
-  "tmall-top|packs/ecommerce-tmall/connectors/tmall-top.yaml"
-  "taobao-open-platform|packs/ecommerce-taobao/connectors/taobao-open-platform.yaml"
-  "xiaohongshu-shop|packs/ecommerce-xiaohongshu/connectors/xiaohongshu-shop.yaml"
-  "xianyu-goofish|packs/ecommerce-xianyu/connectors/xianyu-goofish.yaml"
-  "tiktok-shop-open-api|packs/ecommerce-tiktok-shop/connectors/tiktok-shop-open-api.yaml"
-  "amazon-selling-partner-api|packs/ecommerce-amazon/connectors/amazon-selling-partner-api.yaml"
   "github-connector|packs/swe-review/connectors/github-connector.yaml"
 )
 

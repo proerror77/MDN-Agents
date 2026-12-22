@@ -29,6 +29,119 @@ pub(crate) const DEFAULT_POLICY_MAX_FAN_OUT_PARALLEL: usize = 16;
 pub(crate) const DEFAULT_POLICY_MAX_DELEGATION_DEPTH: usize = 3;
 pub(crate) const DEFAULT_SQL_TIMEOUT_SECONDS: i32 = 10;
 
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum OagMode {
+    #[default]
+    Off,
+    Audit,
+    Strict,
+}
+
+impl OagMode {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Audit => "audit",
+            Self::Strict => "strict",
+        }
+    }
+
+    pub(crate) fn parse_env(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" | "disabled" | "false" | "0" => Some(Self::Off),
+            "audit" | "warn" => Some(Self::Audit),
+            "strict" | "enforced" | "true" | "1" => Some(Self::Strict),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ExecutionLane {
+    #[default]
+    Oag,
+    CodingSandbox,
+}
+
+impl ExecutionLane {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Oag => "oag",
+            Self::CodingSandbox => "coding_sandbox",
+        }
+    }
+}
+
+pub(crate) fn default_oag_allowed_builtin_tools() -> Vec<String> {
+    vec![
+        "mcp.call".to_string(),
+        "semantic_object.fetch".to_string(),
+        "semantic_object.search".to_string(),
+        "semantic_link.expand".to_string(),
+        "artifact.create".to_string(),
+        "approval.request".to_string(),
+        "complete_task".to_string(),
+    ]
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct OagPolicy {
+    pub(crate) mode: OagMode,
+    #[serde(default = "default_oag_allowed_builtin_tools")]
+    pub(crate) allowed_builtin_tools: Vec<String>,
+    #[serde(default = "default_true")]
+    pub(crate) require_foundry_pinned_mcp: bool,
+    #[serde(default)]
+    pub(crate) require_foundry_agent_core_profile: bool,
+    #[serde(default)]
+    pub(crate) allow_policy_read_override: bool,
+    #[serde(default = "default_true")]
+    pub(crate) fail_closed_write_classification: bool,
+    #[serde(default = "default_true")]
+    pub(crate) allow_coding_sandbox_lane: bool,
+    #[serde(default = "default_true")]
+    pub(crate) require_task_grant_in_oag: bool,
+}
+
+impl Default for OagPolicy {
+    fn default() -> Self {
+        Self {
+            mode: OagMode::Off,
+            allowed_builtin_tools: default_oag_allowed_builtin_tools(),
+            require_foundry_pinned_mcp: true,
+            require_foundry_agent_core_profile: false,
+            allow_policy_read_override: false,
+            fail_closed_write_classification: true,
+            allow_coding_sandbox_lane: true,
+            require_task_grant_in_oag: true,
+        }
+    }
+}
+
+impl OagPolicy {
+    #[cfg(test)]
+    pub(crate) fn strict() -> Self {
+        Self {
+            mode: OagMode::Strict,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn allows_builtin_tool(&self, tool_name: &str) -> bool {
+        let trimmed = tool_name.trim();
+        self.allowed_builtin_tools
+            .iter()
+            .any(|allowed| allowed.trim() == trimmed)
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub(crate) struct PolicyConfig {
     #[serde(default = "default_policy_version")]
@@ -45,6 +158,8 @@ pub(crate) struct PolicyConfig {
     pub(crate) sql_policy: SqlPolicy,
     #[serde(default)]
     pub(crate) sandbox_policy: SandboxPolicy,
+    #[serde(default)]
+    pub(crate) oag_policy: OagPolicy,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -219,6 +334,7 @@ impl Default for PolicyConfig {
                 ],
             },
             sandbox_policy: SandboxPolicy::default(),
+            oag_policy: OagPolicy::default(),
         }
     }
 }
@@ -236,6 +352,23 @@ impl Default for SqlPolicy {
 }
 
 impl PolicyConfig {
+    pub(crate) fn effective_oag_policy(&self) -> OagPolicy {
+        let mut effective = self.oag_policy.clone();
+        if let Ok(raw) = std::env::var("MDN_AGENTS_OAG_MODE")
+            && let Some(parsed) = OagMode::parse_env(&raw)
+        {
+            effective.mode = parsed;
+        }
+        // Fail closed in production deployments even if a legacy persisted policy revision
+        // omitted `oag_policy`.
+        if effective.mode == OagMode::Off
+            && crate::store_entities::agent_release_enforcement_required()
+        {
+            effective.mode = OagMode::Strict;
+        }
+        effective
+    }
+
     pub(crate) fn evaluate_tool(&self, name: &str) -> ToolPolicyDecision {
         self.evaluate_tool_with_args(name, &Value::Null)
     }
@@ -351,6 +484,9 @@ impl PolicyConfig {
             for tools in next.allowed_tools.values_mut() {
                 tools.retain(|existing| existing != tool);
             }
+            next.oag_policy
+                .allowed_builtin_tools
+                .retain(|existing| existing != tool);
             if !was_blocked || removed_from_approval || removed_from_allowed {
                 summary.applied_blocked_tools.push(tool.to_string());
             }
@@ -450,6 +586,20 @@ impl PolicyConfig {
         }
         if self.sql_policy.timeout_seconds <= 0 {
             return Err("policy sql_policy.timeout_seconds must be positive".to_string());
+        }
+        for tool in &self.oag_policy.allowed_builtin_tools {
+            let trimmed = tool.trim();
+            if trimmed.is_empty() {
+                return Err(
+                    "policy oag_policy.allowed_builtin_tools cannot contain empty entries"
+                        .to_string(),
+                );
+            }
+            if self.blocked_tools.iter().any(|blocked| blocked == trimmed) {
+                return Err(format!(
+                    "policy oag_policy.allowed_builtin_tools cannot include blocked tool '{trimmed}'"
+                ));
+            }
         }
         Ok(())
     }

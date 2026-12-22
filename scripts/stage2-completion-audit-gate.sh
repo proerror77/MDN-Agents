@@ -184,12 +184,6 @@ required_evidence_artifacts_for_requirement() {
       echo "$SOURCE_EVIDENCE_DIR/observability-ops-production/summary.json"
       ;;
     live-connector-production-semantics)
-      echo "$SOURCE_EVIDENCE_DIR/live-connector-production-semantics/tmall-top/summary.json"
-      echo "$SOURCE_EVIDENCE_DIR/live-connector-production-semantics/taobao-open-platform/summary.json"
-      echo "$SOURCE_EVIDENCE_DIR/live-connector-production-semantics/xiaohongshu-shop/summary.json"
-      echo "$SOURCE_EVIDENCE_DIR/live-connector-production-semantics/xianyu-goofish/summary.json"
-      echo "$SOURCE_EVIDENCE_DIR/live-connector-production-semantics/tiktok-shop-open-api/summary.json"
-      echo "$SOURCE_EVIDENCE_DIR/live-connector-production-semantics/amazon-selling-partner-api/summary.json"
       echo "$SOURCE_EVIDENCE_DIR/live-connector-production-semantics/github-connector/summary.json"
       echo "$SOURCE_EVIDENCE_DIR/live-connector-production-semantics/lark-mcp/summary.json"
       echo "$SOURCE_EVIDENCE_DIR/live-connector-production-semantics/feishu-mcp/summary.json"

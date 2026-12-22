@@ -259,18 +259,7 @@ async fn plan_workflow_pack_config_wizard(
 }
 
 fn workflow_pack_marketplace_manifest_paths() -> Vec<String> {
-    vec![
-        "packs/ai-governance/package.yaml".to_string(),
-        "packs/aip-evolve/package.yaml".to_string(),
-        "packs/ecommerce-amazon/package.yaml".to_string(),
-        "packs/ecommerce-core/package.yaml".to_string(),
-        "packs/ecommerce-taobao/package.yaml".to_string(),
-        "packs/ecommerce-tiktok-shop/package.yaml".to_string(),
-        "packs/ecommerce-tmall/package.yaml".to_string(),
-        "packs/ecommerce-xianyu/package.yaml".to_string(),
-        "packs/ecommerce-xiaohongshu/package.yaml".to_string(),
-        "packs/legal/package.yaml".to_string(),
-    ]
+    vec!["packs/aip-evolve/package.yaml".to_string()]
 }
 
 fn workflow_pack_marketplace_id_from_path(manifest_path: &str) -> String {

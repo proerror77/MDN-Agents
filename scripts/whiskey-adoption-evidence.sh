@@ -1165,7 +1165,7 @@ ssh "$REMOTE_HOST" "cd '$REMOTE_ROOT' && source '$REMOTE_ENV_LOADER' && load_env
 
 ssh "$REMOTE_HOST" "cd '$REMOTE_ROOT' && source '$REMOTE_ENV_LOADER' && load_env_file '$REMOTE_ENV' && \
   rm -rf '$REMOTE_ROOT/evidence/workflow-packs' && \
-  BASE_URL=http://127.0.0.1:\${MDN_AGENTS_API_HOST_PORT:-18787} EVIDENCE_DIR='$REMOTE_ROOT/evidence/workflow-packs' WORKFLOW_PACK_MANIFEST_PATH=packs/ai-governance/package.yaml WORKFLOW_PACK_REQUIRE_CONNECTOR_BINDING=1 WORKFLOW_PACK_REQUIRE_LIVE_CONNECTOR_AUTH=1 WORKFLOW_PACK_MCP_QUERY='$WORKFLOW_PACK_MCP_QUERY' scripts/workflow-pack-evidence-gate.sh"
+  BASE_URL=http://127.0.0.1:\${MDN_AGENTS_API_HOST_PORT:-18787} EVIDENCE_DIR='$REMOTE_ROOT/evidence/workflow-packs' WORKFLOW_PACK_MANIFEST_PATH=packs/aip-evolve/package.yaml WORKFLOW_PACK_REQUIRE_CONNECTOR_BINDING=1 WORKFLOW_PACK_REQUIRE_LIVE_CONNECTOR_AUTH=1 WORKFLOW_PACK_MCP_QUERY='$WORKFLOW_PACK_MCP_QUERY' scripts/workflow-pack-evidence-gate.sh"
 sync_mcp_lark_docs_scope_evidence "$REMOTE_ROOT/evidence/workflow-packs"
 sync_mcp_lark_docs_login_prompt_artifact "$REMOTE_ROOT/evidence/workflow-packs"
 

@@ -18,8 +18,12 @@ use uuid::Uuid;
 use crate::{
     Agent, AgentVersion, AppError, AppState, Approval, ContextPacket, McpCallRequest,
     McpServerRecord, StreamableHttpMcpServerConfig, TaskGrant, is_streamable_http_transport,
-    mcp_gateway::{is_ontology_read_provenance_tool, is_ontology_write_action_tool},
+    mcp_gateway::{
+        discovered_tool_annotations_from_server, is_ontology_mutating_mcp_tool,
+        is_ontology_read_provenance_tool,
+    },
     new_audit_log,
+    policy::OagMode,
 };
 
 pub(crate) const ONTOLOGY_READ_BEFORE_ACTION_BLOCKED_EVENT: &str =
@@ -90,9 +94,15 @@ pub(crate) async fn evaluate_ontology_read_before_action_guard(
     scoped_server: Option<&McpServerRecord>,
     request: &McpCallRequest,
 ) -> Result<Option<OntologyReadGuardReceipt>, AppError> {
-    if !is_ontology_write_action_tool(&request.tool) {
+    let policy = state.policy_for_session(session_id).await?;
+    let oag = policy.effective_oag_policy();
+    let fail_closed = oag.mode == OagMode::Strict && oag.fail_closed_write_classification;
+    let discovered_annotations = scoped_server
+        .and_then(|server| discovered_tool_annotations_from_server(server, &request.tool));
+    if !is_ontology_mutating_mcp_tool(&request.tool, discovered_annotations.as_ref(), fail_closed) {
         return Ok(None);
     }
+    let allow_policy_override = !(oag.mode == OagMode::Strict && !oag.allow_policy_read_override);
 
     let now = Utc::now();
     let max_age_secs = ontology_read_max_age_secs();
@@ -208,11 +218,15 @@ pub(crate) async fn evaluate_ontology_read_before_action_guard(
         }));
     }
 
-    // 4. Source C: Server-side explicit policy override or approved emergency grant.
+    // 4. Source C: Server-side explicit policy override (when permitted by OagPolicy) or approved emergency grant.
     //    Caller-supplied MCP args can NEVER grant an override.
-    if let Some((code, source, source_id, reason)) =
-        check_governed_override(agent, agent_version, task_grant, approval)
-    {
+    if let Some((code, source, source_id, reason)) = check_governed_override(
+        agent,
+        agent_version,
+        task_grant,
+        approval,
+        allow_policy_override,
+    ) {
         return Ok(Some(OntologyReadGuardReceipt {
             status: OntologyReadGuardStatus::Overridden,
             code,
@@ -232,6 +246,15 @@ pub(crate) async fn evaluate_ontology_read_before_action_guard(
     }
 
     // 5. Fail closed with clear structured blockers.
+    if !allow_policy_override
+        && (has_policy_override(&agent.tool_policy)
+            || agent_version.is_some_and(|v| has_policy_override(&v.approval_policy))
+            || task_grant.is_some_and(|g| {
+                has_policy_override(&g.approval_policy) || has_policy_override(&g.connector_scope)
+            }))
+    {
+        blocker_codes.insert("policy_read_override_disabled_by_oag".to_string());
+    }
     if blocker_codes.is_empty() {
         blocker_codes.insert("missing_ontology_read_provenance".to_string());
     }
@@ -979,6 +1002,7 @@ fn check_governed_override(
     agent_version: Option<&AgentVersion>,
     task_grant: Option<&TaskGrant>,
     approval: Option<&Approval>,
+    allow_policy_override: bool,
 ) -> Option<(String, String, Uuid, String)> {
     if let Some(appr) = approval
         && appr.status == "approved"
@@ -1008,8 +1032,9 @@ fn check_governed_override(
                 ),
             ));
         }
-        if has_policy_override(&grant.approval_policy)
-            || has_policy_override(&grant.connector_scope)
+        if allow_policy_override
+            && (has_policy_override(&grant.approval_policy)
+                || has_policy_override(&grant.connector_scope))
         {
             return Some((
                 "ontology_read_policy_override".to_string(),
@@ -1022,7 +1047,8 @@ fn check_governed_override(
             ));
         }
     }
-    if let Some(version) = agent_version
+    if allow_policy_override
+        && let Some(version) = agent_version
         && has_policy_override(&version.approval_policy)
     {
         return Some((
@@ -1035,7 +1061,7 @@ fn check_governed_override(
             ),
         ));
     }
-    if has_policy_override(&agent.tool_policy) {
+    if allow_policy_override && has_policy_override(&agent.tool_policy) {
         return Some((
             "ontology_read_policy_override".to_string(),
             "policy_override".to_string(),
@@ -1047,6 +1073,10 @@ fn check_governed_override(
         ));
     }
     None
+}
+
+pub(crate) fn has_static_ontology_read_override(policy: &Value) -> bool {
+    has_policy_override(policy)
 }
 
 fn has_policy_override(policy: &Value) -> bool {

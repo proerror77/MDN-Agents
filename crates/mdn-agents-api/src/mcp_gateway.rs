@@ -48,6 +48,7 @@ const ALLOWED_STREAMABLE_HTTP_CONFIG_KEYS: &[&str] = &[
     "discovery_mode",
     "pinned_ontology",
     "pinned_organization_id",
+    "discovered_tools",
     "health_check",
     "pending_rollout",
     "last_rollout",
@@ -99,8 +100,202 @@ pub(crate) const ONTOLOGY_READ_PROVENANCE_TOOLS: &[&str] = &[
     "ontology_semantic_search",
 ];
 
+/// Explicit read-only allowlist for fail-closed Foundry MCP write classification.
+/// Any tool outside this list is treated as mutating when `fail_closed_write_classification`
+/// is active so newly added or admin Foundry mutation tools can never slip past `ontology_read_guard`.
+pub(crate) const ONTOLOGY_READONLY_TOOLS: &[&str] = &[
+    // Core read/discovery/query/view/scenario-read tools
+    "describe_ontology",
+    "query_ontology",
+    "query_ontology_sql",
+    "execute_ontology",
+    "evaluate_ontology",
+    "stream_ontology_function",
+    "get_task",
+    "list_pa_requests",
+    "inspect_scenario",
+    "list_scenarios",
+    "ontology_read_object",
+    "ontology_read_as_of",
+    "ontology_follow_links",
+    "ontology_follow_as_of",
+    "ontology_explore_graph",
+    "ontology_semantic_search",
+    "ontology_semantic_status",
+    "ontology_object_view",
+    // Read-only introspection, lineage, evaluation, and status queries
+    "ontology_lookup_entity",
+    "ontology_entity_history",
+    "ontology_edit_history",
+    "ontology_edit_policy",
+    "ontology_execution_trace",
+    "ontology_trace_object_lineage",
+    "ontology_trace_property_lineage",
+    "ontology_resource_lineage",
+    "ontology_raw_definition",
+    "ontology_function_versions",
+    "ontology_rules",
+    "ontology_workflows",
+    "ontology_published_workflows",
+    "ontology_workflow_runs",
+    "ontology_inspect_workflow_revisions",
+    "ontology_inspect_workflow_adoption",
+    "ontology_inspect_workflow_evidence",
+    "ontology_inspect_workflow_monitor",
+    "ontology_preview_workflow_structure",
+    "ontology_get_trial_workflow_receipt",
+    "ontology_list_trial_workflow_receipts",
+    "ontology_get_workflow_graph_receipt",
+    "ontology_check_model_clearance",
+    "ontology_list_cleared_models",
+    "ontology_evaluation_suites",
+    "ontology_evaluation_cases_from_set",
+    "ontology_index_status",
+    "ontology_process_status",
+    "ontology_process_notifications",
+    "ontology_read_process_notification",
+    "ontology_read_data_health_metrics",
+    "ontology_read_materialization",
+    "ontology_read_time_series",
+    "ontology_pending_scenario_reviews",
+    "ontology_inspect_scenario_review",
+    "ontology_inspect_scenario_continuation",
+    "ontology_scenario_continuation_sources",
+    "ontology_scenario_trial_options",
+    "ontology_compare_scenarios",
+    "ontology_compare_sample_builds",
+    "ontology_diff_candidate_bundles",
+    "ontology_proposal_diff",
+    "ontology_analyze_change_impact",
+    "ontology_evaluate_set",
+    "ontology_aggregate_set",
+    "ontology_map_objects",
+    "ontology_materialized_links",
+    "ontology_validate_action",
+    "ontology_preview_automation",
+    "ontology_preview_input_snapshot",
+    "ontology_preview_pipeline",
+    "ontology_probe_compute_endpoint",
+    "ontology_probe_data_connection",
+    "ontology_summarize_compute_outcomes",
+    "ontology_change_consumer_lag",
+    "ontology_effect_status",
+    "ontology_inbound_listener_deliveries",
+    "ontology_machinery_analysis",
+    "ontology_machinery_next_actions",
+    "ontology_machinery_processes",
+    "ontology_machinery_review",
+    "ontology_machinery_reviews",
+    "ontology_machinery_rule_bindings",
+    "ontology_observation_interests",
+    "ontology_installed_solution_views",
+    "ontology_workbench_access",
+    "ontology_tasks",
+    "ontology_project",
+    "ontology_resolve_solution_for_customer",
+    "ontology_migration_receipt",
+    // Read-only get_* and list_* operations
+    "ontology_get_branch",
+    "ontology_get_bundle_delivery_provenance",
+    "ontology_get_bundle_policy",
+    "ontology_get_candidate_bundle",
+    "ontology_get_compute_invocation",
+    "ontology_get_data_health_check",
+    "ontology_get_model_artifact",
+    "ontology_get_object_sync_status",
+    "ontology_get_organization",
+    "ontology_get_pipeline",
+    "ontology_get_pipeline_build",
+    "ontology_get_set",
+    "ontology_get_solution_installation",
+    "ontology_get_solution_installation_alignment",
+    "ontology_get_training_run",
+    "ontology_list_action_log",
+    "ontology_list_applied_components",
+    "ontology_list_branches",
+    "ontology_list_candidate_bundles",
+    "ontology_list_change_subscriptions",
+    "ontology_list_compute_endpoints",
+    "ontology_list_compute_invocations",
+    "ontology_list_compute_outcomes",
+    "ontology_list_data_connections",
+    "ontology_list_data_health_alerts",
+    "ontology_list_data_health_checks",
+    "ontology_list_data_health_evaluations",
+    "ontology_list_endpoint_model_bindings",
+    "ontology_list_inbound_listeners",
+    "ontology_list_input_snapshots",
+    "ontology_list_model_artifacts",
+    "ontology_list_organization_members",
+    "ontology_list_organizations",
+    "ontology_list_pipeline_builds",
+    "ontology_list_pipeline_sync_schedules",
+    "ontology_list_pipelines",
+    "ontology_list_quarantined_rows",
+    "ontology_list_resources",
+    "ontology_list_schema_migrations",
+    "ontology_list_sets",
+    "ontology_list_solution_install_jobs",
+    "ontology_list_solution_installations",
+    "ontology_list_training_runs",
+];
+
 pub(crate) fn is_ontology_write_action_tool(tool_name: &str) -> bool {
     ONTOLOGY_WRITE_ACTION_TOOLS.contains(&tool_name.trim())
+}
+
+pub(crate) fn is_ontology_readonly_tool(tool_name: &str) -> bool {
+    ONTOLOGY_READONLY_TOOLS.contains(&tool_name.trim())
+}
+
+/// Fail-closed mutating tool classifier for Ontology MCP tools.
+/// - Always returns `true` for the core 4 write action tools.
+/// - When `fail_closed` is `false` (legacy `OagMode::Off`), falls back to the 4-tool check.
+/// - When `fail_closed` is `true`, returns `true` if MCP annotations indicate a write
+///   (`destructiveHint == true` or `readOnlyHint == false`) OR if the tool is not on the
+///   explicit `ONTOLOGY_READONLY_TOOLS` allowlist.
+pub(crate) fn is_ontology_mutating_mcp_tool(
+    tool_name: &str,
+    discovered_annotations: Option<&Value>,
+    fail_closed: bool,
+) -> bool {
+    let trimmed = tool_name.trim();
+    if is_ontology_write_action_tool(trimmed) {
+        return true;
+    }
+    if !fail_closed {
+        return false;
+    }
+    if let Some(annotations) = discovered_annotations {
+        if annotations.get("destructiveHint").and_then(Value::as_bool) == Some(true) {
+            return true;
+        }
+        if annotations.get("readOnlyHint").and_then(Value::as_bool) == Some(false) {
+            return true;
+        }
+    }
+    !is_ontology_readonly_tool(trimmed)
+}
+
+pub(crate) fn discovered_tool_annotations_from_server(
+    server: &crate::McpServerRecord,
+    tool_name: &str,
+) -> Option<Value> {
+    let trimmed = tool_name.trim();
+    server
+        .config
+        .get("discovered_tools")
+        .and_then(Value::as_array)
+        .and_then(|tools| {
+            tools.iter().find_map(|entry| {
+                let name = entry.get("name").and_then(Value::as_str)?;
+                if name.trim() == trimmed {
+                    entry.get("annotations").cloned()
+                } else {
+                    None
+                }
+            })
+        })
 }
 
 pub(crate) fn is_ontology_read_provenance_tool(tool_name: &str) -> bool {
@@ -438,6 +633,42 @@ impl StreamableHttpMcpServerConfig {
                 ));
             }
         };
+
+        if let Some(raw_discovered) = map.get("discovered_tools")
+            && !raw_discovered.is_null()
+        {
+            let entries = raw_discovered.as_array().ok_or_else(|| {
+                AppError::bad_request(
+                    "streamable_http MCP server config.discovered_tools must be an array",
+                )
+            })?;
+            for entry in entries {
+                let obj = entry.as_object().ok_or_else(|| {
+                    AppError::bad_request(
+                        "streamable_http MCP server config.discovered_tools entries must be objects",
+                    )
+                })?;
+                if obj
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .is_none()
+                {
+                    return Err(AppError::bad_request(
+                        "streamable_http MCP server config.discovered_tools entry requires non-empty string 'name'",
+                    ));
+                }
+                if let Some(annotations) = obj.get("annotations")
+                    && !annotations.is_null()
+                    && !annotations.is_object()
+                {
+                    return Err(AppError::bad_request(
+                        "streamable_http MCP server config.discovered_tools entry 'annotations' must be an object",
+                    ));
+                }
+            }
+        }
 
         Ok(Self {
             endpoint: parsed_endpoint.to_string(),

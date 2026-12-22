@@ -61,3 +61,19 @@ sandbox_policy:
   network: disabled
   allow_host_mounts: false
   allow_secret_mounts: false
+oag_policy:
+  mode: strict
+  allowed_builtin_tools:
+    - mcp.call
+    - semantic_object.fetch
+    - semantic_object.search
+    - semantic_link.expand
+    - artifact.create
+    - approval.request
+    - complete_task
+  require_foundry_pinned_mcp: true
+  require_foundry_agent_core_profile: false
+  allow_policy_read_override: false
+  fail_closed_write_classification: true
+  allow_coding_sandbox_lane: true
+  require_task_grant_in_oag: true

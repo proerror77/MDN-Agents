@@ -140,17 +140,17 @@ mod tests {
 
     #[test]
     fn named_output_schema_uses_the_bytes_bound_at_installation() {
-        let package = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packs/ai-governance");
-        let path = "schemas/ai_use_case.schema.json";
+        let package = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packs/aip-evolve");
+        let path = "schemas/evolve_run_input.schema.json";
         let source = std::fs::read_to_string(package.join(path)).unwrap();
         let now = Utc::now();
         let mut binding = WorkflowPackBinding {
             id: Uuid::new_v4(),
             installation_id: Uuid::new_v4(),
-            pack_id: "ai-governance".into(),
+            pack_id: "aip-evolve".into(),
             pack_version: "1".into(),
             binding_type: "schema".into(),
-            binding_key: "ai-use-case".into(),
+            binding_key: "evolve-run-input".into(),
             source_path: Some(path.into()),
             target_kind: "schema_contract".into(),
             target_id: None,
@@ -160,12 +160,12 @@ mod tests {
             updated_at: now,
         };
         let schema =
-            load_pack_output_schema(&package, std::slice::from_ref(&binding), "ai-use-case")
+            load_pack_output_schema(&package, std::slice::from_ref(&binding), "evolve-run-input")
                 .unwrap();
         assert_eq!(schema, serde_json::from_str::<Value>(&source).unwrap());
         binding.materialized_payload["source_digest"] = json!("sha256:changed");
         assert!(
-            load_pack_output_schema(&package, &[binding], "ai-use-case")
+            load_pack_output_schema(&package, &[binding], "evolve-run-input")
                 .unwrap_err()
                 .message
                 .contains("digest")

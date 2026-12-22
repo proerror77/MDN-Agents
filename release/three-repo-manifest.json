@@ -103,22 +103,14 @@
           "requiredTarEntries": [
             "pack-catalog.json"
           ],
-          "minPackCount": 10
+          "minPackCount": 2
         }
       },
       "schemas": [
         "schemas/workflow-pack-manifest.schema.json"
       ],
       "requiredPacks": [
-        "ai-governance",
-        "ecommerce-amazon",
-        "ecommerce-core",
-        "ecommerce-taobao",
-        "ecommerce-tiktok-shop",
-        "ecommerce-tmall",
-        "ecommerce-xianyu",
-        "ecommerce-xiaohongshu",
-        "legal",
+        "aip-evolve",
         "swe-review"
       ]
     }

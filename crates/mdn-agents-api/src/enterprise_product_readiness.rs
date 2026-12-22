@@ -230,7 +230,7 @@ fn build_enterprise_product_completion_lanes(
             title: "Live connector production semantics",
             status: "blocked",
             current_evidence_class: "repo_controlled",
-            current_boundary: "Ecommerce, GitHub/SWE, Lark, and Feishu connector inventory exists, but platform-specific production semantics remain per-connector work",
+            current_boundary: "GitHub/SWE, Lark, and Feishu connector inventory exists, but platform-specific production semantics remain per-connector work",
             production_target: "Platform-specific live connectors with OAuth/token lifecycle, rate limits, idempotency, reconciliation, webhook ingestion, and compensation policy",
             readiness_endpoints: vec![
                 "/api/native-connectors/production-readiness",
@@ -240,7 +240,6 @@ fn build_enterprise_product_completion_lanes(
             evidence_scripts: vec![
                 "./scripts/native-connector-production-readiness-gate.sh",
                 "./scripts/live-connector-production-semantics-gate.sh",
-                "./scripts/verify-ecommerce-tmall-context-os.sh",
                 "./scripts/workflow-pack-evidence-gate.sh",
             ],
             required_evidence: vec![
@@ -249,11 +248,11 @@ fn build_enterprise_product_completion_lanes(
                 "platform-specific error taxonomy, rate-limit handling, and compensation policy",
                 "immutable deployment evidence archive for every promoted live connector",
                 "per-connector live production semantics evidence is archived under live-connector-production-semantics/<connector-id>/summary.json",
-                "GitHub/SWE connector production semantics evidence is required alongside ecommerce and Lark/Feishu evidence",
+                "GitHub/SWE connector production semantics evidence is required alongside Lark/Feishu evidence",
             ],
             blockers: vec![
                 "live connector production semantics gate exists, but per-connector customer-grade semantics evidence has not yet been archived as ready",
-                "Tmall/Taobao, Xiaohongshu, TikTok Shop, Amazon SP-API, GitHub/SWE, and Lark/Feishu each need promoted production contracts",
+                "GitHub/SWE and Lark/Feishu each need promoted production contracts",
             ],
             next_actions: vec![
                 "run ./scripts/live-connector-production-semantics-gate.sh with promoted connector evidence",

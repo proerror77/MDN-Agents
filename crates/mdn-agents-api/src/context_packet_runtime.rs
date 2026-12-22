@@ -3738,7 +3738,6 @@ pub(crate) async fn execute_tool_invocation_with_id(
             "terminal session cannot accept new tool calls",
         ));
     }
-    let task_grant = preview_task_grant_for_tool_invocation(state, name, &input).await?;
     let agent_version = state.agent_version_for_session(input.session_id).await?;
     if crate::readonly_wake::configured(&agent_version) {
         return Err(AppError::forbidden(
@@ -3746,6 +3745,39 @@ pub(crate) async fn execute_tool_invocation_with_id(
         ));
     }
     let policy = state.policy_for_session(input.session_id).await?;
+    let agent = state.get_agent(session.agent_id).await?;
+    let oag_policy = policy.effective_oag_policy();
+    let oag_lane = crate::oag_policy::execution_lane_for_agent(&agent, Some(&agent_version))?;
+    let preflight_mcp_req = if name == "mcp.call" {
+        serde_json::from_value::<McpCallRequest>(input.args.clone()).ok()
+    } else {
+        None
+    };
+    let preflight_scoped_server = if let Some(ref mcp_req) = preflight_mcp_req {
+        state
+            .mcp_server_for_session_tool(input.session_id, &mcp_req.server, &mcp_req.tool)
+            .await
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+    crate::oag_policy::enforce_runtime_tool_invocation(
+        state,
+        &policy,
+        input.session_id,
+        &agent,
+        Some(&agent_version),
+        name,
+        &input.args,
+        preflight_scoped_server.as_ref(),
+        "tool_execution",
+        "agent",
+        None,
+    )
+    .await?;
+
+    let task_grant = preview_task_grant_for_tool_invocation(state, name, &input).await?;
     if task_grant.is_none() {
         let elapsed_seconds = Utc::now()
             .signed_duration_since(session.created_at)
@@ -3763,6 +3795,7 @@ pub(crate) async fn execute_tool_invocation_with_id(
             ));
         }
     }
+
     let mut policy_decision =
         policy.evaluate_tool_for_agent_version_with_args(name, &input.args, &agent_version);
     let commit_binding = approval_commit_binding_for_session_invocation(
@@ -3780,13 +3813,32 @@ pub(crate) async fn execute_tool_invocation_with_id(
             "commit_write connector calls require ApprovalCommitToken exact digest binding"
                 .to_string();
     }
-    let agent = state.get_agent(session.agent_id).await?;
+    let fail_closed_write_classification = oag_policy.mode == crate::policy::OagMode::Strict
+        && oag_policy.fail_closed_write_classification;
+    let is_mutating_oag_mcp = preflight_mcp_req.as_ref().is_some_and(|mcp_req| {
+        let discovered_ann = preflight_scoped_server.as_ref().and_then(|server| {
+            crate::mcp_gateway::discovered_tool_annotations_from_server(server, &mcp_req.tool)
+        });
+        crate::mcp_gateway::is_ontology_mutating_mcp_tool(
+            &mcp_req.tool,
+            discovered_ann.as_ref(),
+            fail_closed_write_classification,
+        )
+    });
+    let semantic_gate_risk_level = if oag_policy.mode == crate::policy::OagMode::Strict
+        && oag_lane == crate::policy::ExecutionLane::Oag
+        && is_mutating_oag_mcp
+    {
+        "high"
+    } else {
+        policy_decision.risk_level.as_str()
+    };
     let mut semantic_context_gate = evaluate_semantic_context_gate(
         state,
         &agent,
         task_grant.as_ref(),
         &input,
-        &policy_decision.risk_level,
+        semantic_gate_risk_level,
         policy_decision.decision,
     )
     .await?;
@@ -3841,8 +3893,8 @@ pub(crate) async fn execute_tool_invocation_with_id(
         && !semantic_context_gate_blocked
         && name == "mcp.call"
     {
-        if let Ok(mcp_req) = serde_json::from_value::<McpCallRequest>(input.args.clone())
-            && crate::mcp_gateway::is_ontology_write_action_tool(&mcp_req.tool)
+        if let Some(ref mcp_req) = preflight_mcp_req
+            && is_mutating_oag_mcp
         {
             let scoped_server = state
                 .mcp_server_for_session_tool(input.session_id, &mcp_req.server, &mcp_req.tool)
@@ -3855,7 +3907,7 @@ pub(crate) async fn execute_tool_invocation_with_id(
                 task_grant.as_ref(),
                 None,
                 scoped_server.as_ref(),
-                &mcp_req,
+                mcp_req,
             )
             .await?
         } else {

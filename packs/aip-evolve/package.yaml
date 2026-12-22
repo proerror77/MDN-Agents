@@ -112,7 +112,8 @@ agents:
     tool_scope:
       read:
         - connector.read
-        - file.read
+        - profile.read
+        - schema.read
     handoffs:
       - target_agent: test-creation
         intents:
