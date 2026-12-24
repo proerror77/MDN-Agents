@@ -2965,6 +2965,8 @@ pub(crate) struct FoundryImpactQueryInput {
     pub(crate) source_fields: Vec<String>,
     #[serde(default)]
     pub(crate) pipeline_id: Option<Uuid>,
+    #[serde(default, alias = "changedLinkTypes")]
+    pub(crate) changed_link_types: Vec<crate::foundry_impact::FoundryChangedLinkTypeInput>,
     #[serde(default)]
     pub(crate) changed_interfaces: Vec<String>,
     #[serde(default)]
@@ -3114,6 +3116,7 @@ fn extract_foundry_impact_signals(
         .map(ToString::to_string);
 
     let affected_object_types = collect_string_array(obj, "affectedObjectTypes");
+    let affected_link_types = collect_string_array(obj, "affectedLinkTypes");
     let affected_interfaces = collect_string_array(obj, "affectedInterfaces");
     let affected_functions = collect_string_array(obj, "affectedFunctions");
     let affected_actions = collect_string_array(obj, "affectedActions");
@@ -3135,6 +3138,11 @@ fn extract_foundry_impact_signals(
     if let Some(ont) = ontology.as_deref() {
         for ot in &affected_object_types {
             if let Some(rid) = foundry_scoped_rid("object-type", ont, ot) {
+                affected_rids.insert(rid);
+            }
+        }
+        for lt in &affected_link_types {
+            if let Some(rid) = foundry_scoped_rid("link-type", ont, lt) {
                 affected_rids.insert(rid);
             }
         }
@@ -3405,6 +3413,9 @@ fn foundry_dependency_resource_rid(
             foundry_property_rid(kind, ontology?, object_type, property)
         }
         "object_type" => foundry_scoped_rid("object-type", ontology?, resource_ref),
+        "link_type" => foundry_scoped_rid("link-type", ontology?, resource_ref),
+        "object_set" => foundry_id_rid("object-set", resource_ref),
+        "query" => foundry_scoped_rid("query", ontology?, resource_ref),
         "interface" => foundry_scoped_rid("interface", ontology?, resource_ref),
         "function" => foundry_scoped_rid("function", ontology?, resource_ref),
         "action" => foundry_scoped_rid("action", ontology?, resource_ref),
@@ -3428,13 +3439,14 @@ pub(crate) async fn plan_foundry_impact_evolve(
     if input.changed_properties.is_empty()
         && input.source_fields.is_empty()
         && input.pipeline_id.is_none()
+        && input.changed_link_types.is_empty()
         && input.changed_interfaces.is_empty()
         && input.changed_functions.is_empty()
         && input.changed_actions.is_empty()
         && input.changed_compute_endpoints.is_empty()
     {
         return Err(AppError::bad_request(
-            "Foundry impact analysis requires at least one of changed_properties, source_fields, pipeline_id, changed_interfaces, changed_functions, changed_actions, or changed_compute_endpoints",
+            "Foundry impact analysis requires at least one of changed_properties, source_fields, pipeline_id, changed_link_types, changed_interfaces, changed_functions, changed_actions, or changed_compute_endpoints",
         ));
     }
 
@@ -3518,6 +3530,14 @@ pub(crate) async fn plan_foundry_impact_evolve(
     if let Some(pid) = input.pipeline_id {
         payload.insert("pipelineId".to_string(), json!(pid.to_string()));
     }
+    if !input.changed_link_types.is_empty() {
+        let items: Vec<Value> = input
+            .changed_link_types
+            .iter()
+            .map(crate::foundry_impact::normalize_changed_link_type_input)
+            .collect::<Result<_, _>>()?;
+        payload.insert("changedLinkTypes".to_string(), Value::Array(items));
+    }
     if !input.changed_interfaces.is_empty() {
         let mut items = Vec::with_capacity(input.changed_interfaces.len());
         for name in &input.changed_interfaces {
@@ -3590,11 +3610,19 @@ pub(crate) async fn plan_foundry_impact_evolve(
     .await?;
 
     let signals = extract_foundry_impact_signals(&response.result, pinned_ontology.as_deref())?;
+    let evidence_expectation = crate::foundry_impact::EvalEvidenceExpectation {
+        ontology_release: input
+            .ontology_release
+            .clone()
+            .or_else(|| signals.ontology_release.clone()),
+        ..Default::default()
+    };
     let resolved_deps = crate::foundry_impact::resolve_foundry_dependency_impact(
         state,
         server.id,
         signals.ontology.as_deref(),
         &response.result,
+        &evidence_expectation,
     )
     .await?;
 
