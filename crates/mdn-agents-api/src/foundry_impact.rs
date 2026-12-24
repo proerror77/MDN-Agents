@@ -1569,6 +1569,8 @@ pub(crate) async fn analyze_foundry_change_impact(
     let workflows_by_id = resolved.workflows_by_id;
 
     let mut triggered_eval_runs = Vec::new();
+    let mut triggered_evidence_results: HashMap<Uuid, Result<EvaluationEvidence, Vec<String>>> =
+        HashMap::new();
     let required_entries: Vec<&RequiredEvalDatasetEntry> = required_eval_datasets
         .iter()
         .filter(|entry| entry.required_for_gate)
@@ -1595,7 +1597,7 @@ pub(crate) async fn analyze_foundry_change_impact(
                 workflow_version: dataset_workflow_versions.get(&entry.dataset_id).cloned(),
                 dataset_revision: None,
                 evaluation_suite_digest: evaluation_suite_digest.clone(),
-                policy_digest: bound_policy_digest,
+                policy_digest: bound_policy_digest.clone(),
                 execution_result: None,
             };
             let resolved_run_input =
@@ -1686,6 +1688,22 @@ pub(crate) async fn analyze_foundry_change_impact(
             }
 
             let eval_run = state.create_eval_run(entry.dataset_id, run_input).await?;
+            let cases = state.list_eval_cases(entry.dataset_id).await?;
+            let current_dataset_revision = compute_eval_dataset_snapshot_digest(&cases);
+            let expected_agent_version = evidence_expectation
+                .expected_agent_versions_by_dataset
+                .get(&entry.dataset_id)
+                .map(String::as_str);
+            let evidence_match = evaluate_run_evidence_match(
+                &eval_run,
+                &evidence_expectation,
+                &current_dataset_revision,
+                dataset_workflow_versions
+                    .get(&entry.dataset_id)
+                    .map(String::as_str),
+                expected_agent_version,
+                bound_policy_digest.as_deref(),
+            );
             let score = eval_run.score;
             let drift_ok = eval_run
                 .details
@@ -1693,9 +1711,15 @@ pub(crate) async fn analyze_foundry_change_impact(
                 .and_then(Value::as_str)
                 != Some("regressed");
             let release_gate = validate_eval_run_release_gate(&eval_run, min_score);
-            let passed = release_gate.is_ok() && drift_ok;
+            let evidence_ok = evidence_match.is_ok();
+            let passed = release_gate.is_ok() && drift_ok && evidence_ok;
             let reason = if passed {
                 None
+            } else if let Err(ref mismatch_reasons) = evidence_match {
+                Some(format!(
+                    "evaluation evidence mismatch: {}",
+                    mismatch_reasons.join(", ")
+                ))
             } else {
                 let gate_detail = release_gate
                     .err()
@@ -1704,7 +1728,11 @@ pub(crate) async fn analyze_foundry_change_impact(
                     "eval run gate failed ({gate_detail}); drift_ok={drift_ok}"
                 ))
             };
-            let run_evidence = Some(extract_run_evaluation_evidence(&eval_run));
+            let run_evidence = match &evidence_match {
+                Ok(ev) => Some(ev.clone()),
+                Err(_) => Some(extract_run_evaluation_evidence(&eval_run)),
+            };
+            triggered_evidence_results.insert(entry.dataset_id, evidence_match);
             triggered_eval_runs.push(TriggeredImpactEvalRun {
                 dataset_id: entry.dataset_id,
                 dataset_name: entry.name.clone(),
@@ -1732,12 +1760,24 @@ pub(crate) async fn analyze_foundry_change_impact(
                 entry.latest_eval_run_id = Some(run_id);
                 entry.latest_eval_status = Some(triggered.status.clone());
                 entry.latest_eval_score = triggered.score;
-                entry.matched_eval_run_id = Some(run_id);
-                entry.matched_eval_status = Some(triggered.status.clone());
-                entry.matched_eval_score = triggered.score;
-                entry.evidence_status = "matched".to_string();
-                entry.evidence_mismatch_reasons.clear();
                 entry.evaluation_evidence = triggered.evaluation_evidence.clone();
+                match triggered_evidence_results.get(&entry.dataset_id) {
+                    Some(Ok(_)) => {
+                        entry.matched_eval_run_id = Some(run_id);
+                        entry.matched_eval_status = Some(triggered.status.clone());
+                        entry.matched_eval_score = triggered.score;
+                        entry.evidence_status = "matched".to_string();
+                        entry.evidence_mismatch_reasons.clear();
+                    }
+                    Some(Err(reasons)) => {
+                        entry.matched_eval_run_id = None;
+                        entry.matched_eval_status = None;
+                        entry.matched_eval_score = None;
+                        entry.evidence_status = "stale".to_string();
+                        entry.evidence_mismatch_reasons = reasons.clone();
+                    }
+                    None => {}
+                }
             }
         }
     }
@@ -1752,13 +1792,25 @@ pub(crate) async fn analyze_foundry_change_impact(
         ));
     }
     let (passed_count, failed_count, stale_count, missing_count) = if input.trigger_evals {
-        let passed = triggered_eval_runs.iter().filter(|run| run.passed).count();
-        let missing = triggered_eval_runs
-            .iter()
-            .filter(|run| run.eval_run_id.is_none())
-            .count();
-        let failed = triggered_eval_runs.len() - passed - missing;
-        (passed, failed, 0usize, missing)
+        let mut passed = 0usize;
+        let mut failed = 0usize;
+        let mut stale = 0usize;
+        let mut missing = 0usize;
+        for run in &triggered_eval_runs {
+            if run.eval_run_id.is_none() {
+                missing += 1;
+            } else if matches!(
+                triggered_evidence_results.get(&run.dataset_id),
+                Some(Err(_))
+            ) {
+                stale += 1;
+            } else if run.passed {
+                passed += 1;
+            } else {
+                failed += 1;
+            }
+        }
+        (passed, failed, stale, missing)
     } else {
         let mut passed = 0usize;
         let mut failed = 0usize;

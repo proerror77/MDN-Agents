@@ -3895,6 +3895,7 @@ async fn foundry_dependency_crud_and_cross_repo_impact_eval_linkage_end_to_end()
 
     // 5. trigger_evals = true WITHOUT default_agent_id: workflow-linked datasets use wf.default_agent_id,
     //    but direct-only dataset ds_direct fails closed as skipped_missing_agent!
+    let bundle_base = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     let (partial_status, partial) = request_value(
         app.clone(),
         json_request_with_headers(
@@ -3903,6 +3904,7 @@ async fn foundry_dependency_crud_and_cross_repo_impact_eval_linkage_end_to_end()
             json!({
                 "mcp_server_id": gov_server.id,
                 "changed_properties": [{ "object_type": "Order", "property": "totalAmount" }],
+                "bundle_digest": bundle_base,
                 "trigger_evals": true
             }),
             &[("x-mdn-agents-roles", "admin")],
@@ -3942,6 +3944,7 @@ async fn foundry_dependency_crud_and_cross_repo_impact_eval_linkage_end_to_end()
             json!({
                 "mcp_server_id": gov_server.id,
                 "changed_properties": [{ "object_type": "Order", "property": "totalAmount" }],
+                "bundle_digest": bundle_base,
                 "trigger_evals": true,
                 "default_agent_id": agent_a.id,
                 "min_score": 0.8
@@ -3981,6 +3984,7 @@ async fn foundry_dependency_crud_and_cross_repo_impact_eval_linkage_end_to_end()
             json!({
                 "mcp_server_id": gov_server.id,
                 "changed_properties": [{ "object_type": "Order", "property": "totalAmount" }],
+                "bundle_digest": bundle_base,
                 "trigger_evals": true,
                 "default_agent_id": agent_a.id,
                 "min_score": 0.8
@@ -4003,6 +4007,43 @@ async fn foundry_dependency_crud_and_cross_repo_impact_eval_linkage_end_to_end()
     assert_eq!(
         all_pass["gate_summary"]["all_required_evals_passed"],
         json!(true)
+    );
+
+    // 6a. P1 regression: trigger_evals = true WITHOUT bundle_digest or ontology_release MUST fail closed
+    //     as stale (candidate_identity_unpinned) and cannot report all_required_evals_passed = true.
+    let (unpinned_trig_status, unpinned_trig) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/foundry/impact-analysis",
+            json!({
+                "mcp_server_id": gov_server.id,
+                "changed_properties": [{ "object_type": "Order", "property": "totalAmount" }],
+                "trigger_evals": true,
+                "default_agent_id": agent_a.id,
+                "min_score": 0.8
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(
+        unpinned_trig_status,
+        StatusCode::OK,
+        "unpinned trigger failed: {unpinned_trig}"
+    );
+    assert_eq!(unpinned_trig["gate_summary"]["passed_count"], json!(0));
+    assert_eq!(unpinned_trig["gate_summary"]["stale_count"], json!(3));
+    assert_eq!(
+        unpinned_trig["gate_summary"]["all_required_evals_passed"],
+        json!(false)
+    );
+    assert!(
+        unpinned_trig["required_eval_datasets"][0]["evidence_mismatch_reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r.as_str() == Some("candidate_identity_unpinned"))
     );
 
     // 6b. P1-01: Candidate-bound eval evidence verification.
