@@ -1735,10 +1735,21 @@ impl AppState {
                 .collect::<String>()
         };
         let requested_ev = requested_evaluation_evidence.unwrap_or_default();
-        let resolved_agent_version = requested_ev
-            .agent_version
-            .clone()
-            .or_else(|| (!agent_version_id.is_nil()).then(|| agent_version_id.to_string()));
+        let actual_agent_version = (!agent_version_id.is_nil()).then(|| agent_version_id.to_string());
+        if let (Some(requested_ver), Some(actual_ver)) = (
+            requested_ev
+                .agent_version
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty()),
+            actual_agent_version.as_deref(),
+        ) && requested_ver != actual_ver
+        {
+            return Err(AppError::bad_request(format!(
+                "evaluation_evidence.agent_version ({requested_ver}) conflicts with resolved agent_version_id ({actual_ver})"
+            )));
+        }
+        let resolved_agent_version = actual_agent_version.or(requested_ev.agent_version.clone());
         let bound_evaluation_evidence = crate::EvaluationEvidence {
             candidate_bundle_digest: requested_ev.candidate_bundle_digest.clone(),
             ontology_release: requested_ev.ontology_release.clone(),
