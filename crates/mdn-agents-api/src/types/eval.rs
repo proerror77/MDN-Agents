@@ -89,6 +89,60 @@ impl EvalTargetKind {
     }
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct EvaluationEvidence {
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "candidateBundleDigest",
+        alias = "bundle_digest",
+        alias = "bundleDigest"
+    )]
+    pub(crate) candidate_bundle_digest: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "ontologyRelease"
+    )]
+    pub(crate) ontology_release: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "agentVersion"
+    )]
+    pub(crate) agent_version: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "workflowVersion"
+    )]
+    pub(crate) workflow_version: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "datasetRevision"
+    )]
+    pub(crate) dataset_revision: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "evaluationSuiteDigest"
+    )]
+    pub(crate) evaluation_suite_digest: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "policyDigest"
+    )]
+    pub(crate) policy_digest: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "executionResult"
+    )]
+    pub(crate) execution_result: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct EvalRun {
     pub(crate) id: Uuid,
@@ -143,6 +197,8 @@ pub(crate) struct CreateEvalRun {
     pub(crate) use_judge: Option<bool>,
     #[serde(default)]
     pub(crate) judge_profile: Option<String>,
+    #[serde(default, alias = "evaluationEvidence")]
+    pub(crate) evaluation_evidence: Option<EvaluationEvidence>,
 }
 
 #[derive(Debug, Deserialize)]

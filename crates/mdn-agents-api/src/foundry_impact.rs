@@ -7,9 +7,10 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::{
-    AppError, AppState, AuthorizationRequest, CreateEvalRun, EvalDataset, McpServerRecord,
-    Permission, Principal, WorkflowDefinition, agents_eval_dataset_rid,
-    agents_workflow_definition_rid, enforce_resource_scope,
+    AppError, AppState, AuthorizationRequest, CreateEvalRun, EvalDataset, EvalRun,
+    EvaluationEvidence, McpServerRecord, Permission, Principal, WorkflowDefinition,
+    agents_eval_dataset_rid, agents_workflow_definition_rid, enforce_resource_scope,
+    eval_foundry_trial::compute_eval_dataset_snapshot_digest,
     foundry_bridge::{
         FOUNDRY_TOOL_ANALYZE_CHANGE_IMPACT, validate_foundry_bounded_text,
         validate_foundry_ontology_name, validate_foundry_policy_name,
@@ -34,11 +35,22 @@ const MAX_IMPACT_TRIGGERED_EVAL_DATASETS: usize = 10;
 const DEFAULT_IMPACT_EVAL_MIN_SCORE: f64 = 0.8;
 
 const ALLOWED_TARGET_KINDS: &[&str] = &["workflow_definition", "eval_dataset"];
+const ALLOWED_LINK_TYPE_CHANGE_KINDS: &[&str] = &[
+    "removed",
+    "endpoint_changed",
+    "cardinality_changed",
+    "direction_changed",
+    "property_changed",
+    "modified",
+];
 const ALLOWED_RESOURCE_KINDS: &[&str] = &[
     "object_type",
+    "link_type",
     "property",
     "derived_property",
     "interface",
+    "object_set",
+    "query",
     "function",
     "action",
     "data_source",
@@ -106,6 +118,49 @@ pub(crate) struct FoundryChangedPropertyInput {
     pub(crate) property: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum FoundryChangedLinkTypeInput {
+    Name(String),
+    Detailed {
+        #[serde(alias = "linkType")]
+        link_type: String,
+        #[serde(default, alias = "changeKind")]
+        change_kind: Option<String>,
+    },
+}
+
+pub(crate) fn normalize_changed_link_type_input(
+    input: &FoundryChangedLinkTypeInput,
+) -> Result<Value, AppError> {
+    match input {
+        FoundryChangedLinkTypeInput::Name(raw) => {
+            let clean = validate_foundry_bounded_text(raw, "changed_link_types", 120)?;
+            Ok(json!(clean))
+        }
+        FoundryChangedLinkTypeInput::Detailed {
+            link_type,
+            change_kind,
+        } => {
+            let clean =
+                validate_foundry_bounded_text(link_type, "changed_link_types.link_type", 120)?;
+            let mut obj = Map::new();
+            obj.insert("linkType".to_string(), json!(clean));
+            if let Some(kind) = change_kind.as_deref() {
+                let trimmed = kind.trim();
+                if !ALLOWED_LINK_TYPE_CHANGE_KINDS.contains(&trimmed) {
+                    return Err(AppError::bad_request(format!(
+                        "changed_link_types.change_kind must be one of: {}",
+                        ALLOWED_LINK_TYPE_CHANGE_KINDS.join(", ")
+                    )));
+                }
+                obj.insert("changeKind".to_string(), json!(trimmed));
+            }
+            Ok(Value::Object(obj))
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 pub(crate) struct FoundryImpactEvalTarget {
     pub(crate) agent_id: Uuid,
@@ -132,6 +187,8 @@ pub(crate) struct FoundryChangeImpactAnalysisRequest {
     pub(crate) source_fields: Vec<String>,
     #[serde(default)]
     pub(crate) pipeline_id: Option<Uuid>,
+    #[serde(default, alias = "changedLinkTypes")]
+    pub(crate) changed_link_types: Vec<FoundryChangedLinkTypeInput>,
     #[serde(default)]
     pub(crate) changed_interfaces: Vec<String>,
     #[serde(default)]
@@ -142,6 +199,10 @@ pub(crate) struct FoundryChangeImpactAnalysisRequest {
     pub(crate) changed_compute_endpoints: Vec<String>,
     #[serde(default)]
     pub(crate) bundle_digest: Option<String>,
+    #[serde(default, alias = "policyDigest")]
+    pub(crate) policy_digest: Option<String>,
+    #[serde(default, alias = "evaluationSuiteDigest")]
+    pub(crate) evaluation_suite_digest: Option<String>,
     #[serde(default)]
     pub(crate) trigger_evals: bool,
     #[serde(default)]
@@ -167,10 +228,30 @@ pub(crate) struct FoundryAutomationRuleRef {
     pub(crate) enabled: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct FoundryObjectSetRef {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) mode: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct FoundryQueryRef {
+    pub(crate) id: String,
+    pub(crate) kind: String,
+    pub(crate) name: String,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct FoundryImpactBlastRadius {
     pub(crate) affected_properties: Vec<FoundryPropertyRef>,
     pub(crate) affected_object_types: Vec<String>,
+    #[serde(default)]
+    pub(crate) affected_link_types: Vec<String>,
+    #[serde(default)]
+    pub(crate) affected_object_sets: Vec<FoundryObjectSetRef>,
+    #[serde(default)]
+    pub(crate) affected_queries: Vec<FoundryQueryRef>,
     pub(crate) affected_data_sources: Vec<String>,
     pub(crate) affected_derived_properties: Vec<FoundryPropertyRef>,
     pub(crate) affected_interfaces: Vec<String>,
@@ -213,6 +294,14 @@ pub(crate) struct RequiredEvalDatasetEntry {
     pub(crate) latest_eval_run_id: Option<Uuid>,
     pub(crate) latest_eval_status: Option<String>,
     pub(crate) latest_eval_score: Option<f64>,
+    pub(crate) evidence_status: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) evidence_mismatch_reasons: Vec<String>,
+    pub(crate) matched_eval_run_id: Option<Uuid>,
+    pub(crate) matched_eval_status: Option<String>,
+    pub(crate) matched_eval_score: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) evaluation_evidence: Option<EvaluationEvidence>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -226,6 +315,8 @@ pub(crate) struct TriggeredImpactEvalRun {
     pub(crate) passed: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) evaluation_evidence: Option<EvaluationEvidence>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -237,6 +328,7 @@ pub(crate) struct ImpactEvalGateSummary {
     pub(crate) triggered_count: usize,
     pub(crate) passed_count: usize,
     pub(crate) failed_count: usize,
+    pub(crate) stale_count: usize,
     pub(crate) missing_count: usize,
     pub(crate) all_required_evals_passed: bool,
 }
@@ -548,6 +640,99 @@ fn parse_automation_rules_field(
     Ok(parsed)
 }
 
+fn parse_object_sets_field(obj: &Map<String, Value>) -> Result<Vec<FoundryObjectSetRef>, AppError> {
+    let Some(raw) = obj.get("affectedObjectSets") else {
+        return Ok(Vec::new());
+    };
+    let Some(items) = raw.as_array() else {
+        return Err(AppError::bad_gateway(
+            "MDN Foundry ontology_analyze_change_impact returned non-array 'affectedObjectSets'",
+        ));
+    };
+    let mut parsed = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(entry) = item.as_object() else {
+            return Err(AppError::bad_gateway(
+                "MDN Foundry ontology_analyze_change_impact returned non-object affectedObjectSets entry",
+            ));
+        };
+        let id = entry
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| AppError::bad_gateway("affectedObjectSets entry missing id"))?;
+        let name = entry
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| AppError::bad_gateway("affectedObjectSets entry missing name"))?;
+        let mode = entry
+            .get("mode")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .unwrap_or("dynamic");
+        parsed.push(FoundryObjectSetRef {
+            id: id.to_string(),
+            name: name.to_string(),
+            mode: mode.to_string(),
+        });
+    }
+    parsed.sort_by(|l, r| l.name.cmp(&r.name).then_with(|| l.id.cmp(&r.id)));
+    Ok(parsed)
+}
+
+fn parse_queries_field(obj: &Map<String, Value>) -> Result<Vec<FoundryQueryRef>, AppError> {
+    let Some(raw) = obj.get("affectedQueries") else {
+        return Ok(Vec::new());
+    };
+    let Some(items) = raw.as_array() else {
+        return Err(AppError::bad_gateway(
+            "MDN Foundry ontology_analyze_change_impact returned non-array 'affectedQueries'",
+        ));
+    };
+    let mut parsed = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(entry) = item.as_object() else {
+            return Err(AppError::bad_gateway(
+                "MDN Foundry ontology_analyze_change_impact returned non-object affectedQueries entry",
+            ));
+        };
+        let id = entry
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| AppError::bad_gateway("affectedQueries entry missing id"))?;
+        let kind = entry
+            .get("kind")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .unwrap_or("ontology_sql_function");
+        let name = entry
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .unwrap_or(id);
+        parsed.push(FoundryQueryRef {
+            id: id.to_string(),
+            kind: kind.to_string(),
+            name: name.to_string(),
+        });
+    }
+    parsed.sort_by(|l, r| {
+        l.kind
+            .cmp(&r.kind)
+            .then_with(|| l.name.cmp(&r.name))
+            .then_with(|| l.id.cmp(&r.id))
+    });
+    Ok(parsed)
+}
+
 fn parse_foundry_impact_report(value: &Value) -> Result<FoundryImpactBlastRadius, AppError> {
     let Some(obj) = value.as_object() else {
         return Err(AppError::bad_gateway(
@@ -557,6 +742,9 @@ fn parse_foundry_impact_report(value: &Value) -> Result<FoundryImpactBlastRadius
     Ok(FoundryImpactBlastRadius {
         affected_properties: parse_property_array_field(obj, "affectedProperties")?,
         affected_object_types: parse_string_array_field(obj, "affectedObjectTypes")?,
+        affected_link_types: parse_string_array_field(obj, "affectedLinkTypes")?,
+        affected_object_sets: parse_object_sets_field(obj)?,
+        affected_queries: parse_queries_field(obj)?,
         affected_data_sources: parse_string_array_field(obj, "affectedDataSources")?,
         affected_derived_properties: parse_property_array_field(obj, "affectedDerivedProperties")?,
         affected_interfaces: parse_string_array_field(obj, "affectedInterfaces")?,
@@ -589,6 +777,18 @@ fn dependency_matches_blast_radius(
                     .chain(impact.affected_derived_properties.iter())
                     .any(|prop| prop.object_type == dep.resource_ref)
         }
+        "link_type" => impact
+            .affected_link_types
+            .binary_search(&dep.resource_ref)
+            .is_ok(),
+        "object_set" => impact
+            .affected_object_sets
+            .iter()
+            .any(|set| set.id == dep.resource_ref || set.name == dep.resource_ref),
+        "query" => impact
+            .affected_queries
+            .iter()
+            .any(|q| q.id == dep.resource_ref || q.name == dep.resource_ref),
         "property" | "derived_property" => affected_property_keys.contains(&dep.resource_ref),
         "interface" => impact
             .affected_interfaces
@@ -634,14 +834,186 @@ fn dependency_matches_blast_radius(
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub(crate) struct EvalEvidenceExpectation {
+    pub(crate) candidate_bundle_digest: Option<String>,
+    pub(crate) ontology_release: Option<String>,
+    pub(crate) policy_digest: Option<String>,
+    pub(crate) evaluation_suite_digest: Option<String>,
+    pub(crate) expected_agent_versions_by_dataset: HashMap<Uuid, String>,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct ResolvedFoundryDependencyImpact {
     pub(crate) foundry_impact: FoundryImpactBlastRadius,
     pub(crate) impacted_workflows: Vec<ImpactedWorkflowEntry>,
     pub(crate) required_eval_datasets: Vec<RequiredEvalDatasetEntry>,
+    pub(crate) matched_runs_by_dataset: HashMap<Uuid, EvalRun>,
+    pub(crate) dataset_workflow_versions: HashMap<Uuid, String>,
     pub(crate) workflows_by_id: HashMap<Uuid, WorkflowDefinition>,
     pub(crate) workflow_matched_resources: HashMap<Uuid, BTreeSet<(String, String)>>,
     pub(crate) dataset_matched_resources: HashMap<Uuid, BTreeSet<(String, String)>>,
+}
+
+fn sha256_hex_json(value: &Value) -> String {
+    Sha256::digest(value.to_string().as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>()
+}
+
+fn compute_workflow_version_digest(wf: &WorkflowDefinition) -> String {
+    sha256_hex_json(&json!({
+        "id": wf.id,
+        "name": wf.name,
+        "entrypoint": wf.entrypoint,
+        "default_agent_id": wf.default_agent_id,
+        "step_graph": wf.step_graph,
+        "handoff_rules": wf.handoff_rules,
+        "eval_gate_refs": wf.eval_gate_refs,
+        "release_state": wf.release_state,
+        "updated_at": wf.updated_at.to_rfc3339(),
+    }))
+}
+
+fn compute_dataset_workflows_version_digest(
+    via_workflow_ids: &BTreeSet<Uuid>,
+    workflows_by_id: &HashMap<Uuid, WorkflowDefinition>,
+) -> Option<String> {
+    if via_workflow_ids.is_empty() {
+        return None;
+    }
+    let entries: Vec<Value> = via_workflow_ids
+        .iter()
+        .filter_map(|wf_id| {
+            workflows_by_id.get(wf_id).map(|wf| {
+                json!({
+                    "workflow_id": wf.id,
+                    "version": compute_workflow_version_digest(wf),
+                })
+            })
+        })
+        .collect();
+    if entries.is_empty() {
+        None
+    } else {
+        Some(sha256_hex_json(&Value::Array(entries)))
+    }
+}
+
+fn extract_run_evaluation_evidence(run: &EvalRun) -> EvaluationEvidence {
+    let mut ev = run
+        .details
+        .get("evaluation_evidence")
+        .and_then(|v| serde_json::from_value::<EvaluationEvidence>(v.clone()).ok())
+        .unwrap_or_default();
+    if let Some(ref_obj) = run.target_ref.as_object() {
+        if ev.candidate_bundle_digest.is_none() {
+            ev.candidate_bundle_digest = ref_obj
+                .get("candidate_bundle_digest")
+                .or_else(|| ref_obj.get("candidateBundleDigest"))
+                .or_else(|| ref_obj.get("bundle_digest"))
+                .or_else(|| ref_obj.get("bundleDigest"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(ToString::to_string);
+        }
+        if ev.ontology_release.is_none() {
+            ev.ontology_release = ref_obj
+                .get("ontology_release")
+                .or_else(|| ref_obj.get("ontologyRelease"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(ToString::to_string);
+        }
+    }
+    if ev.agent_version.is_none() && !run.agent_version_id.is_nil() {
+        ev.agent_version = Some(run.agent_version_id.to_string());
+    }
+    if ev.dataset_revision.is_none() {
+        ev.dataset_revision = run
+            .details
+            .get("dataset_revision")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(ToString::to_string);
+    }
+    if ev.execution_result.is_none() {
+        ev.execution_result = Some(run.status.clone());
+    }
+    ev
+}
+
+fn evaluate_run_evidence_match(
+    run: &EvalRun,
+    expectation: &EvalEvidenceExpectation,
+    current_dataset_revision: &str,
+    expected_workflow_version: Option<&str>,
+    expected_agent_version: Option<&str>,
+    expected_policy_digest: Option<&str>,
+) -> Result<EvaluationEvidence, Vec<String>> {
+    let ev = extract_run_evaluation_evidence(run);
+    let mut reasons = Vec::new();
+
+    if expectation.candidate_bundle_digest.is_none() && expectation.ontology_release.is_none() {
+        reasons.push("candidate_identity_unpinned".to_string());
+    }
+    if let Some(ref expected_bundle) = expectation.candidate_bundle_digest {
+        match ev.candidate_bundle_digest.as_deref() {
+            Some(actual) if actual == expected_bundle => {}
+            Some(_) => reasons.push("candidate_bundle_digest_mismatch".to_string()),
+            None => reasons.push("missing_candidate_bundle_digest".to_string()),
+        }
+    }
+    if let Some(ref expected_release) = expectation.ontology_release {
+        match ev.ontology_release.as_deref() {
+            Some(actual) if actual == expected_release => {}
+            Some(_) => reasons.push("ontology_release_mismatch".to_string()),
+            None => reasons.push("missing_ontology_release".to_string()),
+        }
+    }
+    match ev.dataset_revision.as_deref() {
+        Some(actual) if actual == current_dataset_revision => {}
+        Some(_) => reasons.push("dataset_revision_mismatch".to_string()),
+        None => reasons.push("missing_dataset_revision".to_string()),
+    }
+    if let Some(expected_wf) = expected_workflow_version {
+        match ev.workflow_version.as_deref() {
+            Some(actual) if actual == expected_wf => {}
+            Some(_) => reasons.push("workflow_version_mismatch".to_string()),
+            None => reasons.push("missing_workflow_version".to_string()),
+        }
+    }
+    if let Some(expected_av) = expected_agent_version {
+        match ev.agent_version.as_deref() {
+            Some(actual) if actual == expected_av => {}
+            Some(_) => reasons.push("agent_version_mismatch".to_string()),
+            None => reasons.push("missing_agent_version".to_string()),
+        }
+    }
+    if let Some(expected_policy) = expected_policy_digest {
+        match ev.policy_digest.as_deref() {
+            Some(actual) if actual == expected_policy => {}
+            Some(_) => reasons.push("policy_digest_mismatch".to_string()),
+            None => reasons.push("missing_policy_digest".to_string()),
+        }
+    }
+    if let Some(ref expected_suite) = expectation.evaluation_suite_digest {
+        match ev.evaluation_suite_digest.as_deref() {
+            Some(actual) if actual == expected_suite => {}
+            Some(_) => reasons.push("evaluation_suite_digest_mismatch".to_string()),
+            None => reasons.push("missing_evaluation_suite_digest".to_string()),
+        }
+    }
+
+    if reasons.is_empty() {
+        Ok(ev)
+    } else {
+        Err(reasons)
+    }
 }
 
 pub(crate) async fn resolve_foundry_dependency_impact(
@@ -649,6 +1021,7 @@ pub(crate) async fn resolve_foundry_dependency_impact(
     mcp_server_id: Uuid,
     ontology_name: Option<&str>,
     impact_report_value: &Value,
+    evidence_expectation: &EvalEvidenceExpectation,
 ) -> Result<ResolvedFoundryDependencyImpact, AppError> {
     let foundry_impact = parse_foundry_impact_report(impact_report_value)?;
 
@@ -831,29 +1204,112 @@ pub(crate) async fn resolve_foundry_dependency_impact(
     });
 
     let mut dataset_matched_resources = HashMap::new();
+    let mut matched_runs_by_dataset = HashMap::new();
+    let mut dataset_workflow_versions = HashMap::new();
     let mut required_eval_datasets: Vec<RequiredEvalDatasetEntry> = Vec::new();
     for (dataset_id, acc) in matched_datasets {
         let Some(ds) = datasets_by_id.get(&dataset_id) else {
             continue;
         };
         dataset_matched_resources.insert(ds.id, acc.matched_resource_pairs);
-        let latest_run = state
-            .list_eval_runs(Some(dataset_id))
-            .await?
-            .into_iter()
-            .max_by_key(|run| (run.created_at, run.id));
+        let cases = state.list_eval_cases(dataset_id).await?;
+        let current_dataset_revision = compute_eval_dataset_snapshot_digest(&cases);
+        let expected_workflow_version =
+            compute_dataset_workflows_version_digest(&acc.via_workflow_ids, &workflows_by_id);
+        if let Some(ref wf_ver) = expected_workflow_version {
+            dataset_workflow_versions.insert(ds.id, wf_ver.clone());
+        }
+        let expected_agent_version = evidence_expectation
+            .expected_agent_versions_by_dataset
+            .get(&dataset_id)
+            .map(String::as_str);
+        let policy_names: Vec<String> = acc.policy_names.into_iter().collect();
+        let expected_policy_digest = evidence_expectation
+            .policy_digest
+            .as_deref()
+            .map(ToString::to_string)
+            .or_else(|| (!policy_names.is_empty()).then(|| sha256_hex_json(&json!(policy_names))));
+
+        let mut runs = state.list_eval_runs(Some(dataset_id)).await?;
+        runs.sort_by(|left, right| {
+            right
+                .created_at
+                .cmp(&left.created_at)
+                .then_with(|| right.id.cmp(&left.id))
+        });
+        let latest_run = runs.first();
+
+        let mut matched_run: Option<(&EvalRun, EvaluationEvidence)> = None;
+        let mut latest_mismatch_reasons: Vec<String> = Vec::new();
+        for (idx, run) in runs.iter().enumerate() {
+            match evaluate_run_evidence_match(
+                run,
+                evidence_expectation,
+                &current_dataset_revision,
+                expected_workflow_version.as_deref(),
+                expected_agent_version,
+                expected_policy_digest.as_deref(),
+            ) {
+                Ok(ev) => {
+                    matched_run = Some((run, ev));
+                    break;
+                }
+                Err(reasons) => {
+                    if idx == 0 {
+                        latest_mismatch_reasons = reasons;
+                    }
+                }
+            }
+        }
+
+        let (
+            evidence_status,
+            evidence_mismatch_reasons,
+            matched_eval_run_id,
+            matched_eval_status,
+            matched_eval_score,
+            evaluation_evidence,
+        ) = if let Some((run, ev)) = matched_run {
+            matched_runs_by_dataset.insert(ds.id, run.clone());
+            (
+                "matched".to_string(),
+                Vec::new(),
+                Some(run.id),
+                Some(run.status.clone()),
+                run.score,
+                Some(ev),
+            )
+        } else if let Some(run) = latest_run {
+            (
+                "stale".to_string(),
+                latest_mismatch_reasons,
+                None,
+                None,
+                None,
+                Some(extract_run_evaluation_evidence(run)),
+            )
+        } else {
+            ("missing".to_string(), Vec::new(), None, None, None, None)
+        };
+
         required_eval_datasets.push(RequiredEvalDatasetEntry {
             dataset_id: ds.id,
             dataset_rid: agents_eval_dataset_rid(ds.id),
             name: ds.name.clone(),
             required_for_gate: acc.required_for_gate,
-            policy_names: acc.policy_names.into_iter().collect(),
+            policy_names,
             match_reasons: acc.match_reasons.into_iter().collect(),
             via_workflow_ids: acc.via_workflow_ids.into_iter().collect(),
             dependency_ids: acc.dependency_ids.into_iter().collect(),
-            latest_eval_run_id: latest_run.as_ref().map(|run| run.id),
-            latest_eval_status: latest_run.as_ref().map(|run| run.status.clone()),
-            latest_eval_score: latest_run.as_ref().and_then(|run| run.score),
+            latest_eval_run_id: latest_run.map(|run| run.id),
+            latest_eval_status: latest_run.map(|run| run.status.clone()),
+            latest_eval_score: latest_run.and_then(|run| run.score),
+            evidence_status,
+            evidence_mismatch_reasons,
+            matched_eval_run_id,
+            matched_eval_status,
+            matched_eval_score,
+            evaluation_evidence,
         });
     }
     required_eval_datasets.sort_by(|left, right| {
@@ -868,6 +1324,8 @@ pub(crate) async fn resolve_foundry_dependency_impact(
         foundry_impact,
         impacted_workflows,
         required_eval_datasets,
+        matched_runs_by_dataset,
+        dataset_workflow_versions,
         workflows_by_id,
         workflow_matched_resources,
         dataset_matched_resources,
@@ -883,13 +1341,14 @@ pub(crate) async fn analyze_foundry_change_impact(
     if input.changed_properties.is_empty()
         && input.source_fields.is_empty()
         && input.pipeline_id.is_none()
+        && input.changed_link_types.is_empty()
         && input.changed_interfaces.is_empty()
         && input.changed_functions.is_empty()
         && input.changed_actions.is_empty()
         && input.changed_compute_endpoints.is_empty()
     {
         return Err(AppError::bad_request(
-            "impact analysis requires at least one change seed (changed_properties, source_fields, pipeline_id, changed_interfaces, changed_functions, changed_actions, or changed_compute_endpoints)",
+            "impact analysis requires at least one change seed (changed_properties, source_fields, pipeline_id, changed_link_types, changed_interfaces, changed_functions, changed_actions, or changed_compute_endpoints)",
         ));
     }
     if input.changed_properties.len() > MAX_CHANGED_PROPERTIES {
@@ -902,7 +1361,8 @@ pub(crate) async fn analyze_foundry_change_impact(
             "source_fields exceeds max length of {MAX_SOURCE_FIELDS}"
         )));
     }
-    if input.changed_interfaces.len() > MAX_CHANGED_ENTITIES
+    if input.changed_link_types.len() > MAX_CHANGED_ENTITIES
+        || input.changed_interfaces.len() > MAX_CHANGED_ENTITIES
         || input.changed_functions.len() > MAX_CHANGED_ENTITIES
         || input.changed_actions.len() > MAX_CHANGED_ENTITIES
         || input.changed_compute_endpoints.len() > MAX_CHANGED_ENTITIES
@@ -937,6 +1397,24 @@ pub(crate) async fn analyze_foundry_change_impact(
             validate_foundry_bounded_text(value, "bundle_digest", MAX_RELEASE_OR_DIGEST_LEN)
         })
         .transpose()?;
+    let policy_digest = input
+        .policy_digest
+        .as_deref()
+        .map(|value| {
+            validate_foundry_bounded_text(value, "policy_digest", MAX_RELEASE_OR_DIGEST_LEN)
+        })
+        .transpose()?;
+    let evaluation_suite_digest = input
+        .evaluation_suite_digest
+        .as_deref()
+        .map(|value| {
+            validate_foundry_bounded_text(
+                value,
+                "evaluation_suite_digest",
+                MAX_RELEASE_OR_DIGEST_LEN,
+            )
+        })
+        .transpose()?;
 
     let mut changed_properties_json = Vec::with_capacity(input.changed_properties.len());
     for prop in &input.changed_properties {
@@ -952,6 +1430,11 @@ pub(crate) async fn analyze_foundry_change_impact(
     for field in &input.source_fields {
         source_fields_clean.push(validate_foundry_bounded_text(field, "source_fields", 256)?);
     }
+    let changed_link_types_json: Vec<Value> = input
+        .changed_link_types
+        .iter()
+        .map(normalize_changed_link_type_input)
+        .collect::<Result<_, _>>()?;
     let changed_interfaces_clean: Vec<String> = input
         .changed_interfaces
         .iter()
@@ -970,7 +1453,16 @@ pub(crate) async fn analyze_foundry_change_impact(
     let changed_compute_endpoints_clean: Vec<String> = input
         .changed_compute_endpoints
         .iter()
-        .map(|v| validate_foundry_bounded_text(v, "changed_compute_endpoints", 120))
+        .map(|v| {
+            let trimmed = validate_foundry_bounded_text(v, "changed_compute_endpoints", 120)?;
+            Uuid::parse_str(&trimmed)
+                .map(|id| id.to_string())
+                .map_err(|_| {
+                    AppError::bad_request(format!(
+                        "changed_compute_endpoints entry '{trimmed}' must be a valid UUID"
+                    ))
+                })
+        })
         .collect::<Result<_, _>>()?;
 
     let server_cfg = validate_governed_foundry_server(server, FOUNDRY_TOOL_ANALYZE_CHANGE_IMPACT)?;
@@ -1000,6 +1492,12 @@ pub(crate) async fn analyze_foundry_change_impact(
     payload.insert("sourceFields".to_string(), json!(source_fields_clean));
     if let Some(pipeline_id) = input.pipeline_id {
         payload.insert("pipelineId".to_string(), json!(pipeline_id.to_string()));
+    }
+    if !changed_link_types_json.is_empty() {
+        payload.insert(
+            "changedLinkTypes".to_string(),
+            Value::Array(changed_link_types_json),
+        );
     }
     if !changed_interfaces_clean.is_empty() {
         payload.insert(
@@ -1042,12 +1540,32 @@ pub(crate) async fn analyze_foundry_change_impact(
         &trace,
     )
     .await?;
-    let resolved =
-        resolve_foundry_dependency_impact(state, server.id, Some(&ontology_name), &response.result)
-            .await?;
+    let mut expected_agent_versions_by_dataset = HashMap::new();
+    for (dataset_id, target) in &input.eval_targets {
+        if let Some(av_id) = target.agent_version_id {
+            expected_agent_versions_by_dataset.insert(*dataset_id, av_id.to_string());
+        }
+    }
+    let evidence_expectation = EvalEvidenceExpectation {
+        candidate_bundle_digest: bundle_digest.clone(),
+        ontology_release: ontology_release.clone(),
+        policy_digest: policy_digest.clone(),
+        evaluation_suite_digest: evaluation_suite_digest.clone(),
+        expected_agent_versions_by_dataset,
+    };
+    let resolved = resolve_foundry_dependency_impact(
+        state,
+        server.id,
+        Some(&ontology_name),
+        &response.result,
+        &evidence_expectation,
+    )
+    .await?;
     let foundry_impact = resolved.foundry_impact;
     let impacted_workflows = resolved.impacted_workflows;
     let mut required_eval_datasets = resolved.required_eval_datasets;
+    let matched_runs_by_dataset = resolved.matched_runs_by_dataset;
+    let dataset_workflow_versions = resolved.dataset_workflow_versions;
     let workflows_by_id = resolved.workflows_by_id;
 
     let mut triggered_eval_runs = Vec::new();
@@ -1066,6 +1584,20 @@ pub(crate) async fn analyze_foundry_change_impact(
         }
 
         for entry in &required_entries {
+            let bound_policy_digest = policy_digest.clone().or_else(|| {
+                (!entry.policy_names.is_empty())
+                    .then(|| sha256_hex_json(&json!(entry.policy_names)))
+            });
+            let bound_evidence = EvaluationEvidence {
+                candidate_bundle_digest: bundle_digest.clone(),
+                ontology_release: ontology_release.clone(),
+                agent_version: None,
+                workflow_version: dataset_workflow_versions.get(&entry.dataset_id).cloned(),
+                dataset_revision: None,
+                evaluation_suite_digest: evaluation_suite_digest.clone(),
+                policy_digest: bound_policy_digest,
+                execution_result: None,
+            };
             let resolved_run_input =
                 if let Some(override_target) = input.eval_targets.get(&entry.dataset_id) {
                     Some(CreateEvalRun {
@@ -1077,6 +1609,7 @@ pub(crate) async fn analyze_foundry_change_impact(
                             .label
                             .clone()
                             .or_else(|| Some(format!("foundry-impact:{ontology_name}"))),
+                        evaluation_evidence: Some(bound_evidence),
                         ..Default::default()
                     })
                 } else if let Some(default_agent_id) = input.default_agent_id {
@@ -1086,6 +1619,7 @@ pub(crate) async fn analyze_foundry_change_impact(
                         runtime_adapter: None,
                         runtime_profile_id: None,
                         label: Some(format!("foundry-impact:{ontology_name}")),
+                        evaluation_evidence: Some(bound_evidence),
                         ..Default::default()
                     })
                 } else {
@@ -1099,6 +1633,7 @@ pub(crate) async fn analyze_foundry_change_impact(
                             runtime_adapter: wf.runtime_adapter.clone(),
                             runtime_profile_id: None,
                             label: Some(format!("foundry-impact:{ontology_name}:{}", wf.name)),
+                            evaluation_evidence: Some(bound_evidence),
                             ..Default::default()
                         })
                 };
@@ -1116,6 +1651,7 @@ pub(crate) async fn analyze_foundry_change_impact(
                         "no agent_id resolved (provide default_agent_id or eval_targets override)"
                             .to_string(),
                     ),
+                    evaluation_evidence: None,
                 });
                 continue;
             };
@@ -1144,6 +1680,7 @@ pub(crate) async fn analyze_foundry_change_impact(
                     reason: Some(
                         "resolved eval agent team does not match MCP server team".to_string(),
                     ),
+                    evaluation_evidence: None,
                 });
                 continue;
             }
@@ -1167,6 +1704,7 @@ pub(crate) async fn analyze_foundry_change_impact(
                     "eval run gate failed ({gate_detail}); drift_ok={drift_ok}"
                 ))
             };
+            let run_evidence = Some(extract_run_evaluation_evidence(&eval_run));
             triggered_eval_runs.push(TriggeredImpactEvalRun {
                 dataset_id: entry.dataset_id,
                 dataset_name: entry.name.clone(),
@@ -1176,11 +1714,12 @@ pub(crate) async fn analyze_foundry_change_impact(
                 score,
                 passed,
                 reason,
+                evaluation_evidence: run_evidence,
             });
         }
     }
 
-    // Refresh latest_eval_run_* fields if eval runs were triggered
+    // Refresh latest_eval_run_* and matched_eval_run_* fields if eval runs were triggered
     if !triggered_eval_runs.is_empty() {
         let triggered_by_dataset: HashMap<Uuid, &TriggeredImpactEvalRun> = triggered_eval_runs
             .iter()
@@ -1193,6 +1732,12 @@ pub(crate) async fn analyze_foundry_change_impact(
                 entry.latest_eval_run_id = Some(run_id);
                 entry.latest_eval_status = Some(triggered.status.clone());
                 entry.latest_eval_score = triggered.score;
+                entry.matched_eval_run_id = Some(run_id);
+                entry.matched_eval_status = Some(triggered.status.clone());
+                entry.matched_eval_score = triggered.score;
+                entry.evidence_status = "matched".to_string();
+                entry.evidence_mismatch_reasons.clear();
+                entry.evaluation_evidence = triggered.evaluation_evidence.clone();
             }
         }
     }
@@ -1206,34 +1751,46 @@ pub(crate) async fn analyze_foundry_change_impact(
             "impact analysis matched zero required eval datasets while require_matched_targets=true",
         ));
     }
-    let (passed_count, failed_count, missing_count) = if input.trigger_evals {
+    let (passed_count, failed_count, stale_count, missing_count) = if input.trigger_evals {
         let passed = triggered_eval_runs.iter().filter(|run| run.passed).count();
         let missing = triggered_eval_runs
             .iter()
             .filter(|run| run.eval_run_id.is_none())
             .count();
         let failed = triggered_eval_runs.len() - passed - missing;
-        (passed, failed, missing)
+        (passed, failed, 0usize, missing)
     } else {
         let mut passed = 0usize;
         let mut failed = 0usize;
+        let mut stale = 0usize;
         let mut missing = 0usize;
         for entry in required_eval_datasets
             .iter()
             .filter(|entry| entry.required_for_gate)
         {
-            match (entry.latest_eval_status.as_deref(), entry.latest_eval_score) {
-                (Some("completed"), Some(score)) if score.is_finite() && score >= min_score => {
-                    passed += 1;
+            match entry.evidence_status.as_str() {
+                "matched" => {
+                    if let Some(run) = matched_runs_by_dataset.get(&entry.dataset_id) {
+                        let drift_ok = run.details.pointer("/drift/status").and_then(Value::as_str)
+                            != Some("regressed");
+                        if validate_eval_run_release_gate(run, min_score).is_ok() && drift_ok {
+                            passed += 1;
+                        } else {
+                            failed += 1;
+                        }
+                    } else {
+                        failed += 1;
+                    }
                 }
-                (Some(_), _) => failed += 1,
-                (None, _) => missing += 1,
+                "stale" => stale += 1,
+                _ => missing += 1,
             }
         }
-        (passed, failed, missing)
+        (passed, failed, stale, missing)
     };
     let all_required_evals_passed = required_dataset_count > 0
         && failed_count == 0
+        && stale_count == 0
         && missing_count == 0
         && passed_count == required_dataset_count;
 
@@ -1245,6 +1802,7 @@ pub(crate) async fn analyze_foundry_change_impact(
         triggered_count: triggered_eval_runs.len(),
         passed_count,
         failed_count,
+        stale_count,
         missing_count,
         all_required_evals_passed,
     };
@@ -1317,4 +1875,115 @@ pub(crate) async fn analyze_foundry_change_impact(
         gate_summary,
         analyzed_at,
     })
+}
+
+#[cfg(test)]
+mod governance_contract_tests {
+    use super::*;
+
+    fn validate_contract_impact_fixture(payload: &Value) -> Result<(), AppError> {
+        let obj = payload
+            .as_object()
+            .ok_or_else(|| AppError::bad_request("payload must be object"))?;
+        if let Some(endpoints) = obj.get("changedComputeEndpoints").and_then(Value::as_array) {
+            if endpoints.len() > MAX_CHANGED_ENTITIES {
+                return Err(AppError::bad_request("changedComputeEndpoints exceeds max"));
+            }
+            for item in endpoints {
+                let raw = item
+                    .as_str()
+                    .ok_or_else(|| AppError::bad_request("endpoint must be string"))?;
+                Uuid::parse_str(raw)
+                    .map_err(|_| AppError::bad_request("endpoint must be valid UUID"))?;
+            }
+        }
+        if let Some(links) = obj.get("changedLinkTypes").and_then(Value::as_array) {
+            if links.len() > MAX_CHANGED_ENTITIES {
+                return Err(AppError::bad_request("changedLinkTypes exceeds max"));
+            }
+            for item in links {
+                let parsed: FoundryChangedLinkTypeInput = serde_json::from_value(item.clone())
+                    .map_err(|e| AppError::bad_request(e.to_string()))?;
+                let _ = normalize_changed_link_type_input(&parsed)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn conforms_to_shared_mdn_governance_contracts_v1_fixtures() {
+        let raw =
+            include_str!("../../../contracts/ontology-governance/mdn-governance-contracts-v1.json");
+        let contract: Value = serde_json::from_str(raw).expect("valid contract JSON");
+        assert_eq!(contract["contract"], json!("mdn-governance-contracts-v1"));
+        assert_eq!(
+            contract["limits"]["maxChangedComputeEndpoints"].as_u64(),
+            Some(MAX_CHANGED_ENTITIES as u64)
+        );
+        for case in contract["fixtures"]["analyzeChangeImpact"]["valid"]
+            .as_array()
+            .expect("valid cases")
+        {
+            let name = case["name"].as_str().unwrap_or("unnamed");
+            validate_contract_impact_fixture(&case["payload"])
+                .unwrap_or_else(|e| panic!("valid fixture '{name}' rejected: {e:?}"));
+        }
+        for case in contract["fixtures"]["analyzeChangeImpact"]["invalid"]
+            .as_array()
+            .expect("invalid cases")
+        {
+            let name = case["name"].as_str().unwrap_or("unnamed");
+            assert!(
+                validate_contract_impact_fixture(&case["payload"]).is_err(),
+                "invalid fixture '{name}' should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn link_type_object_set_and_query_dependencies_match_blast_radius() {
+        let report = parse_foundry_impact_report(&json!({
+            "affectedObjectTypes": ["Contract"],
+            "affectedLinkTypes": ["ContractHasDeliverable"],
+            "affectedObjectSets": [{ "id": "00000000-0000-4000-8000-000000000123", "name": "ContractDeliverables", "mode": "dynamic" }],
+            "affectedQueries": [{ "id": "QueryContractDeliverables", "kind": "ontology_sql_function", "name": "QueryContractDeliverables" }]
+        }))
+        .expect("parse impact report");
+        let empty_props = BTreeSet::new();
+        let make_dep = |kind: &str, rref: &str| FoundryOntologyDependency {
+            id: Uuid::new_v4(),
+            tenant_id: Uuid::new_v4(),
+            team_id: Uuid::new_v4(),
+            mcp_server_id: Uuid::new_v4(),
+            ontology_name: "ForgeDeliveryOps".to_string(),
+            target_kind: "workflow_definition".to_string(),
+            target_id: Uuid::new_v4(),
+            resource_kind: kind.to_string(),
+            resource_ref: rref.to_string(),
+            required_for_gate: true,
+            policy_name: None,
+            created_by: "tester".to_string(),
+            created_at: Utc::now(),
+        };
+        assert!(dependency_matches_blast_radius(
+            &make_dep("link_type", "ContractHasDeliverable"),
+            &report,
+            &empty_props
+        ));
+        assert!(!dependency_matches_blast_radius(
+            &make_dep("link_type", "CustomerHasContract"),
+            &report,
+            &empty_props
+        ));
+        assert!(dependency_matches_blast_radius(
+            &make_dep("object_set", "00000000-0000-4000-8000-000000000123"),
+            &report,
+            &empty_props
+        ));
+        assert!(dependency_matches_blast_radius(
+            &make_dep("query", "QueryContractDeliverables"),
+            &report,
+            &empty_props
+        ));
+    }
 }

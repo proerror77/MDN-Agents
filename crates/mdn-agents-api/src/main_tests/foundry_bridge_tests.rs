@@ -3998,10 +3998,162 @@ async fn foundry_dependency_crud_and_cross_repo_impact_eval_linkage_end_to_end()
     assert_eq!(all_pass["gate_summary"]["triggered_count"], json!(3));
     assert_eq!(all_pass["gate_summary"]["passed_count"], json!(3));
     assert_eq!(all_pass["gate_summary"]["failed_count"], json!(0));
+    assert_eq!(all_pass["gate_summary"]["stale_count"], json!(0));
     assert_eq!(all_pass["gate_summary"]["missing_count"], json!(0));
     assert_eq!(
         all_pass["gate_summary"]["all_required_evals_passed"],
         json!(true)
+    );
+
+    // 6b. P1-01: Candidate-bound eval evidence verification.
+    //     Trigger V1 evals bound to bundle_v1 + release_v1.
+    let bundle_v1 = "1111111111111111111111111111111111111111111111111111111111111111";
+    let bundle_v2 = "2222222222222222222222222222222222222222222222222222222222222222";
+    let (v1_trig_status, v1_trig) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/foundry/impact-analysis",
+            json!({
+                "mcp_server_id": gov_server.id,
+                "changed_properties": [{ "object_type": "Order", "property": "totalAmount" }],
+                "bundle_digest": bundle_v1,
+                "ontology_release": "rel-v1",
+                "trigger_evals": true,
+                "default_agent_id": agent_a.id,
+                "min_score": 0.8
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(
+        v1_trig_status,
+        StatusCode::OK,
+        "v1 trigger failed: {v1_trig}"
+    );
+    assert_eq!(
+        v1_trig["gate_summary"]["all_required_evals_passed"],
+        json!(true)
+    );
+    let v1_first_ev = &v1_trig["triggered_eval_runs"][0]["evaluation_evidence"];
+    assert_eq!(v1_first_ev["candidate_bundle_digest"], json!(bundle_v1));
+    assert_eq!(v1_first_ev["ontology_release"], json!("rel-v1"));
+    assert!(
+        v1_first_ev["dataset_revision"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    );
+    assert!(
+        v1_first_ev["evaluation_suite_digest"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    );
+    assert_eq!(v1_first_ev["execution_result"], json!("completed"));
+
+    // Dry-run for the SAME V1 candidate matches the bound V1 evidence and passes.
+    let (v1_dry_status, v1_dry) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/foundry/impact-analysis",
+            json!({
+                "mcp_server_id": gov_server.id,
+                "changed_properties": [{ "object_type": "Order", "property": "totalAmount" }],
+                "bundle_digest": bundle_v1,
+                "ontology_release": "rel-v1",
+                "trigger_evals": false,
+                "min_score": 0.8
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(v1_dry_status, StatusCode::OK, "v1 dry-run failed: {v1_dry}");
+    assert_eq!(v1_dry["gate_summary"]["passed_count"], json!(3));
+    assert_eq!(v1_dry["gate_summary"]["stale_count"], json!(0));
+    assert_eq!(v1_dry["gate_summary"]["missing_count"], json!(0));
+    assert_eq!(
+        v1_dry["gate_summary"]["all_required_evals_passed"],
+        json!(true)
+    );
+
+    // Dry-run for Ontology V2 MUST NOT reuse V1's passing run: marks all 3 required datasets stale!
+    let (v2_dry_status, v2_dry) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/foundry/impact-analysis",
+            json!({
+                "mcp_server_id": gov_server.id,
+                "changed_properties": [{ "object_type": "Order", "property": "totalAmount" }],
+                "bundle_digest": bundle_v2,
+                "ontology_release": "rel-v2",
+                "trigger_evals": false,
+                "min_score": 0.8
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(v2_dry_status, StatusCode::OK, "v2 dry-run failed: {v2_dry}");
+    assert_eq!(v2_dry["gate_summary"]["passed_count"], json!(0));
+    assert_eq!(v2_dry["gate_summary"]["stale_count"], json!(3));
+    assert_eq!(v2_dry["gate_summary"]["missing_count"], json!(0));
+    assert_eq!(
+        v2_dry["gate_summary"]["all_required_evals_passed"],
+        json!(false)
+    );
+    let v2_req_entry = v2_dry["required_eval_datasets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["dataset_id"] == json!(ds_direct.id))
+        .unwrap();
+    assert_eq!(v2_req_entry["evidence_status"], json!("stale"));
+    assert!(
+        v2_req_entry["latest_eval_run_id"].as_str().is_some(),
+        "latest historical run kept for reference"
+    );
+    assert!(
+        v2_req_entry["matched_eval_run_id"].is_null(),
+        "stale historical run must not be matched"
+    );
+    let mismatch_reasons: Vec<String> = v2_req_entry["evidence_mismatch_reasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .map(ToString::to_string)
+        .collect();
+    assert!(mismatch_reasons.contains(&"candidate_bundle_digest_mismatch".to_string()));
+    assert!(mismatch_reasons.contains(&"ontology_release_mismatch".to_string()));
+
+    // Dry-run without bundle_digest or ontology_release MUST NOT reuse historical runs either.
+    let (unpinned_status, unpinned) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/foundry/impact-analysis",
+            json!({
+                "mcp_server_id": gov_server.id,
+                "changed_properties": [{ "object_type": "Order", "property": "totalAmount" }],
+                "trigger_evals": false,
+                "min_score": 0.8
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(
+        unpinned_status,
+        StatusCode::OK,
+        "unpinned dry-run failed: {unpinned}"
+    );
+    assert_eq!(unpinned["gate_summary"]["stale_count"], json!(3));
+    assert_eq!(
+        unpinned["gate_summary"]["all_required_evals_passed"],
+        json!(false)
     );
 
     // 7. Delete dependency and verify audit logs
