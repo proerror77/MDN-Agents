@@ -1735,7 +1735,8 @@ impl AppState {
                 .collect::<String>()
         };
         let requested_ev = requested_evaluation_evidence.unwrap_or_default();
-        let actual_agent_version = (!agent_version_id.is_nil()).then(|| agent_version_id.to_string());
+        let actual_agent_version =
+            (!agent_version_id.is_nil()).then(|| agent_version_id.to_string());
         if let (Some(requested_ver), Some(actual_ver)) = (
             requested_ev
                 .agent_version

@@ -1799,7 +1799,10 @@ pub(crate) async fn analyze_foundry_change_impact(
         for run in &triggered_eval_runs {
             if run.eval_run_id.is_none() {
                 missing += 1;
-            } else if matches!(triggered_evidence_results.get(&run.dataset_id), Some(Err(_))) {
+            } else if matches!(
+                triggered_evidence_results.get(&run.dataset_id),
+                Some(Err(_))
+            ) {
                 stale += 1;
             } else if run.passed {
                 passed += 1;
