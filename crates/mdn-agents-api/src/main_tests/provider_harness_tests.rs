@@ -141,7 +141,7 @@ fn harness_task_grant(session_id: Uuid, agent_id: Uuid) -> TaskGrant {
     }
 }
 
-async fn persisted_harness_task_grant(state: &AppState, session: &Session) -> TaskGrant {
+pub(super) async fn persisted_harness_task_grant(state: &AppState, session: &Session) -> TaskGrant {
     let now = Utc::now();
     let definition = state
         .create_workflow_definition(WorkflowDefinition {
@@ -269,7 +269,11 @@ async fn set_harness_workflow_run_status(state: &AppState, grant: &TaskGrant, st
     }
 }
 
-async fn set_harness_workflow_step_status(state: &AppState, grant: &TaskGrant, status: &str) {
+pub(super) async fn set_harness_workflow_step_status(
+    state: &AppState,
+    grant: &TaskGrant,
+    status: &str,
+) {
     let step_id = grant
         .workflow_step_run_id
         .expect("provider harness workflow step");

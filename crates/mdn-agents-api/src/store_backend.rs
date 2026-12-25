@@ -38,6 +38,7 @@ pub(crate) struct MemoryStore {
     pub(crate) interactions:
         HashMap<Uuid, crate::store_session_interactions::MemoryInteractionIndex>,
     pub(crate) session_loop_jobs: HashMap<Uuid, SessionLoopJob>,
+    pub(crate) session_loop_active_runners: HashMap<Uuid, Uuid>,
     pub(crate) session_threads: HashMap<Uuid, SessionThread>,
     pub(crate) approvals: HashMap<Uuid, Approval>,
     pub(crate) approval_commit_tokens: HashMap<Uuid, ApprovalCommitToken>,
@@ -106,6 +107,8 @@ pub(crate) struct MemoryStore {
     pub(crate) runtime_delegated_actions: HashMap<Uuid, RuntimeDelegatedAction>,
     pub(crate) runtime_turns: HashMap<Uuid, RuntimeTurn>,
     pub(crate) foundry_ontology_dependencies: HashMap<Uuid, FoundryOntologyDependency>,
+    pub(crate) foundry_bridge_cursors:
+        HashMap<Uuid, crate::store_foundry_bridge_cursors::FoundryBridgeCursorRecord>,
     pub(crate) fde_proposals: HashMap<Uuid, FdeProposalRecord>,
     pub(crate) budget_ledger: Box<crate::store_budget_ledger::MemoryBudgetLedger>,
 }

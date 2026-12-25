@@ -105,10 +105,31 @@ async fn migration_paths_include_stage2_migrations_in_order() {
     assert!(names.contains(&"0105_runtime_turns_projection.sql"));
     assert!(names.contains(&"0106_evolve_fleet_closed_loop.sql"));
     assert!(names.contains(&"0107_foundry_dependency_link_type_object_set_query.sql"));
+    assert!(names.contains(&"0108_foundry_bridge_cursors_and_worker_fairshare.sql"));
     assert!(
         names.windows(2).all(|window| window[0] <= window[1]),
         "migrations should run lexicographically: {names:?}"
     );
+}
+
+#[test]
+fn foundry_bridge_cursors_and_worker_fairshare_migration_enforces_rls_and_indexes() {
+    let migration = include_str!(
+        "../../../../db/migrations/0108_foundry_bridge_cursors_and_worker_fairshare.sql"
+    );
+    assert!(migration.contains("CREATE TABLE IF NOT EXISTS foundry_bridge_cursors"));
+    assert!(migration.contains("revision BIGINT NOT NULL DEFAULT 0"));
+    assert!(migration.contains("ALTER TABLE foundry_bridge_cursors ENABLE ROW LEVEL SECURITY"));
+    assert!(migration.contains("ALTER TABLE foundry_bridge_cursors FORCE ROW LEVEL SECURITY"));
+    assert!(migration.contains("CREATE POLICY tenant_isolation_foundry_bridge_cursors"));
+    assert!(migration.contains("'inbound_listeners'"));
+    assert!(migration.contains("'subscribe_changes'"));
+    assert!(migration.contains("'watch_machinery_process'"));
+    assert!(migration.contains("idx_execution_jobs_tenant_fairshare_queued"));
+    assert!(migration.contains("idx_session_loop_jobs_tenant_fairshare_queued"));
+    assert!(migration.contains("CREATE TABLE IF NOT EXISTS worker_global_inflight_slots"));
+    assert!(migration.contains("mandoforge_global_inflight_count"));
+    assert!(migration.contains("active_runner_token UUID NULL"));
 }
 
 #[test]
@@ -1425,6 +1446,9 @@ fn tenant_rls_migration_covers_tracked_tables() {
         include_str!("../../../../db/migrations/0103_aip_eval_platform.sql"),
         include_str!("../../../../db/migrations/0104_aip_evolve_fleet.sql"),
         include_str!("../../../../db/migrations/0105_runtime_turns_projection.sql"),
+        include_str!(
+            "../../../../db/migrations/0108_foundry_bridge_cursors_and_worker_fairshare.sql"
+        ),
     ]
     .join("\n");
     assert!(migration.contains("mandoforge_current_tenant_id"));

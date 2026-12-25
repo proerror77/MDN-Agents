@@ -491,6 +491,7 @@ pub(crate) fn tenant_isolation_tracked_tables() -> Vec<&'static str> {
         "runtime_delegated_actions",
         "runtime_turns",
         "foundry_ontology_dependencies",
+        "foundry_bridge_cursors",
         "fde_proposals",
         "budget_policies",
         "budget_buckets",

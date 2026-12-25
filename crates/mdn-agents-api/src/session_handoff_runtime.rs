@@ -26,6 +26,11 @@ pub(crate) fn is_foundry_change_wake_event(event_type: &str) -> bool {
     )
 }
 
+pub(crate) fn is_foundry_harness_context_event(event_type: &str) -> bool {
+    is_foundry_change_wake_event(event_type)
+        || event_type == crate::foundry_event_ingestion::FOUNDRY_BRIDGE_INGESTED_EVENT_TYPE
+}
+
 pub(crate) fn derive_foundry_wake_idempotency_key(
     subscription: Uuid,
     commits_after: &str,
@@ -728,7 +733,8 @@ pub(crate) fn session_loop_reason_for_event(event_type: &str) -> Option<&str> {
         | "session.goal.updated"
         | "tool.result"
         | FOUNDRY_ONTOLOGY_CHANGES_EVENT_TYPE
-        | FOUNDRY_MACHINERY_REPLANNED_EVENT_TYPE => Some(event_type),
+        | FOUNDRY_MACHINERY_REPLANNED_EVENT_TYPE
+        | crate::foundry_event_ingestion::FOUNDRY_BRIDGE_INGESTED_EVENT_TYPE => Some(event_type),
         "agent_handoff.started" => Some("agent handoff started"),
         "approval.approved" => Some("approval approved"),
         "approval.rejected" => Some("approval rejected"),

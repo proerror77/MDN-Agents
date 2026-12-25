@@ -370,13 +370,22 @@ pub(crate) async fn run_windows(
     let events = state.list_events(id).await?;
     let windows = windows(job, &events)?;
     let policy = state.policy_for_session(id).await?;
+    let consumed_receipts: HashSet<(Option<Uuid>, Uuid)> = events
+        .iter()
+        .filter(|e| e.event_type == "foundry.wake.consumed")
+        .filter_map(|e| {
+            let grant_id = e.payload["grant_id"]
+                .as_str()
+                .and_then(|s| Uuid::parse_str(s).ok())?;
+            let event_id = e.payload["event_id"]
+                .as_str()
+                .and_then(|s| Uuid::parse_str(s).ok());
+            Some((event_id, grant_id))
+        })
+        .collect();
     for window in windows {
         let (_, grant) = Box::pin(authorized(state, id, v)).await?;
-        if events.iter().any(|e| {
-            e.event_type == "foundry.wake.consumed"
-                && e.payload["event_id"] == json!(window.trigger_event_id)
-                && e.payload["grant_id"] == json!(grant.id)
-        }) {
+        if consumed_receipts.contains(&(window.trigger_event_id, grant.id)) {
             continue;
         }
         let seconds = grant
@@ -667,20 +676,31 @@ pub(crate) fn admit(
         let previous=ledger.entries.iter().filter(|e|e.details.get("grantId")==Some(&json!(grant.id))).count();
         let mut used=previous.max(usize::try_from(grant.turns_used).map_err(|_|deny())?);
         let mut available=remaining;
+        let mut wake_event_to_entry: HashMap<String, usize> = HashMap::new();
+        for (idx, entry) in ledger.entries.iter().enumerate() {
+            if let Some(arr) = entry.details.get("wakeEvents").and_then(Value::as_array) {
+                for ev in arr.iter().filter_map(Value::as_str) {
+                    wake_event_to_entry.entry(ev.to_string()).or_insert(idx);
+                }
+            }
+        }
         for key in keys {
             let event=digest(key);
-            if let Some(existing)=ledger.entries.iter().find(|e|e.details.get("wakeEvents").is_some_and(|v|v.as_array().is_some_and(|a|a.contains(&json!(event))))) {
+            if let Some(&idx)=wake_event_to_entry.get(&event) {
+                let existing = &ledger.entries[idx];
                 if existing.details.get("grantId")!=Some(&json!(grant.id)) || existing.details.get("sessionId")!=Some(&json!(b.session_id)) {return Err(deny())}
                 continue
             }
             if used>=usize::try_from(limit).map_err(|_|deny())? {return Err(paused())}
             used+=1;
             available=available.checked_sub(RESERVED).ok_or_else(paused)?;
+            let new_idx = ledger.entries.len();
             ledger.entries.push(serde_json::from_value(json!({
                 "batch":format!("wake-{}",Uuid::new_v4()),"scope":b.ontology,"agentVersion":b.agent_version_id,
                 "model":MODEL,"sessionId":b.session_id,"grantId":grant.id,"wakeEvents":[event],
                 "reservedNanoUSD":RESERVED,"status":"admitted","reservedAt":Utc::now()
             }))?);
+            wake_event_to_entry.insert(event, new_idx);
         }
         Ok(())
     }).map_err(|err| if is_paused(&err) {err} else {paused()})
@@ -697,10 +717,35 @@ async fn accepted_replay(
 ) -> Result<Option<Vec<SessionEvent>>, AppError> {
     let events = state.list_events(id).await?;
     let jobs = state.list_session_loop_jobs_for_session(id).await?;
+    let events_by_id: HashMap<Uuid, &SessionEvent> =
+        events.iter().map(|event| (event.id, event)).collect();
+    let consumed_event_ids: HashSet<Uuid> = events
+        .iter()
+        .filter(|receipt| {
+            receipt.event_type == "foundry.wake.consumed"
+                && receipt.payload["grant_id"] == json!(grant)
+                && receipt.payload["consumed"] == true
+        })
+        .filter_map(|receipt| {
+            receipt.payload["event_id"]
+                .as_str()
+                .and_then(|s| Uuid::parse_str(s).ok())
+        })
+        .collect();
+    let active_windows: Vec<(i64, i64)> = jobs
+        .iter()
+        .filter(|job| {
+            matches!(
+                job.status,
+                SessionLoopJobStatus::Queued | SessionLoopJobStatus::Running
+            )
+        })
+        .filter_map(|job| Some((job.pending_event_seq_start?, job.pending_event_seq_end?)))
+        .collect();
     let mut accepted = Vec::with_capacity(batch.len());
     for (key, payload) in batch {
         let expected = derive_foundry_wake_event_id(id, key);
-        let Some(event) = events.iter().find(|event| event.id == expected) else {
+        let Some(&event) = events_by_id.get(&expected) else {
             return Ok(None);
         };
         crate::store_events::validate_idempotent_event_identity(
@@ -711,23 +756,10 @@ async fn accepted_replay(
             "foundry.ontology_changes",
             payload,
         )?;
-        let pending = jobs.iter().any(|job| {
-            matches!(
-                job.status,
-                SessionLoopJobStatus::Queued | SessionLoopJobStatus::Running
-            ) && job
-                .pending_event_seq_start
-                .is_some_and(|start| start <= event.seq)
-                && job
-                    .pending_event_seq_end
-                    .is_some_and(|end| end >= event.seq)
-        });
-        let consumed = events.iter().any(|receipt| {
-            receipt.event_type == "foundry.wake.consumed"
-                && receipt.payload["event_id"] == json!(expected)
-                && receipt.payload["grant_id"] == json!(grant)
-                && receipt.payload["consumed"] == true
-        });
+        let pending = active_windows
+            .iter()
+            .any(|&(start, end)| start <= event.seq && end >= event.seq);
+        let consumed = consumed_event_ids.contains(&expected);
         if !pending && !consumed {
             return Ok(None);
         }

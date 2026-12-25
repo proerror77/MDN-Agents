@@ -714,7 +714,7 @@ fn harness_recent_foundry_changes(
     events
         .iter()
         .rev()
-        .filter(|event| is_foundry_change_wake_event(&event.event_type))
+        .filter(|event| is_foundry_harness_context_event(&event.event_type))
         .filter(|event| pending_event_seq_end.is_none_or(|end| event.seq <= end))
         .map(|event| {
             json!({
@@ -1066,7 +1066,7 @@ pub(crate) async fn build_harness_context(
             })
     });
     let refresh_context = pending_events.iter().any(|event| {
-        event.event_type == "user.message" || is_foundry_change_wake_event(&event.event_type)
+        event.event_type == "user.message" || is_foundry_harness_context_event(&event.event_type)
     }) || context_packet_refresh_is_deferred(events);
     let (task_grant_id, context_packet_id, rendered_context_packet, provider_tool_names) =
         build_provider_context_packet(state, session_id, refresh_context).await?;
@@ -2544,37 +2544,31 @@ async fn env_fallback_estimated_cost_usd_micros_since(
     since: DateTime<Utc>,
 ) -> Result<u128, AppError> {
     let mut cost_micros = 0u128;
-    for session in state.list_sessions().await? {
-        for event in state.list_events(session.id).await? {
-            if event.created_at < since {
-                continue;
-            }
-            if event.payload.get("provider").and_then(Value::as_str) != Some(provider_name) {
-                continue;
-            }
-            if event.event_type == "llm.request" {
-                cost_micros =
-                    cost_micros.saturating_add(event_llm_request_cost_usd_micros(pricing)?);
-            }
-            if event.event_type == "llm.response" {
-                let prompt_tokens = event
-                    .payload
-                    .get("usage")
-                    .and_then(|usage| usage.get("prompt_tokens"))
-                    .and_then(Value::as_i64)
-                    .unwrap_or(0);
-                let completion_tokens = event
-                    .payload
-                    .get("usage")
-                    .and_then(|usage| usage.get("completion_tokens"))
-                    .and_then(Value::as_i64)
-                    .unwrap_or(0);
-                cost_micros = cost_micros.saturating_add(event_llm_response_token_cost_usd_micros(
-                    pricing,
-                    prompt_tokens,
-                    completion_tokens,
-                )?);
-            }
+    for event in state.list_llm_events_since(since).await? {
+        if event.payload.get("provider").and_then(Value::as_str) != Some(provider_name) {
+            continue;
+        }
+        if event.event_type == "llm.request" {
+            cost_micros = cost_micros.saturating_add(event_llm_request_cost_usd_micros(pricing)?);
+        }
+        if event.event_type == "llm.response" {
+            let prompt_tokens = event
+                .payload
+                .get("usage")
+                .and_then(|usage| usage.get("prompt_tokens"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            let completion_tokens = event
+                .payload
+                .get("usage")
+                .and_then(|usage| usage.get("completion_tokens"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            cost_micros = cost_micros.saturating_add(event_llm_response_token_cost_usd_micros(
+                pricing,
+                prompt_tokens,
+                completion_tokens,
+            )?);
         }
     }
     Ok(cost_micros)
@@ -2873,42 +2867,32 @@ pub(crate) async fn provider_estimated_cost_usd_micros_since(
 ) -> Result<u128, AppError> {
     let mut prices = HashMap::new();
     let mut cost_micros = 0u128;
-    for session in state.list_sessions().await? {
-        for event in state.list_events(session.id).await? {
-            if event.created_at < since {
-                continue;
-            }
-            if event.payload.get("provider").and_then(Value::as_str) != Some(provider.name.as_str())
-            {
-                continue;
-            }
-            if !matches!(event.event_type.as_str(), "llm.request" | "llm.response") {
-                continue;
-            }
-            let pricing = resolve_stored_provider_event_pricing(provider, &event, &mut prices)?;
-            if event.event_type == "llm.request" {
-                cost_micros =
-                    cost_micros.saturating_add(event_llm_request_cost_usd_micros(pricing)?);
-            }
-            if event.event_type == "llm.response" {
-                let prompt_tokens = event
-                    .payload
-                    .get("usage")
-                    .and_then(|usage| usage.get("prompt_tokens"))
-                    .and_then(Value::as_i64)
-                    .unwrap_or(0);
-                let completion_tokens = event
-                    .payload
-                    .get("usage")
-                    .and_then(|usage| usage.get("completion_tokens"))
-                    .and_then(Value::as_i64)
-                    .unwrap_or(0);
-                cost_micros = cost_micros.saturating_add(event_llm_response_token_cost_usd_micros(
-                    pricing,
-                    prompt_tokens,
-                    completion_tokens,
-                )?);
-            }
+    for event in state.list_llm_events_since(since).await? {
+        if event.payload.get("provider").and_then(Value::as_str) != Some(provider.name.as_str()) {
+            continue;
+        }
+        let pricing = resolve_stored_provider_event_pricing(provider, &event, &mut prices)?;
+        if event.event_type == "llm.request" {
+            cost_micros = cost_micros.saturating_add(event_llm_request_cost_usd_micros(pricing)?);
+        }
+        if event.event_type == "llm.response" {
+            let prompt_tokens = event
+                .payload
+                .get("usage")
+                .and_then(|usage| usage.get("prompt_tokens"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            let completion_tokens = event
+                .payload
+                .get("usage")
+                .and_then(|usage| usage.get("completion_tokens"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            cost_micros = cost_micros.saturating_add(event_llm_response_token_cost_usd_micros(
+                pricing,
+                prompt_tokens,
+                completion_tokens,
+            )?);
         }
     }
     Ok(cost_micros)

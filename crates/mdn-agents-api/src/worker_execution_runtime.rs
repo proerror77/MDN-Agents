@@ -308,6 +308,15 @@ pub(crate) async fn run_execution_job_with_lease_renewal(
     worker_id: &str,
 ) -> Result<crate::execution_queue::ExecutionJob, AppError> {
     let claimed = claim_execution_job(state, job_id, worker_id).await?;
+    run_claimed_execution_job_with_lease_renewal(state, claimed, worker_id).await
+}
+
+pub(crate) async fn run_claimed_execution_job_with_lease_renewal(
+    state: &AppState,
+    claimed: crate::execution_queue::ExecutionJob,
+    worker_id: &str,
+) -> Result<crate::execution_queue::ExecutionJob, AppError> {
+    let job_id = claimed.id;
     let claim_generation = claimed.claim_generation;
     let work = run_claimed_execution_job(state, &claimed, worker_id);
     tokio::pin!(work);

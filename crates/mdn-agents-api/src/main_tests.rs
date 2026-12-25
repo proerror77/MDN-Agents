@@ -125,6 +125,8 @@ mod tenant_worker_controller_tests;
 mod unified_budget_ledger_tests;
 #[path = "main_tests/wave1_budgets_and_brakes_tests.rs"]
 mod wave1_budgets_and_brakes_tests;
+#[path = "main_tests/wave2_a4_tests.rs"]
+mod wave2_a4_tests;
 #[path = "main_tests/worker_readiness_tests.rs"]
 mod worker_readiness_tests;
 #[path = "main_tests/workflow_pack_lifecycle_postgres_tests.rs"]
