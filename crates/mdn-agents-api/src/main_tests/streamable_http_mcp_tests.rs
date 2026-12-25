@@ -4479,3 +4479,236 @@ async fn wave1_a3_round2_deterministic_428_431_and_non_retryable_429_wire_behavi
     crate::mcp_circuit_breaker::global_warm_mcp_circuit_breaker().reset_endpoint(&endpoint_url);
     server_handle.abort();
 }
+
+#[tokio::test]
+async fn wave1_a3_round3_null_alias_never_masks_has_more_or_next_cursor_in_sync_and_eval() {
+    let _env_guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _g_hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
+
+    let mode = Arc::new(tokio::sync::Mutex::new("initial".to_string()));
+    let mode_clone = Arc::clone(&mode);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind round3 null-alias mock");
+    let addr = listener.local_addr().expect("addr");
+    let endpoint_url = format!("http://{addr}/mcp");
+
+    let router = Router::new().route(
+        "/mcp",
+        post(move |Json(payload): Json<Value>| {
+            let mode_clone = Arc::clone(&mode_clone);
+            async move {
+                let method = payload
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let id = payload.get("id").cloned().unwrap_or(json!(1));
+                match method {
+                    "initialize" => (
+                        StatusCode::OK,
+                        [("mcp-session-id", "round3-null-alias-sess")],
+                        Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "protocolVersion": "2025-06-18",
+                                "capabilities": { "tools": {} },
+                                "serverInfo": { "name": "round3-mock", "version": "1.0.0" }
+                            }
+                        })),
+                    )
+                        .into_response(),
+                    "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
+                    "tools/call" => {
+                        let current_mode = mode_clone.lock().await.clone();
+                        let structured = match current_mode.as_str() {
+                            "initial" => json!({
+                                "releaseId": "rel-r3-v1",
+                                "items": [
+                                    {
+                                        "ref": { "type": "Opportunity", "id": "opp-r3-1" },
+                                        "revision": 1,
+                                        "properties": { "name": "Round 3 Deal", "stage": "Qualified" }
+                                    }
+                                ],
+                                "hasMore": false
+                            }),
+                            "null_has_more_alias" => json!({
+                                "releaseId": "rel-r3-v2",
+                                "items": [],
+                                "hasMore": null,
+                                "has_more": true
+                            }),
+                            "null_next_cursor_alias" => json!({
+                                "releaseId": "rel-r3-v3",
+                                "items": [
+                                    {
+                                        "ref": { "type": "Opportunity", "id": "one" },
+                                        "revision": 2,
+                                        "properties": { "name": "Partial Deal", "stage": "Discovery" }
+                                    }
+                                ],
+                                "nextCursor": null,
+                                "next_cursor": "pg2"
+                            }),
+                            _ => json!({ "items": [], "hasMore": false }),
+                        };
+                        Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "structuredContent": structured,
+                                "isError": false
+                            }
+                        }))
+                        .into_response()
+                    }
+                    _ => StatusCode::BAD_REQUEST.into_response(),
+                }
+            }
+        }),
+    );
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    crate::mcp_circuit_breaker::global_warm_mcp_circuit_breaker().reset_endpoint(&endpoint_url);
+
+    let mut state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    state.mcp_gateway_config = None;
+    let app = build_router(state.clone());
+
+    let team = create_test_team(app.clone(), None, "A3 Round3 Team", "a3-round3-team").await;
+    let mcp_srv: McpServerRecord = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/teams/{}/mcp-servers", team.id),
+            json!({
+                "name": "a3-round3-foundry",
+                "transport": "streamable_http",
+                "config": {
+                    "endpoint": endpoint_url,
+                    "timeout_seconds": 5,
+                    "pinned_ontology": "OperationForge"
+                },
+                "tool_allowlist": ["query_ontology"]
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    let source: SemanticSource = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/semantic-sources",
+            json!({
+                "source_type": "mcp_source",
+                "source_uri": format!("mcp://a3-round3-foundry/{}", mcp_srv.id),
+                "display_name": "A3 Round3 Source",
+                "owner_type": "team",
+                "owner_id": team.id
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+
+    // 1. Seed 1 active projected object.
+    let (sync1_status, sync1) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/semantic-sources/{}/sync-foundry", source.id),
+            json!({
+                "mcp_server_id": mcp_srv.id,
+                "object_type": "Opportunity",
+                "where": {},
+                "mark_missing_stale": true
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(sync1_status, StatusCode::OK, "initial sync failed: {sync1}");
+
+    let before_source = state
+        .get_semantic_source(source.id)
+        .await
+        .expect("before source");
+    let before_objects = state.list_semantic_objects().await.expect("before objects");
+    let before_snapshot: Vec<(Uuid, String, String, chrono::DateTime<Utc>)> = before_objects
+        .iter()
+        .filter(|o| o.source_id == Some(source.id))
+        .map(|o| (o.id, o.status.clone(), o.freshness.clone(), o.updated_at))
+        .collect();
+    assert_eq!(before_snapshot.len(), 1);
+
+    // 2. `{ items: [], hasMore: null, has_more: true }` MUST fail closed in foundry_bridge sync
+    //    WITHOUT marking existing projections stale or advancing freshness/last_ingested_at!
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    *mode.lock().await = "null_has_more_alias".to_string();
+    let (sync2_status, sync2) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/semantic-sources/{}/sync-foundry", source.id),
+            json!({
+                "mcp_server_id": mcp_srv.id,
+                "object_type": "Opportunity",
+                "where": {},
+                "mark_missing_stale": true
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(
+        sync2_status,
+        StatusCode::CONFLICT,
+        "hasMore:null + has_more:true must fail closed in sync-foundry: {sync2}"
+    );
+    assert_eq!(sync2["code"], json!("TRUNCATED_SYNC_RESULT"));
+
+    let after_source = state
+        .get_semantic_source(source.id)
+        .await
+        .expect("after source");
+    assert_eq!(
+        after_source.last_ingested_at,
+        before_source.last_ingested_at
+    );
+    assert_eq!(after_source.freshness, before_source.freshness);
+    let after_objects = state.list_semantic_objects().await.expect("after objects");
+    let after_snapshot: Vec<(Uuid, String, String, chrono::DateTime<Utc>)> = after_objects
+        .iter()
+        .filter(|o| o.source_id == Some(source.id))
+        .map(|o| (o.id, o.status.clone(), o.freshness.clone(), o.updated_at))
+        .collect();
+    assert_eq!(after_snapshot, before_snapshot);
+
+    // 3. `{ items: [{ id: "one" }], nextCursor: null, next_cursor: "pg2" }` MUST be rejected
+    //    by eval_foundry_trial (not accepted as complete)!
+    *mode.lock().await = "null_next_cursor_alias".to_string();
+    let eval_err = crate::eval_foundry_trial::fetch_foundry_evaluation_cases_from_set(
+        &state,
+        mcp_srv.id,
+        Some("Opportunity"),
+        None,
+        None,
+        None,
+        20,
+    )
+    .await
+    .expect_err("nextCursor:null + next_cursor:pg2 must be rejected by eval_foundry_trial");
+    assert_eq!(eval_err.status, StatusCode::CONFLICT);
+    assert!(eval_err.execution_outcome_known);
+    assert_eq!(
+        eval_err.error_code.as_deref(),
+        Some("TRUNCATED_EVAL_SET_RESULT")
+    );
+
+    crate::mcp_circuit_breaker::global_warm_mcp_circuit_breaker().reset_endpoint(&endpoint_url);
+    server_handle.abort();
+}

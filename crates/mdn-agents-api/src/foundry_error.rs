@@ -367,14 +367,9 @@ fn parse_foundry_payload_from_object(obj: &Map<String, Value>, out: &mut ParsedF
             extract_u64_field(obj, &["limit", "maxObjects", "max_objects", "maxLimit"]);
     }
     if out.next_cursor.is_none() {
-        out.next_cursor = obj
-            .get("nextCursor")
-            .or_else(|| obj.get("next_cursor"))
-            .or_else(|| obj.get("cursor"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-            .map(ToString::to_string);
+        out.next_cursor =
+            first_non_empty_string_alias(obj, &["nextCursor", "next_cursor", "cursor"])
+                .map(ToString::to_string);
     }
 }
 
@@ -815,6 +810,28 @@ pub(crate) fn build_degraded_object_set_limit_result(
     payload
 }
 
+/// Returns `true` if ANY alias key in `keys` is present with boolean `true`.
+/// Never allows a sibling `Value::Null` (or non-bool) alias to mask a valid `true`.
+pub(crate) fn any_true_bool_alias(obj: &Map<String, Value>, keys: &[&str]) -> bool {
+    keys.iter()
+        .any(|key| obj.get(*key).and_then(Value::as_bool) == Some(true))
+}
+
+/// Returns the first non-empty trimmed string across `keys`, ignoring `Value::Null`,
+/// non-string values, and empty/whitespace-only strings so a null/empty alias never
+/// masks a valid sibling alias.
+pub(crate) fn first_non_empty_string_alias<'a>(
+    obj: &'a Map<String, Value>,
+    keys: &[&str],
+) -> Option<&'a str> {
+    keys.iter().find_map(|key| {
+        obj.get(*key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+    })
+}
+
 pub(crate) fn enrich_truncated_graph_result(
     tool_name: &str,
     applied_limit: Option<u64>,
@@ -827,22 +844,9 @@ pub(crate) fn enrich_truncated_graph_result(
         return result;
     };
 
-    let has_more = obj
-        .get("hasMore")
-        .or_else(|| obj.get("has_more"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let already_truncated = obj
-        .get("truncated")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let next_cursor = obj
-        .get("nextCursor")
-        .or_else(|| obj.get("next_cursor"))
-        .or_else(|| obj.get("cursor"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
+    let has_more = any_true_bool_alias(obj, &["hasMore", "has_more"]);
+    let already_truncated = any_true_bool_alias(obj, &["truncated"]);
+    let next_cursor = first_non_empty_string_alias(obj, &["nextCursor", "next_cursor", "cursor"])
         .map(ToString::to_string);
 
     if has_more || already_truncated || next_cursor.is_some() {
@@ -852,14 +856,21 @@ pub(crate) fn enrich_truncated_graph_result(
         {
             obj.insert("applied_limit".to_string(), json!(limit));
         }
-        if !obj.contains_key("next_cursor") {
-            obj.insert(
-                "next_cursor".to_string(),
-                match next_cursor {
-                    Some(c) => Value::String(c),
-                    None => Value::Null,
-                },
-            );
+        let existing_next_cursor_non_empty = obj
+            .get("next_cursor")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_some_and(|v| !v.is_empty());
+        if !existing_next_cursor_non_empty {
+            match next_cursor {
+                Some(c) => {
+                    obj.insert("next_cursor".to_string(), Value::String(c));
+                }
+                None if !obj.contains_key("next_cursor") => {
+                    obj.insert("next_cursor".to_string(), Value::Null);
+                }
+                None => {}
+            }
         }
         if !obj.contains_key("narrowing_hint") {
             obj.insert(
@@ -1067,6 +1078,30 @@ mod tests {
             json!({ "items": [{"id": "opp-1"}] }),
         );
         assert!(non_truncated.get("truncated").is_none());
+
+        // Null aliases must NEVER mask valid sibling aliases!
+        let null_has_more = enrich_truncated_graph_result(
+            "query_ontology",
+            Some(50),
+            json!({ "items": [], "hasMore": null, "has_more": true }),
+        );
+        assert_eq!(null_has_more["truncated"], json!(true));
+
+        let null_next_cursor = enrich_truncated_graph_result(
+            "query_ontology",
+            Some(50),
+            json!({ "items": [{"id": "one"}], "nextCursor": null, "next_cursor": "pg2" }),
+        );
+        assert_eq!(null_next_cursor["truncated"], json!(true));
+        assert_eq!(null_next_cursor["next_cursor"], json!("pg2"));
+
+        let null_snake_cursor = enrich_truncated_graph_result(
+            "query_ontology",
+            Some(50),
+            json!({ "items": [{"id": "one"}], "next_cursor": null, "nextCursor": "pg3" }),
+        );
+        assert_eq!(null_snake_cursor["truncated"], json!(true));
+        assert_eq!(null_snake_cursor["next_cursor"], json!("pg3"));
     }
 
     #[test]

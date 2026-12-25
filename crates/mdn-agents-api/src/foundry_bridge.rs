@@ -1683,11 +1683,15 @@ pub(crate) async fn sync_semantic_source_from_foundry(
                 collected.push(parsed);
             }
 
-            let raw_page_cursor = resp_obj
-                .get("cursor")
-                .filter(|v| !v.is_null())
-                .or_else(|| resp_obj.get("nextCursor").filter(|v| !v.is_null()))
-                .or_else(|| resp_obj.get("next_cursor").filter(|v| !v.is_null()));
+            let non_null_cursor_values: Vec<&Value> = ["cursor", "nextCursor", "next_cursor"]
+                .iter()
+                .filter_map(|key| resp_obj.get(*key).filter(|v| !v.is_null()))
+                .collect();
+            let raw_page_cursor = non_null_cursor_values
+                .iter()
+                .copied()
+                .find(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()))
+                .or_else(|| non_null_cursor_values.first().copied());
             let page_cursor = match raw_page_cursor {
                 None => None,
                 Some(Value::String(raw)) => {
@@ -1713,15 +1717,10 @@ pub(crate) async fn sync_semantic_source_from_foundry(
                 }
             };
 
-            let response_truncated = resp_obj
-                .get("truncated")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-                || resp_obj
-                    .get("hasMore")
-                    .or_else(|| resp_obj.get("has_more"))
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
+            let response_truncated = crate::foundry_error::any_true_bool_alias(
+                resp_obj,
+                &["truncated", "hasMore", "has_more"],
+            );
 
             if hit_object_cap {
                 // Mid-page truncation dropped items before page_cursor; do not emit a misleading cursor.
@@ -2234,23 +2233,14 @@ async fn fetch_live_foundry_object_revision(
                 )));
             }
         }
-        let next_page_cursor = resp_obj
-            .get("cursor")
-            .filter(|v| !v.is_null())
-            .or_else(|| resp_obj.get("nextCursor").filter(|v| !v.is_null()))
-            .or_else(|| resp_obj.get("next_cursor").filter(|v| !v.is_null()))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|v| !v.is_empty());
-        let page_truncated = resp_obj
-            .get("truncated")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-            || resp_obj
-                .get("hasMore")
-                .or_else(|| resp_obj.get("has_more"))
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
+        let next_page_cursor = crate::foundry_error::first_non_empty_string_alias(
+            resp_obj,
+            &["cursor", "nextCursor", "next_cursor"],
+        );
+        let page_truncated = crate::foundry_error::any_true_bool_alias(
+            resp_obj,
+            &["truncated", "hasMore", "has_more"],
+        );
         if let Some(next) = next_page_cursor {
             cursor = Some(next.to_string());
         } else if page_truncated {

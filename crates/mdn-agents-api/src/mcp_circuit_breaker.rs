@@ -1,6 +1,9 @@
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -158,7 +161,6 @@ enum BreakerPhase {
 #[derive(Debug, Clone)]
 struct EndpointCircuitEntry {
     phase: BreakerPhase,
-    next_half_open_generation: u64,
     config: WarmMcpCircuitBreakerConfig,
     total_failures: u64,
     total_successes: u64,
@@ -174,7 +176,6 @@ impl EndpointCircuitEntry {
             phase: BreakerPhase::Closed {
                 consecutive_failures: 0,
             },
-            next_half_open_generation: 0,
             config,
             total_failures: 0,
             total_successes: 0,
@@ -368,13 +369,22 @@ impl Drop for CircuitBreakerPermit {
 
 pub(crate) struct WarmMcpCircuitBreakerRegistry {
     entries: Mutex<HashMap<String, EndpointCircuitEntry>>,
+    /// Registry-wide monotonic generation counter for `HalfOpen` recovery cycles.
+    /// Survives LRU eviction/recreation (>MAX_TRACKED_CIRCUIT_ENDPOINTS) so a late
+    /// pre-eviction probe can never collide with a recreated entry's `HalfOpen` cycle.
+    next_generation: AtomicU64,
 }
 
 impl WarmMcpCircuitBreakerRegistry {
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
             entries: Mutex::new(HashMap::new()),
+            next_generation: AtomicU64::new(1),
         })
+    }
+
+    fn allocate_generation(&self) -> u64 {
+        self.next_generation.fetch_add(1, Ordering::Relaxed)
     }
 
     pub(crate) fn try_acquire(
@@ -449,8 +459,7 @@ impl WarmMcpCircuitBreakerRegistry {
                         open_transitions: entry.open_transitions,
                     });
                 }
-                entry.next_half_open_generation = entry.next_half_open_generation.saturating_add(1);
-                let generation = entry.next_half_open_generation;
+                let generation = self.allocate_generation();
                 entry.phase = BreakerPhase::HalfOpen {
                     generation,
                     in_flight_probes: 1,
@@ -995,6 +1004,100 @@ mod tests {
         c4_b.record_success();
         assert_eq!(
             registry.snapshot_for_endpoint_at(ep, t_cycle4).state,
+            "closed"
+        );
+    }
+
+    #[test]
+    fn half_open_stale_probe_ignored_after_lru_eviction_and_recreation() {
+        let registry = WarmMcpCircuitBreakerRegistry::new();
+        let cfg = WarmMcpCircuitBreakerConfig {
+            failure_threshold: 1,
+            open_cooldown_ms: 100,
+            half_open_max_probes: 2,
+        };
+        let target_ep = "http://127.0.0.1:49996/mcp";
+        let base_t = Instant::now();
+
+        // 1. Trip target endpoint, enter HalfOpen cycle 1, acquire probes A and B.
+        let p0 = registry
+            .try_acquire_at(target_ep, cfg, base_t)
+            .expect("initial");
+        assert!(p0.record_infrastructure_failure());
+
+        let t_cycle1 = Instant::now() + Duration::from_millis(150);
+        let probe_a = registry
+            .try_acquire_at(target_ep, cfg, t_cycle1)
+            .expect("pre-eviction probe A");
+        let probe_b = registry
+            .try_acquire_at(target_ep, cfg, t_cycle1)
+            .expect("pre-eviction probe B");
+        let pre_eviction_gen = probe_b
+            .half_open_generation
+            .expect("probe B has generation");
+
+        // Probe A fails -> target returns to Open while Probe B is still in flight.
+        assert!(probe_a.record_infrastructure_failure());
+
+        // 2. Evict target_ep via LRU capacity overflow (>256 newer endpoints, all tripped so
+        //    the oldest Open entry — target_ep — is guaranteed evicted!).
+        let t_fill = Instant::now() + Duration::from_millis(10);
+        for i in 0..(MAX_TRACKED_CIRCUIT_ENDPOINTS + 5) {
+            let other_ep = format!("http://127.0.0.1:{}/mcp", 51000 + i);
+            let p = registry
+                .try_acquire_at(&other_ep, cfg, t_fill + Duration::from_millis(i as u64))
+                .expect("other endpoint acquire");
+            let _ = p.record_infrastructure_failure();
+        }
+        assert_eq!(
+            registry
+                .snapshot_for_endpoint_at(target_ep, t_fill + Duration::from_secs(5))
+                .state,
+            "closed",
+            "target_ep must have been evicted from LRU table"
+        );
+
+        // 3. Recreate target_ep, trip it again, and enter a brand-new HalfOpen cycle (probes C & D).
+        let t_recreate = Instant::now() + Duration::from_secs(10);
+        let p_new = registry
+            .try_acquire_at(target_ep, cfg, t_recreate)
+            .expect("recreated target acquire");
+        assert!(p_new.record_infrastructure_failure());
+
+        let t_cycle2 = Instant::now() + Duration::from_millis(200);
+        let probe_c = registry
+            .try_acquire_at(target_ep, cfg, t_cycle2)
+            .expect("recreated probe C");
+        let probe_d = registry
+            .try_acquire_at(target_ep, cfg, t_cycle2)
+            .expect("recreated probe D");
+        let post_eviction_gen = probe_c
+            .half_open_generation
+            .expect("probe C has generation");
+        assert!(
+            post_eviction_gen > pre_eviction_gen,
+            "registry-wide AtomicU64 generation must strictly increase across LRU eviction/recreation"
+        );
+
+        // 4. Late pre-eviction Probe B finishes with success -> MUST be ignored in recreated cycle!
+        probe_b.record_success();
+        let snap_after_stale = registry.snapshot_for_endpoint_at(target_ep, t_cycle2);
+        assert_eq!(snap_after_stale.state, "half_open");
+        assert_eq!(
+            snap_after_stale.half_open_probes_in_flight, 2,
+            "pre-eviction stale probe must NOT decrement recreated entry in_flight_probes"
+        );
+
+        // Probe C succeeds -> circuit MUST STILL be HalfOpen while Probe D is active!
+        probe_c.record_success();
+        let snap_after_c = registry.snapshot_for_endpoint_at(target_ep, t_cycle2);
+        assert_eq!(snap_after_c.state, "half_open");
+        assert_eq!(snap_after_c.half_open_probes_in_flight, 1);
+
+        // Probe D succeeds -> closes recreated entry cleanly!
+        probe_d.record_success();
+        assert_eq!(
+            registry.snapshot_for_endpoint_at(target_ep, t_cycle2).state,
             "closed"
         );
     }
