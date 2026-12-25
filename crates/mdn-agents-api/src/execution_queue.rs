@@ -1717,20 +1717,24 @@ impl MemoryExecutionQueue {
         {
             let job = &state.jobs[idx];
             if status == ExecutionJobStatus::Running {
-                let in_backoff = job.status == ExecutionJobStatus::Queued
-                    && job
-                        .available_at
-                        .is_some_and(|available_at| available_at > now);
+                let in_backoff = matches!(
+                    job.status,
+                    ExecutionJobStatus::Queued | ExecutionJobStatus::Failed
+                ) && job
+                    .available_at
+                    .is_some_and(|available_at| available_at > now);
                 let claimable = job.attempt_count < job.max_attempts
                     && ((job.status == ExecutionJobStatus::Queued && !in_backoff)
                         || (job.status == ExecutionJobStatus::Running
                             && job
                                 .lease_expires_at
                                 .is_none_or(|lease_expires_at| lease_expires_at <= now)));
-                let exhausted_failed = job.status == ExecutionJobStatus::Failed
-                    && job.attempt_count >= job.max_attempts;
+                let exhausted_terminal = matches!(
+                    job.status,
+                    ExecutionJobStatus::Queued | ExecutionJobStatus::Failed
+                ) && job.attempt_count >= job.max_attempts;
                 if !claimable {
-                    if runner_token.is_some() && !in_backoff && !exhausted_failed {
+                    if runner_token.is_some() && !in_backoff && !exhausted_terminal {
                         return Err(AppError::conflict(
                             "execution job is already claimed or no longer queued",
                         ));
@@ -2580,11 +2584,13 @@ impl PostgresExecutionQueue {
                     if let Some((current_status, available_at, attempt_count, max_attempts)) =
                         existing
                     {
-                        let in_backoff = current_status == "queued"
-                            && available_at.is_some_and(|at| at > Utc::now());
-                        let exhausted_failed =
-                            current_status == "failed" && attempt_count >= max_attempts;
-                        if !in_backoff && !exhausted_failed {
+                        let in_backoff =
+                            matches!(current_status.as_str(), "queued" | "failed")
+                                && available_at.is_some_and(|at| at > Utc::now());
+                        let exhausted_terminal =
+                            matches!(current_status.as_str(), "failed" | "queued")
+                                && attempt_count >= max_attempts;
+                        if !in_backoff && !exhausted_terminal {
                             return Err(AppError::conflict(
                                 "execution job is already claimed or no longer queued",
                             ));

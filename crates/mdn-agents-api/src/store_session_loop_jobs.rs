@@ -1618,6 +1618,7 @@ impl AppState {
                                     Some("session_loop_job_max_attempts_exceeded".to_string());
                             }
                         }
+                        store.session_loop_active_runners.remove(&id);
                         return Err(AppError::not_found(
                             "session_loop_job_max_attempts_exceeded",
                         ));
@@ -1631,8 +1632,12 @@ impl AppState {
                         }
                         SessionLoopJobStatus::Completed | SessionLoopJobStatus::Failed => false,
                     };
+                    let exhausted_terminal = matches!(
+                        job.status,
+                        SessionLoopJobStatus::Queued | SessionLoopJobStatus::Failed
+                    ) && job.attempt_count >= job.max_attempts;
                     if !claimable {
-                        if runner_token.is_some() {
+                        if runner_token.is_some() && !exhausted_terminal {
                             return Err(AppError::conflict(
                                 "session loop job is already claimed or not claimable",
                             ));
@@ -1842,6 +1847,7 @@ impl AppState {
                                  SET status = 'failed',
                                      completed_at = COALESCE(completed_at, now()),
                                      lease_expires_at = NULL,
+                                     active_runner_token = NULL,
                                      last_error = COALESCE(NULLIF(last_error, ''), 'session_loop_job_max_attempts_exceeded')
                                  WHERE tenant_id = $1
                                    AND id = $2
@@ -1859,21 +1865,25 @@ impl AppState {
                                     "session_loop_job_max_attempts_exceeded",
                                 ));
                             }
-                            let exists: bool = sqlx::query_scalar(
-                                "SELECT EXISTS (
-                                     SELECT 1 FROM session_loop_jobs
-                                     WHERE tenant_id = $1 AND id = $2
-                                 )",
+                            let existing: Option<(String, i32, i32)> = sqlx::query_as(
+                                "SELECT status, attempt_count, max_attempts
+                                 FROM session_loop_jobs
+                                 WHERE tenant_id = $1 AND id = $2",
                             )
                             .bind(tenant_id)
                             .bind(id)
-                            .fetch_one(&mut *tx)
+                            .fetch_optional(&mut *tx)
                             .await?;
                             tx.commit().await?;
-                            if exists {
-                                return Err(AppError::conflict(
-                                    "session loop job is already claimed or not claimable",
-                                ));
+                            if let Some((current_status, attempt_count, max_attempts)) = existing {
+                                let exhausted_terminal =
+                                    matches!(current_status.as_str(), "failed" | "queued")
+                                        && attempt_count >= max_attempts;
+                                if !exhausted_terminal {
+                                    return Err(AppError::conflict(
+                                        "session loop job is already claimed or not claimable",
+                                    ));
+                                }
                             }
                             return Err(AppError::not_found("session loop job not found"));
                         }

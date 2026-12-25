@@ -4251,3 +4251,304 @@ async fn postgres_wave2_a4_r3_fix1_direct_start_early_error_releases_runner_toke
     assert_eq!(retried.attempt_count, 1);
     provider_handle.abort();
 }
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_wave2_a4_r4_exhausted_failed_jobs_consistently_return_404_across_both_stores() {
+    let database_url = std::env::var("MDN_AGENTS_TEST_POSTGRES_URL")
+        .expect("MDN_AGENTS_TEST_POSTGRES_URL is required");
+    let pool = PgPoolOptions::new()
+        .max_connections(16)
+        .connect(&database_url)
+        .await
+        .expect("connect pg17");
+    run_migrations(&pool).await.expect("run migrations");
+
+    let tenant_id = Uuid::new_v4();
+    let slug = format!("wave2-r4-{}", tenant_id.simple());
+    sqlx::query("INSERT INTO tenants (id, name, slug) VALUES ($1, $2, $3)")
+        .bind(tenant_id)
+        .bind(&slug)
+        .bind(&slug)
+        .execute(&pool)
+        .await
+        .expect("insert tenant");
+
+    let mut state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    state.process_role = crate::worker_daemon::ProcessRole::Worker;
+    state.store = StoreBackend::Postgres(pool.clone());
+    state.execution_queue = ExecutionQueue::postgres(pool.clone(), tenant_id);
+    state.tenant_id = tenant_id;
+
+    let agent_input: CreateAgent = serde_json::from_value(json!({
+        "name": "R4 Agent",
+        "provider": "mock",
+        "model": "mock-model",
+        "system_prompt": "test"
+    }))
+    .expect("agent input");
+    let agent = state.create_agent(agent_input).await.expect("agent");
+    let app = build_router(state.clone());
+
+    // 1. Hold the loop global admission lock until two direct HTTP /run calls wait, transition
+    //    the queued session_loop_job to exhausted failed (3/3), commit -> exact [404, 404]!
+    let s1 = state
+        .create_session(CreateSession {
+            agent_id: agent.id,
+            environment_id: None,
+            title: "r4-loop-barrier".to_string(),
+            message: None,
+        })
+        .await
+        .expect("session 1");
+    let loop_job_1 = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO session_loop_jobs (id, tenant_id, session_id, status, reason, attempt_count, max_attempts)
+         VALUES ($1, $2, $3, 'queued', 'user.message', 0, 3)",
+    )
+    .bind(loop_job_1)
+    .bind(tenant_id)
+    .bind(s1.id)
+    .execute(&pool)
+    .await
+    .expect("insert loop job 1");
+
+    let mut lock_tx = pool.begin().await.expect("begin lock tx");
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('mdn-bulkhead:loop:global', 0))")
+        .execute(&mut *lock_tx)
+        .await
+        .expect("hold loop global lock");
+
+    let mut waiting_loop_tasks = Vec::new();
+    for idx in 0..2 {
+        let app_c = app.clone();
+        let uri = format!("/api/session-loop-jobs/{loop_job_1}/run");
+        let wid = format!("r4-loop-race-w-{idx}");
+        waiting_loop_tasks.push(tokio::spawn(async move {
+            app_c
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(uri)
+                        .header("x-mdn-agents-subject", &wid)
+                        .header("x-mdn-agents-roles", "admin,worker")
+                        .header("x-mdn-agents-worker-id", &wid)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .expect("loop race resp")
+                .status()
+        }));
+    }
+    // Give both HTTP /run tasks time to reach the global admission lock wait.
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    sqlx::query(
+        "UPDATE session_loop_jobs
+         SET status = 'failed', attempt_count = 3, max_attempts = 3, completed_at = now(), lease_expires_at = NULL
+         WHERE tenant_id = $1 AND id = $2",
+    )
+    .bind(tenant_id)
+    .bind(loop_job_1)
+    .execute(&mut *lock_tx)
+    .await
+    .expect("mark loop job 1 exhausted failed");
+    lock_tx.commit().await.expect("release lock tx");
+
+    let mut race_statuses = Vec::new();
+    for t in waiting_loop_tasks {
+        race_statuses.push(t.await.expect("join"));
+    }
+    assert_eq!(
+        race_statuses,
+        vec![StatusCode::NOT_FOUND, StatusCode::NOT_FOUND],
+        "concurrent direct /run against exhausted failed session_loop_job must return [404, 404]: {race_statuses:?}"
+    );
+
+    // Repeated sequential HTTP /run calls against exhausted failed session_loop_job -> 404, 404!
+    for attempt in 0..2 {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/session-loop-jobs/{loop_job_1}/run"))
+                    .header("x-mdn-agents-subject", "r4-loop-seq")
+                    .header("x-mdn-agents-roles", "admin,worker")
+                    .header("x-mdn-agents-worker-id", "r4-loop-seq")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("seq loop resp");
+        assert_eq!(
+            resp.status(),
+            StatusCode::NOT_FOUND,
+            "sequential call {attempt} on exhausted failed session_loop_job must return 404"
+        );
+    }
+
+    // 2. Expired running session_loop_job at 3/3 attempts -> consistent 404 on BOTH 1st and 2nd calls!
+    let s2 = state
+        .create_session(CreateSession {
+            agent_id: agent.id,
+            environment_id: None,
+            title: "r4-loop-expired".to_string(),
+            message: None,
+        })
+        .await
+        .expect("session 2");
+    let loop_job_2 = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO session_loop_jobs (id, tenant_id, session_id, status, reason, worker_id, lease_expires_at, attempt_count, max_attempts)
+         VALUES ($1, $2, $3, 'running', 'user.message', 'old-worker', now() - interval '10 seconds', 3, 3)",
+    )
+    .bind(loop_job_2)
+    .bind(tenant_id)
+    .bind(s2.id)
+    .execute(&pool)
+    .await
+    .expect("insert expired running loop job");
+
+    for call in 1..=2 {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/session-loop-jobs/{loop_job_2}/run"))
+                    .header("x-mdn-agents-subject", "r4-expired-w")
+                    .header("x-mdn-agents-roles", "admin,worker")
+                    .header("x-mdn-agents-worker-id", "r4-expired-w")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("expired loop resp");
+        assert_eq!(
+            resp.status(),
+            StatusCode::NOT_FOUND,
+            "call {call} on expired 3/3 running session_loop_job must consistently return 404 (never 409)"
+        );
+    }
+    let final_status: String =
+        sqlx::query_scalar("SELECT status FROM session_loop_jobs WHERE tenant_id = $1 AND id = $2")
+            .bind(tenant_id)
+            .bind(loop_job_2)
+            .fetch_one(&pool)
+            .await
+            .expect("loop job 2 status");
+    assert_eq!(final_status, "failed");
+
+    // 3. Parity check on execution_jobs: already-exhausted failed (3/3) execution job returns
+    //    [404, 404] concurrently and 404 repeatedly on direct HTTP /run!
+    let s3 = state
+        .create_session(CreateSession {
+            agent_id: agent.id,
+            environment_id: None,
+            title: "r4-exec-exhausted".to_string(),
+            message: None,
+        })
+        .await
+        .expect("session 3");
+    let tc_id = Uuid::new_v4();
+    let ap_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO tool_calls (id, tenant_id, session_id, tool_name, args, risk_level, status)
+         VALUES ($1, $2, $3, 'file.write', '{\"path\":\"r4.txt\",\"content\":\"x\"}'::jsonb, 'low', 'approved')",
+    )
+    .bind(tc_id)
+    .bind(tenant_id)
+    .bind(s3.id)
+    .execute(&pool)
+    .await
+    .expect("insert tc");
+    sqlx::query(
+        "INSERT INTO approvals (id, tenant_id, session_id, tool_call_id, action, risk_level, reason, status)
+         VALUES ($1, $2, $3, $4, 'file.write', 'low', 'r4', 'approved')",
+    )
+    .bind(ap_id)
+    .bind(tenant_id)
+    .bind(s3.id)
+    .bind(tc_id)
+    .execute(&pool)
+    .await
+    .expect("insert ap");
+    let exec_job = state
+        .execution_queue
+        .enqueue(ExecutionJobRequest {
+            session_id: s3.id,
+            environment_id: None,
+            approval_id: ap_id,
+            tool_call_id: tc_id,
+            tool_name: "file.write".to_string(),
+            max_attempts: Some(3),
+        })
+        .await
+        .expect("enqueue exec");
+    sqlx::query(
+        "UPDATE execution_jobs
+         SET status = 'failed', attempt_count = 3, max_attempts = 3, completed_at = now(), lease_expires_at = NULL
+         WHERE tenant_id = $1 AND id = $2",
+    )
+    .bind(tenant_id)
+    .bind(exec_job.id)
+    .execute(&pool)
+    .await
+    .expect("mark exec exhausted failed");
+
+    let exec_barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let mut exec_tasks = Vec::new();
+    for idx in 0..2 {
+        let app_c = app.clone();
+        let b = exec_barrier.clone();
+        let uri = format!("/api/execution-jobs/{}/run", exec_job.id);
+        let wid = format!("r4-exec-w-{idx}");
+        exec_tasks.push(tokio::spawn(async move {
+            b.wait().await;
+            app_c
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(uri)
+                        .header("x-mdn-agents-subject", &wid)
+                        .header("x-mdn-agents-roles", "admin,worker")
+                        .header("x-mdn-agents-worker-id", &wid)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .expect("exec exhausted resp")
+                .status()
+        }));
+    }
+    let mut exec_statuses = Vec::new();
+    for t in exec_tasks {
+        exec_statuses.push(t.await.expect("join"));
+    }
+    assert_eq!(
+        exec_statuses,
+        vec![StatusCode::NOT_FOUND, StatusCode::NOT_FOUND],
+        "concurrent direct /run on exhausted failed execution_job must return [404, 404]: {exec_statuses:?}"
+    );
+
+    let seq_exec = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/execution-jobs/{}/run", exec_job.id))
+                .header("x-mdn-agents-subject", "r4-exec-seq")
+                .header("x-mdn-agents-roles", "admin,worker")
+                .header("x-mdn-agents-worker-id", "r4-exec-seq")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .expect("seq exec resp");
+    assert_eq!(
+        seq_exec.status(),
+        StatusCode::NOT_FOUND,
+        "repeated direct /run on exhausted failed execution_job must return 404"
+    );
+}
