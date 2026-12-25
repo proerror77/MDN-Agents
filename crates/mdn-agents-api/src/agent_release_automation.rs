@@ -1567,11 +1567,10 @@ async fn apollo_json_response(
     if text.trim().is_empty() {
         return Ok((status, Value::Null));
     }
-    let body = serde_json::from_str::<Value>(&text).map_err(|error| AppError {
-        status: axum::http::StatusCode::BAD_GATEWAY,
-        message: format!("{context} returned invalid JSON (HTTP {status}): {error}"),
-        execution_outcome_known: false,
-        execution_retry_safe: false,
+    let body = serde_json::from_str::<Value>(&text).map_err(|error| {
+        AppError::bad_gateway(format!(
+            "{context} returned invalid JSON (HTTP {status}): {error}"
+        ))
     })?;
     Ok((status, body))
 }
@@ -2718,11 +2717,8 @@ where
             apollo_error_message(&releases_body, releases_status)
         )));
     }
-    let releases_array = releases_body.as_array().ok_or_else(|| AppError {
-        status: axum::http::StatusCode::BAD_GATEWAY,
-        message: "Apollo Hub GET /api/v1/releases must return a JSON array".to_string(),
-        execution_outcome_known: false,
-        execution_retry_safe: false,
+    let releases_array = releases_body.as_array().ok_or_else(|| {
+        AppError::bad_gateway("Apollo Hub GET /api/v1/releases must return a JSON array")
     })?;
     let hub_release = releases_array
         .iter()
@@ -3163,11 +3159,8 @@ where
             apollo_error_message(&installations_body, installations_status)
         )));
     }
-    let installations_array = installations_body.as_array().ok_or_else(|| AppError {
-        status: axum::http::StatusCode::BAD_GATEWAY,
-        message: "Apollo Hub GET /api/v1/installations must return a JSON array".to_string(),
-        execution_outcome_known: false,
-        execution_retry_safe: false,
+    let installations_array = installations_body.as_array().ok_or_else(|| {
+        AppError::bad_gateway("Apollo Hub GET /api/v1/installations must return a JSON array")
     })?;
     let parsed_installations: Vec<ApolloHubInstallation> = installations_array
         .iter()
@@ -3514,11 +3507,8 @@ where
     let waves_list: Vec<Value> = if waves_status.is_success() {
         waves_body
             .as_array()
-            .ok_or_else(|| AppError {
-                status: axum::http::StatusCode::BAD_GATEWAY,
-                message: "Apollo Hub GET /api/v1/waves must return a JSON array".to_string(),
-                execution_outcome_known: false,
-                execution_retry_safe: false,
+            .ok_or_else(|| {
+                AppError::bad_gateway("Apollo Hub GET /api/v1/waves must return a JSON array")
             })?
             .clone()
     } else if waves_status == reqwest::StatusCode::NOT_FOUND

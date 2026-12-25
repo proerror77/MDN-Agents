@@ -1627,6 +1627,10 @@ pub(crate) async fn build_observability_summary(
             failed_tool_calls,
             oldest_queued_job_age_seconds,
         },
+        warm_mcp_circuit_breakers: serde_json::to_value(
+            crate::mcp_circuit_breaker::global_warm_mcp_circuit_breaker().summary(),
+        )
+        .unwrap_or_else(|_| json!({})),
     })
 }
 

@@ -663,12 +663,10 @@ mod tests {
             handle_lease_renewal::<()>(
                 &mut deadline,
                 300,
-                Err(AppError {
-                    status: axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                    message: "temporary store failure".to_string(),
-                    execution_outcome_known: false,
-                    execution_retry_safe: false,
-                }),
+                Err(AppError::from_status(
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    "temporary store failure",
+                )),
                 "test lease",
             )
             .is_ok()
@@ -679,12 +677,10 @@ mod tests {
             handle_lease_renewal::<()>(
                 &mut deadline,
                 300,
-                Err(AppError {
-                    status: axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                    message: "persistent store failure".to_string(),
-                    execution_outcome_known: false,
-                    execution_retry_safe: false,
-                }),
+                Err(AppError::from_status(
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    "persistent store failure",
+                )),
                 "test lease",
             )
             .is_err()

@@ -19,7 +19,18 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::AppError;
+use crate::{
+    AppError,
+    foundry_error::{
+        DEFAULT_RATE_LIMIT_RETRY_AFTER_MS, FoundryHttpErrorClassification, FoundryStructuredError,
+        apply_graph_traversal_default_limits, build_degraded_object_set_limit_result,
+        classify_foundry_http_error, classify_foundry_jsonrpc_error, classify_foundry_mcp_is_error,
+        compute_inline_rate_limit_sleep, enrich_truncated_graph_result, is_graph_traversal_tool,
+    },
+    mcp_circuit_breaker::{
+        CircuitBreakerPermit, WarmMcpCircuitBreakerConfig, global_warm_mcp_circuit_breaker,
+    },
+};
 
 pub(crate) const MCP_TRANSPORT_STREAMABLE_HTTP: &str = "streamable_http";
 const STREAMABLE_HTTP_MCP_PROTOCOL_VERSION: &str = "2025-06-18";
@@ -48,6 +59,7 @@ const ALLOWED_STREAMABLE_HTTP_CONFIG_KEYS: &[&str] = &[
     "discovery_mode",
     "pinned_ontology",
     "pinned_organization_id",
+    "circuit_breaker",
     "discovered_tools",
     "health_check",
     "pending_rollout",
@@ -379,6 +391,14 @@ pub(crate) struct StreamableHttpMcpServerConfig {
     pub(crate) discovery_mode: McpDiscoveryMode,
     pub(crate) pinned_ontology: Option<String>,
     pub(crate) pinned_organization_id: Option<String>,
+    pub(crate) circuit_breaker: Option<WarmMcpCircuitBreakerConfig>,
+}
+
+impl StreamableHttpMcpServerConfig {
+    pub(crate) fn effective_circuit_breaker_config(&self) -> WarmMcpCircuitBreakerConfig {
+        self.circuit_breaker
+            .unwrap_or_else(WarmMcpCircuitBreakerConfig::from_env)
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -492,6 +512,8 @@ pub(crate) struct PreparedStreamableHttpMcpCall {
     was_reused: bool,
     pub(crate) tool: String,
     pub(crate) effective_args: Value,
+    applied_limit: Option<u64>,
+    circuit_permit: Option<CircuitBreakerPermit>,
     deadline: tokio::time::Instant,
 }
 
@@ -670,6 +692,11 @@ impl StreamableHttpMcpServerConfig {
             }
         }
 
+        let circuit_breaker = match map.get("circuit_breaker") {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(WarmMcpCircuitBreakerConfig::from_json_value(value)?),
+        };
+
         Ok(Self {
             endpoint: parsed_endpoint.to_string(),
             health_url,
@@ -678,6 +705,7 @@ impl StreamableHttpMcpServerConfig {
             discovery_mode,
             pinned_ontology,
             pinned_organization_id,
+            circuit_breaker,
         })
     }
 }
@@ -1511,7 +1539,7 @@ fn extract_matching_jsonrpc_response(
     messages: Vec<Value>,
     expected_id: u64,
     bearer_token: Option<&str>,
-) -> Result<Value, AppError> {
+) -> Result<Value, StreamableHttpRpcError> {
     let expected = json!(expected_id);
     for msg in messages {
         if let Some(arr) = msg.as_array() {
@@ -1524,27 +1552,11 @@ fn extract_matching_jsonrpc_response(
             return unwrap_jsonrpc_envelope(&msg, bearer_token);
         }
     }
-    Err(AppError::bad_request(format!(
-        "MCP server response did not contain JSON-RPC response for id {expected_id}"
-    )))
-}
-
-fn is_deterministic_pre_execution_jsonrpc_error(code: i64) -> bool {
-    matches!(code, -32700 | -32600 | -32601 | -32602)
-}
-
-fn is_deterministic_pre_execution_http_client_error(status: StatusCode) -> bool {
-    matches!(
-        status,
-        StatusCode::BAD_REQUEST
-            | StatusCode::UNAUTHORIZED
-            | StatusCode::FORBIDDEN
-            | StatusCode::NOT_FOUND
-            | StatusCode::METHOD_NOT_ALLOWED
-            | StatusCode::PAYLOAD_TOO_LARGE
-            | StatusCode::UNSUPPORTED_MEDIA_TYPE
-            | StatusCode::UNPROCESSABLE_ENTITY
-    )
+    Err(StreamableHttpRpcError::Infrastructure(
+        AppError::bad_request(format!(
+            "MCP server response did not contain JSON-RPC response for id {expected_id}"
+        )),
+    ))
 }
 
 fn is_deterministic_pre_execution_redirect(status: StatusCode) -> bool {
@@ -1560,7 +1572,7 @@ fn is_deterministic_pre_execution_redirect(status: StatusCode) -> bool {
 fn unwrap_jsonrpc_envelope(
     envelope: &Value,
     bearer_token: Option<&str>,
-) -> Result<Value, AppError> {
+) -> Result<Value, StreamableHttpRpcError> {
     if let Some(error) = envelope.get("error") {
         let code = error.get("code").and_then(Value::as_i64).unwrap_or(-32000);
         let message = error
@@ -1569,30 +1581,43 @@ fn unwrap_jsonrpc_envelope(
             .map(|text| sanitize_and_redact_error(text, bearer_token, 300))
             .filter(|text| !text.is_empty())
             .unwrap_or_else(|| "MCP JSON-RPC error".to_string());
-        let err = AppError::bad_request(format!(
-            "MCP server returned JSON-RPC error ({code}): {message}"
-        ));
-        return Err(if is_deterministic_pre_execution_jsonrpc_error(code) {
-            err.with_known_execution_outcome()
-        } else {
-            err
-        });
+        if let Some(structured) = classify_foundry_jsonrpc_error(code, &message, error.get("data"))
+        {
+            if structured.is_rate_limited() {
+                return Err(StreamableHttpRpcError::RateLimited(structured));
+            }
+            return Err(StreamableHttpRpcError::DeterministicClient(structured));
+        }
+        return Err(StreamableHttpRpcError::Other(AppError::bad_request(
+            format!("MCP server returned JSON-RPC error ({code}): {message}"),
+        )));
     }
-    envelope
-        .get("result")
-        .cloned()
-        .ok_or_else(|| AppError::bad_request("MCP JSON-RPC response missing result field"))
+    envelope.get("result").cloned().ok_or_else(|| {
+        StreamableHttpRpcError::Infrastructure(AppError::bad_request(
+            "MCP JSON-RPC response missing result field",
+        ))
+    })
 }
 
 enum StreamableHttpRpcError {
     SessionExpiredHttp(AppError),
+    RateLimited(FoundryStructuredError),
+    DeterministicClient(FoundryStructuredError),
+    Infrastructure(AppError),
     Other(AppError),
 }
 
 impl StreamableHttpRpcError {
     fn into_app_error(self) -> AppError {
+        self.into_app_error_for_tool(None)
+    }
+
+    fn into_app_error_for_tool(self, tool_name: Option<&str>) -> AppError {
         match self {
-            Self::SessionExpiredHttp(err) | Self::Other(err) => err,
+            Self::SessionExpiredHttp(err) | Self::Infrastructure(err) | Self::Other(err) => err,
+            Self::RateLimited(structured) | Self::DeterministicClient(structured) => {
+                structured.into_app_error(tool_name)
+            }
         }
     }
 }
@@ -1605,13 +1630,13 @@ impl From<AppError> for StreamableHttpRpcError {
 
 impl From<tokio::time::error::Elapsed> for StreamableHttpRpcError {
     fn from(error: tokio::time::error::Elapsed) -> Self {
-        Self::Other(AppError::from(error))
+        Self::Infrastructure(AppError::from(error))
     }
 }
 
 impl From<reqwest::Error> for StreamableHttpRpcError {
     fn from(error: reqwest::Error) -> Self {
-        Self::Other(AppError::from(error))
+        Self::Infrastructure(AppError::from(error))
     }
 }
 
@@ -1659,7 +1684,7 @@ async fn post_streamable_http_jsonrpc_classified(
 ) -> Result<(Option<Value>, Option<String>), StreamableHttpRpcError> {
     let headers =
         build_streamable_http_headers(bearer_token, mcp_session_id, protocol_version, trace)?;
-    let remaining = remaining_deadline(deadline)?;
+    let remaining = remaining_deadline(deadline).map_err(StreamableHttpRpcError::Infrastructure)?;
     let response = tokio::time::timeout(
         remaining,
         client
@@ -1671,15 +1696,14 @@ async fn post_streamable_http_jsonrpc_classified(
     .await??;
 
     let status = response.status();
-    let returned_session_id = response
-        .headers()
+    let response_headers = response.headers().clone();
+    let returned_session_id = response_headers
         .get("mcp-session-id")
         .and_then(|value| value.to_str().ok())
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(ToString::to_string);
-    let content_type = response
-        .headers()
+    let content_type = response_headers
         .get(CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .unwrap_or_default()
@@ -1697,44 +1721,45 @@ async fn post_streamable_http_jsonrpc_classified(
             },
         ));
     }
-    if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
-        return Err(StreamableHttpRpcError::Other(
-            AppError::forbidden(format!(
-                "MCP server rejected authentication or authorization ({status})"
-            ))
-            .with_known_execution_outcome(),
-        ));
-    }
-    if status.is_client_error() {
+    if !status.is_success() {
         let bytes = read_bounded_response_bytes(response, 16 * 1024)
             .await
             .unwrap_or_default();
-        let detail = sanitize_and_redact_error(&String::from_utf8_lossy(&bytes), bearer_token, 200);
-        let base_err = AppError::bad_request(if detail.is_empty() {
-            format!("MCP server returned client error ({status})")
-        } else {
-            format!("MCP server returned client error ({status}): {detail}")
-        });
-        let err = if is_deterministic_pre_execution_http_client_error(status) {
-            base_err.with_known_execution_outcome()
-        } else {
-            base_err
-        };
-        let is_session_expired_http = mcp_session_id.is_some()
-            && err.execution_outcome_known
-            && (status == StatusCode::NOT_FOUND
-                || (status == StatusCode::BAD_REQUEST
-                    && is_mcp_session_expired_400_detail(&detail)));
-        return Err(if is_session_expired_http {
-            StreamableHttpRpcError::SessionExpiredHttp(err)
-        } else {
-            StreamableHttpRpcError::Other(err)
-        });
-    }
-    if !status.is_success() {
-        return Err(StreamableHttpRpcError::Other(AppError::bad_request(
-            format!("MCP server returned HTTP status {status}"),
-        )));
+        let raw_body = String::from_utf8_lossy(&bytes);
+        let detail = sanitize_and_redact_error(&raw_body, bearer_token, 200);
+        match classify_foundry_http_error(status, &response_headers, &raw_body, &detail) {
+            FoundryHttpErrorClassification::Deterministic(structured) => {
+                let is_session_expired_http = mcp_session_id.is_some()
+                    && (status == StatusCode::NOT_FOUND
+                        || (status == StatusCode::BAD_REQUEST
+                            && is_mcp_session_expired_400_detail(&detail)));
+                if is_session_expired_http {
+                    return Err(StreamableHttpRpcError::SessionExpiredHttp(
+                        structured.into_app_error(None),
+                    ));
+                }
+                if structured.is_rate_limited() {
+                    return Err(StreamableHttpRpcError::RateLimited(structured));
+                }
+                return Err(StreamableHttpRpcError::DeterministicClient(structured));
+            }
+            FoundryHttpErrorClassification::Ambiguous {
+                status,
+                message,
+                is_infrastructure_failure,
+            } => {
+                let app_err = AppError::bad_request(if message.is_empty() {
+                    format!("MCP server returned HTTP status {status}")
+                } else {
+                    format!("MCP server returned HTTP status {status}: {message}")
+                });
+                return Err(if is_infrastructure_failure {
+                    StreamableHttpRpcError::Infrastructure(app_err)
+                } else {
+                    StreamableHttpRpcError::Other(app_err)
+                });
+            }
+        }
     }
 
     let Some(expected_id) = expected_id else {
@@ -1742,29 +1767,31 @@ async fn post_streamable_http_jsonrpc_classified(
     };
 
     if status == StatusCode::ACCEPTED || status == StatusCode::NO_CONTENT {
-        return Err(StreamableHttpRpcError::Other(AppError::bad_request(
-            format!(
+        return Err(StreamableHttpRpcError::Infrastructure(
+            AppError::bad_request(format!(
                 "MCP server returned HTTP {status} without a JSON-RPC response body for id {expected_id}"
-            ),
-        )));
+            )),
+        ));
     }
 
-    let remaining = remaining_deadline(deadline)?;
+    let remaining = remaining_deadline(deadline).map_err(StreamableHttpRpcError::Infrastructure)?;
     let bytes = tokio::time::timeout(
         remaining,
         read_bounded_response_bytes(response, STREAMABLE_HTTP_MAX_RESPONSE_BYTES),
     )
-    .await??;
+    .await
+    .map_err(StreamableHttpRpcError::from)?
+    .map_err(StreamableHttpRpcError::Infrastructure)?;
     let body_text = String::from_utf8(bytes).map_err(|_| {
-        StreamableHttpRpcError::Other(AppError::bad_request(
+        StreamableHttpRpcError::Infrastructure(AppError::bad_request(
             "MCP server returned non-UTF-8 response body",
         ))
     })?;
     let messages = if content_type.starts_with("text/event-stream") {
-        parse_sse_jsonrpc_messages(&body_text)?
+        parse_sse_jsonrpc_messages(&body_text).map_err(StreamableHttpRpcError::Infrastructure)?
     } else {
         let parsed: Value = serde_json::from_str(body_text.trim()).map_err(|error| {
-            StreamableHttpRpcError::Other(AppError::bad_request(format!(
+            StreamableHttpRpcError::Infrastructure(AppError::bad_request(format!(
                 "MCP server returned invalid JSON: {error}"
             )))
         })?;
@@ -1798,13 +1825,13 @@ async fn teardown_streamable_http_mcp_session(
     .await;
 }
 
-async fn initialize_streamable_http_mcp_session(
+async fn initialize_streamable_http_mcp_session_classified(
     client: &reqwest::Client,
     endpoint: &Url,
     bearer_token: Option<&str>,
     trace: &StreamableHttpMcpTraceContext,
     deadline: tokio::time::Instant,
-) -> Result<(Option<String>, String), AppError> {
+) -> Result<(Option<String>, String), StreamableHttpRpcError> {
     let init_request = json!({
         "jsonrpc": "2.0",
         "id": 1,
@@ -1818,7 +1845,7 @@ async fn initialize_streamable_http_mcp_session(
             }
         }
     });
-    let (init_result, session_id) = post_streamable_http_jsonrpc(
+    let (init_result, session_id) = post_streamable_http_jsonrpc_classified(
         client,
         endpoint,
         bearer_token,
@@ -1829,8 +1856,7 @@ async fn initialize_streamable_http_mcp_session(
         Some(1),
         deadline,
     )
-    .await
-    .map_err(AppError::with_known_execution_outcome)?;
+    .await?;
 
     let negotiated_version = init_result
         .as_ref()
@@ -1845,7 +1871,7 @@ async fn initialize_streamable_http_mcp_session(
         "jsonrpc": "2.0",
         "method": "notifications/initialized"
     });
-    match post_streamable_http_jsonrpc(
+    match post_streamable_http_jsonrpc_classified(
         client,
         endpoint,
         bearer_token,
@@ -1859,27 +1885,46 @@ async fn initialize_streamable_http_mcp_session(
     .await
     {
         Ok(_) => {}
-        Err(error)
-            if error.status == StatusCode::UNAUTHORIZED
-                || error.status == StatusCode::FORBIDDEN =>
-        {
-            teardown_streamable_http_mcp_session(
-                client,
-                endpoint,
-                bearer_token,
-                session_id.as_deref(),
-                &negotiated_version,
-                trace,
-            )
-            .await;
-            return Err(error.with_known_execution_outcome());
-        }
-        Err(_) => {
+        Err(err) => {
+            let app_err = err.into_app_error();
+            if app_err.status == StatusCode::UNAUTHORIZED || app_err.status == StatusCode::FORBIDDEN
+            {
+                teardown_streamable_http_mcp_session(
+                    client,
+                    endpoint,
+                    bearer_token,
+                    session_id.as_deref(),
+                    &negotiated_version,
+                    trace,
+                )
+                .await;
+                return Err(StreamableHttpRpcError::Other(
+                    app_err.with_known_execution_outcome(),
+                ));
+            }
             // Some stateless MCP servers reject notifications/initialized with 400/405.
         }
     }
 
     Ok((session_id, negotiated_version))
+}
+
+async fn initialize_streamable_http_mcp_session(
+    client: &reqwest::Client,
+    endpoint: &Url,
+    bearer_token: Option<&str>,
+    trace: &StreamableHttpMcpTraceContext,
+    deadline: tokio::time::Instant,
+) -> Result<(Option<String>, String), AppError> {
+    initialize_streamable_http_mcp_session_classified(
+        client,
+        endpoint,
+        bearer_token,
+        trace,
+        deadline,
+    )
+    .await
+    .map_err(|err| err.into_app_error().with_known_execution_outcome())
 }
 
 pub(crate) async fn streamable_http_mcp_health_check(
@@ -2125,7 +2170,7 @@ fn next_warm_session_generation() -> u64 {
     generation
 }
 
-async fn acquire_warm_streamable_http_session(
+async fn acquire_warm_streamable_http_session_classified(
     pool_key: &StreamableHttpSessionPoolKey,
     client: &reqwest::Client,
     endpoint: &Url,
@@ -2133,7 +2178,7 @@ async fn acquire_warm_streamable_http_session(
     trace: &StreamableHttpMcpTraceContext,
     deadline: tokio::time::Instant,
     evict_generation: Option<u64>,
-) -> Result<(Arc<WarmStreamableHttpMcpSession>, bool), AppError> {
+) -> Result<(Arc<WarmStreamableHttpMcpSession>, bool), StreamableHttpRpcError> {
     let (slot, _) = get_or_create_warm_session_slot(pool_key);
     let mut guard = slot.lock().await;
     if let Some(evict_gen) = evict_generation
@@ -2150,9 +2195,14 @@ async fn acquire_warm_streamable_http_session(
         }
         *guard = None;
     }
-    let (mcp_session_id, protocol_version) =
-        initialize_streamable_http_mcp_session(client, endpoint, bearer_token, trace, deadline)
-            .await?;
+    let (mcp_session_id, protocol_version) = initialize_streamable_http_mcp_session_classified(
+        client,
+        endpoint,
+        bearer_token,
+        trace,
+        deadline,
+    )
+    .await?;
     let generation = next_warm_session_generation();
     let warm = Arc::new(WarmStreamableHttpMcpSession::new(
         generation,
@@ -2187,6 +2237,23 @@ async fn evict_warm_streamable_http_session(
     }
 }
 
+async fn evict_warm_streamable_http_sessions_for_endpoint(endpoint: &str) {
+    let slots: Vec<WarmSessionSlot> = {
+        let pool = streamable_http_session_pool()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        pool.slots
+            .iter()
+            .filter(|(key, _)| key.endpoint == endpoint)
+            .map(|(_, (slot, _))| slot.clone())
+            .collect()
+    };
+    for slot in slots {
+        let mut guard = slot.lock().await;
+        *guard = None;
+    }
+}
+
 pub(crate) async fn prepare_streamable_http_mcp_call(
     cfg: StreamableHttpMcpServerConfig,
     tool_name: &str,
@@ -2195,7 +2262,8 @@ pub(crate) async fn prepare_streamable_http_mcp_call(
     trace: &StreamableHttpMcpTraceContext,
 ) -> Result<PreparedStreamableHttpMcpCall, AppError> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(cfg.timeout_seconds);
-    let effective_args = apply_streamable_http_scope_pinning(&cfg, tool_name, args)?;
+    let mut effective_args = apply_streamable_http_scope_pinning(&cfg, tool_name, args)?;
+    let applied_limit = apply_graph_traversal_default_limits(tool_name, &mut effective_args)?;
     let _ = build_streamable_http_headers(bearer_token, None, None, trace)?;
     let (endpoint, client, pinned_addrs) = build_pinned_streamable_http_client_with_addrs(
         &cfg.endpoint,
@@ -2203,13 +2271,18 @@ pub(crate) async fn prepare_streamable_http_mcp_call(
         cfg.timeout_seconds,
     )
     .await?;
+    let breaker_cfg = cfg.effective_circuit_breaker_config();
+    let permit = global_warm_mcp_circuit_breaker()
+        .try_acquire(endpoint.as_str(), breaker_cfg)
+        .map_err(|open_err| open_err.into_app_error())?;
+
     let pool_key = StreamableHttpSessionPoolKey::new(
         &endpoint,
         bearer_token,
         pinned_addrs,
         cfg.timeout_seconds,
     );
-    let (session, was_reused) = acquire_warm_streamable_http_session(
+    let (session, was_reused) = match acquire_warm_streamable_http_session_classified(
         &pool_key,
         &client,
         &endpoint,
@@ -2218,7 +2291,28 @@ pub(crate) async fn prepare_streamable_http_mcp_call(
         deadline,
         None,
     )
-    .await?;
+    .await
+    {
+        Ok(acquired) => acquired,
+        Err(StreamableHttpRpcError::Infrastructure(err)) => {
+            if permit.record_infrastructure_failure() {
+                evict_warm_streamable_http_sessions_for_endpoint(endpoint.as_str()).await;
+            }
+            return Err(err.with_known_execution_outcome());
+        }
+        Err(StreamableHttpRpcError::RateLimited(structured)) => {
+            permit.record_non_tripping_outcome();
+            return Err(structured.into_app_error(Some(tool_name)));
+        }
+        Err(StreamableHttpRpcError::DeterministicClient(structured)) => {
+            permit.record_non_tripping_outcome();
+            return Err(structured.into_app_error(Some(tool_name)));
+        }
+        Err(other) => {
+            permit.record_non_tripping_outcome();
+            return Err(other.into_app_error().with_known_execution_outcome());
+        }
+    };
     Ok(PreparedStreamableHttpMcpCall {
         cfg,
         pool_key,
@@ -2226,15 +2320,20 @@ pub(crate) async fn prepare_streamable_http_mcp_call(
         was_reused,
         tool: tool_name.to_string(),
         effective_args,
+        applied_limit,
+        circuit_permit: Some(permit),
         deadline,
     })
 }
 
 pub(crate) async fn teardown_prepared_streamable_http_mcp_call(
-    prepared: PreparedStreamableHttpMcpCall,
+    mut prepared: PreparedStreamableHttpMcpCall,
     bearer_token: Option<&str>,
     trace: &StreamableHttpMcpTraceContext,
 ) {
+    if let Some(permit) = prepared.circuit_permit.take() {
+        permit.release_without_effect();
+    }
     evict_warm_streamable_http_session(&prepared.pool_key, prepared.session.generation).await;
     // Only send remote HTTP DELETE when no concurrent in-flight caller still holds an Arc to this session.
     if let Ok(sole_session) = Arc::try_unwrap(prepared.session) {
@@ -2274,14 +2373,43 @@ impl StreamableHttpMcpSession {
             cfg.timeout_seconds,
         )
         .await?;
-        let (mcp_session_id, protocol_version) = initialize_streamable_http_mcp_session(
-            &client,
-            &endpoint,
-            bearer_token,
-            trace,
-            deadline,
-        )
-        .await?;
+        let breaker_cfg = cfg.effective_circuit_breaker_config();
+        let permit = global_warm_mcp_circuit_breaker()
+            .try_acquire(endpoint.as_str(), breaker_cfg)
+            .map_err(|open_err| open_err.into_app_error())?;
+        let (mcp_session_id, protocol_version) =
+            match initialize_streamable_http_mcp_session_classified(
+                &client,
+                &endpoint,
+                bearer_token,
+                trace,
+                deadline,
+            )
+            .await
+            {
+                Ok(session) => {
+                    permit.record_success();
+                    session
+                }
+                Err(StreamableHttpRpcError::Infrastructure(err)) => {
+                    if permit.record_infrastructure_failure() {
+                        evict_warm_streamable_http_sessions_for_endpoint(endpoint.as_str()).await;
+                    }
+                    return Err(err.with_known_execution_outcome());
+                }
+                Err(StreamableHttpRpcError::RateLimited(structured)) => {
+                    permit.record_non_tripping_outcome();
+                    return Err(structured.into_app_error(None));
+                }
+                Err(StreamableHttpRpcError::DeterministicClient(structured)) => {
+                    permit.record_non_tripping_outcome();
+                    return Err(structured.into_app_error(None));
+                }
+                Err(other) => {
+                    permit.record_non_tripping_outcome();
+                    return Err(other.into_app_error().with_known_execution_outcome());
+                }
+            };
         Ok(Self {
             cfg,
             endpoint,
@@ -2300,34 +2428,110 @@ impl StreamableHttpMcpSession {
         bearer_token: Option<&str>,
         trace: &StreamableHttpMcpTraceContext,
     ) -> Result<McpCallResponse, AppError> {
-        let effective_args = apply_streamable_http_scope_pinning(&self.cfg, tool_name, args)?;
-        let request_id = self.next_request_id;
-        self.next_request_id = self.next_request_id.saturating_add(1);
-        let call_payload = json!({
-            "jsonrpc": "2.0",
-            "id": request_id,
-            "method": "tools/call",
-            "params": {
-                "name": tool_name,
-                "arguments": effective_args
+        let mut effective_args = apply_streamable_http_scope_pinning(&self.cfg, tool_name, args)?;
+        let applied_limit = apply_graph_traversal_default_limits(tool_name, &mut effective_args)?;
+        let breaker_cfg = self.cfg.effective_circuit_breaker_config();
+        let mut rate_limit_attempt: u32 = 0;
+
+        loop {
+            let permit = global_warm_mcp_circuit_breaker()
+                .try_acquire(self.endpoint.as_str(), breaker_cfg)
+                .map_err(|open_err| open_err.into_app_error())?;
+            let request_id = self.next_request_id;
+            self.next_request_id = self.next_request_id.saturating_add(1);
+            let call_payload = json!({
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "method": "tools/call",
+                "params": {
+                    "name": tool_name,
+                    "arguments": &effective_args
+                }
+            });
+            match post_streamable_http_jsonrpc_classified(
+                &self.client,
+                &self.endpoint,
+                bearer_token,
+                self.mcp_session_id.as_deref(),
+                Some(&self.protocol_version),
+                trace,
+                &call_payload,
+                Some(request_id),
+                self.deadline,
+            )
+            .await
+            {
+                Ok((Some(result), _)) => {
+                    match extract_mcp_tool_call_result(
+                        tool_name,
+                        result,
+                        bearer_token,
+                        applied_limit,
+                    ) {
+                        Ok(normalized) => {
+                            permit.record_success();
+                            return Ok(McpCallResponse { result: normalized });
+                        }
+                        Err(tool_err) => {
+                            permit.record_non_tripping_outcome();
+                            return Err(tool_err);
+                        }
+                    }
+                }
+                Ok((None, _)) => {
+                    if permit.record_infrastructure_failure() {
+                        evict_warm_streamable_http_sessions_for_endpoint(self.endpoint.as_str())
+                            .await;
+                    }
+                    return Err(AppError::bad_request(
+                        "MCP tools/call returned empty result",
+                    ));
+                }
+                Err(StreamableHttpRpcError::RateLimited(structured)) => {
+                    permit.record_non_tripping_outcome();
+                    let retry_ms = structured
+                        .retry_after_ms
+                        .unwrap_or(DEFAULT_RATE_LIMIT_RETRY_AFTER_MS);
+                    let remaining = self
+                        .deadline
+                        .saturating_duration_since(tokio::time::Instant::now());
+                    if let Some(wait) =
+                        compute_inline_rate_limit_sleep(retry_ms, remaining, rate_limit_attempt)
+                    {
+                        rate_limit_attempt = rate_limit_attempt.saturating_add(1);
+                        tokio::time::sleep(wait).await;
+                        continue;
+                    }
+                    return Err(structured.into_app_error(Some(tool_name)));
+                }
+                Err(StreamableHttpRpcError::DeterministicClient(structured)) => {
+                    permit.record_non_tripping_outcome();
+                    if structured.is_object_set_limit_exceeded()
+                        && is_graph_traversal_tool(tool_name)
+                    {
+                        return Ok(McpCallResponse {
+                            result: build_degraded_object_set_limit_result(
+                                tool_name,
+                                applied_limit,
+                                &structured,
+                            ),
+                        });
+                    }
+                    return Err(structured.into_app_error(Some(tool_name)));
+                }
+                Err(StreamableHttpRpcError::Infrastructure(err)) => {
+                    if permit.record_infrastructure_failure() {
+                        evict_warm_streamable_http_sessions_for_endpoint(self.endpoint.as_str())
+                            .await;
+                    }
+                    return Err(err);
+                }
+                Err(other) => {
+                    permit.record_non_tripping_outcome();
+                    return Err(other.into_app_error_for_tool(Some(tool_name)));
+                }
             }
-        });
-        let (result, _) = post_streamable_http_jsonrpc(
-            &self.client,
-            &self.endpoint,
-            bearer_token,
-            self.mcp_session_id.as_deref(),
-            Some(&self.protocol_version),
-            trace,
-            &call_payload,
-            Some(request_id),
-            self.deadline,
-        )
-        .await?;
-        let result =
-            result.ok_or_else(|| AppError::bad_request("MCP tools/call returned empty result"))?;
-        let normalized = extract_mcp_tool_call_result(tool_name, result, bearer_token)?;
-        Ok(McpCallResponse { result: normalized })
+        }
     }
 
     pub(crate) async fn teardown(
@@ -2360,105 +2564,187 @@ pub(crate) async fn call_streamable_http_mcp_tool(
 }
 
 pub(crate) async fn execute_prepared_streamable_http_mcp_call(
-    prepared: PreparedStreamableHttpMcpCall,
+    mut prepared: PreparedStreamableHttpMcpCall,
     bearer_token: Option<&str>,
     trace: &StreamableHttpMcpTraceContext,
 ) -> Result<McpCallResponse, AppError> {
-    let request_id = prepared
-        .session
-        .next_request_id
-        .fetch_add(1, Ordering::Relaxed);
-    let call_payload = json!({
-        "jsonrpc": "2.0",
-        "id": request_id,
-        "method": "tools/call",
-        "params": {
-            "name": &prepared.tool,
-            "arguments": &prepared.effective_args
-        }
-    });
-    let first_attempt = post_streamable_http_jsonrpc_classified(
-        &prepared.session.client,
-        &prepared.session.endpoint,
-        bearer_token,
-        prepared.session.mcp_session_id.as_deref(),
-        Some(&prepared.session.protocol_version),
-        trace,
-        &call_payload,
-        Some(request_id),
-        prepared.deadline,
-    )
-    .await;
+    let mut session = prepared.session.clone();
+    let mut was_reused = prepared.was_reused;
+    let mut pool_key = prepared.pool_key.clone();
+    let mut permit = prepared.circuit_permit.take();
+    let mut rate_limit_attempt: u32 = 0;
 
-    let (result, _) = match first_attempt {
-        Ok(ok) => {
-            prepared.session.touch();
-            ok
-        }
-        Err(StreamableHttpRpcError::SessionExpiredHttp(_)) if prepared.was_reused => {
-            let (endpoint, client, pinned_addrs) = build_pinned_streamable_http_client_with_addrs(
-                &prepared.cfg.endpoint,
-                "config.endpoint",
-                prepared.cfg.timeout_seconds,
-            )
-            .await?;
-            let refreshed_key = StreamableHttpSessionPoolKey::new(
-                &endpoint,
-                bearer_token,
-                pinned_addrs,
-                prepared.cfg.timeout_seconds,
-            );
-            if refreshed_key != prepared.pool_key {
-                evict_warm_streamable_http_session(&prepared.pool_key, prepared.session.generation)
-                    .await;
+    let result = loop {
+        let request_id = session.next_request_id.fetch_add(1, Ordering::Relaxed);
+        let call_payload = json!({
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "method": "tools/call",
+            "params": {
+                "name": &prepared.tool,
+                "arguments": &prepared.effective_args
             }
-            let (reopened, _) = acquire_warm_streamable_http_session(
-                &refreshed_key,
-                &client,
-                &endpoint,
-                bearer_token,
-                trace,
-                prepared.deadline,
-                Some(prepared.session.generation),
-            )
-            .await?;
-            let retry_id = reopened.next_request_id.fetch_add(1, Ordering::Relaxed);
-            let retry_payload = json!({
-                "jsonrpc": "2.0",
-                "id": retry_id,
-                "method": "tools/call",
-                "params": {
-                    "name": &prepared.tool,
-                    "arguments": &prepared.effective_args
+        });
+        let attempt = post_streamable_http_jsonrpc_classified(
+            &session.client,
+            &session.endpoint,
+            bearer_token,
+            session.mcp_session_id.as_deref(),
+            Some(&session.protocol_version),
+            trace,
+            &call_payload,
+            Some(request_id),
+            prepared.deadline,
+        )
+        .await;
+
+        match attempt {
+            Ok((Some(res), _)) => {
+                session.touch();
+                break res;
+            }
+            Ok((None, _)) => {
+                if let Some(p) = permit.take()
+                    && p.record_infrastructure_failure()
+                {
+                    evict_warm_streamable_http_sessions_for_endpoint(session.endpoint.as_str())
+                        .await;
                 }
-            });
-            let retry_result = post_streamable_http_jsonrpc(
-                &reopened.client,
-                &reopened.endpoint,
-                bearer_token,
-                reopened.mcp_session_id.as_deref(),
-                Some(&reopened.protocol_version),
-                trace,
-                &retry_payload,
-                Some(retry_id),
-                prepared.deadline,
-            )
-            .await;
-            match retry_result {
-                Ok(ok) => {
-                    reopened.touch();
-                    ok
+                return Err(AppError::bad_request(
+                    "MCP tools/call returned empty result",
+                ));
+            }
+            Err(StreamableHttpRpcError::SessionExpiredHttp(_)) if was_reused => {
+                was_reused = false;
+                let (endpoint, client, pinned_addrs) =
+                    build_pinned_streamable_http_client_with_addrs(
+                        &prepared.cfg.endpoint,
+                        "config.endpoint",
+                        prepared.cfg.timeout_seconds,
+                    )
+                    .await?;
+                let refreshed_key = StreamableHttpSessionPoolKey::new(
+                    &endpoint,
+                    bearer_token,
+                    pinned_addrs,
+                    prepared.cfg.timeout_seconds,
+                );
+                if refreshed_key != pool_key {
+                    evict_warm_streamable_http_session(&pool_key, session.generation).await;
                 }
-                Err(retry_err) => return Err(retry_err),
+                let (reopened, _) = match acquire_warm_streamable_http_session_classified(
+                    &refreshed_key,
+                    &client,
+                    &endpoint,
+                    bearer_token,
+                    trace,
+                    prepared.deadline,
+                    Some(session.generation),
+                )
+                .await
+                {
+                    Ok(reopened) => reopened,
+                    Err(StreamableHttpRpcError::Infrastructure(err)) => {
+                        if let Some(p) = permit.take()
+                            && p.record_infrastructure_failure()
+                        {
+                            evict_warm_streamable_http_sessions_for_endpoint(endpoint.as_str())
+                                .await;
+                        }
+                        return Err(err.with_known_execution_outcome());
+                    }
+                    Err(StreamableHttpRpcError::RateLimited(structured)) => {
+                        if let Some(p) = permit.take() {
+                            p.record_non_tripping_outcome();
+                        }
+                        return Err(structured.into_app_error(Some(&prepared.tool)));
+                    }
+                    Err(StreamableHttpRpcError::DeterministicClient(structured)) => {
+                        if let Some(p) = permit.take() {
+                            p.record_non_tripping_outcome();
+                        }
+                        return Err(structured.into_app_error(Some(&prepared.tool)));
+                    }
+                    Err(other) => {
+                        if let Some(p) = permit.take() {
+                            p.record_non_tripping_outcome();
+                        }
+                        return Err(other.into_app_error().with_known_execution_outcome());
+                    }
+                };
+                session = reopened;
+                pool_key = refreshed_key;
+                continue;
+            }
+            Err(StreamableHttpRpcError::RateLimited(structured)) => {
+                let retry_ms = structured
+                    .retry_after_ms
+                    .unwrap_or(DEFAULT_RATE_LIMIT_RETRY_AFTER_MS);
+                let remaining = prepared
+                    .deadline
+                    .saturating_duration_since(tokio::time::Instant::now());
+                if let Some(wait) =
+                    compute_inline_rate_limit_sleep(retry_ms, remaining, rate_limit_attempt)
+                {
+                    rate_limit_attempt = rate_limit_attempt.saturating_add(1);
+                    tokio::time::sleep(wait).await;
+                    continue;
+                }
+                if let Some(p) = permit.take() {
+                    p.record_non_tripping_outcome();
+                }
+                return Err(structured.into_app_error(Some(&prepared.tool)));
+            }
+            Err(StreamableHttpRpcError::DeterministicClient(structured)) => {
+                if let Some(p) = permit.take() {
+                    p.record_non_tripping_outcome();
+                }
+                if structured.is_object_set_limit_exceeded()
+                    && is_graph_traversal_tool(&prepared.tool)
+                {
+                    return Ok(McpCallResponse {
+                        result: build_degraded_object_set_limit_result(
+                            &prepared.tool,
+                            prepared.applied_limit,
+                            &structured,
+                        ),
+                    });
+                }
+                return Err(structured.into_app_error(Some(&prepared.tool)));
+            }
+            Err(StreamableHttpRpcError::Infrastructure(err)) => {
+                if let Some(p) = permit.take()
+                    && p.record_infrastructure_failure()
+                {
+                    evict_warm_streamable_http_sessions_for_endpoint(session.endpoint.as_str())
+                        .await;
+                }
+                return Err(err);
+            }
+            Err(other) => {
+                if let Some(p) = permit.take() {
+                    p.record_non_tripping_outcome();
+                }
+                return Err(other.into_app_error_for_tool(Some(&prepared.tool)));
             }
         }
-        Err(rpc_err) => return Err(rpc_err.into_app_error()),
     };
 
-    let result =
-        result.ok_or_else(|| AppError::bad_request("MCP tools/call returned empty result"))?;
-    let normalized = extract_mcp_tool_call_result(&prepared.tool, result, bearer_token)?;
-    Ok(McpCallResponse { result: normalized })
+    match extract_mcp_tool_call_result(&prepared.tool, result, bearer_token, prepared.applied_limit)
+    {
+        Ok(normalized) => {
+            if let Some(p) = permit.take() {
+                p.record_success();
+            }
+            Ok(McpCallResponse { result: normalized })
+        }
+        Err(tool_err) => {
+            if let Some(p) = permit.take() {
+                p.record_non_tripping_outcome();
+            }
+            Err(tool_err)
+        }
+    }
 }
 
 fn redact_exact_bearer_in_json_value(value: Value, bearer_token: Option<&str>) -> Value {
@@ -2502,6 +2788,7 @@ fn extract_mcp_tool_call_result(
     tool_name: &str,
     result: Value,
     bearer_token: Option<&str>,
+    applied_limit: Option<u64>,
 ) -> Result<Value, AppError> {
     if result.get("isError").and_then(Value::as_bool) == Some(true) {
         let detail = result
@@ -2522,6 +2809,16 @@ fn extract_mcp_tool_call_result(
             .map(|text| sanitize_and_redact_error(text, bearer_token, 300))
             .filter(|text| !text.is_empty())
             .unwrap_or_else(|| "remote MCP tool reported error".to_string());
+        if let Some(structured) = classify_foundry_mcp_is_error(&result, &detail) {
+            if structured.is_object_set_limit_exceeded() && is_graph_traversal_tool(tool_name) {
+                return Ok(build_degraded_object_set_limit_result(
+                    tool_name,
+                    applied_limit,
+                    &structured,
+                ));
+            }
+            return Err(structured.into_app_error(Some(tool_name)));
+        }
         return Err(
             AppError::bad_request(format!("MCP tool {tool_name} failed: {detail}"))
                 .with_known_execution_outcome(),
@@ -2543,7 +2840,12 @@ fn extract_mcp_tool_call_result(
         result
     };
 
-    Ok(redact_exact_bearer_in_json_value(extracted, bearer_token))
+    let redacted = redact_exact_bearer_in_json_value(extracted, bearer_token);
+    Ok(enrich_truncated_graph_result(
+        tool_name,
+        applied_limit,
+        redacted,
+    ))
 }
 
 #[allow(dead_code)]
@@ -2698,14 +3000,16 @@ impl McpGatewayClient for HttpMcpGatewayClient {
     async fn call(
         &self,
         config: &McpGatewayConfig,
-        request: McpCallRequest,
+        mut request: McpCallRequest,
     ) -> Result<McpCallResponse, AppError> {
         if !config.allows_server(&request.server) {
             return Err(AppError::forbidden(format!(
                 "MCP server {} is not allowed",
                 request.server
-            )));
+            ))
+            .with_known_execution_outcome());
         }
+        let applied_limit = apply_graph_traversal_default_limits(&request.tool, &mut request.args)?;
         let response = tokio::time::timeout(
             Duration::from_secs(config.timeout_seconds),
             self.client
@@ -2715,12 +3019,40 @@ impl McpGatewayClient for HttpMcpGatewayClient {
         )
         .await??;
         let status = response.status();
+        let headers = response.headers().clone();
         if !status.is_success() {
-            return Err(AppError::bad_request(format!(
-                "MCP gateway call failed with status {status}"
-            )));
+            let bytes = read_bounded_response_bytes(response, 16 * 1024)
+                .await
+                .unwrap_or_default();
+            let raw_body = String::from_utf8_lossy(&bytes);
+            let detail = sanitize_and_redact_error(&raw_body, None, 200);
+            return match classify_foundry_http_error(status, &headers, &raw_body, &detail) {
+                FoundryHttpErrorClassification::Deterministic(structured) => {
+                    if structured.is_object_set_limit_exceeded()
+                        && is_graph_traversal_tool(&request.tool)
+                    {
+                        Ok(McpCallResponse {
+                            result: build_degraded_object_set_limit_result(
+                                &request.tool,
+                                applied_limit,
+                                &structured,
+                            ),
+                        })
+                    } else {
+                        Err(structured.into_app_error(Some(&request.tool)))
+                    }
+                }
+                FoundryHttpErrorClassification::Ambiguous {
+                    status, message, ..
+                } => Err(AppError::bad_request(if message.is_empty() {
+                    format!("MCP gateway call failed with status {status}")
+                } else {
+                    format!("MCP gateway call failed with status {status}: {message}")
+                })),
+            };
         }
-        let value = response.json::<McpCallResponse>().await?;
+        let mut value = response.json::<McpCallResponse>().await?;
+        value.result = enrich_truncated_graph_result(&request.tool, applied_limit, value.result);
         Ok(value)
     }
 
@@ -2962,6 +3294,7 @@ mod tests {
             discovery_mode: super::McpDiscoveryMode::All,
             pinned_ontology: Some("MondayV3".to_string()),
             pinned_organization_id: None,
+            circuit_breaker: None,
         };
         let injected = super::apply_streamable_http_scope_pinning(
             &cfg,

@@ -1142,7 +1142,17 @@ impl ExecutionQueueBackend for MemoryExecutionQueue {
             job.started_at = None;
             job.completed_at = None;
             job.worker_id = None;
-            let backoff = execution_job_retry_backoff_duration(job.attempt_count);
+            let (_, max_ms) = execution_job_retry_backoff_bounds_ms();
+            let backoff = if let Some(retry_after_ms) = job
+                .finalization_details
+                .get("retry_after_ms")
+                .and_then(Value::as_u64)
+            {
+                let bounded_ms = retry_after_ms.clamp(1, max_ms.max(1));
+                chrono::Duration::milliseconds(bounded_ms.min(i64::MAX as u64) as i64)
+            } else {
+                execution_job_retry_backoff_duration(job.attempt_count)
+            };
             job.available_at = if backoff > chrono::Duration::zero() {
                 Some(now + backoff)
             } else {
@@ -1796,6 +1806,14 @@ impl ExecutionQueueBackend for PostgresExecutionQueue {
                      ELSE worker_id
                  END,
                  available_at = CASE
+                     WHEN last_error IS NOT NULL AND $5 AND attempt_count < max_attempts
+                          AND (finalization_details ->> 'retry_after_ms') ~ '^[0-9]+$'
+                         THEN now() + (
+                             LEAST(
+                                 GREATEST((finalization_details ->> 'retry_after_ms')::double precision, 1.0),
+                                 GREATEST($7::double precision, 1.0)
+                             ) * interval '1 millisecond'
+                         )
                      WHEN last_error IS NOT NULL AND $5 AND attempt_count < max_attempts AND $6::bigint > 0 AND $7::bigint > 0
                          THEN now() + (
                              GREATEST(
