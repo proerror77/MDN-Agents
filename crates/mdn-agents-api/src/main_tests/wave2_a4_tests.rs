@@ -1379,10 +1379,15 @@ async fn postgres_wave2_a4_fair_share_and_bulkhead_noisy_neighbor_isolation_conc
     let _jobs_a = enqueue_jobs(tenant_a, agent_a, 20, 100).await;
     let _jobs_b = enqueue_jobs(tenant_b, agent_b, 3, 10).await;
 
+    let baseline_exec: i64 =
+        sqlx::query_scalar("SELECT mandoforge_global_inflight_count('execution', NULL)")
+            .fetch_one(&pool)
+            .await
+            .expect("baseline exec");
     let config = WorkerBulkheadConfig {
         max_in_flight_per_tenant: 2,
         max_in_flight_per_agent: 2,
-        global_max_in_flight: Some(4),
+        global_max_in_flight: Some((baseline_exec + 4) as usize),
     };
     let tenants = vec![tenant_a, tenant_b];
 
@@ -1507,10 +1512,15 @@ async fn postgres_wave2_a4_fair_share_and_bulkhead_noisy_neighbor_isolation_conc
     .await
     .expect("insert loop job b");
 
+    let baseline_loop: i64 =
+        sqlx::query_scalar("SELECT mandoforge_global_inflight_count('session_loop', NULL)")
+            .fetch_one(&pool)
+            .await
+            .expect("baseline loop");
     let loop_config = WorkerBulkheadConfig {
         max_in_flight_per_tenant: 1,
         max_in_flight_per_agent: 1,
-        global_max_in_flight: Some(2),
+        global_max_in_flight: Some((baseline_loop + 2) as usize),
     };
     let loop_claim_1 =
         claim_next_session_loop_job_fair_share(&pool, "loop-w1", &tenants, loop_config)
@@ -1534,6 +1544,18 @@ async fn postgres_wave2_a4_fair_share_and_bulkhead_noisy_neighbor_isolation_conc
         loop_claim_3.is_none(),
         "Global cap of 2 must block 3rd claim cleanly"
     );
+
+    // Clean up our running jobs so subsequent tests see clean global slots.
+    sqlx::query("UPDATE execution_jobs SET status = 'completed', lease_expires_at = NULL WHERE tenant_id = ANY($1) AND status = 'running'")
+        .bind(&tenants)
+        .execute(&pool)
+        .await
+        .expect("cleanup exec jobs");
+    sqlx::query("UPDATE session_loop_jobs SET status = 'completed', lease_expires_at = NULL WHERE tenant_id = ANY($1) AND status = 'running'")
+        .bind(&tenants)
+        .execute(&pool)
+        .await
+        .expect("cleanup loop jobs");
 }
 
 #[tokio::test]
@@ -2253,6 +2275,17 @@ async fn postgres_wave2_a4_fix1_scoped_worker_cannot_claim_out_of_scope_jobs() {
         );
     }
 
+    // Complete the claimed visible_env_a execution job before claiming its session_loop_job,
+    // because SESSION_PENDING_ACTIONS_SQL blocks session loops while an execution_job is active.
+    sqlx::query(
+        "UPDATE execution_jobs SET status = 'completed', completed_at = now(), lease_expires_at = NULL WHERE tenant_id = $1 AND id = $2",
+    )
+    .bind(tenant_id)
+    .bind(created_exec_jobs["visible_env_a"])
+    .execute(&pool)
+    .await
+    .expect("complete visible_env_a exec job");
+
     // Same exact test for session_loop_jobs with explicit x-mdn-agents-environment-id = env_a!
     let claim_loop_1: Value = request_json(
         app.clone(),
@@ -2598,24 +2631,51 @@ async fn postgres_wave2_a4_fix4_global_max_in_flight_one_atomic_under_concurrent
             .execute(&pool)
             .await
             .expect("insert execution_job");
+            let loop_sid = Uuid::new_v4();
+            sqlx::query(
+                "INSERT INTO sessions (id, tenant_id, agent_id, title, status) VALUES ($1, $2, $3, $4, 'idle')",
+            )
+            .bind(loop_sid)
+            .bind(tid)
+            .bind(aid)
+            .bind(format!("fix4-loop-sess-{label}-{idx}"))
+            .execute(&pool)
+            .await
+            .expect("insert loop session");
             sqlx::query(
                 "INSERT INTO session_loop_jobs (id, tenant_id, session_id, status, reason)
                  VALUES ($1, $2, $3, 'queued', 'user.message')",
             )
             .bind(Uuid::new_v4())
             .bind(tid)
-            .bind(sid)
+            .bind(loop_sid)
             .execute(&pool)
             .await
             .expect("insert session_loop_job");
         }
     }
 
-    // global_max_in_flight = 1 is strictly BELOW tenant (4) and agent (4) caps!
-    let config = WorkerBulkheadConfig {
+    // Compute current DB baseline (0 on a fresh DB) so adding +1 enforces a strict single-slot
+    // global cap even when other tests share the same Postgres instance.
+    let baseline_exec: i64 =
+        sqlx::query_scalar("SELECT mandoforge_global_inflight_count('execution', NULL)")
+            .fetch_one(&pool)
+            .await
+            .expect("baseline exec inflight");
+    let baseline_loop: i64 =
+        sqlx::query_scalar("SELECT mandoforge_global_inflight_count('session_loop', NULL)")
+            .fetch_one(&pool)
+            .await
+            .expect("baseline loop inflight");
+    let exec_config = WorkerBulkheadConfig {
         max_in_flight_per_tenant: 4,
         max_in_flight_per_agent: 4,
-        global_max_in_flight: Some(1),
+        global_max_in_flight: Some((baseline_exec + 1) as usize),
+    };
+    let loop_config = WorkerBulkheadConfig {
+        max_in_flight_per_tenant: 4,
+        max_in_flight_per_agent: 4,
+        global_max_in_flight: Some((baseline_loop + 1) as usize),
     };
     let tenants = vec![tenant_a, tenant_b];
 
@@ -2632,20 +2692,21 @@ async fn postgres_wave2_a4_fix4_global_max_in_flight_one_atomic_under_concurrent
                 &pool_c,
                 &format!("fix4-exec-w-{idx}"),
                 &tenants_c,
-                config,
+                exec_config,
             )
             .await
         }));
     }
-    let mut exec_claimed = 0usize;
+    let mut exec_claimed_jobs = Vec::new();
     for h in exec_handles {
-        if h.await.expect("join").expect("claim").is_some() {
-            exec_claimed += 1;
+        if let Some((tid, job)) = h.await.expect("join").expect("claim") {
+            exec_claimed_jobs.push((tid, job.id));
         }
     }
     assert_eq!(
-        exec_claimed, 1,
-        "concurrent claims under global_max_in_flight=1 must admit at most 1 execution job"
+        exec_claimed_jobs.len(),
+        1,
+        "concurrent claims under global_max_in_flight=baseline+1 must admit at most 1 execution job"
     );
 
     // 8 concurrent session-loop claimers synchronized on a barrier -> AT MOST 1 may succeed!
@@ -2661,19 +2722,1039 @@ async fn postgres_wave2_a4_fix4_global_max_in_flight_one_atomic_under_concurrent
                 &pool_c,
                 &format!("fix4-loop-w-{idx}"),
                 &tenants_c,
-                config,
+                loop_config,
             )
             .await
         }));
     }
-    let mut loop_claimed = 0usize;
+    let mut loop_claimed_jobs = Vec::new();
     for h in loop_handles {
-        if h.await.expect("join").expect("claim").is_some() {
-            loop_claimed += 1;
+        if let Some((tid, job)) = h.await.expect("join").expect("claim") {
+            loop_claimed_jobs.push((tid, job.id));
         }
     }
     assert_eq!(
-        loop_claimed, 1,
-        "concurrent claims under global_max_in_flight=1 must admit at most 1 session-loop job"
+        loop_claimed_jobs.len(),
+        1,
+        "concurrent claims under global_max_in_flight=baseline+1 must admit at most 1 session-loop job"
     );
+
+    // Clean up our claimed jobs so subsequent PG tests see clean global slots.
+    for (tid, jid) in exec_claimed_jobs {
+        sqlx::query("UPDATE execution_jobs SET status = 'completed', lease_expires_at = NULL WHERE tenant_id = $1 AND id = $2")
+            .bind(tid)
+            .bind(jid)
+            .execute(&pool)
+            .await
+            .expect("cleanup exec job");
+    }
+    for (tid, jid) in loop_claimed_jobs {
+        sqlx::query("UPDATE session_loop_jobs SET status = 'completed', lease_expires_at = NULL WHERE tenant_id = $1 AND id = $2")
+            .bind(tid)
+            .bind(jid)
+            .execute(&pool)
+            .await
+            .expect("cleanup loop job");
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_wave2_a4_r2_fix1_singleton_tenant_barrier_global_max_in_flight_one() {
+    let database_url = std::env::var("MDN_AGENTS_TEST_POSTGRES_URL")
+        .expect("MDN_AGENTS_TEST_POSTGRES_URL is required");
+    let pool = PgPoolOptions::new()
+        .max_connections(16)
+        .connect(&database_url)
+        .await
+        .expect("connect pg17");
+    run_migrations(&pool).await.expect("run migrations");
+
+    // Verify worker_global_inflight_slots contains zero tenant_id columns.
+    let tenant_cols: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM information_schema.columns
+         WHERE table_schema = 'public'
+           AND table_name = 'worker_global_inflight_slots'
+           AND column_name LIKE '%tenant%'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("check slot columns");
+    assert_eq!(
+        tenant_cols, 0,
+        "worker_global_inflight_slots must store zero tenant columns"
+    );
+
+    let tenant_a = Uuid::new_v4();
+    let tenant_b = Uuid::new_v4();
+    let agent_a = Uuid::new_v4();
+    let agent_b = Uuid::new_v4();
+
+    for (tid, aid, label) in [(tenant_a, agent_a, "r2f1a"), (tenant_b, agent_b, "r2f1b")] {
+        let slug = format!("wave2-{label}-{}", tid.simple());
+        sqlx::query("INSERT INTO tenants (id, name, slug) VALUES ($1, $2, $3)")
+            .bind(tid)
+            .bind(&slug)
+            .bind(&slug)
+            .execute(&pool)
+            .await
+            .expect("insert tenant");
+        sqlx::query(
+            "INSERT INTO agents (id, tenant_id, name, kind, provider, model, system_prompt, tools)
+             VALUES ($1, $2, $3, 'assistant', 'mock', 'mock-model', 'test', '[]'::jsonb)",
+        )
+        .bind(aid)
+        .bind(tid)
+        .bind(format!("Agent-{label}"))
+        .execute(&pool)
+        .await
+        .expect("insert agent");
+
+        for i in 0..4 {
+            let sid = Uuid::new_v4();
+            let tcid = Uuid::new_v4();
+            let apid = Uuid::new_v4();
+            sqlx::query(
+                "INSERT INTO sessions (id, tenant_id, agent_id, title, status)
+                 VALUES ($1, $2, $3, $4, 'idle')",
+            )
+            .bind(sid)
+            .bind(tid)
+            .bind(aid)
+            .bind(format!("r2f1-{label}-{i}"))
+            .execute(&pool)
+            .await
+            .expect("insert session");
+            sqlx::query(
+                "INSERT INTO tool_calls (id, tenant_id, session_id, tool_name, args, risk_level, status)
+                 VALUES ($1, $2, $3, 'file.write', '{\"path\":\"a.txt\",\"content\":\"ok\"}'::jsonb, 'low', 'approved')",
+            )
+            .bind(tcid)
+            .bind(tid)
+            .bind(sid)
+            .execute(&pool)
+            .await
+            .expect("insert tool_call");
+            sqlx::query(
+                "INSERT INTO approvals (id, tenant_id, session_id, tool_call_id, action, risk_level, reason, status)
+                 VALUES ($1, $2, $3, $4, 'file.write', 'low', 'r2f1', 'approved')",
+            )
+            .bind(apid)
+            .bind(tid)
+            .bind(sid)
+            .bind(tcid)
+            .execute(&pool)
+            .await
+            .expect("insert approval");
+            sqlx::query(
+                "INSERT INTO execution_jobs (id, tenant_id, session_id, approval_id, tool_call_id, tool_name, status, priority)
+                 VALUES ($1, $2, $3, $4, $5, 'file.write', 'queued', 0)",
+            )
+            .bind(Uuid::new_v4())
+            .bind(tid)
+            .bind(sid)
+            .bind(apid)
+            .bind(tcid)
+            .execute(&pool)
+            .await
+            .expect("insert execution_job");
+
+            // Create a separate clean session (without pending execution_job) for session_loop_jobs.
+            let loop_sid = Uuid::new_v4();
+            sqlx::query(
+                "INSERT INTO sessions (id, tenant_id, agent_id, title, status)
+                 VALUES ($1, $2, $3, $4, 'idle')",
+            )
+            .bind(loop_sid)
+            .bind(tid)
+            .bind(aid)
+            .bind(format!("r2f1-loop-{label}-{i}"))
+            .execute(&pool)
+            .await
+            .expect("insert loop session");
+            sqlx::query(
+                "INSERT INTO session_loop_jobs (id, tenant_id, session_id, status, reason)
+                 VALUES ($1, $2, $3, 'queued', 'user.message')",
+            )
+            .bind(Uuid::new_v4())
+            .bind(tid)
+            .bind(loop_sid)
+            .execute(&pool)
+            .await
+            .expect("insert session_loop_job");
+        }
+    }
+
+    let baseline_exec: i64 =
+        sqlx::query_scalar("SELECT mandoforge_global_inflight_count('execution', NULL)")
+            .fetch_one(&pool)
+            .await
+            .expect("baseline exec");
+    let baseline_loop: i64 =
+        sqlx::query_scalar("SELECT mandoforge_global_inflight_count('session_loop', NULL)")
+            .fetch_one(&pool)
+            .await
+            .expect("baseline loop");
+    let exec_config = WorkerBulkheadConfig {
+        max_in_flight_per_tenant: 8,
+        max_in_flight_per_agent: 8,
+        global_max_in_flight: Some((baseline_exec + 1) as usize),
+    };
+    let loop_config = WorkerBulkheadConfig {
+        max_in_flight_per_tenant: 8,
+        max_in_flight_per_agent: 8,
+        global_max_in_flight: Some((baseline_loop + 1) as usize),
+    };
+
+    // 8 concurrent barrier claimers alternating SINGLETON tenants &[tenant_a] / &[tenant_b]!
+    let exec_barrier = Arc::new(tokio::sync::Barrier::new(8));
+    let mut exec_handles = Vec::new();
+    for idx in 0..8 {
+        let pool_c = pool.clone();
+        let singleton = if idx % 2 == 0 {
+            vec![tenant_a]
+        } else {
+            vec![tenant_b]
+        };
+        let b = exec_barrier.clone();
+        exec_handles.push(tokio::spawn(async move {
+            b.wait().await;
+            claim_next_execution_job_fair_share(
+                &pool_c,
+                &format!("r2f1-exec-w-{idx}"),
+                &singleton,
+                exec_config,
+            )
+            .await
+        }));
+    }
+    let mut exec_claimed = Vec::new();
+    for h in exec_handles {
+        if let Some((tid, job)) = h.await.expect("join").expect("claim") {
+            exec_claimed.push((tid, job.id));
+        }
+    }
+    assert_eq!(
+        exec_claimed.len(),
+        1,
+        "8 concurrent singleton-tenant barrier claimers must admit at most 1 execution job globally"
+    );
+
+    let loop_barrier = Arc::new(tokio::sync::Barrier::new(8));
+    let mut loop_handles = Vec::new();
+    for idx in 0..8 {
+        let pool_c = pool.clone();
+        let singleton = if idx % 2 == 0 {
+            vec![tenant_a]
+        } else {
+            vec![tenant_b]
+        };
+        let b = loop_barrier.clone();
+        loop_handles.push(tokio::spawn(async move {
+            b.wait().await;
+            claim_next_session_loop_job_fair_share(
+                &pool_c,
+                &format!("r2f1-loop-w-{idx}"),
+                &singleton,
+                loop_config,
+            )
+            .await
+        }));
+    }
+    let mut loop_claimed = Vec::new();
+    for h in loop_handles {
+        if let Some((tid, job)) = h.await.expect("join").expect("claim") {
+            loop_claimed.push((tid, job.id));
+        }
+    }
+    assert_eq!(
+        loop_claimed.len(),
+        1,
+        "8 concurrent singleton-tenant barrier claimers must admit at most 1 session-loop job globally"
+    );
+
+    // Clean up our claimed jobs.
+    for (tid, jid) in exec_claimed {
+        sqlx::query("UPDATE execution_jobs SET status = 'completed', lease_expires_at = NULL WHERE tenant_id = $1 AND id = $2")
+            .bind(tid)
+            .bind(jid)
+            .execute(&pool)
+            .await
+            .expect("cleanup exec");
+    }
+    for (tid, jid) in loop_claimed {
+        sqlx::query("UPDATE session_loop_jobs SET status = 'completed', lease_expires_at = NULL WHERE tenant_id = $1 AND id = $2")
+            .bind(tid)
+            .bind(jid)
+            .execute(&pool)
+            .await
+            .expect("cleanup loop");
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_wave2_a4_r2_fix2_direct_start_enforces_global_and_bulkhead_caps() {
+    let _env_guard = env_lock().lock().expect("env lock");
+    let database_url = std::env::var("MDN_AGENTS_TEST_POSTGRES_URL")
+        .expect("MDN_AGENTS_TEST_POSTGRES_URL is required");
+    let pool = PgPoolOptions::new()
+        .max_connections(8)
+        .connect(&database_url)
+        .await
+        .expect("connect pg17");
+    run_migrations(&pool).await.expect("run migrations");
+
+    let baseline_exec: i64 =
+        sqlx::query_scalar("SELECT mandoforge_global_inflight_count('execution', NULL)")
+            .fetch_one(&pool)
+            .await
+            .expect("baseline exec");
+    let exec_cap = (baseline_exec + 1).to_string();
+    let _exec_global_cap = EnvVarGuard::set("MDN_AGENTS_WORKER_GLOBAL_MAX_IN_FLIGHT", &exec_cap);
+    let _tenant_cap = EnvVarGuard::set("MDN_AGENTS_WORKER_MAX_IN_FLIGHT_PER_TENANT", "8");
+    let _agent_cap = EnvVarGuard::set("MDN_AGENTS_WORKER_MAX_IN_FLIGHT_PER_AGENT", "8");
+
+    let tenant_a = Uuid::new_v4();
+    let tenant_b = Uuid::new_v4();
+    for (tid, label) in [(tenant_a, "r2f2a"), (tenant_b, "r2f2b")] {
+        let slug = format!("wave2-{label}-{}", tid.simple());
+        sqlx::query("INSERT INTO tenants (id, name, slug) VALUES ($1, $2, $3)")
+            .bind(tid)
+            .bind(&slug)
+            .bind(&slug)
+            .execute(&pool)
+            .await
+            .expect("insert tenant");
+    }
+
+    let make_state = |tid: Uuid| {
+        let mut s = test_state_with_worker(Arc::new(InlineExecutionWorker));
+        s.store = StoreBackend::Postgres(pool.clone());
+        s.execution_queue = ExecutionQueue::postgres(pool.clone(), tid);
+        s.tenant_id = tid;
+        s
+    };
+    let state_a = make_state(tenant_a);
+    let state_b = make_state(tenant_b);
+
+    let make_agent_input = || -> CreateAgent {
+        serde_json::from_value(json!({
+            "name": "R2Fix2 Agent",
+            "provider": "mock",
+            "model": "mock-model",
+            "system_prompt": "test"
+        }))
+        .expect("agent input")
+    };
+    let agent_a = state_a
+        .create_agent(make_agent_input())
+        .await
+        .expect("agent a");
+    let agent_b = state_b
+        .create_agent(make_agent_input())
+        .await
+        .expect("agent b");
+
+    // Helper to enqueue a PG execution job in a tenant
+    let enqueue_exec = |state: &AppState, tid: Uuid, aid: Uuid, name: &str| {
+        let pool = pool.clone();
+        let state = state.clone();
+        let name = name.to_string();
+        async move {
+            let sess = state
+                .create_session(CreateSession {
+                    agent_id: aid,
+                    environment_id: None,
+                    title: name,
+                    message: None,
+                })
+                .await
+                .expect("session");
+            let tc = Uuid::new_v4();
+            let ap = Uuid::new_v4();
+            sqlx::query(
+                "INSERT INTO tool_calls (id, tenant_id, session_id, tool_name, args, risk_level, status)
+                 VALUES ($1, $2, $3, 'file.write', '{\"path\":\"x.txt\",\"content\":\"1\"}'::jsonb, 'low', 'approved')",
+            )
+            .bind(tc)
+            .bind(tid)
+            .bind(sess.id)
+            .execute(&pool)
+            .await
+            .expect("tc");
+            sqlx::query(
+                "INSERT INTO approvals (id, tenant_id, session_id, tool_call_id, action, risk_level, reason, status)
+                 VALUES ($1, $2, $3, $4, 'file.write', 'low', 'r2f2', 'approved')",
+            )
+            .bind(ap)
+            .bind(tid)
+            .bind(sess.id)
+            .bind(tc)
+            .execute(&pool)
+            .await
+            .expect("ap");
+            state
+                .execution_queue
+                .enqueue(ExecutionJobRequest {
+                    session_id: sess.id,
+                    environment_id: None,
+                    approval_id: ap,
+                    tool_call_id: tc,
+                    tool_name: "file.write".to_string(),
+                    max_attempts: Some(3),
+                })
+                .await
+                .expect("enqueue")
+        }
+    };
+
+    let exec_a1 = enqueue_exec(&state_a, tenant_a, agent_a.id, "exec-a1").await;
+    let exec_a2 = enqueue_exec(&state_a, tenant_a, agent_a.id, "exec-a2").await;
+    let exec_b1 = enqueue_exec(&state_b, tenant_b, agent_b.id, "exec-b1").await;
+
+    // Direct start of exec_a1 succeeds.
+    let started_a1 = state_a
+        .execution_queue
+        .start(exec_a1.id, "direct-w1")
+        .await
+        .expect("direct start a1");
+    assert_eq!(started_a1.status, ExecutionJobStatus::Running);
+
+    // Direct start of exec_a2 (same tenant) is rejected by global cap!
+    let err_a2 = state_a
+        .execution_queue
+        .start(exec_a2.id, "direct-w2")
+        .await
+        .expect_err("direct start a2 must be blocked by global cap");
+    assert_eq!(err_a2.status, StatusCode::TOO_MANY_REQUESTS);
+
+    // Direct start of exec_b1 (OTHER tenant!) is ALSO rejected by global cap!
+    let err_b1 = state_b
+        .execution_queue
+        .start(exec_b1.id, "direct-w3")
+        .await
+        .expect_err("direct start b1 across tenant must be blocked by global cap");
+    assert_eq!(err_b1.status, StatusCode::TOO_MANY_REQUESTS);
+
+    // Once exec_a1 completes, direct start of exec_b1 succeeds cleanly!
+    state_a
+        .execution_queue
+        .complete(exec_a1.id)
+        .await
+        .expect("complete a1");
+    let started_b1 = state_b
+        .execution_queue
+        .start(exec_b1.id, "direct-w3")
+        .await
+        .expect("direct start b1 after release");
+    assert_eq!(started_b1.status, ExecutionJobStatus::Running);
+    state_b
+        .execution_queue
+        .complete(exec_b1.id)
+        .await
+        .expect("complete b1");
+
+    // Same exact global cap enforcement on direct start_session_loop_job across tenants!
+    drop(_exec_global_cap);
+    let baseline_loop: i64 =
+        sqlx::query_scalar("SELECT mandoforge_global_inflight_count('session_loop', NULL)")
+            .fetch_one(&pool)
+            .await
+            .expect("baseline loop");
+    let loop_cap = (baseline_loop + 1).to_string();
+    let _loop_global_cap = EnvVarGuard::set("MDN_AGENTS_WORKER_GLOBAL_MAX_IN_FLIGHT", &loop_cap);
+    let s_loop_a1 = state_a
+        .create_session(CreateSession {
+            agent_id: agent_a.id,
+            environment_id: None,
+            title: "loop-a1".to_string(),
+            message: None,
+        })
+        .await
+        .expect("loop sess a1");
+    let s_loop_b1 = state_b
+        .create_session(CreateSession {
+            agent_id: agent_b.id,
+            environment_id: None,
+            title: "loop-b1".to_string(),
+            message: None,
+        })
+        .await
+        .expect("loop sess b1");
+    let loop_a1_id = Uuid::new_v4();
+    let loop_b1_id = Uuid::new_v4();
+    for (jid, tid, sid) in [
+        (loop_a1_id, tenant_a, s_loop_a1.id),
+        (loop_b1_id, tenant_b, s_loop_b1.id),
+    ] {
+        sqlx::query(
+            "INSERT INTO session_loop_jobs (id, tenant_id, session_id, status, reason)
+             VALUES ($1, $2, $3, 'queued', 'user.message')",
+        )
+        .bind(jid)
+        .bind(tid)
+        .bind(sid)
+        .execute(&pool)
+        .await
+        .expect("insert loop");
+    }
+
+    let started_la1 = state_a
+        .start_session_loop_job(loop_a1_id, "loop-w1")
+        .await
+        .expect("direct start loop a1");
+    assert_eq!(started_la1.status, SessionLoopJobStatus::Running);
+
+    let err_lb1 = state_b
+        .start_session_loop_job(loop_b1_id, "loop-w2")
+        .await
+        .expect_err("direct start loop b1 across tenant must be blocked by global cap");
+    assert_eq!(err_lb1.status, StatusCode::TOO_MANY_REQUESTS);
+
+    state_a
+        .complete_session_loop_job(loop_a1_id, "loop-w1", started_la1.attempt_count)
+        .await
+        .expect("complete loop a1");
+    let started_lb1 = state_b
+        .start_session_loop_job(loop_b1_id, "loop-w2")
+        .await
+        .expect("direct start loop b1 after release");
+    assert_eq!(started_lb1.status, SessionLoopJobStatus::Running);
+    state_b
+        .complete_session_loop_job(loop_b1_id, "loop-w2", started_lb1.attempt_count)
+        .await
+        .expect("complete loop b1");
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_wave2_a4_r2_fix3_fairshare_session_loop_skips_pending_actions() {
+    let database_url = std::env::var("MDN_AGENTS_TEST_POSTGRES_URL")
+        .expect("MDN_AGENTS_TEST_POSTGRES_URL is required");
+    let pool = PgPoolOptions::new()
+        .max_connections(8)
+        .connect(&database_url)
+        .await
+        .expect("connect pg17");
+    run_migrations(&pool).await.expect("run migrations");
+
+    let tenant_id = Uuid::new_v4();
+    let slug = format!("wave2-r2f3-{}", tenant_id.simple());
+    sqlx::query("INSERT INTO tenants (id, name, slug) VALUES ($1, $2, $3)")
+        .bind(tenant_id)
+        .bind(&slug)
+        .bind(&slug)
+        .execute(&pool)
+        .await
+        .expect("insert tenant");
+    let agent_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO agents (id, tenant_id, name, kind, provider, model, system_prompt, tools)
+         VALUES ($1, $2, 'Fix3 Agent', 'assistant', 'mock', 'mock-model', 'test', '[]'::jsonb)",
+    )
+    .bind(agent_id)
+    .bind(tenant_id)
+    .execute(&pool)
+    .await
+    .expect("insert agent");
+
+    // Session 1: pending approval (must be skipped by SESSION_PENDING_ACTIONS_SQL)
+    let s_pending_approval = Uuid::new_v4();
+    // Session 2: tool_call in waiting_approval (must be skipped)
+    let s_pending_tool = Uuid::new_v4();
+    // Session 3: queued execution_job (must be skipped)
+    let s_pending_exec = Uuid::new_v4();
+    // Session 4: clean eligible session (MUST be claimed)
+    let s_clean = Uuid::new_v4();
+
+    for (sid, title) in [
+        (s_pending_approval, "pending-approval"),
+        (s_pending_tool, "pending-tool"),
+        (s_pending_exec, "pending-exec"),
+        (s_clean, "clean-eligible"),
+    ] {
+        sqlx::query(
+            "INSERT INTO sessions (id, tenant_id, agent_id, title, status)
+             VALUES ($1, $2, $3, $4, 'idle')",
+        )
+        .bind(sid)
+        .bind(tenant_id)
+        .bind(agent_id)
+        .bind(title)
+        .execute(&pool)
+        .await
+        .expect("insert session");
+    }
+
+    // Seed pending approval on Session 1
+    let tc1 = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO tool_calls (id, tenant_id, session_id, tool_name, args, risk_level, status)
+         VALUES ($1, $2, $3, 'file.write', '{}'::jsonb, 'high', 'approved')",
+    )
+    .bind(tc1)
+    .bind(tenant_id)
+    .bind(s_pending_approval)
+    .execute(&pool)
+    .await
+    .expect("tc1");
+    sqlx::query(
+        "INSERT INTO approvals (id, tenant_id, session_id, tool_call_id, action, risk_level, reason, status)
+         VALUES ($1, $2, $3, $4, 'file.write', 'high', 'awaiting human', 'pending')",
+    )
+    .bind(Uuid::new_v4())
+    .bind(tenant_id)
+    .bind(s_pending_approval)
+    .bind(tc1)
+    .execute(&pool)
+    .await
+    .expect("pending approval");
+
+    // Seed waiting_approval tool_call on Session 2
+    sqlx::query(
+        "INSERT INTO tool_calls (id, tenant_id, session_id, tool_name, args, risk_level, status)
+         VALUES ($1, $2, $3, 'shell.exec', '{}'::jsonb, 'high', 'waiting_approval')",
+    )
+    .bind(Uuid::new_v4())
+    .bind(tenant_id)
+    .bind(s_pending_tool)
+    .execute(&pool)
+    .await
+    .expect("waiting tool_call");
+
+    // Seed queued execution_job on Session 3
+    let tc3 = Uuid::new_v4();
+    let ap3 = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO tool_calls (id, tenant_id, session_id, tool_name, args, risk_level, status)
+         VALUES ($1, $2, $3, 'file.write', '{}'::jsonb, 'low', 'approved')",
+    )
+    .bind(tc3)
+    .bind(tenant_id)
+    .bind(s_pending_exec)
+    .execute(&pool)
+    .await
+    .expect("tc3");
+    sqlx::query(
+        "INSERT INTO approvals (id, tenant_id, session_id, tool_call_id, action, risk_level, reason, status)
+         VALUES ($1, $2, $3, $4, 'file.write', 'low', 'ok', 'approved')",
+    )
+    .bind(ap3)
+    .bind(tenant_id)
+    .bind(s_pending_exec)
+    .bind(tc3)
+    .execute(&pool)
+    .await
+    .expect("ap3");
+    sqlx::query(
+        "INSERT INTO execution_jobs (id, tenant_id, session_id, approval_id, tool_call_id, tool_name, status)
+         VALUES ($1, $2, $3, $4, $5, 'file.write', 'queued')",
+    )
+    .bind(Uuid::new_v4())
+    .bind(tenant_id)
+    .bind(s_pending_exec)
+    .bind(ap3)
+    .bind(tc3)
+    .execute(&pool)
+    .await
+    .expect("queued exec job");
+
+    // Enqueue session_loop_jobs with higher priority on the 3 ineligible sessions so
+    // an unguarded claimer would pick them first!
+    for (sid, prio) in [
+        (s_pending_approval, 100),
+        (s_pending_tool, 90),
+        (s_pending_exec, 80),
+        (s_clean, 0),
+    ] {
+        sqlx::query(
+            "INSERT INTO session_loop_jobs (id, tenant_id, session_id, status, reason, priority)
+             VALUES ($1, $2, $3, 'queued', 'user.message', $4)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(tenant_id)
+        .bind(sid)
+        .bind(prio)
+        .execute(&pool)
+        .await
+        .expect("insert loop job");
+    }
+
+    let config = WorkerBulkheadConfig {
+        max_in_flight_per_tenant: 8,
+        max_in_flight_per_agent: 8,
+        global_max_in_flight: None,
+    };
+
+    // First claim MUST skip sessions 1, 2, 3 and claim ONLY s_clean!
+    let first = claim_next_session_loop_job_fair_share(&pool, "r2f3-w1", &[tenant_id], config)
+        .await
+        .expect("claim first")
+        .expect("clean session must be claimed");
+    assert_eq!(first.1.session_id, s_clean);
+
+    // Second claim MUST return None — none of the pending-action sessions may be claimed!
+    let second = claim_next_session_loop_job_fair_share(&pool, "r2f3-w2", &[tenant_id], config)
+        .await
+        .expect("claim second");
+    assert!(
+        second.is_none(),
+        "sessions with pending approvals/tool_calls/execution_jobs must never be claimed: {second:?}"
+    );
+
+    // Cleanup our claimed job.
+    sqlx::query("UPDATE session_loop_jobs SET status = 'completed', lease_expires_at = NULL WHERE tenant_id = $1 AND id = $2")
+        .bind(tenant_id)
+        .bind(first.1.id)
+        .execute(&pool)
+        .await
+        .expect("cleanup loop job");
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_wave2_a4_r2_fix4_concurrent_same_worker_http_run_single_runner_409() {
+    let database_url = std::env::var("MDN_AGENTS_TEST_POSTGRES_URL")
+        .expect("MDN_AGENTS_TEST_POSTGRES_URL is required");
+    let pool = PgPoolOptions::new()
+        .max_connections(16)
+        .connect(&database_url)
+        .await
+        .expect("connect pg17");
+    run_migrations(&pool).await.expect("run migrations");
+
+    let tenant_id = Uuid::new_v4();
+    let slug = format!("wave2-r2f4-{}", tenant_id.simple());
+    sqlx::query("INSERT INTO tenants (id, name, slug) VALUES ($1, $2, $3)")
+        .bind(tenant_id)
+        .bind(&slug)
+        .bind(&slug)
+        .execute(&pool)
+        .await
+        .expect("insert tenant");
+
+    // Start a delayed mock OpenAI-compatible provider so two concurrent session-loop /run
+    // calls genuinely overlap in flight and we can assert provider call count == 1!
+    let provider_calls = Arc::new(AtomicUsize::new(0));
+    let provider_calls_srv = provider_calls.clone();
+    let provider_app = axum::Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(move || {
+            let calls = provider_calls_srv.clone();
+            async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                axum::Json(json!({
+                    "id": "chatcmpl-r2f4",
+                    "object": "chat.completion",
+                    "choices": [{
+                        "index": 0,
+                        "message": { "role": "assistant", "content": "exclusive-runner-ok" },
+                        "finish_reason": "stop"
+                    }],
+                    "usage": { "prompt_tokens": 5, "completion_tokens": 4, "total_tokens": 9 }
+                }))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind provider");
+    let provider_addr = listener.local_addr().expect("addr");
+    let provider_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, provider_app).await;
+    });
+
+    let _env_guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _api_key_guard = EnvVarGuard::set("MDN_AGENTS_TEST_R2F4_KEY", "test-key");
+    let _allow_shell = EnvVarGuard::set("MDN_AGENTS_ALLOW_HOST_SHELL_EXEC", "1");
+    let mut state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    state.process_role = crate::worker_daemon::ProcessRole::Worker;
+    state.store = StoreBackend::Postgres(pool.clone());
+    state.execution_queue = ExecutionQueue::postgres(pool.clone(), tenant_id);
+    state.tenant_id = tenant_id;
+
+    state
+        .create_provider(CreateProviderRecord {
+            name: "r2f4-delayed-openai".into(),
+            provider_type: "openai_compatible".into(),
+            base_url: Some(format!("http://{provider_addr}")),
+            default_model: Some("gpt-5.5-mini".into()),
+            config: json!({"api_key_env": "MDN_AGENTS_TEST_R2F4_KEY"}),
+        })
+        .await
+        .expect("create provider");
+
+    let agent_input: CreateAgent = serde_json::from_value(json!({
+        "name": "R2Fix4 Agent",
+        "provider": "r2f4-delayed-openai",
+        "model": "gpt-5.5-mini",
+        "system_prompt": "test"
+    }))
+    .expect("agent input");
+    let agent = state.create_agent(agent_input).await.expect("agent");
+    let app = build_router(state.clone());
+
+    // 1. Session-loop job: claim-next as worker-same, then fire 2 barrier-synchronized HTTP /run
+    //    requests as the SAME worker -> exactly 1 succeeds (200) and 1 gets 409 Conflict!
+    let loop_session = state
+        .create_session(CreateSession {
+            agent_id: agent.id,
+            environment_id: None,
+            title: "r2f4-loop".to_string(),
+            message: None,
+        })
+        .await
+        .expect("loop session");
+    state
+        .append_event(
+            "user",
+            None,
+            loop_session.id,
+            "user.message",
+            json!({"message": "run once only"}),
+        )
+        .await
+        .expect("append user.message");
+
+    let claimed_loop: Value = request_json(
+        app.clone(),
+        Request::builder()
+            .method(Method::POST)
+            .uri("/api/session-loop-jobs/claim-next")
+            .header("x-mdn-agents-subject", "worker-same")
+            .header("x-mdn-agents-roles", "admin,worker")
+            .header("x-mdn-agents-worker-id", "worker-same")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(claimed_loop["claimed"], true);
+    let loop_job_id = claimed_loop["job"]["id"]
+        .as_str()
+        .expect("loop id")
+        .to_string();
+
+    let loop_barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let mut loop_tasks = Vec::new();
+    for _ in 0..2 {
+        let app_c = app.clone();
+        let b = loop_barrier.clone();
+        let uri = format!("/api/session-loop-jobs/{loop_job_id}/run");
+        loop_tasks.push(tokio::spawn(async move {
+            b.wait().await;
+            let resp = app_c
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(uri)
+                        .header("x-mdn-agents-subject", "worker-same")
+                        .header("x-mdn-agents-roles", "admin,worker")
+                        .header("x-mdn-agents-worker-id", "worker-same")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .expect("loop run resp");
+            resp.status()
+        }));
+    }
+    let mut loop_statuses = Vec::new();
+    for t in loop_tasks {
+        loop_statuses.push(t.await.expect("join"));
+    }
+    assert_eq!(
+        loop_statuses
+            .iter()
+            .filter(|&&s| s == StatusCode::OK)
+            .count(),
+        1,
+        "exactly one overlapping same-worker session-loop /run must succeed: {loop_statuses:?}"
+    );
+    assert_eq!(
+        loop_statuses
+            .iter()
+            .filter(|&&s| s == StatusCode::CONFLICT)
+            .count(),
+        1,
+        "second overlapping same-worker session-loop /run must get 409 Conflict: {loop_statuses:?}"
+    );
+    assert_eq!(
+        provider_calls.load(Ordering::SeqCst),
+        1,
+        "provider must be invoked exactly once across overlapping same-worker /run calls"
+    );
+
+    // 2. Execution job: claim-next as worker-same, then fire 2 barrier-synchronized HTTP /run
+    //    requests as the SAME worker against a 250ms shell.exec -> exactly 1 succeeds (200)
+    //    and 1 gets 409 Conflict!
+    let exec_session = state
+        .create_session(CreateSession {
+            agent_id: agent.id,
+            environment_id: None,
+            title: "r2f4-exec".to_string(),
+            message: None,
+        })
+        .await
+        .expect("exec session");
+    let tc_id = Uuid::new_v4();
+    let ap_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO tool_calls (id, tenant_id, session_id, tool_name, args, risk_level, status)
+         VALUES ($1, $2, $3, 'shell.exec', '{\"command\":\"sleep 0.25 && echo r2f4-ok\"}'::jsonb, 'low', 'approved')",
+    )
+    .bind(tc_id)
+    .bind(tenant_id)
+    .bind(exec_session.id)
+    .execute(&pool)
+    .await
+    .expect("insert tool_call");
+    sqlx::query(
+        "INSERT INTO approvals (id, tenant_id, session_id, tool_call_id, action, risk_level, reason, status)
+         VALUES ($1, $2, $3, $4, 'shell.exec', 'low', 'r2f4', 'approved')",
+    )
+    .bind(ap_id)
+    .bind(tenant_id)
+    .bind(exec_session.id)
+    .bind(tc_id)
+    .execute(&pool)
+    .await
+    .expect("insert approval");
+    let exec_job = state
+        .execution_queue
+        .enqueue(ExecutionJobRequest {
+            session_id: exec_session.id,
+            environment_id: None,
+            approval_id: ap_id,
+            tool_call_id: tc_id,
+            tool_name: "shell.exec".to_string(),
+            max_attempts: Some(3),
+        })
+        .await
+        .expect("enqueue exec");
+
+    let claimed_exec: Value = request_json(
+        app.clone(),
+        Request::builder()
+            .method(Method::POST)
+            .uri("/api/execution-jobs/claim-next")
+            .header("x-mdn-agents-subject", "worker-same")
+            .header("x-mdn-agents-roles", "admin,worker")
+            .header("x-mdn-agents-worker-id", "worker-same")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(claimed_exec["claimed"], true);
+    assert_eq!(claimed_exec["job"]["id"], json!(exec_job.id));
+
+    let exec_barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let mut exec_tasks = Vec::new();
+    for _ in 0..2 {
+        let app_c = app.clone();
+        let b = exec_barrier.clone();
+        let uri = format!("/api/execution-jobs/{}/run", exec_job.id);
+        exec_tasks.push(tokio::spawn(async move {
+            b.wait().await;
+            let resp = app_c
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(uri)
+                        .header("x-mdn-agents-subject", "worker-same")
+                        .header("x-mdn-agents-roles", "admin,worker")
+                        .header("x-mdn-agents-worker-id", "worker-same")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .expect("exec run resp");
+            resp.status()
+        }));
+    }
+    let mut exec_statuses = Vec::new();
+    for t in exec_tasks {
+        exec_statuses.push(t.await.expect("join"));
+    }
+    assert_eq!(
+        exec_statuses
+            .iter()
+            .filter(|&&s| s == StatusCode::OK)
+            .count(),
+        1,
+        "exactly one overlapping same-worker execution /run must succeed: {exec_statuses:?}"
+    );
+    assert_eq!(
+        exec_statuses
+            .iter()
+            .filter(|&&s| s == StatusCode::CONFLICT)
+            .count(),
+        1,
+        "second overlapping same-worker execution /run must get 409 Conflict: {exec_statuses:?}"
+    );
+
+    provider_handle.abort();
+}
+
+#[tokio::test]
+async fn wave2_a4_r2_fix5_otlp_drain_atomic_queue_and_in_flight_no_false_idle() {
+    let delivered = Arc::new(AtomicUsize::new(0));
+    let delivered_srv = delivered.clone();
+    let app = axum::Router::new().route(
+        "/v1/logs",
+        axum::routing::post(move || {
+            let d = delivered_srv.clone();
+            async move {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                d.fetch_add(1, Ordering::SeqCst);
+                StatusCode::OK
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind delayed otlp collector");
+    let addr = listener.local_addr().expect("addr");
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let exporter = HttpTelemetryExporter::with_options(
+        32,
+        Duration::from_millis(1_500),
+        OtlpBackpressurePolicy::DropOldest,
+    )
+    .expect("exporter");
+    let config = ObservabilityConfig {
+        otlp_endpoint: Some(format!("http://{addr}")),
+        collector_health_endpoint: None,
+        service_name: "mdn-agents-r2f5-test".to_string(),
+        sample_ratio: 1.0,
+    };
+
+    // Repeatedly enqueue a single event and IMMEDIATELY drain so wait_idle() races against
+    // the exact pop_front() -> export window; with atomic (queue, in_flight) lock pairing,
+    // flush_and_shutdown must NEVER return true before the delayed HTTP POST finishes!
+    for iter in 1..=10 {
+        exporter
+            .export_event(
+                &config,
+                TelemetryEvent {
+                    name: format!("r2f5.span.{iter}"),
+                    attributes: json!({"iter": iter}),
+                },
+            )
+            .await
+            .expect("enqueue");
+        let drained = exporter.flush_and_shutdown(Duration::from_secs(2)).await;
+        assert!(drained, "iteration {iter} should drain cleanly");
+        assert_eq!(
+            delivered.load(Ordering::SeqCst),
+            iter,
+            "flush_and_shutdown must not report idle before in-flight HTTP delivery completes (iter {iter})"
+        );
+    }
+
+    server_handle.abort();
 }

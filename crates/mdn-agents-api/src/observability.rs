@@ -2,7 +2,7 @@ use std::{
     collections::VecDeque,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -216,17 +216,21 @@ impl TelemetryExporter for ReservedTelemetryExporter {
     }
 }
 
+struct OtlpQueueState {
+    queue: VecDeque<(ObservabilityConfig, TelemetryEvent)>,
+    in_flight: usize,
+}
+
 struct OtlpBackgroundDispatcher {
     client: reqwest::Client,
     health_client: reqwest::Client,
-    queue: Mutex<VecDeque<(ObservabilityConfig, TelemetryEvent)>>,
+    state: Mutex<OtlpQueueState>,
     notify: Notify,
     idle_notify: Notify,
     capacity: usize,
     export_timeout: Duration,
     backpressure_policy: OtlpBackpressurePolicy,
     worker_started: AtomicBool,
-    in_flight: AtomicUsize,
     enqueued_total: AtomicU64,
     exported_total: AtomicU64,
     failed_total: AtomicU64,
@@ -237,7 +241,12 @@ struct OtlpBackgroundDispatcher {
 
 impl OtlpBackgroundDispatcher {
     fn snapshot(&self) -> OtlpExportMetricsSnapshot {
-        let queue_depth = self.queue.lock().unwrap_or_else(|e| e.into_inner()).len();
+        let queue_depth = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .queue
+            .len();
         OtlpExportMetricsSnapshot {
             mode: "async_bounded_queue".to_string(),
             queue_capacity: self.capacity,
@@ -273,14 +282,14 @@ impl OtlpBackgroundDispatcher {
     fn enqueue(self: &Arc<Self>, config: ObservabilityConfig, event: TelemetryEvent) {
         self.ensure_worker_started();
         {
-            let mut guard = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.len() >= self.capacity {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.queue.len() >= self.capacity {
                 self.dropped_queue_full_total
                     .fetch_add(1, Ordering::Relaxed);
                 match self.backpressure_policy {
                     OtlpBackpressurePolicy::DropOldest => {
-                        guard.pop_front();
-                        guard.push_back((config, event));
+                        guard.queue.pop_front();
+                        guard.queue.push_back((config, event));
                         self.enqueued_total.fetch_add(1, Ordering::Relaxed);
                     }
                     OtlpBackpressurePolicy::DropNewest => {
@@ -288,7 +297,7 @@ impl OtlpBackgroundDispatcher {
                     }
                 }
             } else {
-                guard.push_back((config, event));
+                guard.queue.push_back((config, event));
                 self.enqueued_total.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -298,28 +307,31 @@ impl OtlpBackgroundDispatcher {
     async fn run_worker_loop(self: Arc<Self>) {
         loop {
             let next_item = {
-                let mut guard = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-                guard.pop_front()
+                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(item) = guard.queue.pop_front() {
+                    // Atomically increment in_flight under the same lock as pop_front()
+                    // so wait_idle() can never observe an empty queue + zero in_flight gap.
+                    guard.in_flight += 1;
+                    Some(item)
+                } else {
+                    if guard.in_flight == 0 {
+                        self.idle_notify.notify_waiters();
+                    }
+                    None
+                }
             };
             let Some((config, event)) = next_item else {
-                if self.in_flight.load(Ordering::Acquire) == 0 {
-                    self.idle_notify.notify_waiters();
-                }
                 self.notify.notified().await;
                 continue;
             };
-            self.in_flight.fetch_add(1, Ordering::AcqRel);
             self.export_one_bounded(&config, &event).await;
-            let prev = self.in_flight.fetch_sub(1, Ordering::AcqRel);
-            if prev == 1 {
-                let empty = self
-                    .queue
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .is_empty();
-                if empty {
-                    self.idle_notify.notify_waiters();
-                }
+            let became_idle = {
+                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                guard.in_flight = guard.in_flight.saturating_sub(1);
+                guard.in_flight == 0 && guard.queue.is_empty()
+            };
+            if became_idle {
+                self.idle_notify.notify_waiters();
             }
         }
     }
@@ -392,13 +404,12 @@ impl OtlpBackgroundDispatcher {
     async fn wait_idle(&self, timeout: Duration) -> bool {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
+            let notified = self.idle_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             let is_idle = {
-                let empty = self
-                    .queue
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .is_empty();
-                empty && self.in_flight.load(Ordering::Acquire) == 0
+                let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                guard.queue.is_empty() && guard.in_flight == 0
             };
             if is_idle {
                 return true;
@@ -407,16 +418,12 @@ impl OtlpBackgroundDispatcher {
             if now >= deadline {
                 return false;
             }
-            if tokio::time::timeout(deadline - now, self.idle_notify.notified())
+            if tokio::time::timeout(deadline - now, notified)
                 .await
                 .is_err()
             {
-                let empty = self
-                    .queue
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .is_empty();
-                return empty && self.in_flight.load(Ordering::Acquire) == 0;
+                let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                return guard.queue.is_empty() && guard.in_flight == 0;
             }
         }
     }
@@ -471,14 +478,16 @@ impl HttpTelemetryExporter {
         let dispatcher = Arc::new(OtlpBackgroundDispatcher {
             client,
             health_client,
-            queue: Mutex::new(VecDeque::with_capacity(bounded_capacity.min(1024))),
+            state: Mutex::new(OtlpQueueState {
+                queue: VecDeque::with_capacity(bounded_capacity.min(1024)),
+                in_flight: 0,
+            }),
             notify: Notify::new(),
             idle_notify: Notify::new(),
             capacity: bounded_capacity,
             export_timeout: bounded_timeout,
             backpressure_policy,
             worker_started: AtomicBool::new(false),
-            in_flight: AtomicUsize::new(0),
             enqueued_total: AtomicU64::new(0),
             exported_total: AtomicU64::new(0),
             failed_total: AtomicU64::new(0),

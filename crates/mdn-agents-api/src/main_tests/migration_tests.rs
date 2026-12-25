@@ -127,6 +127,9 @@ fn foundry_bridge_cursors_and_worker_fairshare_migration_enforces_rls_and_indexe
     assert!(migration.contains("'watch_machinery_process'"));
     assert!(migration.contains("idx_execution_jobs_tenant_fairshare_queued"));
     assert!(migration.contains("idx_session_loop_jobs_tenant_fairshare_queued"));
+    assert!(migration.contains("CREATE TABLE IF NOT EXISTS worker_global_inflight_slots"));
+    assert!(migration.contains("mandoforge_global_inflight_count"));
+    assert!(migration.contains("active_runner_token UUID NULL"));
 }
 
 #[test]

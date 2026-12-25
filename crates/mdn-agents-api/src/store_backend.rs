@@ -38,6 +38,7 @@ pub(crate) struct MemoryStore {
     pub(crate) interactions:
         HashMap<Uuid, crate::store_session_interactions::MemoryInteractionIndex>,
     pub(crate) session_loop_jobs: HashMap<Uuid, SessionLoopJob>,
+    pub(crate) session_loop_active_runners: HashMap<Uuid, Uuid>,
     pub(crate) session_threads: HashMap<Uuid, SessionThread>,
     pub(crate) approvals: HashMap<Uuid, Approval>,
     pub(crate) approval_commit_tokens: HashMap<Uuid, ApprovalCommitToken>,

@@ -280,15 +280,29 @@ pub(crate) async fn claim_next_execution_job_fair_share_scoped(
         None => (false, Vec::new(), 0_i16, None, Vec::new()),
     };
 
-    // Single atomic transaction holding the global admission lock through snapshot,
-    // global cap check, per-tenant bulkhead check, and row claim.
+    // Single atomic transaction holding the global admission lock through global
+    // active count (across ALL tenants via worker_global_inflight_slots), per-tenant
+    // bulkhead check, and row claim.
     let mut tx = pool.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('mdn-bulkhead:exec:global', 0))")
         .execute(&mut *tx)
         .await?;
 
+    // Check global_max_in_flight across ALL tenants globally (never just candidate_tenants),
+    // using the opaque slot table so FORCE ROW LEVEL SECURITY + NOBYPASSRLS stay 100% intact.
+    if let Some(global_cap) = config.global_max_in_flight {
+        let global_active_total: i64 =
+            sqlx::query_scalar("SELECT mandoforge_global_inflight_count('execution', NULL)")
+                .fetch_one(&mut *tx)
+                .await?;
+        if global_active_total >= global_cap as i64 {
+            tx.rollback().await?;
+            global_worker_fairshare_metrics().record_global_pool_saturation();
+            return Ok(None);
+        }
+    }
+
     let mut snapshots = Vec::with_capacity(unique_tenants.len());
-    let mut global_active_total: i64 = 0;
 
     for &tenant_id in &unique_tenants {
         let tenant_text = tenant_id.to_string();
@@ -350,7 +364,6 @@ pub(crate) async fn claim_next_execution_job_fair_share_scoped(
         .bind(&pool_envs)
         .fetch_one(&mut *tx)
         .await?;
-        global_active_total += active_in_flight;
         snapshots.push(TenantQueueSnapshot {
             tenant_id,
             active_in_flight,
@@ -358,14 +371,6 @@ pub(crate) async fn claim_next_execution_job_fair_share_scoped(
             oldest_queued_at,
             queued_count,
         });
-    }
-
-    if let Some(global_cap) = config.global_max_in_flight
-        && global_active_total >= global_cap as i64
-    {
-        tx.rollback().await?;
-        global_worker_fairshare_metrics().record_global_pool_saturation();
-        return Ok(None);
     }
 
     let fifo_oldest_tenant = snapshots
@@ -459,7 +464,8 @@ pub(crate) async fn claim_next_execution_job_fair_share_scoped(
                  claim_generation = claim_generation + 1,
                  finalization_details = '{}'::jsonb,
                  attempt_count = attempt_count + 1,
-                 last_error = NULL
+                 last_error = NULL,
+                 active_runner_token = NULL
              WHERE tenant_id = $2
                AND id = $3
                AND status = 'queued'
@@ -534,8 +540,21 @@ pub(crate) async fn claim_next_session_loop_job_fair_share_scoped(
         .execute(&mut *tx)
         .await?;
 
+    // Check global_max_in_flight across ALL tenants globally (never just candidate_tenants),
+    // using the opaque slot table so FORCE ROW LEVEL SECURITY + NOBYPASSRLS stay 100% intact.
+    if let Some(global_cap) = config.global_max_in_flight {
+        let global_active_total: i64 =
+            sqlx::query_scalar("SELECT mandoforge_global_inflight_count('session_loop', NULL)")
+                .fetch_one(&mut *tx)
+                .await?;
+        if global_active_total >= global_cap as i64 {
+            tx.rollback().await?;
+            global_worker_fairshare_metrics().record_global_pool_saturation();
+            return Ok(None);
+        }
+    }
+
     let mut snapshots = Vec::with_capacity(unique_tenants.len());
-    let mut global_active_total: i64 = 0;
 
     for &tenant_id in &unique_tenants {
         let tenant_text = tenant_id.to_string();
@@ -571,6 +590,42 @@ pub(crate) async fn claim_next_session_loop_job_fair_share_scoped(
                           OR ($4 = 2 AND COALESCE(j.environment_id, s.environment_id) = $5)
                           OR ($4 = 3 AND COALESCE(j.environment_id, s.environment_id) = ANY($6))
                       )
+                      AND NOT EXISTS (
+                          SELECT 1
+                          FROM session_loop_jobs r
+                          WHERE r.tenant_id = j.tenant_id
+                            AND r.session_id = j.session_id
+                            AND r.id <> j.id
+                            AND r.status = 'running'
+                      )
+                      AND NOT EXISTS (
+                          SELECT 1
+                          FROM agent_versions v
+                          WHERE v.id = s.agent_version_id
+                            AND v.agent_id = s.agent_id
+                            AND s.status = 'requires_action'
+                            AND v.runtime_config ? 'readonly_wake'
+                      )
+                      AND NOT (
+                          s.status NOT IN ('terminated', 'failed')
+                          AND (
+                              EXISTS (SELECT 1 FROM approvals a WHERE a.tenant_id = j.tenant_id AND a.session_id = j.session_id AND a.status = 'pending')
+                              OR EXISTS (SELECT 1 FROM tool_calls tc WHERE tc.tenant_id = j.tenant_id AND tc.session_id = j.session_id AND tc.status IN ('running', 'waiting_approval', 'outcome_unknown'))
+                              OR EXISTS (SELECT 1 FROM execution_jobs ej WHERE ej.tenant_id = j.tenant_id AND ej.session_id = j.session_id AND (ej.status NOT IN ('completed', 'failed', 'canceled') OR ej.finalization_details->>'stage' IN ('completion_pending', 'failure_pending')))
+                          )
+                      )
+                      AND NOT EXISTS (
+                          SELECT 1
+                          FROM workflow_step_runs AS step
+                          JOIN workflow_runs AS run
+                            ON run.tenant_id = step.tenant_id
+                           AND run.id = step.workflow_run_id
+                          WHERE step.tenant_id = j.tenant_id
+                            AND COALESCE(step.session_id, run.primary_session_id) = j.session_id
+                            AND step.status = 'running'
+                            AND step.claimed_by_worker IS DISTINCT FROM $7
+                            AND step.lease_expires_at > now()
+                      )
                 ) AS queued_count,
                 MIN(j.enqueued_at) FILTER (
                     WHERE j.status = 'queued'
@@ -581,6 +636,42 @@ pub(crate) async fn claim_next_session_loop_job_fair_share_scoped(
                           OR ($4 = 1 AND COALESCE(j.environment_id, s.environment_id) IS NULL)
                           OR ($4 = 2 AND COALESCE(j.environment_id, s.environment_id) = $5)
                           OR ($4 = 3 AND COALESCE(j.environment_id, s.environment_id) = ANY($6))
+                      )
+                      AND NOT EXISTS (
+                          SELECT 1
+                          FROM session_loop_jobs r
+                          WHERE r.tenant_id = j.tenant_id
+                            AND r.session_id = j.session_id
+                            AND r.id <> j.id
+                            AND r.status = 'running'
+                      )
+                      AND NOT EXISTS (
+                          SELECT 1
+                          FROM agent_versions v
+                          WHERE v.id = s.agent_version_id
+                            AND v.agent_id = s.agent_id
+                            AND s.status = 'requires_action'
+                            AND v.runtime_config ? 'readonly_wake'
+                      )
+                      AND NOT (
+                          s.status NOT IN ('terminated', 'failed')
+                          AND (
+                              EXISTS (SELECT 1 FROM approvals a WHERE a.tenant_id = j.tenant_id AND a.session_id = j.session_id AND a.status = 'pending')
+                              OR EXISTS (SELECT 1 FROM tool_calls tc WHERE tc.tenant_id = j.tenant_id AND tc.session_id = j.session_id AND tc.status IN ('running', 'waiting_approval', 'outcome_unknown'))
+                              OR EXISTS (SELECT 1 FROM execution_jobs ej WHERE ej.tenant_id = j.tenant_id AND ej.session_id = j.session_id AND (ej.status NOT IN ('completed', 'failed', 'canceled') OR ej.finalization_details->>'stage' IN ('completion_pending', 'failure_pending')))
+                          )
+                      )
+                      AND NOT EXISTS (
+                          SELECT 1
+                          FROM workflow_step_runs AS step
+                          JOIN workflow_runs AS run
+                            ON run.tenant_id = step.tenant_id
+                           AND run.id = step.workflow_run_id
+                          WHERE step.tenant_id = j.tenant_id
+                            AND COALESCE(step.session_id, run.primary_session_id) = j.session_id
+                            AND step.status = 'running'
+                            AND step.claimed_by_worker IS DISTINCT FROM $7
+                            AND step.lease_expires_at > now()
                       )
                 ) AS oldest_queued_at
              FROM session_loop_jobs j
@@ -593,9 +684,9 @@ pub(crate) async fn claim_next_session_loop_job_fair_share_scoped(
         .bind(env_mode)
         .bind(exact_env)
         .bind(&pool_envs)
+        .bind(worker_id)
         .fetch_one(&mut *tx)
         .await?;
-        global_active_total += active_in_flight;
         snapshots.push(TenantQueueSnapshot {
             tenant_id,
             active_in_flight,
@@ -603,14 +694,6 @@ pub(crate) async fn claim_next_session_loop_job_fair_share_scoped(
             oldest_queued_at,
             queued_count,
         });
-    }
-
-    if let Some(global_cap) = config.global_max_in_flight
-        && global_active_total >= global_cap as i64
-    {
-        tx.rollback().await?;
-        global_worker_fairshare_metrics().record_global_pool_saturation();
-        return Ok(None);
     }
 
     let fifo_oldest_tenant = snapshots
@@ -640,7 +723,7 @@ pub(crate) async fn claim_next_session_loop_job_fair_share_scoped(
             .execute(&mut *tx)
             .await?;
 
-        let candidate_id: Option<Uuid> = sqlx::query_scalar(
+        let candidate: Option<(Uuid, Uuid)> = sqlx::query_as(
             "WITH agent_stats AS (
                 SELECT s.agent_id,
                        COUNT(*) FILTER (
@@ -653,7 +736,7 @@ pub(crate) async fn claim_next_session_loop_job_fair_share_scoped(
                 WHERE j.tenant_id = $1
                 GROUP BY s.agent_id
              )
-             SELECT j.id
+             SELECT j.id, j.session_id
              FROM session_loop_jobs j
              JOIN sessions s ON s.tenant_id = j.tenant_id AND s.id = j.session_id
              LEFT JOIN agent_stats a ON a.agent_id = s.agent_id
@@ -676,6 +759,34 @@ pub(crate) async fn claim_next_session_loop_job_fair_share_scoped(
                      AND r.id <> j.id
                      AND r.status = 'running'
                )
+               AND NOT EXISTS (
+                   SELECT 1
+                   FROM agent_versions v
+                   WHERE v.id = s.agent_version_id
+                     AND v.agent_id = s.agent_id
+                     AND s.status = 'requires_action'
+                     AND v.runtime_config ? 'readonly_wake'
+               )
+               AND NOT (
+                   s.status NOT IN ('terminated', 'failed')
+                   AND (
+                       EXISTS (SELECT 1 FROM approvals a WHERE a.tenant_id = j.tenant_id AND a.session_id = j.session_id AND a.status = 'pending')
+                       OR EXISTS (SELECT 1 FROM tool_calls tc WHERE tc.tenant_id = j.tenant_id AND tc.session_id = j.session_id AND tc.status IN ('running', 'waiting_approval', 'outcome_unknown'))
+                       OR EXISTS (SELECT 1 FROM execution_jobs ej WHERE ej.tenant_id = j.tenant_id AND ej.session_id = j.session_id AND (ej.status NOT IN ('completed', 'failed', 'canceled') OR ej.finalization_details->>'stage' IN ('completion_pending', 'failure_pending')))
+                   )
+               )
+               AND NOT EXISTS (
+                   SELECT 1
+                   FROM workflow_step_runs AS step
+                   JOIN workflow_runs AS run
+                     ON run.tenant_id = step.tenant_id
+                    AND run.id = step.workflow_run_id
+                   WHERE step.tenant_id = j.tenant_id
+                     AND COALESCE(step.session_id, run.primary_session_id) = j.session_id
+                     AND step.status = 'running'
+                     AND step.claimed_by_worker IS DISTINCT FROM $8
+                     AND step.lease_expires_at > now()
+               )
              ORDER BY COALESCE(a.agent_active, 0) ASC,
                       COALESCE(a.agent_last_served, '1970-01-01T00:00:00Z'::timestamptz) ASC,
                       j.priority DESC,
@@ -690,13 +801,62 @@ pub(crate) async fn claim_next_session_loop_job_fair_share_scoped(
         .bind(env_mode)
         .bind(exact_env)
         .bind(&pool_envs)
+        .bind(worker_id)
         .fetch_optional(&mut *tx)
         .await?;
 
-        let Some(job_id) = candidate_id else {
+        let Some((job_id, session_id)) = candidate else {
             global_worker_fairshare_metrics().record_agent_bulkhead_rejection();
             continue;
         };
+
+        // Acquire the same per-session advisory lock used by direct start_session_loop_job
+        // (strict partial order: global -> tenant -> session) and re-verify full eligibility
+        // before mutating the row.
+        sqlx::query(
+            "SELECT pg_advisory_xact_lock(hashtextextended($1::uuid::text || ':' || $2::uuid::text, 0))",
+        )
+        .bind(tenant_id)
+        .bind(session_id)
+        .execute(&mut *tx)
+        .await?;
+
+        let paused: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM sessions s
+             JOIN agent_versions v ON v.id=s.agent_version_id AND v.agent_id=s.agent_id
+             WHERE s.tenant_id=$1 AND s.id=$2 AND s.status='requires_action'
+               AND v.runtime_config ? 'readonly_wake')",
+        )
+        .bind(tenant_id)
+        .bind(session_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if paused {
+            continue;
+        }
+        let pending: bool =
+            sqlx::query_scalar(crate::store_session_threads::SESSION_PENDING_ACTIONS_SQL)
+                .bind(tenant_id)
+                .bind(session_id)
+                .fetch_one(&mut *tx)
+                .await?;
+        if pending {
+            continue;
+        }
+        let foreign_step: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM workflow_step_runs AS step JOIN workflow_runs AS run
+             ON run.tenant_id = step.tenant_id AND run.id = step.workflow_run_id
+             WHERE step.tenant_id = $1 AND COALESCE(step.session_id, run.primary_session_id) = $2
+               AND step.status = 'running' AND step.claimed_by_worker IS DISTINCT FROM $3 AND step.lease_expires_at > now())",
+        )
+        .bind(tenant_id)
+        .bind(session_id)
+        .bind(worker_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if foreign_step {
+            continue;
+        }
 
         let row = sqlx::query(
             "UPDATE session_loop_jobs
@@ -705,10 +865,19 @@ pub(crate) async fn claim_next_session_loop_job_fair_share_scoped(
                  completed_at = NULL,
                  worker_id = $1,
                  lease_expires_at = now() + interval '5 minutes',
-                 attempt_count = attempt_count + 1
+                 attempt_count = attempt_count + 1,
+                 active_runner_token = NULL
              WHERE tenant_id = $2
                AND id = $3
                AND status = 'queued'
+               AND NOT EXISTS (
+                   SELECT 1
+                   FROM session_loop_jobs running_job
+                   WHERE running_job.tenant_id = session_loop_jobs.tenant_id
+                     AND running_job.session_id = session_loop_jobs.session_id
+                     AND running_job.id <> session_loop_jobs.id
+                     AND running_job.status = 'running'
+               )
              RETURNING id, session_id, environment_id, status, trigger_event_id,
                        pending_event_seq_start, pending_event_seq_end, processed_event_seq, reason,
                        enqueued_at, started_at, completed_at, worker_id, lease_expires_at,
