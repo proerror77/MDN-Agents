@@ -275,6 +275,14 @@ pub(crate) fn normalize_mcp_config_for_transport(
                 map.remove("pinned_organization_id");
             }
         }
+        match parsed.circuit_breaker {
+            Some(cb) => {
+                map.insert("circuit_breaker".to_string(), json!(cb));
+            }
+            None => {
+                map.remove("circuit_breaker");
+            }
+        }
         return Ok(Value::Object(map));
     }
     Ok(normalized)
@@ -2243,6 +2251,7 @@ pub(crate) async fn mcp_server_health(
         let mut pinned_ontology: Option<String> = None;
         let mut pinned_organization_id: Option<String> = None;
         let mut discovery_mode: Option<String> = None;
+        let mut circuit_breaker: Value = Value::Null;
 
         match StreamableHttpMcpServerConfig::from_config(&server.config) {
             Ok(cfg) => {
@@ -2252,6 +2261,11 @@ pub(crate) async fn mcp_server_health(
                 pinned_ontology = cfg.pinned_ontology.clone();
                 pinned_organization_id = cfg.pinned_organization_id.clone();
                 discovery_mode = Some(cfg.discovery_mode.as_str().to_string());
+                circuit_breaker = serde_json::to_value(
+                    crate::mcp_circuit_breaker::global_warm_mcp_circuit_breaker()
+                        .snapshot_for_endpoint(&cfg.endpoint),
+                )
+                .unwrap_or(Value::Null);
 
                 match resolve_mcp_runtime_secrets(state, server).await {
                     Ok(secrets) => {
@@ -2311,6 +2325,7 @@ pub(crate) async fn mcp_server_health(
                 "discovery_mode": discovery_mode,
                 "pinned_ontology": pinned_ontology,
                 "pinned_organization_id": pinned_organization_id,
+                "circuit_breaker": circuit_breaker,
             }),
             checked_at: Utc::now(),
         };

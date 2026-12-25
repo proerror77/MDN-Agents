@@ -1622,6 +1622,24 @@ pub(crate) async fn sync_semantic_source_from_foundry(
                     "MDN Foundry query_ontology returned a non-object response",
                 ));
             };
+            if resp_obj.get("degraded").and_then(Value::as_bool) == Some(true) {
+                let code = resp_obj
+                    .get("error_code")
+                    .or_else(|| resp_obj.get("reason"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("OBJECT_SET_LIMIT_EXCEEDED");
+                let hint = resp_obj
+                    .get("narrowing_hint")
+                    .and_then(Value::as_str)
+                    .unwrap_or(
+                        "narrow the sync query with filter/where predicates or a smaller limit_per_page",
+                    );
+                return Err(AppError::conflict(format!(
+                    "MDN Foundry semantic-source sync rejected degraded query_ontology response ({code}); {hint}"
+                ))
+                .with_known_execution_outcome()
+                .with_error_code(code));
+            }
             if let Some(rel) = extract_foundry_release_hint(resp_obj)? {
                 page_release_id = Some(rel);
             }
@@ -1665,8 +1683,17 @@ pub(crate) async fn sync_semantic_source_from_foundry(
                 collected.push(parsed);
             }
 
-            let page_cursor = match resp_obj.get("cursor") {
-                None | Some(Value::Null) => None,
+            let non_null_cursor_values: Vec<&Value> = ["cursor", "nextCursor", "next_cursor"]
+                .iter()
+                .filter_map(|key| resp_obj.get(*key).filter(|v| !v.is_null()))
+                .collect();
+            let raw_page_cursor = non_null_cursor_values
+                .iter()
+                .copied()
+                .find(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()))
+                .or_else(|| non_null_cursor_values.first().copied());
+            let page_cursor = match raw_page_cursor {
+                None => None,
                 Some(Value::String(raw)) => {
                     if raw.trim().is_empty()
                         || raw.len() > MAX_FOUNDRY_CURSOR_BYTES
@@ -1690,6 +1717,11 @@ pub(crate) async fn sync_semantic_source_from_foundry(
                 }
             };
 
+            let response_truncated = crate::foundry_error::any_true_bool_alias(
+                resp_obj,
+                &["truncated", "hasMore", "has_more"],
+            );
+
             if hit_object_cap {
                 // Mid-page truncation dropped items before page_cursor; do not emit a misleading cursor.
                 has_more = true;
@@ -1703,6 +1735,12 @@ pub(crate) async fn sync_semantic_source_from_foundry(
                     break;
                 }
                 cursor = Some(next);
+            } else if response_truncated {
+                // Upstream reported a truncated/incomplete page without a continuation cursor;
+                // preserve `has_more = true` so `mark_missing_stale` never marks missing projections stale.
+                has_more = true;
+                next_cursor = None;
+                break;
             } else {
                 has_more = false;
                 next_cursor = None;
@@ -1715,6 +1753,14 @@ pub(crate) async fn sync_semantic_source_from_foundry(
 
     mcp_session.teardown(bearer_token, &trace).await;
     fetch_result?;
+
+    if has_more || next_cursor.is_some() {
+        return Err(AppError::conflict(
+            "MDN Foundry semantic-source sync aborted: query_ontology pagination was incomplete or truncated before all pages were consumed; narrow the filter/where predicate or increase max_pages/max_objects before persisting freshness",
+        )
+        .with_known_execution_outcome()
+        .with_error_code("TRUNCATED_SYNC_RESULT"));
+    }
 
     let query_fingerprint_input = json!({
         "mcp_server_id": server.id,
@@ -2160,6 +2206,18 @@ async fn fetch_live_foundry_object_revision(
                 "MDN Foundry query_ontology returned a non-object response",
             ));
         };
+        if resp_obj.get("degraded").and_then(Value::as_bool) == Some(true) {
+            let code = resp_obj
+                .get("error_code")
+                .or_else(|| resp_obj.get("reason"))
+                .and_then(Value::as_str)
+                .unwrap_or("OBJECT_SET_LIMIT_EXCEEDED");
+            return Err(AppError::conflict(format!(
+                "MDN Foundry live object revision check rejected degraded query_ontology response ({code})"
+            ))
+            .with_known_execution_outcome()
+            .with_error_code(code));
+        }
         let page_release = extract_foundry_release_hint(resp_obj)?;
         let Some(items) = resp_obj.get("items").and_then(Value::as_array) else {
             return Err(AppError::bad_gateway(
@@ -2175,14 +2233,31 @@ async fn fetch_live_foundry_object_revision(
                 )));
             }
         }
-        match resp_obj.get("cursor").and_then(Value::as_str) {
-            Some(next) if !next.trim().is_empty() => {
-                cursor = Some(next.to_string());
-            }
-            _ => break,
+        let next_page_cursor = crate::foundry_error::first_non_empty_string_alias(
+            resp_obj,
+            &["cursor", "nextCursor", "next_cursor"],
+        );
+        let page_truncated = crate::foundry_error::any_true_bool_alias(
+            resp_obj,
+            &["truncated", "hasMore", "has_more"],
+        );
+        if let Some(next) = next_page_cursor {
+            cursor = Some(next.to_string());
+        } else if page_truncated {
+            return Err(AppError::conflict(
+                "MDN Foundry live object revision check received truncated query_ontology response without continuation cursor",
+            )
+            .with_known_execution_outcome()
+            .with_error_code("TRUNCATED_SYNC_RESULT"));
+        } else {
+            return Ok(None);
         }
     }
-    Ok(None)
+    Err(AppError::conflict(
+        "MDN Foundry live object revision check exhausted bounded pagination before matching object",
+    )
+    .with_known_execution_outcome()
+    .with_error_code("TRUNCATED_SYNC_RESULT"))
 }
 
 #[allow(clippy::too_many_arguments)]

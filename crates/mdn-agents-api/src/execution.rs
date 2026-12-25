@@ -673,14 +673,25 @@ pub(crate) async fn run_claimed_execution_job(
             .await
         }
         Err(error) => {
+            fn stage_details(stage: &str, err: &AppError) -> Value {
+                let mut details = json!({ "stage": stage });
+                if let Some(code) = err.error_code.as_deref() {
+                    details["error_code"] = json!(code);
+                }
+                if let Some(retry_after_ms) = err.retry_after_ms {
+                    details["retry_after_ms"] = json!(retry_after_ms);
+                }
+                details
+            }
             if let Some(executing) = commit.started() {
                 if error.execution_retry_safe {
+                    let details = stage_details("tool_precommit_retry", &error);
                     return retry_or_fail_started_execution_job(
                         state,
                         executing,
                         remote_computer_assignment.as_ref(),
                         error,
-                        json!({"stage": "tool_precommit_retry"}),
+                        details,
                     )
                     .await;
                 }
@@ -703,12 +714,13 @@ pub(crate) async fn run_claimed_execution_job(
                         if error.execution_outcome_known
                             || job.tool_name == "native.connector.call" =>
                     {
+                        let details = stage_details("tool_known_failure", &error);
                         retry_or_fail_started_execution_job(
                             state,
                             executing,
                             remote_computer_assignment.as_ref(),
                             error,
-                            json!({"stage": "tool_known_failure"}),
+                            details,
                         )
                         .await
                     }
@@ -718,12 +730,13 @@ pub(crate) async fn run_claimed_execution_job(
                     }
                 }
             } else {
+                let details = stage_details("tool_precommit_validation", &error);
                 retry_or_fail_started_execution_job(
                     state,
                     job,
                     remote_computer_assignment.as_ref(),
                     error,
-                    json!({"stage": "tool_precommit_validation"}),
+                    details,
                 )
                 .await
             }
@@ -890,10 +903,8 @@ async fn record_known_tool_failure_if_missing(
     }
     let event_type = "tool.error";
     let event_id = execution_attempt_event_id(job, event_type);
-    let error_payload = json!({
-        "error": error.message,
-        "execution_outcome_known": true,
-    });
+    let mut error_payload = error.to_tool_error_payload();
+    error_payload["execution_outcome_known"] = json!(true);
     state
         .append_event_once_for_execution_claim(
             job,
@@ -1323,8 +1334,15 @@ async fn execute_approved_mcp_call(
                 return Err(err);
             }
         };
-        let response =
-            execute_prepared_streamable_http_mcp_call(prepared, bearer_token, &trace).await?;
+        let response = execute_prepared_streamable_http_mcp_call(prepared, bearer_token, &trace)
+            .await
+            .map_err(|err| {
+                if err.execution_outcome_known {
+                    err.without_execution_retry_safe()
+                } else {
+                    err
+                }
+            })?;
         let result = json!({
             "approval": "approved",
             "status": "called",
@@ -1381,7 +1399,17 @@ async fn execute_approved_mcp_call(
     let token =
         crate::consume_valid_approval_commit_token_for_tool_call(state, approval, tool_call)
             .await?;
-    let response = state.mcp_gateway_client.call(config, request).await?;
+    let response = state
+        .mcp_gateway_client
+        .call(config, request)
+        .await
+        .map_err(|err| {
+            if err.execution_outcome_known {
+                err.without_execution_retry_safe()
+            } else {
+                err
+            }
+        })?;
     let result = json!({
         "approval": "approved",
         "status": "called",

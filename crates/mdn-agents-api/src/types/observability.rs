@@ -18,6 +18,8 @@ pub(crate) struct ObservabilitySummary {
     pub(crate) event_categories: HashMap<String, usize>,
     pub(crate) recent_error_events: Vec<ObservabilityErrorEvent>,
     pub(crate) backpressure: ObservabilityBackpressure,
+    #[serde(default)]
+    pub(crate) warm_mcp_circuit_breakers: Value,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

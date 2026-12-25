@@ -4235,7 +4235,7 @@ pub(crate) async fn execute_tool_invocation_with_id(
     let result = match executor.execute(state, &input, &tool_call).await {
         Ok(result) => result,
         Err(error) => {
-            let error_payload = json!({"error": error.message.clone()});
+            let error_payload = error.to_tool_error_payload();
             state
                 .append_event(
                     "tool",

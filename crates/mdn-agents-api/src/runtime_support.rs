@@ -90,11 +90,8 @@ pub(crate) fn required_controller_status(body: &Value) -> Result<&str, AppError>
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|status| !status.is_empty())
-        .ok_or_else(|| AppError {
-            status: axum::http::StatusCode::BAD_GATEWAY,
-            message: "controller response requires a non-empty string status".to_string(),
-            execution_outcome_known: false,
-            execution_retry_safe: false,
+        .ok_or_else(|| {
+            AppError::bad_gateway("controller response requires a non-empty string status")
         })
 }
 

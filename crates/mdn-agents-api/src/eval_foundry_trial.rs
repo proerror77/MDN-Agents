@@ -5510,6 +5510,28 @@ pub(crate) async fn fetch_foundry_evaluation_cases_from_set(
     let raw_cases = if let Some(arr) = response.result.as_array() {
         arr.iter().take(limit).cloned().collect()
     } else if let Some(obj) = response.result.as_object() {
+        let is_degraded = crate::foundry_error::any_true_bool_alias(obj, &["degraded"]);
+        let is_truncated =
+            crate::foundry_error::any_true_bool_alias(obj, &["truncated", "hasMore", "has_more"])
+                || crate::foundry_error::first_non_empty_string_alias(
+                    obj,
+                    &["nextCursor", "next_cursor", "cursor"],
+                )
+                .is_some();
+        if is_degraded || is_truncated {
+            let code =
+                crate::foundry_error::first_non_empty_string_alias(obj, &["error_code", "reason"])
+                    .unwrap_or(if is_degraded {
+                        "OBJECT_SET_LIMIT_EXCEEDED"
+                    } else {
+                        "TRUNCATED_EVAL_SET_RESULT"
+                    });
+            return Err(AppError::conflict(format!(
+                "Foundry MCP tool '{tool_name}' returned incomplete/truncated response ({code}); narrow the object set query before generating eval cases"
+            ))
+            .with_known_execution_outcome()
+            .with_error_code(code));
+        }
         obj.get("cases")
             .or_else(|| obj.get("evaluationCases"))
             .or_else(|| obj.get("items"))
