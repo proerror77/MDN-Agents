@@ -3758,3 +3758,496 @@ async fn wave2_a4_r2_fix5_otlp_drain_atomic_queue_and_in_flight_no_false_idle() 
 
     server_handle.abort();
 }
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_wave2_a4_r3_fix2_concurrent_direct_http_run_cas_loss_returns_409() {
+    let _env_guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _api_key_guard = EnvVarGuard::set("MDN_AGENTS_TEST_R3F2_KEY", "test-key");
+    let _allow_shell = EnvVarGuard::set("MDN_AGENTS_ALLOW_HOST_SHELL_EXEC", "1");
+    let database_url = std::env::var("MDN_AGENTS_TEST_POSTGRES_URL")
+        .expect("MDN_AGENTS_TEST_POSTGRES_URL is required");
+    let pool = PgPoolOptions::new()
+        .max_connections(16)
+        .connect(&database_url)
+        .await
+        .expect("connect pg17");
+    run_migrations(&pool).await.expect("run migrations");
+
+    let tenant_id = Uuid::new_v4();
+    let slug = format!("wave2-r3f2-{}", tenant_id.simple());
+    sqlx::query("INSERT INTO tenants (id, name, slug) VALUES ($1, $2, $3)")
+        .bind(tenant_id)
+        .bind(&slug)
+        .bind(&slug)
+        .execute(&pool)
+        .await
+        .expect("insert tenant");
+
+    let provider_calls = Arc::new(AtomicUsize::new(0));
+    let provider_calls_srv = provider_calls.clone();
+    let provider_app = axum::Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(move || {
+            let calls = provider_calls_srv.clone();
+            async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                axum::Json(json!({
+                    "id": "chatcmpl-r3f2",
+                    "object": "chat.completion",
+                    "choices": [{
+                        "index": 0,
+                        "message": { "role": "assistant", "content": "direct-run-ok" },
+                        "finish_reason": "stop"
+                    }],
+                    "usage": { "prompt_tokens": 5, "completion_tokens": 4, "total_tokens": 9 }
+                }))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind provider");
+    let provider_addr = listener.local_addr().expect("addr");
+    let provider_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, provider_app).await;
+    });
+
+    let mut state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    state.process_role = crate::worker_daemon::ProcessRole::Worker;
+    state.store = StoreBackend::Postgres(pool.clone());
+    state.execution_queue = ExecutionQueue::postgres(pool.clone(), tenant_id);
+    state.tenant_id = tenant_id;
+
+    state
+        .create_provider(CreateProviderRecord {
+            name: "r3f2-delayed-openai".into(),
+            provider_type: "openai_compatible".into(),
+            base_url: Some(format!("http://{provider_addr}")),
+            default_model: Some("gpt-5.5-mini".into()),
+            config: json!({"api_key_env": "MDN_AGENTS_TEST_R3F2_KEY"}),
+        })
+        .await
+        .expect("create provider");
+
+    let agent_input: CreateAgent = serde_json::from_value(json!({
+        "name": "R3Fix2 Agent",
+        "provider": "r3f2-delayed-openai",
+        "model": "gpt-5.5-mini",
+        "system_prompt": "test"
+    }))
+    .expect("agent input");
+    let agent = state.create_agent(agent_input).await.expect("agent");
+    let app = build_router(state.clone());
+
+    // 1. Direct concurrent HTTP /run on a QUEUED execution job (no claim-next!) -> exact [200, 409]!
+    let exec_session = state
+        .create_session(CreateSession {
+            agent_id: agent.id,
+            environment_id: None,
+            title: "r3f2-exec".to_string(),
+            message: None,
+        })
+        .await
+        .expect("exec session");
+    let tc_id = Uuid::new_v4();
+    let ap_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO tool_calls (id, tenant_id, session_id, tool_name, args, risk_level, status)
+         VALUES ($1, $2, $3, 'shell.exec', '{\"command\":\"sleep 0.2 && echo r3f2-ok\"}'::jsonb, 'low', 'approved')",
+    )
+    .bind(tc_id)
+    .bind(tenant_id)
+    .bind(exec_session.id)
+    .execute(&pool)
+    .await
+    .expect("insert tool_call");
+    sqlx::query(
+        "INSERT INTO approvals (id, tenant_id, session_id, tool_call_id, action, risk_level, reason, status)
+         VALUES ($1, $2, $3, $4, 'shell.exec', 'low', 'r3f2', 'approved')",
+    )
+    .bind(ap_id)
+    .bind(tenant_id)
+    .bind(exec_session.id)
+    .bind(tc_id)
+    .execute(&pool)
+    .await
+    .expect("insert approval");
+    let exec_job = state
+        .execution_queue
+        .enqueue(ExecutionJobRequest {
+            session_id: exec_session.id,
+            environment_id: None,
+            approval_id: ap_id,
+            tool_call_id: tc_id,
+            tool_name: "shell.exec".to_string(),
+            max_attempts: Some(3),
+        })
+        .await
+        .expect("enqueue exec");
+
+    let exec_barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let mut exec_tasks = Vec::new();
+    for idx in 0..2 {
+        let app_c = app.clone();
+        let b = exec_barrier.clone();
+        let uri = format!("/api/execution-jobs/{}/run", exec_job.id);
+        let wid = format!("r3f2-exec-w-{idx}");
+        exec_tasks.push(tokio::spawn(async move {
+            b.wait().await;
+            app_c
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(uri)
+                        .header("x-mdn-agents-subject", &wid)
+                        .header("x-mdn-agents-roles", "admin,worker")
+                        .header("x-mdn-agents-worker-id", &wid)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .expect("exec run resp")
+                .status()
+        }));
+    }
+    let mut exec_statuses = Vec::new();
+    for t in exec_tasks {
+        exec_statuses.push(t.await.expect("join"));
+    }
+    assert_eq!(
+        exec_statuses
+            .iter()
+            .filter(|&&s| s == StatusCode::OK)
+            .count(),
+        1,
+        "exactly one direct concurrent execution /run must succeed: {exec_statuses:?}"
+    );
+    assert_eq!(
+        exec_statuses
+            .iter()
+            .filter(|&&s| s == StatusCode::CONFLICT)
+            .count(),
+        1,
+        "direct execution /run CAS loser must get 409 Conflict (not 404): {exec_statuses:?}"
+    );
+
+    // 2. Direct concurrent HTTP /run on a QUEUED session-loop job (no claim-next!) -> exact [200, 409]!
+    let loop_session = state
+        .create_session(CreateSession {
+            agent_id: agent.id,
+            environment_id: None,
+            title: "r3f2-loop".to_string(),
+            message: None,
+        })
+        .await
+        .expect("loop session");
+    state
+        .append_event(
+            "user",
+            None,
+            loop_session.id,
+            "user.message",
+            json!({"message": "direct run race"}),
+        )
+        .await
+        .expect("append user.message");
+    let loop_job_id: Uuid = sqlx::query_scalar(
+        "SELECT id FROM session_loop_jobs WHERE tenant_id = $1 AND session_id = $2 AND status = 'queued' LIMIT 1",
+    )
+    .bind(tenant_id)
+    .bind(loop_session.id)
+    .fetch_one(&pool)
+    .await
+    .expect("queued loop job");
+
+    let loop_barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let mut loop_tasks = Vec::new();
+    for idx in 0..2 {
+        let app_c = app.clone();
+        let b = loop_barrier.clone();
+        let uri = format!("/api/session-loop-jobs/{loop_job_id}/run");
+        let wid = format!("r3f2-loop-w-{idx}");
+        loop_tasks.push(tokio::spawn(async move {
+            b.wait().await;
+            app_c
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(uri)
+                        .header("x-mdn-agents-subject", &wid)
+                        .header("x-mdn-agents-roles", "admin,worker")
+                        .header("x-mdn-agents-worker-id", &wid)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .expect("loop run resp")
+                .status()
+        }));
+    }
+    let mut loop_statuses = Vec::new();
+    for t in loop_tasks {
+        loop_statuses.push(t.await.expect("join"));
+    }
+    assert_eq!(
+        loop_statuses
+            .iter()
+            .filter(|&&s| s == StatusCode::OK)
+            .count(),
+        1,
+        "exactly one direct concurrent session-loop /run must succeed: {loop_statuses:?}"
+    );
+    assert_eq!(
+        loop_statuses
+            .iter()
+            .filter(|&&s| s == StatusCode::CONFLICT)
+            .count(),
+        1,
+        "direct session-loop /run CAS loser must get 409 Conflict (not 404): {loop_statuses:?}"
+    );
+    assert_eq!(
+        provider_calls.load(Ordering::SeqCst),
+        1,
+        "provider must be invoked exactly once on direct concurrent session-loop /run"
+    );
+
+    // 3. Nonexistent job IDs must still return 404 Not Found.
+    let missing_exec = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/execution-jobs/{}/run", Uuid::new_v4()))
+                .header("x-mdn-agents-subject", "r3f2-missing")
+                .header("x-mdn-agents-roles", "admin,worker")
+                .header("x-mdn-agents-worker-id", "r3f2-missing")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .expect("missing exec resp");
+    assert_eq!(missing_exec.status(), StatusCode::NOT_FOUND);
+
+    let missing_loop = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/session-loop-jobs/{}/run", Uuid::new_v4()))
+                .header("x-mdn-agents-subject", "r3f2-missing")
+                .header("x-mdn-agents-roles", "admin,worker")
+                .header("x-mdn-agents-worker-id", "r3f2-missing")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .expect("missing loop resp");
+    assert_eq!(missing_loop.status(), StatusCode::NOT_FOUND);
+
+    provider_handle.abort();
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_wave2_a4_r3_fix1_direct_start_early_error_releases_runner_token_for_immediate_retry()
+ {
+    let database_url = std::env::var("MDN_AGENTS_TEST_POSTGRES_URL")
+        .expect("MDN_AGENTS_TEST_POSTGRES_URL is required");
+    let pool = PgPoolOptions::new()
+        .max_connections(8)
+        .connect(&database_url)
+        .await
+        .expect("connect pg17");
+    run_migrations(&pool).await.expect("run migrations");
+
+    let tenant_id = Uuid::new_v4();
+    let slug = format!("wave2-r3f1-{}", tenant_id.simple());
+    sqlx::query("INSERT INTO tenants (id, name, slug) VALUES ($1, $2, $3)")
+        .bind(tenant_id)
+        .bind(&slug)
+        .bind(&slug)
+        .execute(&pool)
+        .await
+        .expect("insert tenant");
+
+    let _env_guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _api_key_guard = EnvVarGuard::set("MDN_AGENTS_TEST_R3F1_KEY", "test-key");
+    let provider_app = axum::Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(|| async {
+            axum::Json(json!({
+                "id": "chatcmpl-r3f1",
+                "object": "chat.completion",
+                "choices": [{
+                    "index": 0,
+                    "message": { "role": "assistant", "content": "r3f1-retried-ok" },
+                    "finish_reason": "stop"
+                }],
+                "usage": { "prompt_tokens": 5, "completion_tokens": 4, "total_tokens": 9 }
+            }))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind provider");
+    let provider_addr = listener.local_addr().expect("addr");
+    let provider_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, provider_app).await;
+    });
+
+    let mut state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    state.process_role = crate::worker_daemon::ProcessRole::Worker;
+    state.store = StoreBackend::Postgres(pool.clone());
+    state.execution_queue = ExecutionQueue::postgres(pool.clone(), tenant_id);
+    state.tenant_id = tenant_id;
+
+    state
+        .create_provider(CreateProviderRecord {
+            name: "r3f1-openai".into(),
+            provider_type: "openai_compatible".into(),
+            base_url: Some(format!("http://{provider_addr}")),
+            default_model: Some("gpt-5.5-mini".into()),
+            config: json!({"api_key_env": "MDN_AGENTS_TEST_R3F1_KEY"}),
+        })
+        .await
+        .expect("create provider");
+
+    let agent_input: CreateAgent = serde_json::from_value(json!({
+        "name": "R3Fix1 Agent",
+        "provider": "r3f1-openai",
+        "model": "gpt-5.5-mini",
+        "system_prompt": "test"
+    }))
+    .expect("agent input");
+    let agent = state.create_agent(agent_input).await.expect("agent");
+    let session = state
+        .create_session(CreateSession {
+            agent_id: agent.id,
+            environment_id: None,
+            title: "r3f1-retry-session".to_string(),
+            message: None,
+        })
+        .await
+        .expect("session");
+    state
+        .append_event(
+            "user",
+            None,
+            session.id,
+            "user.message",
+            json!({"message": "hello from r3f1"}),
+        )
+        .await
+        .expect("append user.message");
+    let loop_job_id: Uuid = sqlx::query_scalar(
+        "SELECT id FROM session_loop_jobs WHERE tenant_id = $1 AND session_id = $2 AND status = 'queued' LIMIT 1",
+    )
+    .bind(tenant_id)
+    .bind(session.id)
+    .fetch_one(&pool)
+    .await
+    .expect("queued loop job");
+
+    // Inject a transient DB fault on `session.loop.started` INSERT scoped ONLY to this session,
+    // simulating an early HTTP 500 failure immediately after direct start acquires active_runner_token.
+    let fn_name = format!("fail_r3f1_{}", session.id.simple());
+    let trg_name = format!("trg_fail_r3f1_{}", session.id.simple());
+    sqlx::query(&format!(
+        "CREATE OR REPLACE FUNCTION {fn_name}() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+         BEGIN
+             IF NEW.session_id = '{}' AND NEW.event_type = 'session.loop.started' THEN
+                 RAISE EXCEPTION 'injected_session_loop_started_failure';
+             END IF;
+             RETURN NEW;
+         END;
+         $$;",
+        session.id
+    ))
+    .execute(&pool)
+    .await
+    .expect("create fault trigger fn");
+    sqlx::query(&format!(
+        "CREATE TRIGGER {trg_name}
+         BEFORE INSERT ON session_events
+         FOR EACH ROW
+         EXECUTE FUNCTION {fn_name}()"
+    ))
+    .execute(&pool)
+    .await
+    .expect("create fault trigger");
+
+    let app = build_router(state.clone());
+
+    // 1. Direct HTTP /run starts the queued job, then hits the injected failure -> HTTP 500!
+    let failed_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/session-loop-jobs/{loop_job_id}/run"))
+                .header("x-mdn-agents-subject", "worker-r3f1")
+                .header("x-mdn-agents-roles", "admin,worker")
+                .header("x-mdn-agents-worker-id", "worker-r3f1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .expect("direct run resp");
+
+    // Always clean up fault trigger immediately before assertions.
+    sqlx::query(&format!(
+        "DROP TRIGGER IF EXISTS {trg_name} ON session_events"
+    ))
+    .execute(&pool)
+    .await
+    .expect("drop fault trigger");
+    sqlx::query(&format!("DROP FUNCTION IF EXISTS {fn_name}()"))
+        .execute(&pool)
+        .await
+        .expect("drop fault fn");
+
+    assert_eq!(
+        failed_resp.status(),
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "injected session.loop.started failure must return HTTP 500"
+    );
+
+    // 2. Verify active_runner_token was released (NULL) even though status is still 'running'!
+    let (status, worker_id, active_runner_token): (String, Option<String>, Option<Uuid>) =
+        sqlx::query_as(
+            "SELECT status, worker_id, active_runner_token
+             FROM session_loop_jobs
+             WHERE tenant_id = $1 AND id = $2",
+        )
+        .bind(tenant_id)
+        .bind(loop_job_id)
+        .fetch_one(&pool)
+        .await
+        .expect("inspect session_loop_job");
+    assert_eq!(status, "running");
+    assert_eq!(worker_id.as_deref(), Some("worker-r3f1"));
+    assert!(
+        active_runner_token.is_none(),
+        "direct-start active_runner_token must be released on early error instead of staying stuck: {active_runner_token:?}"
+    );
+
+    // 3. Immediate retry by the same worker MUST succeed cleanly without waiting for lease expiry!
+    let retried: SessionLoopJob = request_json(
+        app.clone(),
+        Request::builder()
+            .method(Method::POST)
+            .uri(format!("/api/session-loop-jobs/{loop_job_id}/run"))
+            .header("x-mdn-agents-subject", "worker-r3f1")
+            .header("x-mdn-agents-roles", "admin,worker")
+            .header("x-mdn-agents-worker-id", "worker-r3f1")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(retried.id, loop_job_id);
+    assert_eq!(retried.status, SessionLoopJobStatus::Completed);
+    assert_eq!(retried.attempt_count, 1);
+    provider_handle.abort();
+}

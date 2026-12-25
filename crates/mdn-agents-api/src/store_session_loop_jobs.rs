@@ -1195,6 +1195,24 @@ impl AppState {
             Some(worker_id),
             None,
             None,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn start_session_loop_job_with_runner_token(
+        &self,
+        id: Uuid,
+        worker_id: &str,
+        runner_token: Uuid,
+    ) -> Result<SessionLoopJob, AppError> {
+        self.update_session_loop_job_status(
+            id,
+            SessionLoopJobStatus::Running,
+            Some(worker_id),
+            None,
+            None,
+            Some(runner_token),
         )
         .await
     }
@@ -1210,6 +1228,7 @@ impl AppState {
             SessionLoopJobStatus::Completed,
             Some(worker_id),
             Some(expected_attempt_count),
+            None,
             None,
         )
         .await
@@ -1409,6 +1428,7 @@ impl AppState {
             Some(worker_id),
             Some(expected_attempt_count),
             Some(error.to_string()),
+            None,
         )
         .await
     }
@@ -1420,6 +1440,7 @@ impl AppState {
         worker_id: Option<&str>,
         expected_attempt_count: Option<i32>,
         last_error: Option<String>,
+        runner_token: Option<Uuid>,
     ) -> Result<SessionLoopJob, AppError> {
         let pending_execution = if matches!(&self.store, StoreBackend::Memory(_))
             && status == SessionLoopJobStatus::Running
@@ -1611,6 +1632,11 @@ impl AppState {
                         SessionLoopJobStatus::Completed | SessionLoopJobStatus::Failed => false,
                     };
                     if !claimable {
+                        if runner_token.is_some() {
+                            return Err(AppError::conflict(
+                                "session loop job is already claimed or not claimable",
+                            ));
+                        }
                         return Err(AppError::not_found("session loop job not found"));
                     }
                 } else if matches!(
@@ -1642,7 +1668,9 @@ impl AppState {
                     job.clone()
                 };
                 if cloned.status == SessionLoopJobStatus::Running {
-                    store.session_loop_active_runners.insert(id, Uuid::new_v4());
+                    store
+                        .session_loop_active_runners
+                        .insert(id, runner_token.unwrap_or_else(Uuid::new_v4));
                 } else {
                     store.session_loop_active_runners.remove(&id);
                 }
@@ -1766,7 +1794,7 @@ impl AppState {
                         .bind(id)
                         .execute(&mut *tx)
                         .await?;
-                        let direct_runner_token = Uuid::new_v4();
+                        let direct_runner_token = runner_token.unwrap_or_else(Uuid::new_v4);
                         let row = sqlx::query(
                         "UPDATE session_loop_jobs
                          SET status = 'running',
@@ -1825,10 +1853,26 @@ impl AppState {
                             .bind(id)
                             .execute(&mut *tx)
                             .await?;
-                            tx.commit().await?;
                             if exhausted.rows_affected() > 0 {
+                                tx.commit().await?;
                                 return Err(AppError::not_found(
                                     "session_loop_job_max_attempts_exceeded",
+                                ));
+                            }
+                            let exists: bool = sqlx::query_scalar(
+                                "SELECT EXISTS (
+                                     SELECT 1 FROM session_loop_jobs
+                                     WHERE tenant_id = $1 AND id = $2
+                                 )",
+                            )
+                            .bind(tenant_id)
+                            .bind(id)
+                            .fetch_one(&mut *tx)
+                            .await?;
+                            tx.commit().await?;
+                            if exists {
+                                return Err(AppError::conflict(
+                                    "session loop job is already claimed or not claimable",
                                 ));
                             }
                             return Err(AppError::not_found("session loop job not found"));

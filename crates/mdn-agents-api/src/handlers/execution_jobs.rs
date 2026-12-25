@@ -221,7 +221,7 @@ async fn run_session_loop_job_as_worker(
     let job = state.get_session_loop_job(id).await?;
     enforce_worker_environment_binding(state, headers, job.session_id, job.environment_id).await?;
     enforce_worker_pool_binding(state, headers, job.session_id, job.environment_id).await?;
-    let mut claimed_runner_token: Option<Uuid> = None;
+    let runner_token = Uuid::new_v4();
     let running = if job.status == crate::SessionLoopJobStatus::Running
         && job
             .lease_expires_at
@@ -232,8 +232,7 @@ async fn run_session_loop_job_as_worker(
             // active_runner_token (WHERE active_runner_token IS NULL) so two
             // overlapping HTTP /run calls from the same worker cannot execute the
             // same live attempt concurrently (the second call gets 409 Conflict).
-            let runner_token = Uuid::new_v4();
-            let acquired = state
+            state
                 .acquire_claimed_session_loop_job_runner(
                     job.id,
                     worker_id,
@@ -241,21 +240,19 @@ async fn run_session_loop_job_as_worker(
                     runner_token,
                     crate::worker_execution_runtime::WORKER_JOB_LEASE_SECONDS,
                 )
-                .await?;
-            claimed_runner_token = Some(runner_token);
-            acquired
+                .await?
         } else {
             return Err(AppError::conflict(
                 "session loop job is currently claimed by another worker",
             ));
         }
     } else {
-        state.start_session_loop_job(id, worker_id).await?
+        state
+            .start_session_loop_job_with_runner_token(id, worker_id, runner_token)
+            .await?
     };
     let run_outcome = Box::pin(execute_running_session_loop_job(state, &running, worker_id)).await;
-    if let Some(runner_token) = claimed_runner_token
-        && run_outcome.is_err()
-    {
+    if run_outcome.is_err() {
         let _ = state
             .release_claimed_session_loop_job_runner(running.id, runner_token)
             .await;
@@ -398,8 +395,29 @@ async fn run_execution_job_as_worker(
                 "execution job is currently claimed by another worker",
             ));
         }
-    } else {
+    } else if job.status == ExecutionJobStatus::Finalizing
+        || (job.status == ExecutionJobStatus::Running && job.attempt_count >= job.max_attempts)
+    {
         Box::pin(run_execution_job_with_lease_renewal(state, id, worker_id)).await?
+    } else {
+        let runner_token = Uuid::new_v4();
+        let started = state
+            .execution_queue
+            .start_with_runner_token(id, worker_id, runner_token)
+            .await?;
+        let result = Box::pin(
+            crate::worker_execution_runtime::run_claimed_execution_job_with_lease_renewal(
+                state, started, worker_id,
+            ),
+        )
+        .await;
+        if result.is_err() {
+            let _ = state
+                .execution_queue
+                .release_claimed_runner(id, runner_token)
+                .await;
+        }
+        result?
     };
     if finished.status == ExecutionJobStatus::CancelRequested {
         return finalize_execution_cancellation(state, &finished).await;

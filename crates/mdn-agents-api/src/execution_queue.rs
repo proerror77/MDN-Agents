@@ -56,6 +56,17 @@ impl ExecutionQueue {
         self.backend.start(job_id, worker_id).await
     }
 
+    pub(crate) async fn start_with_runner_token(
+        &self,
+        job_id: Uuid,
+        worker_id: &str,
+        runner_token: Uuid,
+    ) -> Result<ExecutionJob, AppError> {
+        self.backend
+            .start_with_runner_token(job_id, worker_id, runner_token)
+            .await
+    }
+
     #[allow(dead_code)]
     pub(crate) async fn complete(&self, job_id: Uuid) -> Result<ExecutionJob, AppError> {
         self.backend.complete(job_id).await
@@ -341,6 +352,15 @@ pub(crate) trait ExecutionQueueBackend: Send + Sync {
     async fn enqueue(&self, request: ExecutionJobRequest) -> Result<ExecutionJob, AppError>;
 
     async fn start(&self, job_id: Uuid, worker_id: &str) -> Result<ExecutionJob, AppError>;
+
+    async fn start_with_runner_token(
+        &self,
+        job_id: Uuid,
+        worker_id: &str,
+        _runner_token: Uuid,
+    ) -> Result<ExecutionJob, AppError> {
+        self.start(job_id, worker_id).await
+    }
 
     async fn complete(&self, job_id: Uuid) -> Result<ExecutionJob, AppError>;
 
@@ -1014,8 +1034,23 @@ impl ExecutionQueueBackend for MemoryExecutionQueue {
     }
 
     async fn start(&self, job_id: Uuid, worker_id: &str) -> Result<ExecutionJob, AppError> {
-        self.update(job_id, ExecutionJobStatus::Running, Some(worker_id))
+        self.update_with_runner_token(job_id, ExecutionJobStatus::Running, Some(worker_id), None)
             .await
+    }
+
+    async fn start_with_runner_token(
+        &self,
+        job_id: Uuid,
+        worker_id: &str,
+        runner_token: Uuid,
+    ) -> Result<ExecutionJob, AppError> {
+        self.update_with_runner_token(
+            job_id,
+            ExecutionJobStatus::Running,
+            Some(worker_id),
+            Some(runner_token),
+        )
+        .await
     }
 
     async fn complete(&self, job_id: Uuid) -> Result<ExecutionJob, AppError> {
@@ -1625,6 +1660,17 @@ impl MemoryExecutionQueue {
         status: ExecutionJobStatus,
         worker_id: Option<&str>,
     ) -> Result<ExecutionJob, AppError> {
+        self.update_with_runner_token(job_id, status, worker_id, None)
+            .await
+    }
+
+    async fn update_with_runner_token(
+        &self,
+        job_id: Uuid,
+        status: ExecutionJobStatus,
+        worker_id: Option<&str>,
+        runner_token: Option<Uuid>,
+    ) -> Result<ExecutionJob, AppError> {
         let mut state = self.inner.write().await;
         let now = Utc::now();
         if status == ExecutionJobStatus::Running {
@@ -1670,18 +1716,27 @@ impl MemoryExecutionQueue {
             .ok_or_else(|| AppError::not_found("execution job not found"))?;
         {
             let job = &state.jobs[idx];
-            if status == ExecutionJobStatus::Running
-                && (job.attempt_count >= job.max_attempts
-                    || !((job.status == ExecutionJobStatus::Queued
-                        && job
-                            .available_at
-                            .is_none_or(|available_at| available_at <= now))
+            if status == ExecutionJobStatus::Running {
+                let in_backoff = job.status == ExecutionJobStatus::Queued
+                    && job
+                        .available_at
+                        .is_some_and(|available_at| available_at > now);
+                let claimable = job.attempt_count < job.max_attempts
+                    && ((job.status == ExecutionJobStatus::Queued && !in_backoff)
                         || (job.status == ExecutionJobStatus::Running
                             && job
                                 .lease_expires_at
-                                .is_none_or(|lease_expires_at| lease_expires_at <= now))))
-            {
-                return Err(AppError::not_found("execution job not found"));
+                                .is_none_or(|lease_expires_at| lease_expires_at <= now)));
+                let exhausted_failed = job.status == ExecutionJobStatus::Failed
+                    && job.attempt_count >= job.max_attempts;
+                if !claimable {
+                    if runner_token.is_some() && !in_backoff && !exhausted_failed {
+                        return Err(AppError::conflict(
+                            "execution job is already claimed or no longer queued",
+                        ));
+                    }
+                    return Err(AppError::not_found("execution job not found"));
+                }
             }
         }
         let job = &mut state.jobs[idx];
@@ -1697,7 +1752,9 @@ impl MemoryExecutionQueue {
                 job.last_error = None;
                 job.finalization_details = json!({});
                 let cloned = job.clone();
-                state.active_runners.insert(job_id, Uuid::new_v4());
+                state
+                    .active_runners
+                    .insert(job_id, runner_token.unwrap_or_else(Uuid::new_v4));
                 return Ok(cloned);
             }
             ExecutionJobStatus::Executing | ExecutionJobStatus::Finalizing => {
@@ -1779,8 +1836,23 @@ impl ExecutionQueueBackend for PostgresExecutionQueue {
     }
 
     async fn start(&self, job_id: Uuid, worker_id: &str) -> Result<ExecutionJob, AppError> {
-        self.update(job_id, ExecutionJobStatus::Running, Some(worker_id))
+        self.update_with_runner_token(job_id, ExecutionJobStatus::Running, Some(worker_id), None)
             .await
+    }
+
+    async fn start_with_runner_token(
+        &self,
+        job_id: Uuid,
+        worker_id: &str,
+        runner_token: Uuid,
+    ) -> Result<ExecutionJob, AppError> {
+        self.update_with_runner_token(
+            job_id,
+            ExecutionJobStatus::Running,
+            Some(worker_id),
+            Some(runner_token),
+        )
+        .await
     }
 
     async fn complete(&self, job_id: Uuid) -> Result<ExecutionJob, AppError> {
@@ -2371,6 +2443,17 @@ impl PostgresExecutionQueue {
         status: ExecutionJobStatus,
         worker_id: Option<&str>,
     ) -> Result<ExecutionJob, AppError> {
+        self.update_with_runner_token(job_id, status, worker_id, None)
+            .await
+    }
+
+    async fn update_with_runner_token(
+        &self,
+        job_id: Uuid,
+        status: ExecutionJobStatus,
+        worker_id: Option<&str>,
+        runner_token: Option<Uuid>,
+    ) -> Result<ExecutionJob, AppError> {
         let row = match status {
             ExecutionJobStatus::Running => {
                 let bulkhead = crate::worker_fairshare::WorkerBulkheadConfig::from_env();
@@ -2461,7 +2544,7 @@ impl PostgresExecutionQueue {
                         "agent worker bulkhead concurrency cap reached",
                     ));
                 }
-                let direct_runner_token = Uuid::new_v4();
+                let direct_runner_token = runner_token.unwrap_or_else(Uuid::new_v4);
                 let row = sqlx::query(
                     "UPDATE execution_jobs
                      SET status = 'running', started_at = COALESCE(started_at, now()), completed_at = NULL, worker_id = $1, lease_expires_at = now() + interval '5 minutes', available_at = NULL, claim_generation = claim_generation + 1, finalization_details = '{}'::jsonb, attempt_count = attempt_count + 1, last_error = NULL, active_runner_token = $4
@@ -2480,11 +2563,38 @@ impl PostgresExecutionQueue {
                 .bind(direct_runner_token)
                 .fetch_optional(&mut *tx)
                 .await?;
-                tx.commit().await?;
-                if row.is_some() {
-                    crate::worker_fairshare::global_worker_fairshare_metrics()
-                        .record_claim_succeeded();
+                if row.is_none() {
+                    // Distinguish a lost CAS race on an existing active/completed job (409 Conflict)
+                    // from a missing job, retry backoff, or exhausted terminal failure (404 Not Found).
+                    let existing: Option<(String, Option<DateTime<Utc>>, i32, i32)> =
+                        sqlx::query_as(
+                            "SELECT status, available_at, attempt_count, max_attempts
+                             FROM execution_jobs
+                             WHERE tenant_id = $1 AND id = $2",
+                        )
+                        .bind(tenant_id)
+                        .bind(job_id)
+                        .fetch_optional(&mut *tx)
+                        .await?;
+                    tx.rollback().await?;
+                    if let Some((current_status, available_at, attempt_count, max_attempts)) =
+                        existing
+                    {
+                        let in_backoff = current_status == "queued"
+                            && available_at.is_some_and(|at| at > Utc::now());
+                        let exhausted_failed =
+                            current_status == "failed" && attempt_count >= max_attempts;
+                        if !in_backoff && !exhausted_failed {
+                            return Err(AppError::conflict(
+                                "execution job is already claimed or no longer queued",
+                            ));
+                        }
+                    }
+                    return Err(AppError::not_found("execution job not found"));
                 }
+                tx.commit().await?;
+                crate::worker_fairshare::global_worker_fairshare_metrics()
+                    .record_claim_succeeded();
                 row
             }
             ExecutionJobStatus::Completed
