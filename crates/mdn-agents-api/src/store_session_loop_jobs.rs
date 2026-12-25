@@ -1632,14 +1632,15 @@ impl AppState {
                         }
                         SessionLoopJobStatus::Completed | SessionLoopJobStatus::Failed => false,
                     };
-                    let exhausted_terminal = matches!(
-                        job.status,
-                        SessionLoopJobStatus::Queued | SessionLoopJobStatus::Failed
-                    ) && job.attempt_count >= job.max_attempts;
+                    let active_contention = (job.status == SessionLoopJobStatus::Running
+                        && !lease_expired)
+                        || (job.status == SessionLoopJobStatus::Queued
+                            && job.attempt_count < job.max_attempts
+                            && other_running_job);
                     if !claimable {
-                        if runner_token.is_some() && !exhausted_terminal {
+                        if runner_token.is_some() && active_contention {
                             return Err(AppError::conflict(
-                                "session loop job is already claimed or not claimable",
+                                "session loop job is already actively claimed or blocked by a running session job",
                             ));
                         }
                         return Err(AppError::not_found("session loop job not found"));
@@ -1865,8 +1866,27 @@ impl AppState {
                                     "session_loop_job_max_attempts_exceeded",
                                 ));
                             }
-                            let existing: Option<(String, i32, i32)> = sqlx::query_as(
-                                "SELECT status, attempt_count, max_attempts
+                            // Explicit positive conflict classification: return 409 Conflict ONLY
+                            // when the job is actively running (live lease) or runnable-queued but
+                            // blocked by another running sibling on the same session. All terminal
+                            // states (completed, failed), exhausted queued rows, and missing rows
+                            // consistently return 404 Not Found.
+                            let active_contention: Option<bool> = sqlx::query_scalar(
+                                "SELECT (
+                                     (status = 'running' AND (lease_expires_at IS NULL OR lease_expires_at > now()))
+                                     OR (
+                                         status = 'queued'
+                                         AND attempt_count < max_attempts
+                                         AND EXISTS (
+                                             SELECT 1
+                                             FROM session_loop_jobs r
+                                             WHERE r.tenant_id = session_loop_jobs.tenant_id
+                                               AND r.session_id = session_loop_jobs.session_id
+                                               AND r.id <> session_loop_jobs.id
+                                               AND r.status = 'running'
+                                         )
+                                     )
+                                 )
                                  FROM session_loop_jobs
                                  WHERE tenant_id = $1 AND id = $2",
                             )
@@ -1875,15 +1895,10 @@ impl AppState {
                             .fetch_optional(&mut *tx)
                             .await?;
                             tx.commit().await?;
-                            if let Some((current_status, attempt_count, max_attempts)) = existing {
-                                let exhausted_terminal =
-                                    matches!(current_status.as_str(), "failed" | "queued")
-                                        && attempt_count >= max_attempts;
-                                if !exhausted_terminal {
-                                    return Err(AppError::conflict(
-                                        "session loop job is already claimed or not claimable",
-                                    ));
-                                }
+                            if active_contention == Some(true) {
+                                return Err(AppError::conflict(
+                                    "session loop job is already actively claimed or blocked by a running session job",
+                                ));
                             }
                             return Err(AppError::not_found("session loop job not found"));
                         }

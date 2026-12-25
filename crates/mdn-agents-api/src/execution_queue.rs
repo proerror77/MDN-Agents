@@ -1729,14 +1729,19 @@ impl MemoryExecutionQueue {
                             && job
                                 .lease_expires_at
                                 .is_none_or(|lease_expires_at| lease_expires_at <= now)));
-                let exhausted_terminal = matches!(
+                let active_contention = matches!(
                     job.status,
-                    ExecutionJobStatus::Queued | ExecutionJobStatus::Failed
-                ) && job.attempt_count >= job.max_attempts;
+                    ExecutionJobStatus::Executing
+                        | ExecutionJobStatus::Finalizing
+                        | ExecutionJobStatus::CancelRequested
+                ) || (job.status == ExecutionJobStatus::Running
+                    && job
+                        .lease_expires_at
+                        .is_none_or(|lease_expires_at| lease_expires_at > now));
                 if !claimable {
-                    if runner_token.is_some() && !in_backoff && !exhausted_terminal {
+                    if runner_token.is_some() && active_contention {
                         return Err(AppError::conflict(
-                            "execution job is already claimed or no longer queued",
+                            "execution job is already actively claimed or executing",
                         ));
                     }
                     return Err(AppError::not_found("execution job not found"));
@@ -2568,33 +2573,28 @@ impl PostgresExecutionQueue {
                 .fetch_optional(&mut *tx)
                 .await?;
                 if row.is_none() {
-                    // Distinguish a lost CAS race on an existing active/completed job (409 Conflict)
-                    // from a missing job, retry backoff, or exhausted terminal failure (404 Not Found).
-                    let existing: Option<(String, Option<DateTime<Utc>>, i32, i32)> =
-                        sqlx::query_as(
-                            "SELECT status, available_at, attempt_count, max_attempts
-                             FROM execution_jobs
-                             WHERE tenant_id = $1 AND id = $2",
-                        )
-                        .bind(tenant_id)
-                        .bind(job_id)
-                        .fetch_optional(&mut *tx)
-                        .await?;
+                    // Explicit positive conflict classification: return 409 Conflict ONLY when
+                    // the job is actively in flight (running with live lease, executing,
+                    // finalizing, or cancel_requested). All pre-existing terminal states
+                    // (completed, failed, canceled, outcome_unknown), exhausted queued rows,
+                    // retry-backoff rows, and missing rows consistently return 404 Not Found.
+                    let active_contention: Option<bool> = sqlx::query_scalar(
+                        "SELECT (
+                             status IN ('executing', 'finalizing', 'cancel_requested')
+                             OR (status = 'running' AND (lease_expires_at IS NULL OR lease_expires_at > now()))
+                         )
+                         FROM execution_jobs
+                         WHERE tenant_id = $1 AND id = $2",
+                    )
+                    .bind(tenant_id)
+                    .bind(job_id)
+                    .fetch_optional(&mut *tx)
+                    .await?;
                     tx.rollback().await?;
-                    if let Some((current_status, available_at, attempt_count, max_attempts)) =
-                        existing
-                    {
-                        let in_backoff =
-                            matches!(current_status.as_str(), "queued" | "failed")
-                                && available_at.is_some_and(|at| at > Utc::now());
-                        let exhausted_terminal =
-                            matches!(current_status.as_str(), "failed" | "queued")
-                                && attempt_count >= max_attempts;
-                        if !in_backoff && !exhausted_terminal {
-                            return Err(AppError::conflict(
-                                "execution job is already claimed or no longer queued",
-                            ));
-                        }
+                    if active_contention == Some(true) {
+                        return Err(AppError::conflict(
+                            "execution job is already actively claimed or executing",
+                        ));
                     }
                     return Err(AppError::not_found("execution job not found"));
                 }

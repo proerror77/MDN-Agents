@@ -4552,3 +4552,440 @@ async fn postgres_wave2_a4_r4_exhausted_failed_jobs_consistently_return_404_acro
         "repeated direct /run on exhausted failed execution_job must return 404"
     );
 }
+
+#[tokio::test]
+async fn wave2_a4_r5_terminal_jobs_return_404_and_active_contention_returns_409_memory() {
+    let mut state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    state.process_role = crate::worker_daemon::ProcessRole::Worker;
+    state.seed_demo_agent().await.expect("seed demo");
+    let agent = state
+        .list_agents()
+        .await
+        .expect("list agents")
+        .into_iter()
+        .next()
+        .expect("agent");
+    let session = state
+        .create_session(CreateSession {
+            agent_id: agent.id,
+            environment_id: None,
+            title: "r5-memory-terminal".to_string(),
+            message: None,
+        })
+        .await
+        .expect("session");
+    let app = build_router(state.clone());
+
+    // 1. Pre-existing terminal execution jobs (completed, failed, canceled, outcome_unknown)
+    //    must return 404 on first and repeated POST /run calls in Memory store.
+    for terminal_status in [
+        ExecutionJobStatus::Completed,
+        ExecutionJobStatus::Failed,
+        ExecutionJobStatus::Canceled,
+        ExecutionJobStatus::OutcomeUnknown,
+    ] {
+        let job = state
+            .execution_queue
+            .enqueue(ExecutionJobRequest {
+                session_id: session.id,
+                environment_id: None,
+                approval_id: Uuid::new_v4(),
+                tool_call_id: Uuid::new_v4(),
+                tool_name: "file.write".to_string(),
+                max_attempts: Some(3),
+            })
+            .await
+            .expect("enqueue");
+        match terminal_status {
+            ExecutionJobStatus::Completed => {
+                state
+                    .execution_queue
+                    .complete(job.id)
+                    .await
+                    .expect("complete");
+            }
+            ExecutionJobStatus::Failed => {
+                state.execution_queue.fail(job.id).await.expect("fail");
+            }
+            ExecutionJobStatus::Canceled => {
+                let started = state
+                    .execution_queue
+                    .start(job.id, "r5-mem-w")
+                    .await
+                    .expect("start");
+                state.execution_queue.cancel(job.id).await.expect("cancel");
+                let cleanup = state
+                    .execution_queue
+                    .begin_cancellation_cleanup(job.id, "r5-mem-w", started.claim_generation)
+                    .await
+                    .expect("cleanup");
+                state
+                    .execution_queue
+                    .acknowledge_canceled(job.id, "r5-mem-w", cleanup.claim_generation)
+                    .await
+                    .expect("ack canceled");
+            }
+            ExecutionJobStatus::OutcomeUnknown => {
+                let started = state
+                    .execution_queue
+                    .start(job.id, "r5-mem-w")
+                    .await
+                    .expect("start");
+                let exec = state
+                    .execution_queue
+                    .begin_executing_started(job.id, "r5-mem-w", started.claim_generation)
+                    .await
+                    .expect("executing");
+                state
+                    .execution_queue
+                    .mark_outcome_unknown_started(
+                        job.id,
+                        "r5-mem-w",
+                        exec.claim_generation,
+                        "unknown",
+                    )
+                    .await
+                    .expect("outcome unknown");
+            }
+            _ => unreachable!(),
+        }
+        for call in 1..=2 {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(format!("/api/execution-jobs/{}/run", job.id))
+                        .header("x-mdn-agents-subject", "r5-mem-worker")
+                        .header("x-mdn-agents-roles", "admin,worker")
+                        .header("x-mdn-agents-worker-id", "r5-mem-worker")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .expect("resp");
+            assert_eq!(
+                resp.status(),
+                StatusCode::NOT_FOUND,
+                "Memory terminal execution job ({terminal_status:?}) call {call} must return 404"
+            );
+        }
+    }
+
+    // 2. Pre-existing terminal session-loop jobs (completed, failed) must return 404 on first
+    //    and repeated POST /run calls in Memory store.
+    for target_status in [
+        SessionLoopJobStatus::Completed,
+        SessionLoopJobStatus::Failed,
+    ] {
+        let loop_session = state
+            .create_session(CreateSession {
+                agent_id: agent.id,
+                environment_id: None,
+                title: format!("r5-mem-loop-{target_status:?}"),
+                message: None,
+            })
+            .await
+            .expect("loop session");
+        let loop_job = state
+            .enqueue_session_loop_job(loop_session.id, None, "user.message")
+            .await
+            .expect("enqueue loop");
+        let started = state
+            .start_session_loop_job(loop_job.id, "r5-mem-w")
+            .await
+            .expect("start loop");
+        match target_status {
+            SessionLoopJobStatus::Completed => {
+                state
+                    .complete_session_loop_job(loop_job.id, "r5-mem-w", started.attempt_count)
+                    .await
+                    .expect("complete loop");
+            }
+            SessionLoopJobStatus::Failed => {
+                state
+                    .fail_session_loop_job(loop_job.id, "r5-mem-w", started.attempt_count, "boom")
+                    .await
+                    .expect("fail loop");
+            }
+            _ => unreachable!(),
+        }
+        for call in 1..=2 {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(format!("/api/session-loop-jobs/{}/run", loop_job.id))
+                        .header("x-mdn-agents-subject", "r5-mem-worker")
+                        .header("x-mdn-agents-roles", "admin,worker")
+                        .header("x-mdn-agents-worker-id", "r5-mem-worker")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .expect("resp");
+            assert_eq!(
+                resp.status(),
+                StatusCode::NOT_FOUND,
+                "Memory terminal session-loop job ({target_status:?}) call {call} must return 404"
+            );
+        }
+    }
+
+    // 3. Genuine active/running contention in Memory store still returns 409 Conflict.
+    let active_exec = state
+        .execution_queue
+        .enqueue(ExecutionJobRequest {
+            session_id: session.id,
+            environment_id: None,
+            approval_id: Uuid::new_v4(),
+            tool_call_id: Uuid::new_v4(),
+            tool_name: "file.write".to_string(),
+            max_attempts: Some(3),
+        })
+        .await
+        .expect("enqueue active exec");
+    state
+        .execution_queue
+        .start_with_runner_token(active_exec.id, "owner-w", Uuid::new_v4())
+        .await
+        .expect("start active exec");
+    let exec_err = state
+        .execution_queue
+        .start_with_runner_token(active_exec.id, "contender-w", Uuid::new_v4())
+        .await
+        .expect_err("active exec must conflict");
+    assert_eq!(exec_err.status, StatusCode::CONFLICT);
+
+    let active_loop_session = state
+        .create_session(CreateSession {
+            agent_id: agent.id,
+            environment_id: None,
+            title: "r5-mem-active-loop".to_string(),
+            message: None,
+        })
+        .await
+        .expect("active loop session");
+    let active_loop = state
+        .enqueue_session_loop_job(active_loop_session.id, None, "user.message")
+        .await
+        .expect("enqueue active loop");
+    state
+        .start_session_loop_job_with_runner_token(active_loop.id, "owner-w", Uuid::new_v4())
+        .await
+        .expect("start active loop");
+    let loop_err = state
+        .start_session_loop_job_with_runner_token(active_loop.id, "contender-w", Uuid::new_v4())
+        .await
+        .expect_err("active loop must conflict");
+    assert_eq!(loop_err.status, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_wave2_a4_r5_terminal_jobs_return_404_across_both_stores() {
+    let database_url = std::env::var("MDN_AGENTS_TEST_POSTGRES_URL")
+        .expect("MDN_AGENTS_TEST_POSTGRES_URL is required");
+    let pool = PgPoolOptions::new()
+        .max_connections(16)
+        .connect(&database_url)
+        .await
+        .expect("connect pg17");
+    run_migrations(&pool).await.expect("run migrations");
+
+    let tenant_id = Uuid::new_v4();
+    let slug = format!("wave2-r5-{}", tenant_id.simple());
+    sqlx::query("INSERT INTO tenants (id, name, slug) VALUES ($1, $2, $3)")
+        .bind(tenant_id)
+        .bind(&slug)
+        .bind(&slug)
+        .execute(&pool)
+        .await
+        .expect("insert tenant");
+
+    let mut state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    state.process_role = crate::worker_daemon::ProcessRole::Worker;
+    state.store = StoreBackend::Postgres(pool.clone());
+    state.execution_queue = ExecutionQueue::postgres(pool.clone(), tenant_id);
+    state.tenant_id = tenant_id;
+
+    let agent_input: CreateAgent = serde_json::from_value(json!({
+        "name": "R5 Agent",
+        "provider": "mock",
+        "model": "mock-model",
+        "system_prompt": "test"
+    }))
+    .expect("agent input");
+    let agent = state.create_agent(agent_input).await.expect("agent");
+    let app = build_router(state.clone());
+
+    // 1. Pre-existing terminal execution_jobs (completed, canceled, outcome_unknown, failed at 1/3)
+    //    must return [404, 404] concurrently and 404 on repeated sequential calls.
+    for terminal_status in ["completed", "canceled", "outcome_unknown", "failed"] {
+        let sess = state
+            .create_session(CreateSession {
+                agent_id: agent.id,
+                environment_id: None,
+                title: format!("r5-pg-exec-{terminal_status}"),
+                message: None,
+            })
+            .await
+            .expect("session");
+        let tc_id = Uuid::new_v4();
+        let ap_id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO tool_calls (id, tenant_id, session_id, tool_name, args, risk_level, status)
+             VALUES ($1, $2, $3, 'file.write', '{\"path\":\"r5.txt\",\"content\":\"ok\"}'::jsonb, 'low', 'approved')",
+        )
+        .bind(tc_id)
+        .bind(tenant_id)
+        .bind(sess.id)
+        .execute(&pool)
+        .await
+        .expect("tc");
+        sqlx::query(
+            "INSERT INTO approvals (id, tenant_id, session_id, tool_call_id, action, risk_level, reason, status)
+             VALUES ($1, $2, $3, $4, 'file.write', 'low', 'r5', 'approved')",
+        )
+        .bind(ap_id)
+        .bind(tenant_id)
+        .bind(sess.id)
+        .bind(tc_id)
+        .execute(&pool)
+        .await
+        .expect("ap");
+        let job_id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO execution_jobs (id, tenant_id, session_id, approval_id, tool_call_id, tool_name, status, attempt_count, max_attempts, completed_at)
+             VALUES ($1, $2, $3, $4, $5, 'file.write', $6, 1, 3, now())",
+        )
+        .bind(job_id)
+        .bind(tenant_id)
+        .bind(sess.id)
+        .bind(ap_id)
+        .bind(tc_id)
+        .bind(terminal_status)
+        .execute(&pool)
+        .await
+        .expect("insert terminal execution_job");
+
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let mut tasks = Vec::new();
+        for idx in 0..2 {
+            let app_c = app.clone();
+            let b = barrier.clone();
+            let uri = format!("/api/execution-jobs/{job_id}/run");
+            let wid = format!("r5-exec-{terminal_status}-w-{idx}");
+            tasks.push(tokio::spawn(async move {
+                b.wait().await;
+                app_c
+                    .oneshot(
+                        Request::builder()
+                            .method(Method::POST)
+                            .uri(uri)
+                            .header("x-mdn-agents-subject", &wid)
+                            .header("x-mdn-agents-roles", "admin,worker")
+                            .header("x-mdn-agents-worker-id", &wid)
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .expect("resp")
+                    .status()
+            }));
+        }
+        let mut statuses = Vec::new();
+        for t in tasks {
+            statuses.push(t.await.expect("join"));
+        }
+        assert_eq!(
+            statuses,
+            vec![StatusCode::NOT_FOUND, StatusCode::NOT_FOUND],
+            "PG17 concurrent POST /run on terminal execution_job ({terminal_status}) must return [404, 404]: {statuses:?}"
+        );
+    }
+
+    // 2. Pre-existing terminal session_loop_jobs (completed, failed at 1/3) must return 404 on
+    //    first call, [404, 404] concurrently, and 404 on repeated calls.
+    for terminal_status in ["completed", "failed"] {
+        let sess = state
+            .create_session(CreateSession {
+                agent_id: agent.id,
+                environment_id: None,
+                title: format!("r5-pg-loop-{terminal_status}"),
+                message: None,
+            })
+            .await
+            .expect("session");
+        let loop_job_id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO session_loop_jobs (id, tenant_id, session_id, status, reason, attempt_count, max_attempts, completed_at)
+             VALUES ($1, $2, $3, $4, 'user.message', 1, 3, now())",
+        )
+        .bind(loop_job_id)
+        .bind(tenant_id)
+        .bind(sess.id)
+        .bind(terminal_status)
+        .execute(&pool)
+        .await
+        .expect("insert terminal session_loop_job");
+
+        // First call -> 404
+        let first = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/session-loop-jobs/{loop_job_id}/run"))
+                    .header("x-mdn-agents-subject", "r5-loop-first")
+                    .header("x-mdn-agents-roles", "admin,worker")
+                    .header("x-mdn-agents-worker-id", "r5-loop-first")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("first resp");
+        assert_eq!(
+            first.status(),
+            StatusCode::NOT_FOUND,
+            "PG17 first POST /run on terminal session_loop_job ({terminal_status}) must return 404"
+        );
+
+        // Concurrent barrier -> [404, 404]
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let mut tasks = Vec::new();
+        for idx in 0..2 {
+            let app_c = app.clone();
+            let b = barrier.clone();
+            let uri = format!("/api/session-loop-jobs/{loop_job_id}/run");
+            let wid = format!("r5-loop-{terminal_status}-w-{idx}");
+            tasks.push(tokio::spawn(async move {
+                b.wait().await;
+                app_c
+                    .oneshot(
+                        Request::builder()
+                            .method(Method::POST)
+                            .uri(uri)
+                            .header("x-mdn-agents-subject", &wid)
+                            .header("x-mdn-agents-roles", "admin,worker")
+                            .header("x-mdn-agents-worker-id", &wid)
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .expect("resp")
+                    .status()
+            }));
+        }
+        let mut statuses = Vec::new();
+        for t in tasks {
+            statuses.push(t.await.expect("join"));
+        }
+        assert_eq!(
+            statuses,
+            vec![StatusCode::NOT_FOUND, StatusCode::NOT_FOUND],
+            "PG17 concurrent POST /run on terminal session_loop_job ({terminal_status}) must return [404, 404]: {statuses:?}"
+        );
+    }
+}
