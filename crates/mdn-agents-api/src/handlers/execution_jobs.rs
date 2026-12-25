@@ -36,8 +36,16 @@ use crate::{
 pub(crate) fn router() -> Router<AppState> {
     Router::new()
         .route("/api/execution-jobs", get(list_execution_jobs))
+        .route(
+            "/api/execution-jobs/claim-next",
+            post(claim_next_execution_job_route),
+        )
         .route("/api/queue/notify-wait", get(queue_notify_wait))
         .route("/api/session-loop-jobs", get(list_session_loop_jobs))
+        .route(
+            "/api/session-loop-jobs/claim-next",
+            post(claim_next_session_loop_job_route),
+        )
         .route(
             "/api/session-loop-jobs/{id}/run",
             post(run_session_loop_job_route),
@@ -414,6 +422,72 @@ async fn ensure_execution_cancellation_claim(
             "execution cancellation claim is no longer owned",
         ))
     }
+}
+
+async fn claim_next_execution_job_route(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, AppError> {
+    ensure_http_execution_process_role(&state)?;
+    let principal =
+        authorize_collection_request(&state, &headers, Permission::SessionsRun, "execution_jobs")
+            .await?;
+    if !principal.roles.contains(&Role::Worker) && !principal.roles.contains(&Role::Admin) {
+        return Err(AppError::forbidden(
+            "worker or admin role is required to claim execution jobs",
+        ));
+    }
+    let worker_id = trusted_worker_id(&headers)?;
+    let StoreBackend::Postgres(pool) = &state.store else {
+        return Ok(Json(json!({"claimed": false, "job": Value::Null})));
+    };
+    let config = crate::worker_fairshare::WorkerBulkheadConfig::from_env();
+    let claimed = crate::worker_fairshare::claim_next_execution_job_fair_share(
+        pool,
+        &worker_id,
+        &[state.current_tenant_id()],
+        config,
+    )
+    .await?;
+    Ok(Json(match claimed {
+        Some((tenant_id, job)) => json!({"claimed": true, "tenant_id": tenant_id, "job": job}),
+        None => json!({"claimed": false, "job": Value::Null}),
+    }))
+}
+
+async fn claim_next_session_loop_job_route(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, AppError> {
+    ensure_http_execution_process_role(&state)?;
+    let principal = authorize_collection_request(
+        &state,
+        &headers,
+        Permission::SessionsRun,
+        "session_loop_jobs",
+    )
+    .await?;
+    if !principal.roles.contains(&Role::Worker) && !principal.roles.contains(&Role::Admin) {
+        return Err(AppError::forbidden(
+            "worker or admin role is required to claim session loop jobs",
+        ));
+    }
+    let worker_id = trusted_worker_id(&headers)?;
+    let StoreBackend::Postgres(pool) = &state.store else {
+        return Ok(Json(json!({"claimed": false, "job": Value::Null})));
+    };
+    let config = crate::worker_fairshare::WorkerBulkheadConfig::from_env();
+    let claimed = crate::worker_fairshare::claim_next_session_loop_job_fair_share(
+        pool,
+        &worker_id,
+        &[state.current_tenant_id()],
+        config,
+    )
+    .await?;
+    Ok(Json(match claimed {
+        Some((tenant_id, job)) => json!({"claimed": true, "tenant_id": tenant_id, "job": job}),
+        None => json!({"claimed": false, "job": Value::Null}),
+    }))
 }
 
 async fn list_execution_jobs(

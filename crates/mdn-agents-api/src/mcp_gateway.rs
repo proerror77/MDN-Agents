@@ -93,6 +93,10 @@ const MDN_FOUNDRY_ONTOLOGY_ARG_TOOLS: &[&str] = &[
     "list_scenarios",
     "inspect_scenario",
     "discard_scenario",
+    "subscribe_changes",
+    "watch_machinery_process",
+    "inbound_listeners",
+    "InboundListeners",
 ];
 
 pub(crate) const ONTOLOGY_WRITE_ACTION_TOOLS: &[&str] = &[
@@ -193,6 +197,12 @@ pub(crate) const ONTOLOGY_READONLY_TOOLS: &[&str] = &[
     "ontology_change_consumer_lag",
     "ontology_effect_status",
     "ontology_inbound_listener_deliveries",
+    "inbound_listeners",
+    "InboundListeners",
+    "subscribe_changes",
+    "ontology_subscribe_changes",
+    "watch_machinery_process",
+    "ontology_watch_machinery_process",
     "ontology_machinery_analysis",
     "ontology_machinery_next_actions",
     "ontology_machinery_processes",

@@ -78,6 +78,14 @@ pub(crate) fn router() -> Router<AppState> {
             "/api/foundry/pre-action-check",
             post(verify_foundry_pre_action_handler),
         )
+        .route(
+            "/api/foundry/bridge/ingest",
+            post(ingest_foundry_bridge_events_handler),
+        )
+        .route(
+            "/api/foundry/bridge/cursors",
+            get(list_foundry_bridge_cursors_handler),
+        )
         .route("/api/fde/modes", get(get_fde_modes_handler))
         .route(
             "/api/fde/proposals",
@@ -220,6 +228,47 @@ async fn verify_foundry_pre_action_handler(
         StatusCode::CONFLICT
     };
     Ok((status, Json(receipt)))
+}
+
+async fn ingest_foundry_bridge_events_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<crate::foundry_event_ingestion::IngestFoundryBridgeEventsRequest>,
+) -> Result<Json<crate::foundry_event_ingestion::FoundryBridgeIngestResult>, AppError> {
+    let principal =
+        authorize_foundry_admin(&state, &headers, "foundry_bridge_ingestion", None).await?;
+    authorize_foundry_admin(&state, &headers, "mcp_server", Some(input.mcp_server_id)).await?;
+    authorize_foundry_permission(
+        &state,
+        &headers,
+        Permission::SessionsWrite,
+        "session",
+        Some(input.session_id),
+    )
+    .await?;
+    let server = state.get_mcp_server_by_id(input.mcp_server_id).await?;
+    let result = crate::foundry_event_ingestion::ingest_foundry_bridge_events(
+        &state, &principal, &server, input,
+    )
+    .await?;
+    Ok(Json(result))
+}
+
+async fn list_foundry_bridge_cursors_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(mut filter): Query<crate::store_foundry_bridge_cursors::FoundryBridgeCursorFilter>,
+) -> Result<Json<Vec<crate::store_foundry_bridge_cursors::FoundryBridgeCursorRecord>>, AppError> {
+    authorize_foundry_admin(&state, &headers, "foundry_bridge_cursors", None).await?;
+    if let Some(mcp_server_id) = filter.mcp_server_id {
+        authorize_foundry_admin(&state, &headers, "mcp_server", Some(mcp_server_id)).await?;
+    }
+    if let Some(ref stream_kind) = filter.stream_kind {
+        let parsed = crate::foundry_event_ingestion::FoundryEventStreamKind::parse(stream_kind)?;
+        filter.stream_kind = Some(parsed.as_str().to_string());
+    }
+    let cursors = state.list_foundry_bridge_cursors(&filter).await?;
+    Ok(Json(cursors))
 }
 
 async fn get_fde_modes_handler(

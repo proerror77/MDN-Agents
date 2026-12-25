@@ -920,7 +920,7 @@ fn validate_execution_lease_seconds(lease_seconds: i64) -> Result<(), AppError> 
     Ok(())
 }
 
-fn execution_job_from_row(row: PgRow) -> Result<ExecutionJob, AppError> {
+pub(crate) fn execution_job_from_row(row: PgRow) -> Result<ExecutionJob, AppError> {
     let status_value: String = row.try_get("status")?;
     let status = status_value.parse().map_err(|_| {
         AppError::internal(format!(
@@ -2134,23 +2134,91 @@ impl PostgresExecutionQueue {
         worker_id: Option<&str>,
     ) -> Result<ExecutionJob, AppError> {
         let row = match status {
-            ExecutionJobStatus::Running => sqlx::query(
-                "UPDATE execution_jobs
-                 SET status = 'running', started_at = COALESCE(started_at, now()), completed_at = NULL, worker_id = $1, lease_expires_at = now() + interval '5 minutes', available_at = NULL, claim_generation = claim_generation + 1, finalization_details = '{}'::jsonb, attempt_count = attempt_count + 1, last_error = NULL
-                 WHERE tenant_id = $2
-                   AND id = $3
-                   AND attempt_count < max_attempts
-                   AND (
-                       (status = 'queued' AND (available_at IS NULL OR available_at <= now()))
-                       OR (status = 'running' AND (lease_expires_at IS NULL OR lease_expires_at <= now()))
-                   )
-             RETURNING id, session_id, environment_id, approval_id, tool_call_id, tool_name, status, enqueued_at, started_at, completed_at, worker_id, lease_expires_at, available_at, claim_generation, finalization_details, attempt_count, max_attempts, last_error",
-            )
-            .bind(worker_id.unwrap_or("api"))
-            .bind(self.current_tenant_id())
-            .bind(job_id)
-            .fetch_optional(&self.pool)
-            .await?,
+            ExecutionJobStatus::Running => {
+                let bulkhead = crate::worker_fairshare::WorkerBulkheadConfig::from_env();
+                let tenant_id = self.current_tenant_id();
+                let tenant_text = tenant_id.to_string();
+                let mut tx = self.pool.begin().await?;
+                sqlx::query(
+                    "SELECT pg_advisory_xact_lock(hashtextextended('mdn-bulkhead:exec:tenant:' || $1, 0))",
+                )
+                .bind(&tenant_text)
+                .execute(&mut *tx)
+                .await?;
+                let active_tenant: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*)
+                     FROM execution_jobs
+                     WHERE tenant_id = $1
+                       AND id <> $2
+                       AND status IN ('running', 'executing', 'finalizing', 'cancel_requested')
+                       AND (lease_expires_at IS NULL OR lease_expires_at > now())",
+                )
+                .bind(tenant_id)
+                .bind(job_id)
+                .fetch_one(&mut *tx)
+                .await?;
+                if active_tenant >= bulkhead.max_in_flight_per_tenant as i64 {
+                    tx.rollback().await?;
+                    crate::worker_fairshare::global_worker_fairshare_metrics()
+                        .record_tenant_bulkhead_rejection();
+                    return Err(AppError::too_many_requests(
+                        "tenant worker bulkhead concurrency cap reached",
+                    ));
+                }
+                let active_agent: Option<i64> = sqlx::query_scalar(
+                    "SELECT COUNT(*)
+                     FROM execution_jobs j
+                     JOIN sessions s ON s.tenant_id = j.tenant_id AND s.id = j.session_id
+                     WHERE j.tenant_id = $1
+                       AND j.id <> $2
+                       AND j.status IN ('running', 'executing', 'finalizing', 'cancel_requested')
+                       AND (j.lease_expires_at IS NULL OR j.lease_expires_at > now())
+                       AND s.agent_id = (
+                           SELECT target_s.agent_id
+                           FROM execution_jobs target_j
+                           JOIN sessions target_s
+                             ON target_s.tenant_id = target_j.tenant_id
+                            AND target_s.id = target_j.session_id
+                           WHERE target_j.tenant_id = $1 AND target_j.id = $2
+                       )",
+                )
+                .bind(tenant_id)
+                .bind(job_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+                if active_agent.is_some_and(|count| count >= bulkhead.max_in_flight_per_agent as i64)
+                {
+                    tx.rollback().await?;
+                    crate::worker_fairshare::global_worker_fairshare_metrics()
+                        .record_agent_bulkhead_rejection();
+                    return Err(AppError::too_many_requests(
+                        "agent worker bulkhead concurrency cap reached",
+                    ));
+                }
+                let row = sqlx::query(
+                    "UPDATE execution_jobs
+                     SET status = 'running', started_at = COALESCE(started_at, now()), completed_at = NULL, worker_id = $1, lease_expires_at = now() + interval '5 minutes', available_at = NULL, claim_generation = claim_generation + 1, finalization_details = '{}'::jsonb, attempt_count = attempt_count + 1, last_error = NULL
+                     WHERE tenant_id = $2
+                       AND id = $3
+                       AND attempt_count < max_attempts
+                       AND (
+                           (status = 'queued' AND (available_at IS NULL OR available_at <= now()))
+                           OR (status = 'running' AND (lease_expires_at IS NULL OR lease_expires_at <= now()))
+                       )
+                 RETURNING id, session_id, environment_id, approval_id, tool_call_id, tool_name, status, enqueued_at, started_at, completed_at, worker_id, lease_expires_at, available_at, claim_generation, finalization_details, attempt_count, max_attempts, last_error",
+                )
+                .bind(worker_id.unwrap_or("api"))
+                .bind(tenant_id)
+                .bind(job_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+                tx.commit().await?;
+                if row.is_some() {
+                    crate::worker_fairshare::global_worker_fairshare_metrics()
+                        .record_claim_succeeded();
+                }
+                row
+            }
             ExecutionJobStatus::Completed
             | ExecutionJobStatus::Failed
             | ExecutionJobStatus::OutcomeUnknown

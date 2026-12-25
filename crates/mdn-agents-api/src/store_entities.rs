@@ -1068,21 +1068,46 @@ impl AppState {
         if principal.roles.contains(&Role::Admin) {
             return Ok(sessions);
         }
-        let mut visible = Vec::new();
+        let agents_by_id: HashMap<Uuid, Agent> = self
+            .list_agents()
+            .await?
+            .into_iter()
+            .map(|agent| (agent.id, agent))
+            .collect();
+        let mut project_access_cache: HashMap<Uuid, bool> = HashMap::new();
+        let mut team_access_cache: HashMap<Uuid, bool> = HashMap::new();
+        let mut visible = Vec::with_capacity(sessions.len());
         for session in sessions {
-            let agent = self.get_agent(session.agent_id).await?;
+            let agent = match agents_by_id.get(&session.agent_id) {
+                Some(agent) => agent,
+                None => return Err(AppError::not_found("agent not found")),
+            };
             if let Some(project_id) = agent.project_id {
-                if self
-                    .subject_can_access_project(&principal.subject_id, project_id)
-                    .await?
-                {
+                let allowed = match project_access_cache.get(&project_id).copied() {
+                    Some(cached) => cached,
+                    None => {
+                        let fetched = self
+                            .subject_can_access_project(&principal.subject_id, project_id)
+                            .await?;
+                        project_access_cache.insert(project_id, fetched);
+                        fetched
+                    }
+                };
+                if allowed {
                     visible.push(session);
                 }
             } else if let Some(team_id) = agent.team_id {
-                if self
-                    .subject_can_access_team(&principal.subject_id, team_id)
-                    .await?
-                {
+                let allowed = match team_access_cache.get(&team_id).copied() {
+                    Some(cached) => cached,
+                    None => {
+                        let fetched = self
+                            .subject_can_access_team(&principal.subject_id, team_id)
+                            .await?;
+                        team_access_cache.insert(team_id, fetched);
+                        fetched
+                    }
+                };
+                if allowed {
                     visible.push(session);
                 }
             } else {

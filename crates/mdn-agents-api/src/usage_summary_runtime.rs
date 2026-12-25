@@ -23,71 +23,73 @@ pub(crate) async fn build_usage_summary(state: &AppState) -> Result<UsageSummary
     let mut completion_tokens = 0;
     let mut total_tokens = 0;
     let mut by_provider = HashMap::<String, ProviderUsageSummary>::new();
-    for session in &sessions {
-        for event in state.list_events(session.id).await? {
-            event_count += 1;
-            if event.event_type == "llm.request" || event.event_type == "llm.response" {
-                let provider = event
+    let session_ids: HashSet<Uuid> = sessions.iter().map(|session| session.id).collect();
+    for event in state.list_all_events().await? {
+        if !session_ids.contains(&event.session_id) {
+            continue;
+        }
+        event_count += 1;
+        if event.event_type == "llm.request" || event.event_type == "llm.response" {
+            let provider = event
+                .payload
+                .get("provider")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown")
+                .to_string();
+            let pricing = resolve_usage_event_pricing(
+                &provider,
+                &providers_by_name,
+                &event,
+                &mut resolved_prices,
+            )?;
+            let usage = by_provider.entry(provider.clone()).or_default();
+            if event.event_type == "llm.request" {
+                provider_request_count += 1;
+                usage.request_count += 1;
+                if let Some(pricing) = pricing {
+                    let req_micros = event_llm_request_cost_usd_micros(pricing)?;
+                    let entry = provider_cost_micros.entry(provider.clone()).or_insert(0);
+                    *entry = entry.saturating_add(req_micros);
+                }
+            } else {
+                provider_response_count += 1;
+                usage.response_count += 1;
+                let event_prompt_tokens = event
                     .payload
-                    .get("provider")
-                    .and_then(Value::as_str)
-                    .unwrap_or("unknown")
-                    .to_string();
-                let pricing = resolve_usage_event_pricing(
-                    &provider,
-                    &providers_by_name,
-                    &event,
-                    &mut resolved_prices,
-                )?;
-                let usage = by_provider.entry(provider.clone()).or_default();
-                if event.event_type == "llm.request" {
-                    provider_request_count += 1;
-                    usage.request_count += 1;
-                    if let Some(pricing) = pricing {
-                        let req_micros = event_llm_request_cost_usd_micros(pricing)?;
-                        let entry = provider_cost_micros.entry(provider.clone()).or_insert(0);
-                        *entry = entry.saturating_add(req_micros);
-                    }
-                } else {
-                    provider_response_count += 1;
-                    usage.response_count += 1;
-                    let event_prompt_tokens = event
-                        .payload
-                        .get("usage")
-                        .and_then(|usage| usage.get("prompt_tokens"))
-                        .and_then(Value::as_i64)
-                        .unwrap_or(0);
-                    let event_completion_tokens = event
-                        .payload
-                        .get("usage")
-                        .and_then(|usage| usage.get("completion_tokens"))
-                        .and_then(Value::as_i64)
-                        .unwrap_or(0);
-                    let event_total_tokens = event
-                        .payload
-                        .get("usage")
-                        .and_then(|usage| usage.get("total_tokens"))
-                        .and_then(Value::as_i64)
-                        .unwrap_or(event_prompt_tokens + event_completion_tokens);
-                    usage.prompt_tokens += event_prompt_tokens;
-                    usage.completion_tokens += event_completion_tokens;
-                    usage.total_tokens += event_total_tokens;
-                    prompt_tokens += event_prompt_tokens;
-                    completion_tokens += event_completion_tokens;
-                    total_tokens += event_total_tokens;
-                    if let Some(pricing) = pricing {
-                        let tok_micros = event_llm_response_token_cost_usd_micros(
-                            pricing,
-                            event_prompt_tokens,
-                            event_completion_tokens,
-                        )?;
-                        let token_entry = provider_token_cost_micros
-                            .entry(provider.clone())
-                            .or_insert(0);
-                        *token_entry = token_entry.saturating_add(tok_micros);
-                        let cost_entry = provider_cost_micros.entry(provider.clone()).or_insert(0);
-                        *cost_entry = cost_entry.saturating_add(tok_micros);
-                    }
+                    .get("usage")
+                    .and_then(|usage| usage.get("prompt_tokens"))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                let event_completion_tokens = event
+                    .payload
+                    .get("usage")
+                    .and_then(|usage| usage.get("completion_tokens"))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                let event_total_tokens = event
+                    .payload
+                    .get("usage")
+                    .and_then(|usage| usage.get("total_tokens"))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(event_prompt_tokens + event_completion_tokens);
+                usage.prompt_tokens += event_prompt_tokens;
+                usage.completion_tokens += event_completion_tokens;
+                usage.total_tokens += event_total_tokens;
+                prompt_tokens += event_prompt_tokens;
+                completion_tokens += event_completion_tokens;
+                total_tokens += event_total_tokens;
+                if let Some(pricing) = pricing {
+                    let tok_micros = event_llm_response_token_cost_usd_micros(
+                        pricing,
+                        event_prompt_tokens,
+                        event_completion_tokens,
+                    )?;
+                    let token_entry = provider_token_cost_micros
+                        .entry(provider.clone())
+                        .or_insert(0);
+                    *token_entry = token_entry.saturating_add(tok_micros);
+                    let cost_entry = provider_cost_micros.entry(provider.clone()).or_insert(0);
+                    *cost_entry = cost_entry.saturating_add(tok_micros);
                 }
             }
         }

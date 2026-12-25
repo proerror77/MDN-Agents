@@ -106,6 +106,8 @@ pub(crate) struct MemoryStore {
     pub(crate) runtime_delegated_actions: HashMap<Uuid, RuntimeDelegatedAction>,
     pub(crate) runtime_turns: HashMap<Uuid, RuntimeTurn>,
     pub(crate) foundry_ontology_dependencies: HashMap<Uuid, FoundryOntologyDependency>,
+    pub(crate) foundry_bridge_cursors:
+        HashMap<Uuid, crate::store_foundry_bridge_cursors::FoundryBridgeCursorRecord>,
     pub(crate) fde_proposals: HashMap<Uuid, FdeProposalRecord>,
     pub(crate) budget_ledger: Box<crate::store_budget_ledger::MemoryBudgetLedger>,
 }

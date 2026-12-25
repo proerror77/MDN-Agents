@@ -1469,11 +1469,58 @@ impl AppState {
                 let row = match status {
                     SessionLoopJobStatus::Running => {
                         let mut tx = pool.begin().await?;
+                        let tenant_id = self.current_tenant_id();
+                        let tenant_text = tenant_id.to_string();
+                        let bulkhead = crate::worker_fairshare::WorkerBulkheadConfig::from_env();
+                        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('mdn-bulkhead:loop:tenant:' || $1, 0))")
+                            .bind(&tenant_text).execute(&mut *tx).await?;
                         let session_id: Uuid = sqlx::query_scalar("SELECT session_id FROM session_loop_jobs WHERE tenant_id = $1 AND id = $2")
-                            .bind(self.current_tenant_id()).bind(id).fetch_optional(&mut *tx).await?
+                            .bind(tenant_id).bind(id).fetch_optional(&mut *tx).await?
                             .ok_or_else(|| AppError::not_found("session loop job not found"))?;
                         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::uuid::text || ':' || $2::uuid::text, 0))")
-                            .bind(self.current_tenant_id()).bind(session_id).execute(&mut *tx).await?;
+                            .bind(tenant_id).bind(session_id).execute(&mut *tx).await?;
+                        let active_tenant: i64 = sqlx::query_scalar(
+                            "SELECT COUNT(*) FROM session_loop_jobs
+                             WHERE tenant_id = $1 AND id <> $2 AND status = 'running'
+                               AND (lease_expires_at IS NULL OR lease_expires_at > now())",
+                        )
+                        .bind(tenant_id)
+                        .bind(id)
+                        .fetch_one(&mut *tx)
+                        .await?;
+                        if active_tenant >= bulkhead.max_in_flight_per_tenant as i64 {
+                            tx.rollback().await?;
+                            crate::worker_fairshare::global_worker_fairshare_metrics()
+                                .record_tenant_bulkhead_rejection();
+                            return Err(AppError::too_many_requests(
+                                "tenant worker bulkhead concurrency cap reached",
+                            ));
+                        }
+                        let active_agent: Option<i64> = sqlx::query_scalar(
+                            "SELECT COUNT(*)
+                             FROM session_loop_jobs j
+                             JOIN sessions s ON s.tenant_id = j.tenant_id AND s.id = j.session_id
+                             WHERE j.tenant_id = $1
+                               AND j.id <> $2
+                               AND j.status = 'running'
+                               AND (j.lease_expires_at IS NULL OR j.lease_expires_at > now())
+                               AND s.agent_id = (
+                                   SELECT agent_id FROM sessions WHERE tenant_id = $1 AND id = $3
+                               )",
+                        )
+                        .bind(tenant_id)
+                        .bind(id)
+                        .bind(session_id)
+                        .fetch_optional(&mut *tx)
+                        .await?;
+                        if active_agent.is_some_and(|count| count >= bulkhead.max_in_flight_per_agent as i64) {
+                            tx.rollback().await?;
+                            crate::worker_fairshare::global_worker_fairshare_metrics()
+                                .record_agent_bulkhead_rejection();
+                            return Err(AppError::too_many_requests(
+                                "agent worker bulkhead concurrency cap reached",
+                            ));
+                        }
                         let paused: bool = sqlx::query_scalar(
                             "SELECT EXISTS (SELECT 1 FROM sessions s
                              JOIN agent_versions v ON v.id=s.agent_version_id AND v.agent_id=s.agent_id

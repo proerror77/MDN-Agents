@@ -1,10 +1,78 @@
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::{
+    collections::VecDeque,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::sync::Notify;
 
 use crate::AppError;
+
+pub(crate) const DEFAULT_OTLP_QUEUE_CAPACITY: usize = 1024;
+pub(crate) const DEFAULT_OTLP_EXPORT_TIMEOUT_MS: u64 = 2_000;
+const DEFAULT_OTLP_HEALTH_TIMEOUT_MS: u64 = 3_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum OtlpBackpressurePolicy {
+    DropOldest,
+    DropNewest,
+}
+
+impl OtlpBackpressurePolicy {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::DropOldest => "drop_oldest",
+            Self::DropNewest => "drop_newest",
+        }
+    }
+
+    fn from_str_lossy(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "drop_newest" | "drop-newest" => Self::DropNewest,
+            _ => Self::DropOldest,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct OtlpExportMetricsSnapshot {
+    pub(crate) mode: String,
+    pub(crate) queue_capacity: usize,
+    pub(crate) queue_depth: usize,
+    pub(crate) export_timeout_ms: u64,
+    pub(crate) backpressure_policy: String,
+    pub(crate) enqueued_total: u64,
+    pub(crate) exported_total: u64,
+    pub(crate) failed_total: u64,
+    pub(crate) timed_out_total: u64,
+    pub(crate) dropped_queue_full_total: u64,
+    pub(crate) dropped_sampled_out_total: u64,
+}
+
+impl Default for OtlpExportMetricsSnapshot {
+    fn default() -> Self {
+        Self {
+            mode: "disabled".to_string(),
+            queue_capacity: 0,
+            queue_depth: 0,
+            export_timeout_ms: 0,
+            backpressure_policy: OtlpBackpressurePolicy::DropOldest.as_str().to_string(),
+            enqueued_total: 0,
+            exported_total: 0,
+            failed_total: 0,
+            timed_out_total: 0,
+            dropped_queue_full_total: 0,
+            dropped_sampled_out_total: 0,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 #[allow(dead_code)]
@@ -33,6 +101,12 @@ pub(crate) trait TelemetryExporter: Send + Sync {
         config: &ObservabilityConfig,
         event: TelemetryEvent,
     ) -> Result<(), AppError>;
+
+    fn record_sampled_out(&self) {}
+
+    fn metrics_snapshot(&self) -> OtlpExportMetricsSnapshot {
+        OtlpExportMetricsSnapshot::default()
+    }
 }
 
 #[allow(dead_code)]
@@ -117,21 +191,292 @@ impl TelemetryExporter for ReservedTelemetryExporter {
             "OTel event export is reserved but not implemented",
         ))
     }
+
+    fn metrics_snapshot(&self) -> OtlpExportMetricsSnapshot {
+        OtlpExportMetricsSnapshot {
+            mode: "reserved".to_string(),
+            ..OtlpExportMetricsSnapshot::default()
+        }
+    }
+}
+
+struct OtlpBackgroundDispatcher {
+    client: reqwest::Client,
+    health_client: reqwest::Client,
+    queue: Mutex<VecDeque<(ObservabilityConfig, TelemetryEvent)>>,
+    notify: Notify,
+    idle_notify: Notify,
+    capacity: usize,
+    export_timeout: Duration,
+    backpressure_policy: OtlpBackpressurePolicy,
+    worker_started: AtomicBool,
+    in_flight: AtomicUsize,
+    enqueued_total: AtomicU64,
+    exported_total: AtomicU64,
+    failed_total: AtomicU64,
+    timed_out_total: AtomicU64,
+    dropped_queue_full_total: AtomicU64,
+    dropped_sampled_out_total: AtomicU64,
+}
+
+impl OtlpBackgroundDispatcher {
+    fn snapshot(&self) -> OtlpExportMetricsSnapshot {
+        let queue_depth = self.queue.lock().unwrap_or_else(|e| e.into_inner()).len();
+        OtlpExportMetricsSnapshot {
+            mode: "async_bounded_queue".to_string(),
+            queue_capacity: self.capacity,
+            queue_depth,
+            export_timeout_ms: self.export_timeout.as_millis().min(u64::MAX as u128) as u64,
+            backpressure_policy: self.backpressure_policy.as_str().to_string(),
+            enqueued_total: self.enqueued_total.load(Ordering::Relaxed),
+            exported_total: self.exported_total.load(Ordering::Relaxed),
+            failed_total: self.failed_total.load(Ordering::Relaxed),
+            timed_out_total: self.timed_out_total.load(Ordering::Relaxed),
+            dropped_queue_full_total: self.dropped_queue_full_total.load(Ordering::Relaxed),
+            dropped_sampled_out_total: self.dropped_sampled_out_total.load(Ordering::Relaxed),
+        }
+    }
+
+    fn ensure_worker_started(self: &Arc<Self>) {
+        if self
+            .worker_started
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let dispatcher = Arc::clone(self);
+                handle.spawn(async move {
+                    dispatcher.run_worker_loop().await;
+                });
+            } else {
+                self.worker_started.store(false, Ordering::Release);
+            }
+        }
+    }
+
+    fn enqueue(self: &Arc<Self>, config: ObservabilityConfig, event: TelemetryEvent) {
+        self.ensure_worker_started();
+        {
+            let mut guard = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.len() >= self.capacity {
+                self.dropped_queue_full_total
+                    .fetch_add(1, Ordering::Relaxed);
+                match self.backpressure_policy {
+                    OtlpBackpressurePolicy::DropOldest => {
+                        guard.pop_front();
+                        guard.push_back((config, event));
+                        self.enqueued_total.fetch_add(1, Ordering::Relaxed);
+                    }
+                    OtlpBackpressurePolicy::DropNewest => {
+                        return;
+                    }
+                }
+            } else {
+                guard.push_back((config, event));
+                self.enqueued_total.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        self.notify.notify_one();
+    }
+
+    async fn run_worker_loop(self: Arc<Self>) {
+        loop {
+            let next_item = {
+                let mut guard = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+                guard.pop_front()
+            };
+            let Some((config, event)) = next_item else {
+                if self.in_flight.load(Ordering::Acquire) == 0 {
+                    self.idle_notify.notify_waiters();
+                }
+                self.notify.notified().await;
+                continue;
+            };
+            self.in_flight.fetch_add(1, Ordering::AcqRel);
+            self.export_one_bounded(&config, &event).await;
+            let prev = self.in_flight.fetch_sub(1, Ordering::AcqRel);
+            if prev == 1 {
+                let empty = self
+                    .queue
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_empty();
+                if empty {
+                    self.idle_notify.notify_waiters();
+                }
+            }
+        }
+    }
+
+    async fn export_one_bounded(&self, config: &ObservabilityConfig, event: &TelemetryEvent) {
+        let Some(logs_url) = HttpTelemetryExporter::logs_url(config) else {
+            return;
+        };
+        let traces_url = HttpTelemetryExporter::traces_url(config);
+        let metrics_url = HttpTelemetryExporter::metrics_url(config);
+
+        let logs_payload = HttpTelemetryExporter::log_payload(config, event);
+        let traces_payload = HttpTelemetryExporter::trace_payload(config, event);
+        let metrics_payload = HttpTelemetryExporter::metric_payload(config, event);
+
+        let export_fut = async {
+            let logs_fut = self.post_otlp(logs_url, logs_payload, "logs");
+            let traces_fut = async {
+                if let Some(url) = traces_url {
+                    self.post_otlp(url, traces_payload, "traces").await
+                } else {
+                    Ok(())
+                }
+            };
+            let metrics_fut = async {
+                if let Some(url) = metrics_url {
+                    self.post_otlp(url, metrics_payload, "metrics").await
+                } else {
+                    Ok(())
+                }
+            };
+            let (logs_res, traces_res, metrics_res) =
+                tokio::join!(logs_fut, traces_fut, metrics_fut);
+            let mut timed_out = false;
+            let mut failed = false;
+            for res in [logs_res, traces_res, metrics_res] {
+                if let Err(is_timeout) = res {
+                    failed = true;
+                    timed_out |= is_timeout;
+                }
+            }
+            (failed, timed_out)
+        };
+
+        match tokio::time::timeout(self.export_timeout, export_fut).await {
+            Ok((false, _)) => {
+                self.exported_total.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok((true, timed_out)) => {
+                self.failed_total.fetch_add(1, Ordering::Relaxed);
+                if timed_out {
+                    self.timed_out_total.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            Err(_) => {
+                self.failed_total.fetch_add(1, Ordering::Relaxed);
+                self.timed_out_total.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    async fn post_otlp(&self, url: String, payload: Value, _signal: &str) -> Result<(), bool> {
+        match self.client.post(url).json(&payload).send().await {
+            Ok(response) if response.status().is_success() => Ok(()),
+            Ok(_) => Err(false),
+            Err(err) => Err(err.is_timeout()),
+        }
+    }
+
+    #[cfg(test)]
+    async fn wait_idle(&self, timeout: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let is_idle = {
+                let empty = self
+                    .queue
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_empty();
+                empty && self.in_flight.load(Ordering::Acquire) == 0
+            };
+            if is_idle {
+                return true;
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            if tokio::time::timeout(deadline - now, self.idle_notify.notified())
+                .await
+                .is_err()
+            {
+                let empty = self
+                    .queue
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_empty();
+                return empty && self.in_flight.load(Ordering::Acquire) == 0;
+            }
+        }
+    }
 }
 
 #[allow(dead_code)]
 pub(crate) struct HttpTelemetryExporter {
-    client: reqwest::Client,
+    dispatcher: Arc<OtlpBackgroundDispatcher>,
 }
 
 #[allow(dead_code)]
 impl HttpTelemetryExporter {
     pub(crate) fn new() -> Result<Self, AppError> {
-        Ok(Self {
-            client: reqwest::Client::builder()
-                .timeout(Duration::from_secs(10))
-                .build()?,
-        })
+        let capacity = std::env::var("MDN_AGENTS_OTEL_QUEUE_CAPACITY")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|v| v.clamp(4, 65_536))
+            .unwrap_or(DEFAULT_OTLP_QUEUE_CAPACITY);
+        let export_timeout_ms = std::env::var("MDN_AGENTS_OTEL_EXPORT_TIMEOUT_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(|v| v.clamp(50, 10_000))
+            .unwrap_or(DEFAULT_OTLP_EXPORT_TIMEOUT_MS);
+        let backpressure_policy = std::env::var("MDN_AGENTS_OTEL_BACKPRESSURE_POLICY")
+            .ok()
+            .map(|v| OtlpBackpressurePolicy::from_str_lossy(&v))
+            .unwrap_or(OtlpBackpressurePolicy::DropOldest);
+        Self::with_options(
+            capacity,
+            Duration::from_millis(export_timeout_ms),
+            backpressure_policy,
+        )
+    }
+
+    pub(crate) fn with_options(
+        capacity: usize,
+        export_timeout: Duration,
+        backpressure_policy: OtlpBackpressurePolicy,
+    ) -> Result<Self, AppError> {
+        let bounded_capacity = capacity.clamp(1, 65_536);
+        let bounded_timeout =
+            export_timeout.clamp(Duration::from_millis(20), Duration::from_secs(10));
+        let connect_timeout = bounded_timeout.min(Duration::from_secs(1));
+        let client = reqwest::Client::builder()
+            .connect_timeout(connect_timeout)
+            .timeout(bounded_timeout)
+            .build()?;
+        let health_client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(1))
+            .timeout(Duration::from_millis(DEFAULT_OTLP_HEALTH_TIMEOUT_MS))
+            .build()?;
+        let dispatcher = Arc::new(OtlpBackgroundDispatcher {
+            client,
+            health_client,
+            queue: Mutex::new(VecDeque::with_capacity(bounded_capacity.min(1024))),
+            notify: Notify::new(),
+            idle_notify: Notify::new(),
+            capacity: bounded_capacity,
+            export_timeout: bounded_timeout,
+            backpressure_policy,
+            worker_started: AtomicBool::new(false),
+            in_flight: AtomicUsize::new(0),
+            enqueued_total: AtomicU64::new(0),
+            exported_total: AtomicU64::new(0),
+            failed_total: AtomicU64::new(0),
+            timed_out_total: AtomicU64::new(0),
+            dropped_queue_full_total: AtomicU64::new(0),
+            dropped_sampled_out_total: AtomicU64::new(0),
+        });
+        Ok(Self { dispatcher })
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn wait_idle(&self, timeout: Duration) -> bool {
+        self.dispatcher.wait_idle(timeout).await
     }
 
     fn health_url(config: &ObservabilityConfig) -> Option<String> {
@@ -245,7 +590,7 @@ impl TelemetryExporter for HttpTelemetryExporter {
         let Some(url) = Self::health_url(config) else {
             return Ok(());
         };
-        let response = self.client.get(url).send().await?;
+        let response = self.dispatcher.health_client.get(url).send().await?;
         if response.status().is_success() {
             return Ok(());
         }
@@ -255,38 +600,28 @@ impl TelemetryExporter for HttpTelemetryExporter {
         )))
     }
 
+    /// Strictly non-blocking enqueue onto the bounded background OTLP dispatcher.
+    /// A blackholed or hung collector can never stall HTTP handlers or worker loops.
     async fn export_event(
         &self,
         config: &ObservabilityConfig,
         event: TelemetryEvent,
     ) -> Result<(), AppError> {
-        let Some(logs_url) = Self::logs_url(config) else {
+        if !config.is_enabled() {
             return Ok(());
-        };
-        self.post_otlp(logs_url, Self::log_payload(config, &event), "logs")
-            .await?;
-        if let Some(traces_url) = Self::traces_url(config) {
-            self.post_otlp(traces_url, Self::trace_payload(config, &event), "traces")
-                .await?;
         }
-        if let Some(metrics_url) = Self::metrics_url(config) {
-            self.post_otlp(metrics_url, Self::metric_payload(config, &event), "metrics")
-                .await?;
-        }
+        self.dispatcher.enqueue(config.clone(), event);
         Ok(())
     }
-}
 
-impl HttpTelemetryExporter {
-    async fn post_otlp(&self, url: String, payload: Value, signal: &str) -> Result<(), AppError> {
-        let response = self.client.post(url).json(&payload).send().await?;
-        if response.status().is_success() {
-            return Ok(());
-        }
-        Err(AppError::bad_request(format!(
-            "OTel {signal} export failed with status {}",
-            response.status()
-        )))
+    fn record_sampled_out(&self) {
+        self.dispatcher
+            .dropped_sampled_out_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn metrics_snapshot(&self) -> OtlpExportMetricsSnapshot {
+        self.dispatcher.snapshot()
     }
 }
 
@@ -406,19 +741,35 @@ fn otlp_any_value(value: &Value) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use axum::{Json, Router, routing::get, routing::post};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use std::time::{Duration, Instant};
+
+    use axum::{Json, Router, extract::State, routing::get, routing::post};
     use serde_json::json;
 
     use super::{
-        HttpTelemetryExporter, ObservabilityConfig, ReservedTelemetryExporter, TelemetryEvent,
-        TelemetryExporter,
+        HttpTelemetryExporter, ObservabilityConfig, OtlpBackpressurePolicy,
+        ReservedTelemetryExporter, TelemetryEvent, TelemetryExporter,
     };
+
+    #[derive(Default)]
+    struct MockOtelCounts {
+        logs: AtomicUsize,
+        traces: AtomicUsize,
+        metrics: AtomicUsize,
+    }
 
     async fn mock_otel_health() -> Json<serde_json::Value> {
         Json(json!({"status": "ok"}))
     }
 
-    async fn mock_otel_logs(Json(payload): Json<serde_json::Value>) -> Json<serde_json::Value> {
+    async fn mock_otel_logs(
+        State(counts): State<Arc<MockOtelCounts>>,
+        Json(payload): Json<serde_json::Value>,
+    ) -> Json<serde_json::Value> {
         assert_eq!(
             payload["resourceLogs"][0]["resource"]["attributes"][0]["value"]["stringValue"],
             "agent-os-api"
@@ -427,10 +778,14 @@ mod tests {
             payload["resourceLogs"][0]["scopeLogs"][0]["logRecords"][0]["body"]["stringValue"],
             "session.started"
         );
+        counts.logs.fetch_add(1, Ordering::Relaxed);
         Json(json!({"accepted": true}))
     }
 
-    async fn mock_otel_traces(Json(payload): Json<serde_json::Value>) -> Json<serde_json::Value> {
+    async fn mock_otel_traces(
+        State(counts): State<Arc<MockOtelCounts>>,
+        Json(payload): Json<serde_json::Value>,
+    ) -> Json<serde_json::Value> {
         assert_eq!(
             payload["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["name"],
             "session.started"
@@ -439,10 +794,14 @@ mod tests {
             payload["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["traceId"],
             "00000000000000000000000000000001"
         );
+        counts.traces.fetch_add(1, Ordering::Relaxed);
         Json(json!({"accepted": true}))
     }
 
-    async fn mock_otel_metrics(Json(payload): Json<serde_json::Value>) -> Json<serde_json::Value> {
+    async fn mock_otel_metrics(
+        State(counts): State<Arc<MockOtelCounts>>,
+        Json(payload): Json<serde_json::Value>,
+    ) -> Json<serde_json::Value> {
         assert_eq!(
             payload["resourceMetrics"][0]["scopeMetrics"][0]["metrics"][0]["name"],
             "mdn-agents.session.events"
@@ -452,6 +811,7 @@ mod tests {
                 ["asInt"],
             "1"
         );
+        counts.metrics.fetch_add(1, Ordering::Relaxed);
         Json(json!({"accepted": true}))
     }
 
@@ -564,6 +924,7 @@ mod tests {
 
     #[tokio::test]
     async fn http_telemetry_exporter_posts_logs_traces_and_metrics_to_otlp_boundary() {
+        let counts = Arc::new(MockOtelCounts::default());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("listener");
@@ -572,7 +933,8 @@ mod tests {
             .route("/healthz", get(mock_otel_health))
             .route("/v1/logs", post(mock_otel_logs))
             .route("/v1/traces", post(mock_otel_traces))
-            .route("/v1/metrics", post(mock_otel_metrics));
+            .route("/v1/metrics", post(mock_otel_metrics))
+            .with_state(counts.clone());
         let server = tokio::spawn(async move {
             axum::serve(listener, app).await.expect("mock otel");
         });
@@ -600,7 +962,75 @@ mod tests {
             )
             .await
             .expect("export");
+        assert!(exporter.wait_idle(Duration::from_secs(3)).await);
+        assert_eq!(counts.logs.load(Ordering::Relaxed), 1);
+        assert_eq!(counts.traces.load(Ordering::Relaxed), 1);
+        assert_eq!(counts.metrics.load(Ordering::Relaxed), 1);
+        let snap = exporter.metrics_snapshot();
+        assert_eq!(snap.enqueued_total, 1);
+        assert_eq!(snap.exported_total, 1);
+        assert_eq!(snap.failed_total, 0);
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn http_telemetry_exporter_never_blocks_caller_on_hung_blackhole_collector() {
+        // TCP listener that accepts connections and deliberately never responds (hung collector).
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind blackhole");
+        let addr = listener.local_addr().expect("addr");
+        let blackhole = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                held.push(socket);
+            }
+        });
+
+        let config = ObservabilityConfig::from_lookup(|key| match key {
+            "MDN_AGENTS_SERVICE_NAME" => Some("agent-os-api".to_string()),
+            "MDN_AGENTS_OTEL_EXPORTER_OTLP_ENDPOINT" => Some(format!("http://{addr}")),
+            _ => None,
+        })
+        .expect("otel config");
+        let exporter = HttpTelemetryExporter::with_options(
+            4,
+            Duration::from_millis(120),
+            OtlpBackpressurePolicy::DropOldest,
+        )
+        .expect("exporter");
+
+        let started = Instant::now();
+        for idx in 0..10 {
+            exporter
+                .export_event(
+                    &config,
+                    TelemetryEvent {
+                        name: format!("session.event.{idx}"),
+                        attributes: json!({"session_id": "00000000-0000-0000-0000-000000000001"}),
+                    },
+                )
+                .await
+                .expect("non-blocking enqueue");
+        }
+        let enqueue_elapsed = started.elapsed();
+        assert!(
+            enqueue_elapsed < Duration::from_millis(200),
+            "OTLP enqueue must be non-blocking, took {enqueue_elapsed:?}"
+        );
+
+        assert!(exporter.wait_idle(Duration::from_secs(3)).await);
+        let snap = exporter.metrics_snapshot();
+        assert!(
+            snap.dropped_queue_full_total >= 5,
+            "expected bounded backpressure drops, got {snap:?}"
+        );
+        assert!(
+            snap.timed_out_total >= 1 && snap.failed_total >= 1,
+            "expected timeout/failure counters on blackhole collector, got {snap:?}"
+        );
+
+        blackhole.abort();
     }
 }

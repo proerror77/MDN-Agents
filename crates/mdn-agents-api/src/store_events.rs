@@ -330,17 +330,54 @@ impl AppState {
                 let Some(events) = store.events.get(&session_id) else {
                     return Ok(false);
                 };
-                let hidden_tool_call_ids =
-                    jobs.iter()
-                        .filter(|job| {
-                            job.session_id == session_id && !events.iter().any(|event| {
-                                crate::session_loop_runtime::execution_completion_event_matches_job(
-                                    event, job,
-                                )
-                            })
-                        })
-                        .map(|job| job.tool_call_id)
-                        .collect::<std::collections::HashSet<_>>();
+                let completed_jobs: std::collections::HashSet<(Uuid, Uuid, i32, i64)> = events
+                    .iter()
+                    .filter(|event| {
+                        event.event_type == "execution.completed"
+                            && event.actor_type == "worker"
+                            && event.payload.get("status").and_then(Value::as_str)
+                                == Some("completed")
+                    })
+                    .filter_map(|event| {
+                        let job_id = event.actor_id?;
+                        let payload_job_id = event
+                            .payload
+                            .get("execution_job_id")
+                            .and_then(Value::as_str)
+                            .and_then(|raw| Uuid::parse_str(raw).ok())?;
+                        if payload_job_id != job_id {
+                            return None;
+                        }
+                        let tool_call_id = event
+                            .payload
+                            .get("tool_call_id")
+                            .and_then(Value::as_str)
+                            .and_then(|raw| Uuid::parse_str(raw).ok())?;
+                        let attempt_count = event
+                            .payload
+                            .get("attempt_count")
+                            .and_then(Value::as_i64)
+                            .and_then(|v| i32::try_from(v).ok())?;
+                        let claim_generation = event
+                            .payload
+                            .get("claim_generation")
+                            .and_then(Value::as_i64)?;
+                        Some((job_id, tool_call_id, attempt_count, claim_generation))
+                    })
+                    .collect();
+                let hidden_tool_call_ids = jobs
+                    .iter()
+                    .filter(|job| {
+                        job.session_id == session_id
+                            && !completed_jobs.contains(&(
+                                job.id,
+                                job.tool_call_id,
+                                job.attempt_count,
+                                job.claim_generation,
+                            ))
+                    })
+                    .map(|job| job.tool_call_id)
+                    .collect::<std::collections::HashSet<_>>();
                 Ok(events.iter().any(|event| {
                     event.seq <= event_seq
                         && event.event_type == "tool.result"
@@ -396,6 +433,69 @@ impl AppState {
         session_id: Uuid,
     ) -> Result<Vec<SessionEvent>, AppError> {
         self.list_events_after(session_id, None).await
+    }
+
+    pub(crate) async fn list_all_events(&self) -> Result<Vec<SessionEvent>, AppError> {
+        match &self.store {
+            StoreBackend::Memory(inner) => {
+                let store = inner.read().await;
+                let total: usize = store.events.values().map(Vec::len).sum();
+                let mut all = Vec::with_capacity(total);
+                for events in store.events.values() {
+                    all.extend(events.iter().cloned());
+                }
+                Ok(all)
+            }
+            StoreBackend::Postgres(pool) => {
+                let rows = sqlx::query(
+                    "SELECT id, session_id, seq, parent_event_id, actor_type, actor_id, event_type, payload, created_at
+                     FROM session_events
+                     WHERE tenant_id = $1
+                     ORDER BY session_id ASC, seq ASC",
+                )
+                .bind(self.current_tenant_id())
+                .fetch_all(pool)
+                .await?;
+                rows.into_iter().map(event_from_row).collect()
+            }
+        }
+    }
+
+    pub(crate) async fn list_llm_events_since(
+        &self,
+        since: chrono::DateTime<Utc>,
+    ) -> Result<Vec<SessionEvent>, AppError> {
+        match &self.store {
+            StoreBackend::Memory(inner) => {
+                let store = inner.read().await;
+                let mut matching = Vec::new();
+                for events in store.events.values() {
+                    for event in events {
+                        if event.created_at >= since
+                            && matches!(event.event_type.as_str(), "llm.request" | "llm.response")
+                        {
+                            matching.push(event.clone());
+                        }
+                    }
+                }
+                Ok(matching)
+            }
+            StoreBackend::Postgres(pool) => {
+                let rows = sqlx::query(
+                    "SELECT id, session_id, seq, parent_event_id, actor_type, actor_id, event_type, payload, created_at
+                     FROM session_events
+                     WHERE tenant_id = $1
+                       AND event_type IN ('llm.request', 'llm.response')
+                       AND created_at >= $2
+                     ORDER BY created_at ASC, seq ASC",
+                )
+                .bind(self.current_tenant_id())
+                .bind(since)
+                .fetch_all(pool)
+                .await?;
+                rows.into_iter().map(event_from_row).collect()
+            }
+        }
     }
 
     pub(crate) async fn list_events_after(

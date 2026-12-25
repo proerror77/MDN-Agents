@@ -1,0 +1,620 @@
+use std::{
+    cmp::Reverse,
+    collections::{HashMap, HashSet},
+    sync::{
+        OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use sqlx::PgPool;
+use uuid::Uuid;
+
+use crate::{
+    AppError, SessionLoopJob,
+    execution_queue::{ExecutionJob, execution_job_from_row},
+    store_rows::session_loop_job_from_row,
+};
+
+pub(crate) const DEFAULT_MAX_IN_FLIGHT_PER_TENANT: usize = 8;
+pub(crate) const DEFAULT_MAX_IN_FLIGHT_PER_AGENT: usize = 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct WorkerBulkheadConfig {
+    pub(crate) max_in_flight_per_tenant: usize,
+    pub(crate) max_in_flight_per_agent: usize,
+    pub(crate) global_max_in_flight: Option<usize>,
+}
+
+impl Default for WorkerBulkheadConfig {
+    fn default() -> Self {
+        Self::from_env()
+    }
+}
+
+impl WorkerBulkheadConfig {
+    pub(crate) fn from_env() -> Self {
+        Self::from_lookup(|key| std::env::var(key).ok())
+    }
+
+    pub(crate) fn from_lookup<F>(lookup: F) -> Self
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let max_in_flight_per_tenant = lookup("MDN_AGENTS_WORKER_MAX_IN_FLIGHT_PER_TENANT")
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|v| v.clamp(1, 256))
+            .unwrap_or(DEFAULT_MAX_IN_FLIGHT_PER_TENANT);
+        let max_in_flight_per_agent = lookup("MDN_AGENTS_WORKER_MAX_IN_FLIGHT_PER_AGENT")
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|v| v.clamp(1, 128))
+            .unwrap_or(DEFAULT_MAX_IN_FLIGHT_PER_AGENT);
+        let global_max_in_flight = lookup("MDN_AGENTS_WORKER_GLOBAL_MAX_IN_FLIGHT")
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|v| v.clamp(1, 1024));
+        Self {
+            max_in_flight_per_tenant,
+            max_in_flight_per_agent,
+            global_max_in_flight,
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct WorkerFairShareMetrics {
+    claims_succeeded: AtomicU64,
+    fair_share_reorders: AtomicU64,
+    tenant_bulkhead_rejections: AtomicU64,
+    agent_bulkhead_rejections: AtomicU64,
+    global_pool_saturations: AtomicU64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct WorkerFairShareMetricsSnapshot {
+    pub(crate) max_in_flight_per_tenant: usize,
+    pub(crate) max_in_flight_per_agent: usize,
+    pub(crate) global_max_in_flight: Option<usize>,
+    pub(crate) claims_succeeded: u64,
+    pub(crate) fair_share_reorders: u64,
+    pub(crate) tenant_bulkhead_rejections: u64,
+    pub(crate) agent_bulkhead_rejections: u64,
+    pub(crate) global_pool_saturations: u64,
+}
+
+impl WorkerFairShareMetrics {
+    pub(crate) fn record_claim_succeeded(&self) {
+        self.claims_succeeded.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_fair_share_reorder(&self) {
+        self.fair_share_reorders.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_tenant_bulkhead_rejection(&self) {
+        self.tenant_bulkhead_rejections
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_agent_bulkhead_rejection(&self) {
+        self.agent_bulkhead_rejections
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_global_pool_saturation(&self) {
+        self.global_pool_saturations.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn snapshot(&self, config: &WorkerBulkheadConfig) -> WorkerFairShareMetricsSnapshot {
+        WorkerFairShareMetricsSnapshot {
+            max_in_flight_per_tenant: config.max_in_flight_per_tenant,
+            max_in_flight_per_agent: config.max_in_flight_per_agent,
+            global_max_in_flight: config.global_max_in_flight,
+            claims_succeeded: self.claims_succeeded.load(Ordering::Relaxed),
+            fair_share_reorders: self.fair_share_reorders.load(Ordering::Relaxed),
+            tenant_bulkhead_rejections: self.tenant_bulkhead_rejections.load(Ordering::Relaxed),
+            agent_bulkhead_rejections: self.agent_bulkhead_rejections.load(Ordering::Relaxed),
+            global_pool_saturations: self.global_pool_saturations.load(Ordering::Relaxed),
+        }
+    }
+}
+
+pub(crate) fn global_worker_fairshare_metrics() -> &'static WorkerFairShareMetrics {
+    static METRICS: OnceLock<WorkerFairShareMetrics> = OnceLock::new();
+    METRICS.get_or_init(WorkerFairShareMetrics::default)
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FairShareJobCandidate {
+    pub(crate) job_id: Uuid,
+    pub(crate) tenant_id: Uuid,
+    pub(crate) agent_id: Option<Uuid>,
+    pub(crate) priority: i32,
+    pub(crate) enqueued_at: DateTime<Utc>,
+}
+
+/// Deterministically orders queued job candidates by fair-share priority:
+/// `(tenant_active_in_flight ASC, tenant_last_served_at ASC, agent_active_in_flight ASC,
+///   agent_last_served_at ASC, priority DESC, enqueued_at ASC, job_id ASC)`
+/// while filtering out tenants/agents that have reached their hard bulkhead caps.
+#[allow(dead_code)]
+pub(crate) fn order_fair_share_candidates(
+    candidates: &[FairShareJobCandidate],
+    tenant_active: &HashMap<Uuid, usize>,
+    tenant_last_served: &HashMap<Uuid, DateTime<Utc>>,
+    agent_active: &HashMap<(Uuid, Uuid), usize>,
+    agent_last_served: &HashMap<(Uuid, Uuid), DateTime<Utc>>,
+    config: WorkerBulkheadConfig,
+) -> Vec<FairShareJobCandidate> {
+    let mut eligible: Vec<FairShareJobCandidate> = Vec::with_capacity(candidates.len());
+    for candidate in candidates {
+        let t_active = tenant_active
+            .get(&candidate.tenant_id)
+            .copied()
+            .unwrap_or(0);
+        if t_active >= config.max_in_flight_per_tenant {
+            global_worker_fairshare_metrics().record_tenant_bulkhead_rejection();
+            continue;
+        }
+        if let Some(agent_id) = candidate.agent_id {
+            let a_active = agent_active
+                .get(&(candidate.tenant_id, agent_id))
+                .copied()
+                .unwrap_or(0);
+            if a_active >= config.max_in_flight_per_agent {
+                global_worker_fairshare_metrics().record_agent_bulkhead_rejection();
+                continue;
+            }
+        }
+        eligible.push(candidate.clone());
+    }
+    eligible.sort_by_key(|c| {
+        let t_active = tenant_active.get(&c.tenant_id).copied().unwrap_or(0);
+        let t_served = tenant_last_served.get(&c.tenant_id).copied();
+        let (a_active, a_served) = match c.agent_id {
+            Some(aid) => (
+                agent_active.get(&(c.tenant_id, aid)).copied().unwrap_or(0),
+                agent_last_served.get(&(c.tenant_id, aid)).copied(),
+            ),
+            None => (0, None),
+        };
+        (
+            t_active,
+            t_served,
+            a_active,
+            a_served,
+            Reverse(c.priority),
+            c.enqueued_at,
+            c.job_id,
+        )
+    });
+    eligible
+}
+
+#[derive(Debug, Clone)]
+struct TenantQueueSnapshot {
+    tenant_id: Uuid,
+    active_in_flight: i64,
+    last_served_at: Option<DateTime<Utc>>,
+    oldest_queued_at: Option<DateTime<Utc>>,
+    queued_count: i64,
+}
+
+/// Atomically claims the next eligible queued `execution_jobs` row across
+/// `candidate_tenants` in PostgreSQL using:
+/// 1. Tenant-scoped `SET LOCAL mandoforge.tenant_id` (100% FORCE RLS & NOBYPASSRLS safe).
+/// 2. Fair-share tenant ordering: `(active_in_flight ASC, last_served_at ASC, tenant_id ASC)`.
+/// 3. Atomic tenant bulkhead lock (`pg_advisory_xact_lock`) enforcing
+///    `max_in_flight_per_tenant` and `max_in_flight_per_agent` (via `sessions.agent_id`)
+///    inside the claim transaction so concurrent workers cannot breach bulkhead caps.
+pub(crate) async fn claim_next_execution_job_fair_share(
+    pool: &PgPool,
+    worker_id: &str,
+    candidate_tenants: &[Uuid],
+    config: WorkerBulkheadConfig,
+) -> Result<Option<(Uuid, ExecutionJob)>, AppError> {
+    if candidate_tenants.is_empty() {
+        return Ok(None);
+    }
+    let mut unique_tenants: Vec<Uuid> = candidate_tenants
+        .iter()
+        .copied()
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    unique_tenants.sort();
+
+    let mut snapshots = Vec::with_capacity(unique_tenants.len());
+    let mut global_active_total: i64 = 0;
+
+    for &tenant_id in &unique_tenants {
+        let mut tx = pool.begin().await?;
+        sqlx::query("SELECT set_config('mandoforge.tenant_id', $1, true)")
+            .bind(tenant_id.to_string())
+            .execute(&mut *tx)
+            .await?;
+        let (active_in_flight, last_served_at, queued_count, oldest_queued_at): (
+            i64,
+            Option<DateTime<Utc>>,
+            i64,
+            Option<DateTime<Utc>>,
+        ) = sqlx::query_as(
+            "SELECT
+                COUNT(*) FILTER (
+                    WHERE status IN ('running', 'executing', 'finalizing', 'cancel_requested')
+                      AND (lease_expires_at IS NULL OR lease_expires_at > now())
+                ) AS active_in_flight,
+                MAX(started_at) AS last_served_at,
+                COUNT(*) FILTER (
+                    WHERE status = 'queued'
+                      AND attempt_count < max_attempts
+                      AND (available_at IS NULL OR available_at <= now())
+                ) AS queued_count,
+                MIN(enqueued_at) FILTER (
+                    WHERE status = 'queued'
+                      AND attempt_count < max_attempts
+                      AND (available_at IS NULL OR available_at <= now())
+                ) AS oldest_queued_at
+             FROM execution_jobs
+             WHERE tenant_id = $1",
+        )
+        .bind(tenant_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        global_active_total += active_in_flight;
+        snapshots.push(TenantQueueSnapshot {
+            tenant_id,
+            active_in_flight,
+            last_served_at,
+            oldest_queued_at,
+            queued_count,
+        });
+    }
+
+    if let Some(global_cap) = config.global_max_in_flight
+        && global_active_total >= global_cap as i64
+    {
+        global_worker_fairshare_metrics().record_global_pool_saturation();
+        return Ok(None);
+    }
+
+    let fifo_oldest_tenant = snapshots
+        .iter()
+        .filter(|s| s.queued_count > 0)
+        .min_by_key(|s| (s.oldest_queued_at, s.tenant_id))
+        .map(|s| s.tenant_id);
+
+    let mut eligible_tenants: Vec<TenantQueueSnapshot> = Vec::new();
+    for snap in snapshots {
+        if snap.queued_count <= 0 {
+            continue;
+        }
+        if snap.active_in_flight >= config.max_in_flight_per_tenant as i64 {
+            global_worker_fairshare_metrics().record_tenant_bulkhead_rejection();
+            continue;
+        }
+        eligible_tenants.push(snap);
+    }
+
+    // Fair-share tenant ordering: fewest active in-flight jobs first, then least-recently-served.
+    eligible_tenants.sort_by_key(|s| (s.active_in_flight, s.last_served_at, s.tenant_id));
+
+    for snap in eligible_tenants {
+        let tenant_id = snap.tenant_id;
+        let tenant_text = tenant_id.to_string();
+        let mut tx = pool.begin().await?;
+        sqlx::query("SELECT set_config('mandoforge.tenant_id', $1, true)")
+            .bind(&tenant_text)
+            .execute(&mut *tx)
+            .await?;
+        // Serialize bulkhead admission per tenant atomically so concurrent workers cannot breach caps.
+        sqlx::query(
+            "SELECT pg_advisory_xact_lock(hashtextextended('mdn-bulkhead:exec:tenant:' || $1, 0))",
+        )
+        .bind(&tenant_text)
+        .execute(&mut *tx)
+        .await?;
+
+        let current_tenant_active: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*)
+             FROM execution_jobs
+             WHERE tenant_id = $1
+               AND status IN ('running', 'executing', 'finalizing', 'cancel_requested')
+               AND (lease_expires_at IS NULL OR lease_expires_at > now())",
+        )
+        .bind(tenant_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if current_tenant_active >= config.max_in_flight_per_tenant as i64 {
+            tx.rollback().await?;
+            global_worker_fairshare_metrics().record_tenant_bulkhead_rejection();
+            continue;
+        }
+
+        // Select the next queued job prioritizing least-busy, least-recently-served agent
+        // within this tenant whose agent in-flight count is strictly below max_in_flight_per_agent.
+        let candidate_id: Option<Uuid> = sqlx::query_scalar(
+            "WITH agent_stats AS (
+                SELECT s.agent_id,
+                       COUNT(*) FILTER (
+                           WHERE j.status IN ('running', 'executing', 'finalizing', 'cancel_requested')
+                             AND (j.lease_expires_at IS NULL OR j.lease_expires_at > now())
+                       ) AS agent_active,
+                       MAX(j.started_at) AS agent_last_served
+                FROM execution_jobs j
+                JOIN sessions s ON s.tenant_id = j.tenant_id AND s.id = j.session_id
+                WHERE j.tenant_id = $1
+                GROUP BY s.agent_id
+             )
+             SELECT j.id
+             FROM execution_jobs j
+             JOIN sessions s ON s.tenant_id = j.tenant_id AND s.id = j.session_id
+             LEFT JOIN agent_stats a ON a.agent_id = s.agent_id
+             WHERE j.tenant_id = $1
+               AND j.status = 'queued'
+               AND j.attempt_count < j.max_attempts
+               AND (j.available_at IS NULL OR j.available_at <= now())
+               AND COALESCE(a.agent_active, 0) < $2
+             ORDER BY COALESCE(a.agent_active, 0) ASC,
+                      COALESCE(a.agent_last_served, '1970-01-01T00:00:00Z'::timestamptz) ASC,
+                      j.priority DESC,
+                      j.enqueued_at ASC
+             FOR UPDATE OF j SKIP LOCKED
+             LIMIT 1",
+        )
+        .bind(tenant_id)
+        .bind(config.max_in_flight_per_agent as i64)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        let Some(job_id) = candidate_id else {
+            tx.rollback().await?;
+            global_worker_fairshare_metrics().record_agent_bulkhead_rejection();
+            continue;
+        };
+
+        let row = sqlx::query(
+            "UPDATE execution_jobs
+             SET status = 'running',
+                 started_at = COALESCE(started_at, now()),
+                 completed_at = NULL,
+                 worker_id = $1,
+                 lease_expires_at = now() + interval '5 minutes',
+                 available_at = NULL,
+                 claim_generation = claim_generation + 1,
+                 finalization_details = '{}'::jsonb,
+                 attempt_count = attempt_count + 1,
+                 last_error = NULL
+             WHERE tenant_id = $2
+               AND id = $3
+               AND status = 'queued'
+             RETURNING id, session_id, environment_id, approval_id, tool_call_id, tool_name, status, enqueued_at, started_at, completed_at, worker_id, lease_expires_at, available_at, claim_generation, finalization_details, attempt_count, max_attempts, last_error",
+        )
+        .bind(worker_id)
+        .bind(tenant_id)
+        .bind(job_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        if let Some(row) = row {
+            tx.commit().await?;
+            if fifo_oldest_tenant.is_some_and(|oldest| oldest != tenant_id) {
+                global_worker_fairshare_metrics().record_fair_share_reorder();
+            }
+            global_worker_fairshare_metrics().record_claim_succeeded();
+            return Ok(Some((tenant_id, execution_job_from_row(row)?)));
+        }
+        tx.rollback().await?;
+    }
+
+    Ok(None)
+}
+
+/// Atomically claims the next eligible queued `session_loop_jobs` row across
+/// `candidate_tenants` in PostgreSQL with fair-share tenant/agent ordering
+/// and hard bulkhead caps under `FORCE ROW LEVEL SECURITY`.
+pub(crate) async fn claim_next_session_loop_job_fair_share(
+    pool: &PgPool,
+    worker_id: &str,
+    candidate_tenants: &[Uuid],
+    config: WorkerBulkheadConfig,
+) -> Result<Option<(Uuid, SessionLoopJob)>, AppError> {
+    if candidate_tenants.is_empty() {
+        return Ok(None);
+    }
+    let mut unique_tenants: Vec<Uuid> = candidate_tenants
+        .iter()
+        .copied()
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    unique_tenants.sort();
+
+    let mut snapshots = Vec::with_capacity(unique_tenants.len());
+    let mut global_active_total: i64 = 0;
+
+    for &tenant_id in &unique_tenants {
+        let mut tx = pool.begin().await?;
+        sqlx::query("SELECT set_config('mandoforge.tenant_id', $1, true)")
+            .bind(tenant_id.to_string())
+            .execute(&mut *tx)
+            .await?;
+        let (active_in_flight, last_served_at, queued_count, oldest_queued_at): (
+            i64,
+            Option<DateTime<Utc>>,
+            i64,
+            Option<DateTime<Utc>>,
+        ) = sqlx::query_as(
+            "SELECT
+                COUNT(*) FILTER (
+                    WHERE status = 'running'
+                      AND (lease_expires_at IS NULL OR lease_expires_at > now())
+                ) AS active_in_flight,
+                MAX(started_at) AS last_served_at,
+                COUNT(*) FILTER (
+                    WHERE status = 'queued'
+                      AND attempt_count < max_attempts
+                ) AS queued_count,
+                MIN(enqueued_at) FILTER (
+                    WHERE status = 'queued'
+                      AND attempt_count < max_attempts
+                ) AS oldest_queued_at
+             FROM session_loop_jobs
+             WHERE tenant_id = $1",
+        )
+        .bind(tenant_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        global_active_total += active_in_flight;
+        snapshots.push(TenantQueueSnapshot {
+            tenant_id,
+            active_in_flight,
+            last_served_at,
+            oldest_queued_at,
+            queued_count,
+        });
+    }
+
+    if let Some(global_cap) = config.global_max_in_flight
+        && global_active_total >= global_cap as i64
+    {
+        global_worker_fairshare_metrics().record_global_pool_saturation();
+        return Ok(None);
+    }
+
+    let fifo_oldest_tenant = snapshots
+        .iter()
+        .filter(|s| s.queued_count > 0)
+        .min_by_key(|s| (s.oldest_queued_at, s.tenant_id))
+        .map(|s| s.tenant_id);
+
+    let mut eligible_tenants: Vec<TenantQueueSnapshot> = Vec::new();
+    for snap in snapshots {
+        if snap.queued_count <= 0 {
+            continue;
+        }
+        if snap.active_in_flight >= config.max_in_flight_per_tenant as i64 {
+            global_worker_fairshare_metrics().record_tenant_bulkhead_rejection();
+            continue;
+        }
+        eligible_tenants.push(snap);
+    }
+    eligible_tenants.sort_by_key(|s| (s.active_in_flight, s.last_served_at, s.tenant_id));
+
+    for snap in eligible_tenants {
+        let tenant_id = snap.tenant_id;
+        let tenant_text = tenant_id.to_string();
+        let mut tx = pool.begin().await?;
+        sqlx::query("SELECT set_config('mandoforge.tenant_id', $1, true)")
+            .bind(&tenant_text)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "SELECT pg_advisory_xact_lock(hashtextextended('mdn-bulkhead:loop:tenant:' || $1, 0))",
+        )
+        .bind(&tenant_text)
+        .execute(&mut *tx)
+        .await?;
+
+        let current_tenant_active: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*)
+             FROM session_loop_jobs
+             WHERE tenant_id = $1
+               AND status = 'running'
+               AND (lease_expires_at IS NULL OR lease_expires_at > now())",
+        )
+        .bind(tenant_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if current_tenant_active >= config.max_in_flight_per_tenant as i64 {
+            tx.rollback().await?;
+            global_worker_fairshare_metrics().record_tenant_bulkhead_rejection();
+            continue;
+        }
+
+        let candidate_id: Option<Uuid> = sqlx::query_scalar(
+            "WITH agent_stats AS (
+                SELECT s.agent_id,
+                       COUNT(*) FILTER (
+                           WHERE j.status = 'running'
+                             AND (j.lease_expires_at IS NULL OR j.lease_expires_at > now())
+                       ) AS agent_active,
+                       MAX(j.started_at) AS agent_last_served
+                FROM session_loop_jobs j
+                JOIN sessions s ON s.tenant_id = j.tenant_id AND s.id = j.session_id
+                WHERE j.tenant_id = $1
+                GROUP BY s.agent_id
+             )
+             SELECT j.id
+             FROM session_loop_jobs j
+             JOIN sessions s ON s.tenant_id = j.tenant_id AND s.id = j.session_id
+             LEFT JOIN agent_stats a ON a.agent_id = s.agent_id
+             WHERE j.tenant_id = $1
+               AND j.status = 'queued'
+               AND j.attempt_count < j.max_attempts
+               AND COALESCE(a.agent_active, 0) < $2
+               AND NOT EXISTS (
+                   SELECT 1
+                   FROM session_loop_jobs r
+                   WHERE r.tenant_id = j.tenant_id
+                     AND r.session_id = j.session_id
+                     AND r.id <> j.id
+                     AND r.status = 'running'
+               )
+             ORDER BY COALESCE(a.agent_active, 0) ASC,
+                      COALESCE(a.agent_last_served, '1970-01-01T00:00:00Z'::timestamptz) ASC,
+                      j.priority DESC,
+                      j.enqueued_at ASC
+             FOR UPDATE OF j SKIP LOCKED
+             LIMIT 1",
+        )
+        .bind(tenant_id)
+        .bind(config.max_in_flight_per_agent as i64)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        let Some(job_id) = candidate_id else {
+            tx.rollback().await?;
+            global_worker_fairshare_metrics().record_agent_bulkhead_rejection();
+            continue;
+        };
+
+        let row = sqlx::query(
+            "UPDATE session_loop_jobs
+             SET status = 'running',
+                 started_at = COALESCE(started_at, now()),
+                 completed_at = NULL,
+                 worker_id = $1,
+                 lease_expires_at = now() + interval '5 minutes',
+                 attempt_count = attempt_count + 1
+             WHERE tenant_id = $2
+               AND id = $3
+               AND status = 'queued'
+             RETURNING id, session_id, environment_id, status, trigger_event_id,
+                       pending_event_seq_start, pending_event_seq_end, processed_event_seq, reason,
+                       enqueued_at, started_at, completed_at, worker_id, lease_expires_at,
+                       attempt_count, max_attempts, last_error",
+        )
+        .bind(worker_id)
+        .bind(tenant_id)
+        .bind(job_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        if let Some(row) = row {
+            tx.commit().await?;
+            if fifo_oldest_tenant.is_some_and(|oldest| oldest != tenant_id) {
+                global_worker_fairshare_metrics().record_fair_share_reorder();
+            }
+            global_worker_fairshare_metrics().record_claim_succeeded();
+            return Ok(Some((tenant_id, session_loop_job_from_row(row)?)));
+        }
+        tx.rollback().await?;
+    }
+
+    Ok(None)
+}

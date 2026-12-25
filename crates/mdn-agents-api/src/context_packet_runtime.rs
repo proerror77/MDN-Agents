@@ -1856,10 +1856,14 @@ pub(crate) fn apply_effective_context_packet_freshness(
             }
         }
     }
-    for key in expired_keys {
-        let warning = format!("semantic object {key} exceeded provenance.valid_until TTL");
-        if !packet.freshness_warnings.contains(&warning) {
-            packet.freshness_warnings.push(warning);
+    if !expired_keys.is_empty() {
+        let mut existing_warnings: HashSet<String> =
+            packet.freshness_warnings.iter().cloned().collect();
+        for key in expired_keys {
+            let warning = format!("semantic object {key} exceeded provenance.valid_until TTL");
+            if existing_warnings.insert(warning.clone()) {
+                packet.freshness_warnings.push(warning);
+            }
         }
     }
     packet

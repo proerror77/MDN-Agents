@@ -1,11 +1,45 @@
 use anyhow::{Result, bail};
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use std::{
-    collections::{HashSet, VecDeque},
+    cmp::Reverse,
+    collections::{HashMap, HashSet, VecDeque},
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
 use tokio::time::{Instant, sleep};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SchedulerBulkheadCaps {
+    pub(crate) max_in_flight_per_tenant: usize,
+    pub(crate) max_in_flight_per_agent: usize,
+}
+
+impl Default for SchedulerBulkheadCaps {
+    fn default() -> Self {
+        Self::from_env()
+    }
+}
+
+impl SchedulerBulkheadCaps {
+    pub(crate) fn from_env() -> Self {
+        Self::from_lookup(&|key| std::env::var(key).ok())
+    }
+
+    pub(crate) fn from_lookup(lookup: &impl Fn(&str) -> Option<String>) -> Self {
+        let max_in_flight_per_tenant = lookup("MDN_AGENTS_WORKER_MAX_IN_FLIGHT_PER_TENANT")
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .map(|v| v.clamp(1, 256))
+            .unwrap_or(8);
+        let max_in_flight_per_agent = lookup("MDN_AGENTS_WORKER_MAX_IN_FLIGHT_PER_AGENT")
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .map(|v| v.clamp(1, 128))
+            .unwrap_or(4);
+        Self {
+            max_in_flight_per_tenant,
+            max_in_flight_per_agent,
+        }
+    }
+}
 
 #[derive(Debug)]
 pub(crate) enum WorkKind {
@@ -18,10 +52,22 @@ pub(crate) enum WorkKind {
 pub(crate) struct Work {
     pub(crate) id: String,
     pub(crate) session_id: Option<String>,
+    pub(crate) tenant_id: Option<String>,
+    pub(crate) agent_id: Option<String>,
+    pub(crate) priority: i32,
     pub(crate) kind: WorkKind,
 }
 
 impl Work {
+    pub(crate) fn effective_agent_id(&self) -> Option<&str> {
+        if let Some(agent_id) = self.agent_id.as_deref() {
+            return Some(agent_id);
+        }
+        match &self.kind {
+            WorkKind::WorkflowStep { agent_id } => Some(agent_id.as_str()),
+            _ => None,
+        }
+    }
     pub(crate) fn route(&self) -> &'static str {
         match self.kind {
             WorkKind::SessionLoop => "session-loop-jobs",
@@ -94,6 +140,25 @@ pub(crate) async fn run_worker<B: WorkerBackend + Sync>(
     max_jobs: usize,
     run_once: bool,
 ) -> Result<usize> {
+    run_worker_with_bulkhead(
+        worker,
+        concurrency,
+        interval,
+        max_jobs,
+        run_once,
+        SchedulerBulkheadCaps::from_env(),
+    )
+    .await
+}
+
+pub(crate) async fn run_worker_with_bulkhead<B: WorkerBackend + Sync>(
+    worker: &B,
+    concurrency: usize,
+    interval: Duration,
+    max_jobs: usize,
+    run_once: bool,
+    bulkhead: SchedulerBulkheadCaps,
+) -> Result<usize> {
     let shutdown = worker.wait_for_shutdown();
     tokio::pin!(shutdown);
     let initial = tokio::select! {
@@ -113,6 +178,11 @@ pub(crate) async fn run_worker<B: WorkerBackend + Sync>(
     let mut active = FuturesUnordered::new();
     let mut active_ids = HashSet::new();
     let mut active_sessions = HashSet::new();
+    let mut active_per_tenant: HashMap<String, usize> = HashMap::new();
+    let mut active_per_agent: HashMap<String, usize> = HashMap::new();
+    let mut tenant_last_served: HashMap<String, u64> = HashMap::new();
+    let mut agent_last_served: HashMap<String, u64> = HashMap::new();
+    let mut serve_seq: u64 = 0;
     let mut exclusive = false;
     let mut processed = 0;
     let mut last_failure = None;
@@ -123,22 +193,79 @@ pub(crate) async fn run_worker<B: WorkerBackend + Sync>(
             && (max_jobs == 0 || processed + active.len() < max_jobs)
             && !exclusive
         {
-            let index = pending.iter().position(|work| match &work.session_id {
-                Some(session) => !active_sessions.contains(session),
-                None => active.is_empty(),
-            });
+            // Let an older unscoped operation drain the active set before
+            // admitting newer operations; unscoped work must not starve.
+            let first_unscoped_idx = pending.iter().position(|work| work.session_id.is_none());
+            let search_end = if active.is_empty() {
+                pending.len()
+            } else {
+                first_unscoped_idx.unwrap_or(pending.len())
+            };
+            let index = pending
+                .iter()
+                .take(search_end)
+                .enumerate()
+                .filter(|(_, work)| {
+                    let session_ok = match &work.session_id {
+                        Some(session) => !active_sessions.contains(session),
+                        None => active.is_empty(),
+                    };
+                    if !session_ok {
+                        return false;
+                    }
+                    if let Some(tenant) = work.tenant_id.as_deref()
+                        && active_per_tenant.get(tenant).copied().unwrap_or(0)
+                            >= bulkhead.max_in_flight_per_tenant
+                    {
+                        return false;
+                    }
+                    if let Some(agent) = work.effective_agent_id() {
+                        let agent_key = match work.tenant_id.as_deref() {
+                            Some(tenant) => format!("{tenant}:{agent}"),
+                            None => agent.to_string(),
+                        };
+                        if active_per_agent.get(&agent_key).copied().unwrap_or(0)
+                            >= bulkhead.max_in_flight_per_agent
+                        {
+                            return false;
+                        }
+                    }
+                    true
+                })
+                .min_by_key(|(idx, work)| {
+                    let (t_active, t_served) = match work.tenant_id.as_deref() {
+                        Some(tenant) => (
+                            active_per_tenant.get(tenant).copied().unwrap_or(0),
+                            tenant_last_served.get(tenant).copied().unwrap_or(0),
+                        ),
+                        None => (0, 0),
+                    };
+                    let (a_active, a_served) = match work.effective_agent_id() {
+                        Some(agent) => {
+                            let agent_key = match work.tenant_id.as_deref() {
+                                Some(tenant) => format!("{tenant}:{agent}"),
+                                None => agent.to_string(),
+                            };
+                            (
+                                active_per_agent.get(&agent_key).copied().unwrap_or(0),
+                                agent_last_served.get(&agent_key).copied().unwrap_or(0),
+                            )
+                        }
+                        None => (0, 0),
+                    };
+                    (
+                        t_active,
+                        t_served,
+                        a_active,
+                        a_served,
+                        Reverse(work.priority),
+                        *idx,
+                    )
+                })
+                .map(|(idx, _)| idx);
             let Some(index) = index else {
                 break;
             };
-            // Let an older unscoped operation drain the active set before
-            // admitting newer operations; unscoped work must not starve.
-            if pending
-                .iter()
-                .take(index)
-                .any(|work| work.session_id.is_none())
-            {
-                break;
-            }
             let work = pending.remove(index).expect("selected pending work");
             if !active_ids.insert(work.key()) {
                 continue;
@@ -147,6 +274,19 @@ pub(crate) async fn run_worker<B: WorkerBackend + Sync>(
                 active_sessions.insert(session.clone());
             } else {
                 exclusive = true;
+            }
+            serve_seq = serve_seq.saturating_add(1);
+            if let Some(tenant) = &work.tenant_id {
+                *active_per_tenant.entry(tenant.clone()).or_insert(0) += 1;
+                tenant_last_served.insert(tenant.clone(), serve_seq);
+            }
+            if let Some(agent) = work.effective_agent_id() {
+                let agent_key = match work.tenant_id.as_deref() {
+                    Some(tenant) => format!("{tenant}:{agent}"),
+                    None => agent.to_string(),
+                };
+                *active_per_agent.entry(agent_key.clone()).or_insert(0) += 1;
+                agent_last_served.insert(agent_key, serve_seq);
             }
             active.push(async move {
                 // FuturesUnordered may contain work that has never been
@@ -187,6 +327,20 @@ pub(crate) async fn run_worker<B: WorkerBackend + Sync>(
                         // Do not dispatch a queued sibling until fresh leases show
                         // whether a failed HTTP call is still running remotely.
                         pending.retain(|pending| work.session_id.is_some() && pending.session_id != work.session_id);
+                    }
+                    if let Some(tenant) = &work.tenant_id
+                        && let Some(count) = active_per_tenant.get_mut(tenant)
+                    {
+                        *count = count.saturating_sub(1);
+                    }
+                    if let Some(agent) = work.effective_agent_id() {
+                        let agent_key = match work.tenant_id.as_deref() {
+                            Some(tenant) => format!("{tenant}:{agent}"),
+                            None => agent.to_string(),
+                        };
+                        if let Some(count) = active_per_agent.get_mut(&agent_key) {
+                            *count = count.saturating_sub(1);
+                        }
                     }
                     if let Some(session) = work.session_id { active_sessions.remove(&session); } else { exclusive = false; }
                     match result {
@@ -287,6 +441,9 @@ mod tests {
                     id: i.to_string(),
                     // The third job is a sibling of the first one.
                     session_id: Some((i % 2).to_string()),
+                    tenant_id: None,
+                    agent_id: None,
+                    priority: 0,
                     kind: WorkKind::SessionLoop,
                 })
                 .collect())

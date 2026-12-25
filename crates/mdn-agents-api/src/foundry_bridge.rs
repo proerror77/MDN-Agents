@@ -2421,50 +2421,63 @@ pub(crate) async fn evaluate_foundry_pre_action_gate(
         }
     }
 
-    // Expand transitive SemanticLink dependencies (e.g. Order --depends_on--> Quote).
+    // Expand transitive SemanticLink dependencies (e.g. Order --depends_on--> Quote)
+    // in O(V + E) by pre-indexing adjacency edges once.
     let active_links: Vec<_> = state
         .list_semantic_links()
         .await?
         .into_iter()
         .filter(|link| link.status == "active")
         .collect();
-    let mut evaluated_ids: BTreeSet<Uuid> = seed_ids.clone();
-    let mut linked_via: HashMap<Uuid, (Uuid, String)> = HashMap::new();
-    let mut queue: std::collections::VecDeque<Uuid> = seed_ids.iter().copied().collect();
-    while let Some(curr_id) = queue.pop_front() {
-        let curr_str = curr_id.to_string();
-        for link in &active_links {
-            let maybe_dep_str = if link.from_entity_type == "semantic_object"
-                && link.from_entity_id == curr_str
-                && link.to_entity_type == "semantic_object"
-                && is_dependency_semantic_relation(&link.relation_type)
-            {
-                Some(link.to_entity_id.as_str())
-            } else if link.to_entity_type == "semantic_object"
-                && link.to_entity_id == curr_str
-                && link.from_entity_type == "semantic_object"
-                && matches!(
-                    link.relation_type.trim().to_ascii_lowercase().as_str(),
-                    "blocks" | "governs"
+    let mut dep_adjacency: HashMap<Uuid, Vec<(Uuid, &str)>> = HashMap::new();
+    for link in &active_links {
+        if link.from_entity_type == "semantic_object" && link.to_entity_type == "semantic_object" {
+            if is_dependency_semantic_relation(&link.relation_type)
+                && let (Ok(from_id), Ok(to_id)) = (
+                    Uuid::parse_str(&link.from_entity_id),
+                    Uuid::parse_str(&link.to_entity_id),
                 )
             {
-                Some(link.from_entity_id.as_str())
-            } else {
-                None
-            };
-            if let Some(dep_raw) = maybe_dep_str
-                && let Ok(dep_id) = Uuid::parse_str(dep_raw)
-            {
+                dep_adjacency
+                    .entry(from_id)
+                    .or_default()
+                    .push((to_id, link.relation_type.as_str()));
+            }
+            if matches!(
+                link.relation_type.trim().to_ascii_lowercase().as_str(),
+                "blocks" | "governs"
+            ) && let (Ok(to_id), Ok(from_id)) = (
+                Uuid::parse_str(&link.to_entity_id),
+                Uuid::parse_str(&link.from_entity_id),
+            ) {
+                dep_adjacency
+                    .entry(to_id)
+                    .or_default()
+                    .push((from_id, link.relation_type.as_str()));
+            }
+        }
+    }
+    let mut evaluated_ids: BTreeSet<Uuid> = seed_ids.clone();
+    let mut linked_via: HashMap<Uuid, (Uuid, String)> = HashMap::new();
+    let mut blocker_ids: HashSet<Uuid> = blockers
+        .iter()
+        .filter_map(|b| b.get("id").and_then(Value::as_str))
+        .filter_map(|raw| Uuid::parse_str(raw).ok())
+        .collect();
+    let mut queue: std::collections::VecDeque<Uuid> = seed_ids.iter().copied().collect();
+    while let Some(curr_id) = queue.pop_front() {
+        if let Some(neighbors) = dep_adjacency.get(&curr_id) {
+            for &(dep_id, relation_type) in neighbors {
                 if visible_objects.contains_key(&dep_id) {
                     if evaluated_ids.insert(dep_id) {
-                        linked_via.insert(dep_id, (curr_id, link.relation_type.clone()));
+                        linked_via.insert(dep_id, (curr_id, relation_type.to_string()));
                         queue.push_back(dep_id);
                     }
-                } else if !blockers.iter().any(|b| b.get("id") == Some(&json!(dep_id))) {
+                } else if blocker_ids.insert(dep_id) {
                     blockers.push(json!({
                         "id": dep_id,
                         "linked_from": curr_id,
-                        "relation_type": link.relation_type,
+                        "relation_type": relation_type,
                         "reasons": ["dependency_object_not_found"],
                     }));
                 }
@@ -3718,6 +3731,20 @@ pub(crate) async fn plan_foundry_impact_evolve(
     let datasets_by_id: std::collections::HashMap<Uuid, EvalDataset> =
         datasets.iter().cloned().map(|ds| (ds.id, ds)).collect();
     let all_runs = state.list_eval_runs(None).await?;
+    let all_agents_by_id: HashMap<Uuid, &Agent> =
+        all_agents.iter().map(|agent| (agent.id, agent)).collect();
+    let mut latest_baseline_by_pair: HashMap<(Uuid, Uuid), &EvalRun> =
+        HashMap::with_capacity(all_runs.len());
+    for run in &all_runs {
+        latest_baseline_by_pair
+            .entry((run.agent_id, run.dataset_id))
+            .and_modify(|existing| {
+                if run.created_at > existing.created_at {
+                    *existing = run;
+                }
+            })
+            .or_insert(run);
+    }
 
     let mut resolved_agents_by_id: std::collections::HashMap<Uuid, Agent> = candidate_agents
         .iter()
@@ -3731,7 +3758,7 @@ pub(crate) async fn plan_foundry_impact_evolve(
             if resolved_agents_by_id.contains_key(&wf.default_agent_id) {
                 continue;
             }
-            let Some(agent) = all_agents.iter().find(|a| a.id == wf.default_agent_id) else {
+            let Some(&agent) = all_agents_by_id.get(&wf.default_agent_id) else {
                 continue;
             };
             let team_ok = agent.team_id.is_none() || agent.team_id == Some(server.team_id);
@@ -3808,10 +3835,7 @@ pub(crate) async fn plan_foundry_impact_evolve(
         }
         // Any candidate agent that already has a baseline eval run on this required dataset
         for agent in &candidate_agents {
-            if all_runs
-                .iter()
-                .any(|run| run.dataset_id == req_ds.dataset_id && run.agent_id == agent.id)
-            {
+            if latest_baseline_by_pair.contains_key(&(agent.id, req_ds.dataset_id)) {
                 paired_agent_ids.insert(agent.id);
             }
         }
@@ -3871,9 +3895,7 @@ pub(crate) async fn plan_foundry_impact_evolve(
             })
             .collect();
         for ds in &datasets {
-            let has_baseline = all_runs
-                .iter()
-                .any(|run| run.dataset_id == ds.id && run.agent_id == wf.default_agent_id);
+            let has_baseline = latest_baseline_by_pair.contains_key(&(wf.default_agent_id, ds.id));
             if has_baseline || dataset_filter.is_some() {
                 let acc = merged_targets
                     .entry((wf.default_agent_id, ds.id))
@@ -3918,10 +3940,8 @@ pub(crate) async fn plan_foundry_impact_evolve(
             case_reasons,
         } in &dataset_cases
         {
-            let latest_baseline: Option<&EvalRun> = all_runs
-                .iter()
-                .filter(|run| run.dataset_id == ds.id && run.agent_id == agent.id)
-                .max_by_key(|run| run.created_at);
+            let latest_baseline: Option<&EvalRun> =
+                latest_baseline_by_pair.get(&(agent.id, ds.id)).copied();
 
             let has_case_match = !case_reasons.is_empty();
             // Include (agent, dataset) only when BOTH impact relevance and agent-dataset association hold:
@@ -3953,10 +3973,8 @@ pub(crate) async fn plan_foundry_impact_evolve(
         let Some(ds) = datasets_by_id.get(&dataset_id) else {
             continue;
         };
-        let latest_baseline: Option<&EvalRun> = all_runs
-            .iter()
-            .filter(|run| run.dataset_id == ds.id && run.agent_id == agent.id)
-            .max_by_key(|run| run.created_at);
+        let latest_baseline: Option<&EvalRun> =
+            latest_baseline_by_pair.get(&(agent.id, ds.id)).copied();
         matched_targets.push(FoundryImpactMatchedTarget {
             agent_id: agent.id,
             agent_name: agent.name.clone(),
@@ -5750,6 +5768,7 @@ pub(crate) async fn continue_fde_proposal(
     }
 
     let mut eval_suite_digests: Vec<String> = Vec::new();
+    let mut seen_eval_suite_digests: HashSet<String> = HashSet::new();
     let mut evolve_overall_passed: Option<bool> = None;
     if let Some(ref evolve_val) = proposal.evolve_result {
         let passed = evolve_val.get("overall_passed").and_then(Value::as_bool);
@@ -5759,7 +5778,9 @@ pub(crate) async fn continue_fde_proposal(
             ));
         }
         evolve_overall_passed = passed;
-        if let Some(digest) = evolve_val.get("eval_suite_digest").and_then(Value::as_str) {
+        if let Some(digest) = evolve_val.get("eval_suite_digest").and_then(Value::as_str)
+            && seen_eval_suite_digests.insert(digest.to_string())
+        {
             eval_suite_digests.push(digest.to_string());
         }
         if let Some(executions) = evolve_val.get("executions").and_then(Value::as_array) {
@@ -5767,7 +5788,7 @@ pub(crate) async fn continue_fde_proposal(
                 if let Some(digest) = exec
                     .pointer("/bundle_evaluation/eval_suite_digest")
                     .and_then(Value::as_str)
-                    && !eval_suite_digests.iter().any(|d| d == digest)
+                    && seen_eval_suite_digests.insert(digest.to_string())
                 {
                     eval_suite_digests.push(digest.to_string());
                 }

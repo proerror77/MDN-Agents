@@ -291,12 +291,24 @@ impl WorkerBackend for ManagedWorker {
                     .map(|job| job.session_id.to_string()),
             )
             .collect();
+        let tenant_id_str = self.state.current_tenant_id().to_string();
+        let session_agents: std::collections::HashMap<Uuid, String> = self
+            .state
+            .list_sessions()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|session| (session.id, session.agent_id.to_string()))
+            .collect();
         let loop_work = loops
             .into_iter()
             .filter(|job| session_loop_job_ready_for_worker(job, now))
             .map(|job| Work {
                 id: job.id.to_string(),
                 session_id: Some(job.session_id.to_string()),
+                tenant_id: Some(tenant_id_str.clone()),
+                agent_id: session_agents.get(&job.session_id).cloned(),
+                priority: 0,
                 kind: WorkKind::SessionLoop,
             })
             .collect();
@@ -306,6 +318,9 @@ impl WorkerBackend for ManagedWorker {
             .map(|job| Work {
                 id: job.id.to_string(),
                 session_id: Some(job.session_id.to_string()),
+                tenant_id: Some(tenant_id_str.clone()),
+                agent_id: session_agents.get(&job.session_id).cloned(),
+                priority: 0,
                 kind: WorkKind::Execution,
             })
             .collect();
@@ -332,6 +347,9 @@ impl WorkerBackend for ManagedWorker {
             step_work.push_back(Work {
                 id: step.id.to_string(),
                 session_id: Some(session_id.to_string()),
+                tenant_id: Some(tenant_id_str.clone()),
+                agent_id: Some(agent_id.to_string()),
+                priority: 0,
                 kind: WorkKind::WorkflowStep {
                     agent_id: agent_id.to_string(),
                 },
@@ -465,7 +483,9 @@ fn execution_job_ready_for_worker(
 fn worker_claim_rejected(error: &crate::AppError) -> bool {
     matches!(
         error.status,
-        axum::http::StatusCode::BAD_REQUEST | axum::http::StatusCode::NOT_FOUND
+        axum::http::StatusCode::BAD_REQUEST
+            | axum::http::StatusCode::NOT_FOUND
+            | axum::http::StatusCode::TOO_MANY_REQUESTS
     )
 }
 
