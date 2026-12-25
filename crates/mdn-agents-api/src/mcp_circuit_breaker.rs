@@ -248,6 +248,14 @@ pub(crate) struct WarmMcpCircuitBreakerEndpointSnapshot {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct WarmMcpCircuitBreakerAggregateCounts {
+    pub(crate) total_endpoints: usize,
+    pub(crate) closed_count: usize,
+    pub(crate) open_count: usize,
+    pub(crate) half_open_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct WarmMcpCircuitBreakerSummary {
     pub(crate) tracked_endpoints: usize,
     pub(crate) closed_count: usize,
@@ -687,6 +695,29 @@ impl WarmMcpCircuitBreakerRegistry {
             total_ignored_client_errors,
             open_transitions,
             endpoints,
+        }
+    }
+
+    /// Aggregate-only circuit counts safe for unauthenticated readiness surfaces (`/readyz`):
+    /// omits all endpoint URLs, hostnames, and per-endpoint failure/activity counters.
+    pub(crate) fn aggregate_counts(&self) -> WarmMcpCircuitBreakerAggregateCounts {
+        let now = Instant::now();
+        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let mut closed_count = 0usize;
+        let mut open_count = 0usize;
+        let mut half_open_count = 0usize;
+        for (endpoint, entry) in entries.iter() {
+            match entry.snapshot(endpoint, now).state.as_str() {
+                "open" => open_count += 1,
+                "half_open" | "half_open_ready" => half_open_count += 1,
+                _ => closed_count += 1,
+            }
+        }
+        WarmMcpCircuitBreakerAggregateCounts {
+            total_endpoints: entries.len(),
+            closed_count,
+            open_count,
+            half_open_count,
         }
     }
 

@@ -1622,6 +1622,24 @@ pub(crate) async fn sync_semantic_source_from_foundry(
                     "MDN Foundry query_ontology returned a non-object response",
                 ));
             };
+            if resp_obj.get("degraded").and_then(Value::as_bool) == Some(true) {
+                let code = resp_obj
+                    .get("error_code")
+                    .or_else(|| resp_obj.get("reason"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("OBJECT_SET_LIMIT_EXCEEDED");
+                let hint = resp_obj
+                    .get("narrowing_hint")
+                    .and_then(Value::as_str)
+                    .unwrap_or(
+                        "narrow the sync query with filter/where predicates or a smaller limit_per_page",
+                    );
+                return Err(AppError::conflict(format!(
+                    "MDN Foundry semantic-source sync rejected degraded query_ontology response ({code}); {hint}"
+                ))
+                .with_known_execution_outcome()
+                .with_error_code(code));
+            }
             if let Some(rel) = extract_foundry_release_hint(resp_obj)? {
                 page_release_id = Some(rel);
             }
@@ -1690,6 +1708,16 @@ pub(crate) async fn sync_semantic_source_from_foundry(
                 }
             };
 
+            let response_truncated = resp_obj
+                .get("truncated")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                || resp_obj
+                    .get("hasMore")
+                    .or_else(|| resp_obj.get("has_more"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+
             if hit_object_cap {
                 // Mid-page truncation dropped items before page_cursor; do not emit a misleading cursor.
                 has_more = true;
@@ -1703,6 +1731,12 @@ pub(crate) async fn sync_semantic_source_from_foundry(
                     break;
                 }
                 cursor = Some(next);
+            } else if response_truncated {
+                // Upstream reported a truncated/incomplete page without a continuation cursor;
+                // preserve `has_more = true` so `mark_missing_stale` never marks missing projections stale.
+                has_more = true;
+                next_cursor = None;
+                break;
             } else {
                 has_more = false;
                 next_cursor = None;
@@ -2160,6 +2194,18 @@ async fn fetch_live_foundry_object_revision(
                 "MDN Foundry query_ontology returned a non-object response",
             ));
         };
+        if resp_obj.get("degraded").and_then(Value::as_bool) == Some(true) {
+            let code = resp_obj
+                .get("error_code")
+                .or_else(|| resp_obj.get("reason"))
+                .and_then(Value::as_str)
+                .unwrap_or("OBJECT_SET_LIMIT_EXCEEDED");
+            return Err(AppError::conflict(format!(
+                "MDN Foundry live object revision check rejected degraded query_ontology response ({code})"
+            ))
+            .with_known_execution_outcome()
+            .with_error_code(code));
+        }
         let page_release = extract_foundry_release_hint(resp_obj)?;
         let Some(items) = resp_obj.get("items").and_then(Value::as_array) else {
             return Err(AppError::bad_gateway(

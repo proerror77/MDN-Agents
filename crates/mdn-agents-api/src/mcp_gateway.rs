@@ -1722,9 +1722,19 @@ async fn post_streamable_http_jsonrpc_classified(
         ));
     }
     if !status.is_success() {
-        let bytes = read_bounded_response_bytes(response, 16 * 1024)
+        let remaining_for_body = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let bytes = if remaining_for_body.is_zero() {
+            Vec::new()
+        } else {
+            tokio::time::timeout(
+                remaining_for_body,
+                read_bounded_response_bytes(response, 16 * 1024),
+            )
             .await
-            .unwrap_or_default();
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default()
+        };
         let raw_body = String::from_utf8_lossy(&bytes);
         let detail = sanitize_and_redact_error(&raw_body, bearer_token, 200);
         match classify_foundry_http_error(status, &response_headers, &raw_body, &detail) {
@@ -2355,6 +2365,7 @@ pub(crate) struct StreamableHttpMcpSession {
     client: reqwest::Client,
     mcp_session_id: Option<String>,
     protocol_version: String,
+    pending_open_permit: Option<CircuitBreakerPermit>,
     deadline: tokio::time::Instant,
     next_request_id: u64,
 }
@@ -2388,7 +2399,10 @@ impl StreamableHttpMcpSession {
             .await
             {
                 Ok(session) => {
-                    permit.record_success();
+                    // Do NOT call `permit.record_success()` on initialize alone:
+                    // keep the permit pending until an actual `tools/call` succeeds so repeated
+                    // `initialize=200` + `tools/call=5xx` cycles across fresh sessions accumulate
+                    // failures and trip the Warm MCP circuit breaker cleanly.
                     session
                 }
                 Err(StreamableHttpRpcError::Infrastructure(err)) => {
@@ -2416,6 +2430,7 @@ impl StreamableHttpMcpSession {
             client,
             mcp_session_id,
             protocol_version,
+            pending_open_permit: Some(permit),
             deadline,
             next_request_id: 2,
         })
@@ -2434,9 +2449,12 @@ impl StreamableHttpMcpSession {
         let mut rate_limit_attempt: u32 = 0;
 
         loop {
-            let permit = global_warm_mcp_circuit_breaker()
-                .try_acquire(self.endpoint.as_str(), breaker_cfg)
-                .map_err(|open_err| open_err.into_app_error())?;
+            let permit = match self.pending_open_permit.take() {
+                Some(pending) => pending,
+                None => global_warm_mcp_circuit_breaker()
+                    .try_acquire(self.endpoint.as_str(), breaker_cfg)
+                    .map_err(|open_err| open_err.into_app_error())?,
+            };
             let request_id = self.next_request_id;
             self.next_request_id = self.next_request_id.saturating_add(1);
             let call_payload = json!({
@@ -2535,10 +2553,13 @@ impl StreamableHttpMcpSession {
     }
 
     pub(crate) async fn teardown(
-        self,
+        mut self,
         bearer_token: Option<&str>,
         trace: &StreamableHttpMcpTraceContext,
     ) {
+        if let Some(permit) = self.pending_open_permit.take() {
+            permit.release_without_effect();
+        }
         teardown_streamable_http_mcp_session(
             &self.client,
             &self.endpoint,
@@ -3010,8 +3031,9 @@ impl McpGatewayClient for HttpMcpGatewayClient {
             .with_known_execution_outcome());
         }
         let applied_limit = apply_graph_traversal_default_limits(&request.tool, &mut request.args)?;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(config.timeout_seconds);
         let response = tokio::time::timeout(
-            Duration::from_secs(config.timeout_seconds),
+            remaining_deadline(deadline)?,
             self.client
                 .post(Self::call_url(config))
                 .json(&request)
@@ -3021,9 +3043,20 @@ impl McpGatewayClient for HttpMcpGatewayClient {
         let status = response.status();
         let headers = response.headers().clone();
         if !status.is_success() {
-            let bytes = read_bounded_response_bytes(response, 16 * 1024)
+            let remaining_for_body =
+                deadline.saturating_duration_since(tokio::time::Instant::now());
+            let bytes = if remaining_for_body.is_zero() {
+                Vec::new()
+            } else {
+                tokio::time::timeout(
+                    remaining_for_body,
+                    read_bounded_response_bytes(response, 16 * 1024),
+                )
                 .await
-                .unwrap_or_default();
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default()
+            };
             let raw_body = String::from_utf8_lossy(&bytes);
             let detail = sanitize_and_redact_error(&raw_body, None, 200);
             return match classify_foundry_http_error(status, &headers, &raw_body, &detail) {
@@ -3051,7 +3084,11 @@ impl McpGatewayClient for HttpMcpGatewayClient {
                 })),
             };
         }
-        let mut value = response.json::<McpCallResponse>().await?;
+        let mut value = tokio::time::timeout(
+            remaining_deadline(deadline)?,
+            response.json::<McpCallResponse>(),
+        )
+        .await??;
         value.result = enrich_truncated_graph_result(&request.tool, applied_limit, value.result);
         Ok(value)
     }

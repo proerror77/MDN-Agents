@@ -5510,6 +5510,18 @@ pub(crate) async fn fetch_foundry_evaluation_cases_from_set(
     let raw_cases = if let Some(arr) = response.result.as_array() {
         arr.iter().take(limit).cloned().collect()
     } else if let Some(obj) = response.result.as_object() {
+        if obj.get("degraded").and_then(Value::as_bool) == Some(true) {
+            let code = obj
+                .get("error_code")
+                .or_else(|| obj.get("reason"))
+                .and_then(Value::as_str)
+                .unwrap_or("OBJECT_SET_LIMIT_EXCEEDED");
+            return Err(AppError::conflict(format!(
+                "Foundry MCP tool '{tool_name}' returned degraded response ({code}); narrow the object set query before generating eval cases"
+            ))
+            .with_known_execution_outcome()
+            .with_error_code(code));
+        }
         obj.get("cases")
             .or_else(|| obj.get("evaluationCases"))
             .or_else(|| obj.get("items"))
