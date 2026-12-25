@@ -148,6 +148,7 @@ enum BreakerPhase {
         cooldown: Duration,
     },
     HalfOpen {
+        generation: u64,
         in_flight_probes: u32,
         succeeded_probes: u32,
         max_probes: u32,
@@ -157,6 +158,7 @@ enum BreakerPhase {
 #[derive(Debug, Clone)]
 struct EndpointCircuitEntry {
     phase: BreakerPhase,
+    next_half_open_generation: u64,
     config: WarmMcpCircuitBreakerConfig,
     total_failures: u64,
     total_successes: u64,
@@ -172,6 +174,7 @@ impl EndpointCircuitEntry {
             phase: BreakerPhase::Closed {
                 consecutive_failures: 0,
             },
+            next_half_open_generation: 0,
             config,
             total_failures: 0,
             total_successes: 0,
@@ -304,7 +307,7 @@ pub(crate) struct CircuitBreakerPermit {
     registry: Arc<WarmMcpCircuitBreakerRegistry>,
     endpoint: String,
     config: WarmMcpCircuitBreakerConfig,
-    is_half_open_probe: bool,
+    half_open_generation: Option<u64>,
     settled: bool,
 }
 
@@ -312,7 +315,7 @@ impl CircuitBreakerPermit {
     pub(crate) fn record_success(mut self) {
         self.settled = true;
         self.registry
-            .record_success_at(&self.endpoint, self.is_half_open_probe, Instant::now());
+            .record_success_at(&self.endpoint, self.half_open_generation, Instant::now());
     }
 
     /// Records an infrastructure/transport/5xx availability failure.
@@ -322,7 +325,7 @@ impl CircuitBreakerPermit {
         self.registry.record_infrastructure_failure_at(
             &self.endpoint,
             self.config,
-            self.is_half_open_probe,
+            self.half_open_generation,
             Instant::now(),
         )
     }
@@ -335,7 +338,7 @@ impl CircuitBreakerPermit {
         self.settled = true;
         self.registry.record_non_tripping_outcome_at(
             &self.endpoint,
-            self.is_half_open_probe,
+            self.half_open_generation,
             Instant::now(),
         );
     }
@@ -345,7 +348,7 @@ impl CircuitBreakerPermit {
         self.settled = true;
         self.registry.release_aborted_probe(
             &self.endpoint,
-            self.is_half_open_probe,
+            self.half_open_generation,
             Instant::now(),
         );
     }
@@ -356,7 +359,7 @@ impl Drop for CircuitBreakerPermit {
         if !self.settled {
             self.registry.release_aborted_probe(
                 &self.endpoint,
-                self.is_half_open_probe,
+                self.half_open_generation,
                 Instant::now(),
             );
         }
@@ -424,7 +427,7 @@ impl WarmMcpCircuitBreakerRegistry {
                 registry: Arc::clone(self),
                 endpoint: normalized,
                 config,
-                is_half_open_probe: false,
+                half_open_generation: None,
                 settled: false,
             }),
             BreakerPhase::Open {
@@ -446,7 +449,10 @@ impl WarmMcpCircuitBreakerRegistry {
                         open_transitions: entry.open_transitions,
                     });
                 }
+                entry.next_half_open_generation = entry.next_half_open_generation.saturating_add(1);
+                let generation = entry.next_half_open_generation;
                 entry.phase = BreakerPhase::HalfOpen {
+                    generation,
                     in_flight_probes: 1,
                     succeeded_probes: 0,
                     max_probes: config.half_open_max_probes.max(1),
@@ -455,11 +461,12 @@ impl WarmMcpCircuitBreakerRegistry {
                     registry: Arc::clone(self),
                     endpoint: normalized,
                     config,
-                    is_half_open_probe: true,
+                    half_open_generation: Some(generation),
                     settled: false,
                 })
             }
             BreakerPhase::HalfOpen {
+                generation,
                 ref mut in_flight_probes,
                 succeeded_probes,
                 max_probes,
@@ -470,7 +477,7 @@ impl WarmMcpCircuitBreakerRegistry {
                         registry: Arc::clone(self),
                         endpoint: normalized,
                         config,
-                        is_half_open_probe: true,
+                        half_open_generation: Some(generation),
                         settled: false,
                     })
                 } else {
@@ -488,25 +495,21 @@ impl WarmMcpCircuitBreakerRegistry {
         }
     }
 
-    fn record_success_at(&self, endpoint: &str, is_half_open_probe: bool, now: Instant) {
+    fn record_success_at(&self, endpoint: &str, half_open_generation: Option<u64>, now: Instant) {
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         let Some(entry) = entries.get_mut(endpoint) else {
             return;
         };
-        entry.total_successes = entry.total_successes.saturating_add(1);
-        entry.last_updated = now;
-        match entry.phase {
-            BreakerPhase::Closed {
-                ref mut consecutive_failures,
-            } => {
-                *consecutive_failures = 0;
-            }
-            BreakerPhase::HalfOpen {
-                ref mut in_flight_probes,
-                ref mut succeeded_probes,
-                max_probes,
-            } => {
-                if is_half_open_probe {
+        if let Some(permit_gen) = half_open_generation {
+            match entry.phase {
+                BreakerPhase::HalfOpen {
+                    generation,
+                    ref mut in_flight_probes,
+                    ref mut succeeded_probes,
+                    max_probes,
+                } if generation == permit_gen => {
+                    entry.total_successes = entry.total_successes.saturating_add(1);
+                    entry.last_updated = now;
                     *in_flight_probes = in_flight_probes.saturating_sub(1);
                     *succeeded_probes = succeeded_probes.saturating_add(1);
                     if *succeeded_probes >= max_probes.max(1) {
@@ -515,10 +518,20 @@ impl WarmMcpCircuitBreakerRegistry {
                         };
                     }
                 }
+                _ => {
+                    // Stale HalfOpen probe from an earlier recovery cycle (or after transition):
+                    // ignore completely so it cannot mutate a newer cycle's probe counts or state.
+                }
             }
-            BreakerPhase::Open { .. } => {
-                // Late success from a pre-open in-flight call does not prematurely override an Open breaker.
-            }
+            return;
+        }
+        entry.total_successes = entry.total_successes.saturating_add(1);
+        entry.last_updated = now;
+        if let BreakerPhase::Closed {
+            ref mut consecutive_failures,
+        } = entry.phase
+        {
+            *consecutive_failures = 0;
         }
     }
 
@@ -526,10 +539,38 @@ impl WarmMcpCircuitBreakerRegistry {
         &self,
         endpoint: &str,
         config: WarmMcpCircuitBreakerConfig,
-        is_half_open_probe: bool,
+        half_open_generation: Option<u64>,
         now: Instant,
     ) -> bool {
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(permit_gen) = half_open_generation {
+            let Some(entry) = entries.get_mut(endpoint) else {
+                return false;
+            };
+            match entry.phase {
+                BreakerPhase::HalfOpen {
+                    generation,
+                    ref mut in_flight_probes,
+                    ..
+                } if generation == permit_gen => {
+                    entry.config = config;
+                    entry.total_failures = entry.total_failures.saturating_add(1);
+                    entry.last_updated = now;
+                    *in_flight_probes = in_flight_probes.saturating_sub(1);
+                    entry.phase = BreakerPhase::Open {
+                        opened_at: now,
+                        cooldown: config.open_cooldown(),
+                    };
+                    entry.open_transitions = entry.open_transitions.saturating_add(1);
+                    return true;
+                }
+                _ => {
+                    // Ignore stale HalfOpen probe failure from an older recovery cycle.
+                    return false;
+                }
+            }
+        }
+
         let entry = entries
             .entry(endpoint.to_string())
             .or_insert_with(|| EndpointCircuitEntry::new(config, now));
@@ -552,67 +593,70 @@ impl WarmMcpCircuitBreakerRegistry {
                 }
                 false
             }
-            BreakerPhase::HalfOpen {
-                ref mut in_flight_probes,
-                ..
-            } => {
-                if is_half_open_probe {
-                    *in_flight_probes = in_flight_probes.saturating_sub(1);
-                }
-                entry.phase = BreakerPhase::Open {
-                    opened_at: now,
-                    cooldown: config.open_cooldown(),
-                };
-                entry.open_transitions = entry.open_transitions.saturating_add(1);
-                true
+            BreakerPhase::HalfOpen { .. } | BreakerPhase::Open { .. } => {
+                // Late failure from a pre-open Closed-phase call must not prematurely re-open a newer HalfOpen cycle.
+                false
             }
-            BreakerPhase::Open { .. } => false,
         }
     }
 
     fn record_non_tripping_outcome_at(
         &self,
         endpoint: &str,
-        is_half_open_probe: bool,
+        half_open_generation: Option<u64>,
         now: Instant,
     ) {
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         let Some(entry) = entries.get_mut(endpoint) else {
             return;
         };
-        entry.total_ignored_client_errors = entry.total_ignored_client_errors.saturating_add(1);
-        entry.last_updated = now;
-        if let BreakerPhase::HalfOpen {
-            ref mut in_flight_probes,
-            ref mut succeeded_probes,
-            max_probes,
-        } = entry.phase
-            && is_half_open_probe
-        {
-            *in_flight_probes = in_flight_probes.saturating_sub(1);
-            *succeeded_probes = succeeded_probes.saturating_add(1);
-            if *succeeded_probes >= max_probes.max(1) {
-                entry.phase = BreakerPhase::Closed {
-                    consecutive_failures: 0,
-                };
+        if let Some(permit_gen) = half_open_generation {
+            if let BreakerPhase::HalfOpen {
+                generation,
+                ref mut in_flight_probes,
+                ref mut succeeded_probes,
+                max_probes,
+            } = entry.phase
+                && generation == permit_gen
+            {
+                entry.total_ignored_client_errors =
+                    entry.total_ignored_client_errors.saturating_add(1);
+                entry.last_updated = now;
+                *in_flight_probes = in_flight_probes.saturating_sub(1);
+                *succeeded_probes = succeeded_probes.saturating_add(1);
+                if *succeeded_probes >= max_probes.max(1) {
+                    entry.phase = BreakerPhase::Closed {
+                        consecutive_failures: 0,
+                    };
+                }
             }
-        }
-    }
-
-    fn release_aborted_probe(&self, endpoint: &str, is_half_open_probe: bool, now: Instant) {
-        if !is_half_open_probe {
             return;
         }
+        entry.total_ignored_client_errors = entry.total_ignored_client_errors.saturating_add(1);
+        entry.last_updated = now;
+    }
+
+    fn release_aborted_probe(
+        &self,
+        endpoint: &str,
+        half_open_generation: Option<u64>,
+        now: Instant,
+    ) {
+        let Some(permit_gen) = half_open_generation else {
+            return;
+        };
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         let Some(entry) = entries.get_mut(endpoint) else {
             return;
         };
-        entry.last_updated = now;
         if let BreakerPhase::HalfOpen {
+            generation,
             ref mut in_flight_probes,
             ..
         } = entry.phase
+            && generation == permit_gen
         {
+            entry.last_updated = now;
             *in_flight_probes = in_flight_probes.saturating_sub(1);
         }
     }
@@ -795,7 +839,7 @@ mod tests {
         let probe = registry
             .try_acquire_at(ep, cfg, t_probe)
             .expect("first probe admitted in HalfOpen");
-        assert!(probe.is_half_open_probe);
+        assert!(probe.half_open_generation.is_some());
 
         // Second concurrent call while probe is in flight fails fast.
         let busy = registry
@@ -847,5 +891,111 @@ mod tests {
             .expect("probe 2 admitted after cancelled probe dropped");
         probe2.record_success();
         assert_eq!(registry.snapshot_for_endpoint_at(ep, t1).state, "closed");
+    }
+
+    #[test]
+    fn half_open_stale_probe_from_previous_cycle_cannot_close_or_reopen_newer_cycle() {
+        let registry = WarmMcpCircuitBreakerRegistry::new();
+        let cfg = WarmMcpCircuitBreakerConfig {
+            failure_threshold: 1,
+            open_cooldown_ms: 100,
+            half_open_max_probes: 2,
+        };
+        let ep = "http://127.0.0.1:49997/mcp";
+
+        // Trip breaker Closed -> Open.
+        let initial = registry
+            .try_acquire_at(ep, cfg, Instant::now())
+            .expect("initial");
+        assert!(initial.record_infrastructure_failure());
+
+        // Recovery cycle 1 (generation 1): acquire probes A and B.
+        let t_cycle1 = Instant::now() + Duration::from_millis(150);
+        let probe_a = registry
+            .try_acquire_at(ep, cfg, t_cycle1)
+            .expect("cycle 1 probe A");
+        let probe_b = registry
+            .try_acquire_at(ep, cfg, t_cycle1)
+            .expect("cycle 1 probe B");
+        assert_eq!(probe_a.half_open_generation, Some(1));
+        assert_eq!(probe_b.half_open_generation, Some(1));
+
+        // Probe A fails -> re-opens circuit while Probe B is still in flight.
+        assert!(probe_a.record_infrastructure_failure());
+        let reopened = registry.snapshot_for_endpoint_at(ep, Instant::now());
+        assert_eq!(reopened.state, "open");
+        assert_eq!(reopened.open_transitions, 2);
+
+        // Recovery cycle 2 (generation 2): after cooldown, acquire probes C and D.
+        let t_cycle2 = Instant::now() + Duration::from_millis(200);
+        let probe_c = registry
+            .try_acquire_at(ep, cfg, t_cycle2)
+            .expect("cycle 2 probe C");
+        let probe_d = registry
+            .try_acquire_at(ep, cfg, t_cycle2)
+            .expect("cycle 2 probe D");
+        assert_eq!(probe_c.half_open_generation, Some(2));
+        assert_eq!(probe_d.half_open_generation, Some(2));
+
+        // Stale Probe B (cycle 1) finishes with success -> MUST be ignored in cycle 2!
+        probe_b.record_success();
+        let snap_after_stale_b = registry.snapshot_for_endpoint_at(ep, t_cycle2);
+        assert_eq!(snap_after_stale_b.state, "half_open");
+        assert_eq!(
+            snap_after_stale_b.half_open_probes_in_flight, 2,
+            "stale cycle 1 probe success must NOT decrement cycle 2 in_flight_probes"
+        );
+
+        // Probe C (cycle 2) succeeds -> circuit MUST STILL be HalfOpen while Probe D is pending!
+        probe_c.record_success();
+        let snap_after_c = registry.snapshot_for_endpoint_at(ep, t_cycle2);
+        assert_eq!(
+            snap_after_c.state, "half_open",
+            "cycle 2 must remain HalfOpen until BOTH C and D succeed (stale B must not count)"
+        );
+        assert_eq!(snap_after_c.half_open_probes_in_flight, 1);
+
+        // Probe D (cycle 2) succeeds -> now both cycle-2 probes succeeded -> Closed!
+        probe_d.record_success();
+        let snap_closed = registry.snapshot_for_endpoint_at(ep, t_cycle2);
+        assert_eq!(snap_closed.state, "closed");
+        assert_eq!(snap_closed.consecutive_failures, 0);
+
+        // Also verify stale cycle-3 failure or drop cannot re-open or decrement cycle-4!
+        let trip2 = registry
+            .try_acquire_at(ep, cfg, Instant::now())
+            .expect("trip2");
+        assert!(trip2.record_infrastructure_failure());
+        let t_cycle3 = Instant::now() + Duration::from_millis(150);
+        let c3_fail = registry
+            .try_acquire_at(ep, cfg, t_cycle3)
+            .expect("cycle 3 probe 1");
+        let c3_stale_fail = registry
+            .try_acquire_at(ep, cfg, t_cycle3)
+            .expect("cycle 3 probe 2");
+        assert!(c3_fail.record_infrastructure_failure());
+
+        let t_cycle4 = Instant::now() + Duration::from_millis(200);
+        let c4_a = registry
+            .try_acquire_at(ep, cfg, t_cycle4)
+            .expect("cycle 4 probe A");
+        let c4_b = registry
+            .try_acquire_at(ep, cfg, t_cycle4)
+            .expect("cycle 4 probe B");
+        assert_eq!(c4_a.half_open_generation, Some(4));
+        assert!(
+            !c3_stale_fail.record_infrastructure_failure(),
+            "stale cycle 3 probe failure must NOT re-open cycle 4"
+        );
+        let snap_c4 = registry.snapshot_for_endpoint_at(ep, t_cycle4);
+        assert_eq!(snap_c4.state, "half_open");
+        assert_eq!(snap_c4.half_open_probes_in_flight, 2);
+
+        c4_a.record_success();
+        c4_b.record_success();
+        assert_eq!(
+            registry.snapshot_for_endpoint_at(ep, t_cycle4).state,
+            "closed"
+        );
     }
 }

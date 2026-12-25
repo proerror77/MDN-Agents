@@ -1683,8 +1683,13 @@ pub(crate) async fn sync_semantic_source_from_foundry(
                 collected.push(parsed);
             }
 
-            let page_cursor = match resp_obj.get("cursor") {
-                None | Some(Value::Null) => None,
+            let raw_page_cursor = resp_obj
+                .get("cursor")
+                .filter(|v| !v.is_null())
+                .or_else(|| resp_obj.get("nextCursor").filter(|v| !v.is_null()))
+                .or_else(|| resp_obj.get("next_cursor").filter(|v| !v.is_null()));
+            let page_cursor = match raw_page_cursor {
+                None => None,
                 Some(Value::String(raw)) => {
                     if raw.trim().is_empty()
                         || raw.len() > MAX_FOUNDRY_CURSOR_BYTES
@@ -1749,6 +1754,14 @@ pub(crate) async fn sync_semantic_source_from_foundry(
 
     mcp_session.teardown(bearer_token, &trace).await;
     fetch_result?;
+
+    if has_more || next_cursor.is_some() {
+        return Err(AppError::conflict(
+            "MDN Foundry semantic-source sync aborted: query_ontology pagination was incomplete or truncated before all pages were consumed; narrow the filter/where predicate or increase max_pages/max_objects before persisting freshness",
+        )
+        .with_known_execution_outcome()
+        .with_error_code("TRUNCATED_SYNC_RESULT"));
+    }
 
     let query_fingerprint_input = json!({
         "mcp_server_id": server.id,
@@ -2221,14 +2234,40 @@ async fn fetch_live_foundry_object_revision(
                 )));
             }
         }
-        match resp_obj.get("cursor").and_then(Value::as_str) {
-            Some(next) if !next.trim().is_empty() => {
-                cursor = Some(next.to_string());
-            }
-            _ => break,
+        let next_page_cursor = resp_obj
+            .get("cursor")
+            .filter(|v| !v.is_null())
+            .or_else(|| resp_obj.get("nextCursor").filter(|v| !v.is_null()))
+            .or_else(|| resp_obj.get("next_cursor").filter(|v| !v.is_null()))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty());
+        let page_truncated = resp_obj
+            .get("truncated")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || resp_obj
+                .get("hasMore")
+                .or_else(|| resp_obj.get("has_more"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+        if let Some(next) = next_page_cursor {
+            cursor = Some(next.to_string());
+        } else if page_truncated {
+            return Err(AppError::conflict(
+                "MDN Foundry live object revision check received truncated query_ontology response without continuation cursor",
+            )
+            .with_known_execution_outcome()
+            .with_error_code("TRUNCATED_SYNC_RESULT"));
+        } else {
+            return Ok(None);
         }
     }
-    Ok(None)
+    Err(AppError::conflict(
+        "MDN Foundry live object revision check exhausted bounded pagination before matching object",
+    )
+    .with_known_execution_outcome()
+    .with_error_code("TRUNCATED_SYNC_RESULT"))
 }
 
 #[allow(clippy::too_many_arguments)]

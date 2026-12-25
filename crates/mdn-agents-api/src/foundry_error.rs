@@ -144,10 +144,16 @@ impl FoundryStructuredError {
                         .unwrap_or(DEFAULT_RATE_LIMIT_RETRY_AFTER_MS),
                 );
                 details["retry_after_ms"] = json!(bounded_ms);
-                AppError::too_many_requests(message)
-                    .with_retryable_pre_execution_outcome(Some(bounded_ms))
+                details["retryable"] = json!(self.retryable);
+                let err = AppError::too_many_requests(message)
                     .with_error_code(code_str)
-                    .with_structured_details(details)
+                    .with_structured_details(details);
+                if self.retryable {
+                    err.with_retryable_pre_execution_outcome(Some(bounded_ms))
+                } else {
+                    err.with_known_execution_outcome()
+                        .with_retry_after_ms(Some(bounded_ms))
+                }
             }
             FoundryErrorCode::Conflict | FoundryErrorCode::ObjectSetLimitExceeded => {
                 AppError::conflict(message)
@@ -186,11 +192,12 @@ impl FoundryStructuredError {
                     .with_structured_details(details)
             }
             FoundryErrorCode::ValidationError | FoundryErrorCode::OtherDeterministic(_) => {
-                let base = if self.http_status == Some(StatusCode::UNPROCESSABLE_ENTITY.as_u16()) {
-                    AppError::from_status(StatusCode::UNPROCESSABLE_ENTITY, message)
-                } else {
-                    AppError::bad_request(message)
-                };
+                let base = self
+                    .http_status
+                    .and_then(|raw| StatusCode::from_u16(raw).ok())
+                    .filter(|st| st.is_client_error() && *st != StatusCode::REQUEST_TIMEOUT)
+                    .map(|st| AppError::from_status(st, message.clone()))
+                    .unwrap_or_else(|| AppError::bad_request(message));
                 base.with_known_execution_outcome()
                     .with_error_code(code_str)
                     .with_structured_details(details)
@@ -481,18 +488,10 @@ pub(crate) fn classify_foundry_http_error(
         });
     }
 
-    if matches!(
-        status,
-        StatusCode::BAD_REQUEST
-            | StatusCode::UNAUTHORIZED
-            | StatusCode::FORBIDDEN
-            | StatusCode::NOT_FOUND
-            | StatusCode::METHOD_NOT_ALLOWED
-            | StatusCode::PRECONDITION_FAILED
-            | StatusCode::PAYLOAD_TOO_LARGE
-            | StatusCode::UNSUPPORTED_MEDIA_TYPE
-            | StatusCode::UNPROCESSABLE_ENTITY
-    ) {
+    // Classify ALL remaining 4xx client rejections (including 428, 431, etc. even with empty
+    // bodies) deterministically out of OutcomeUnknown. Note that 408 Request Timeout was already
+    // returned as Ambiguous above, and 409/429 were handled explicitly above.
+    if status.is_client_error() {
         let code = payload
             .code_raw
             .as_deref()
@@ -1068,5 +1067,111 @@ mod tests {
             json!({ "items": [{"id": "opp-1"}] }),
         );
         assert!(non_truncated.get("truncated").is_none());
+    }
+
+    #[test]
+    fn classifies_empty_body_428_431_and_other_4xx_as_deterministic_out_of_outcome_unknown() {
+        let headers = HeaderMap::new();
+        for status in [
+            StatusCode::PRECONDITION_REQUIRED,
+            StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
+            StatusCode::NOT_ACCEPTABLE,
+            StatusCode::GONE,
+        ] {
+            let classified = classify_foundry_http_error(status, &headers, "", "");
+            let FoundryHttpErrorClassification::Deterministic(structured) = classified else {
+                panic!("empty-body {status} must classify deterministically out of OutcomeUnknown");
+            };
+            assert_eq!(structured.http_status, Some(status.as_u16()));
+            let app_err = structured.into_app_error(Some("apply_ontology_action"));
+            assert_eq!(app_err.status, status);
+            assert!(
+                app_err.execution_outcome_known,
+                "status {status} must have execution_outcome_known == true"
+            );
+            assert!(!app_err.execution_retry_safe);
+        }
+
+        // 408 Request Timeout must STILL remain Ambiguous (OutcomeUnknown) + infra failure!
+        let timeout_408 =
+            classify_foundry_http_error(StatusCode::REQUEST_TIMEOUT, &headers, "", "");
+        assert!(matches!(
+            timeout_408,
+            FoundryHttpErrorClassification::Ambiguous {
+                status: StatusCode::REQUEST_TIMEOUT,
+                is_infrastructure_failure: true,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn honors_explicit_retryable_false_on_429_rate_limited() {
+        use axum::response::IntoResponse;
+
+        let headers = HeaderMap::new();
+        let body = r#"{"error":{"code":"RATE_LIMITED","message":"hard quota reached","retryable":false,"retryAfterMs":10}}"#;
+        let FoundryHttpErrorClassification::Deterministic(structured) =
+            classify_foundry_http_error(StatusCode::TOO_MANY_REQUESTS, &headers, body, body)
+        else {
+            panic!("429 must be deterministic");
+        };
+        assert_eq!(structured.code, FoundryErrorCode::RateLimited);
+        assert!(
+            !structured.retryable,
+            "explicit retryable:false on 429 must be preserved"
+        );
+        assert_eq!(structured.retry_after_ms, Some(10));
+
+        let app_err = structured.into_app_error(Some("query_ontology"));
+        assert_eq!(app_err.status, StatusCode::TOO_MANY_REQUESTS);
+        assert!(app_err.execution_outcome_known);
+        assert!(
+            !app_err.execution_retry_safe,
+            "429 with retryable:false must NOT set execution_retry_safe"
+        );
+        assert_eq!(app_err.retry_after_ms, Some(10));
+
+        let tool_payload = app_err.to_tool_error_payload();
+        assert_eq!(tool_payload["retryable"], json!(false));
+        assert_eq!(tool_payload["details"]["retryable"], json!(false));
+        assert_eq!(tool_payload["retry_after_ms"], json!(10));
+        assert_eq!(tool_payload["code"], json!("RATE_LIMITED"));
+
+        let response = app_err.into_response();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        let resp_bytes = axum::body::to_bytes(response.into_body(), 16 * 1024)
+            .await
+            .expect("read error response body");
+        let resp_json: Value = serde_json::from_slice(&resp_bytes).expect("parse error json");
+        assert_eq!(
+            resp_json["retryable"],
+            json!(false),
+            "HTTP IntoResponse top-level retryable must be false: {resp_json}"
+        );
+        assert_eq!(resp_json["details"]["retryable"], json!(false));
+        assert_eq!(resp_json["code"], json!("RATE_LIMITED"));
+        assert_eq!(resp_json["retry_after_ms"], json!(10));
+
+        // Contrast: omitting `retryable` on 429 still defaults to `retryable: true`.
+        let default_body =
+            r#"{"error":{"code":"RATE_LIMITED","message":"burst limit","retryAfterMs":25}}"#;
+        let FoundryHttpErrorClassification::Deterministic(default_429) =
+            classify_foundry_http_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                &headers,
+                default_body,
+                default_body,
+            )
+        else {
+            panic!("429 omitting retryable must be deterministic");
+        };
+        assert!(default_429.retryable);
+        let default_err = default_429.into_app_error(Some("query_ontology"));
+        assert!(default_err.execution_retry_safe);
+        assert_eq!(
+            default_err.to_tool_error_payload()["retryable"],
+            json!(true)
+        );
     }
 }

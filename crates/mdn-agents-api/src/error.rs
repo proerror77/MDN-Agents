@@ -100,6 +100,13 @@ impl AppError {
         self
     }
 
+    pub(crate) fn with_retry_after_ms(mut self, retry_after_ms: Option<u64>) -> Self {
+        if let Some(ms) = retry_after_ms {
+            self.retry_after_ms = Some(ms.max(1));
+        }
+        self
+    }
+
     pub(crate) fn with_structured_details(mut self, details: Value) -> Self {
         self.structured_details = Some(details);
         self

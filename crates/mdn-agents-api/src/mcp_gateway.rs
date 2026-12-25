@@ -2507,18 +2507,20 @@ impl StreamableHttpMcpSession {
                 }
                 Err(StreamableHttpRpcError::RateLimited(structured)) => {
                     permit.record_non_tripping_outcome();
-                    let retry_ms = structured
-                        .retry_after_ms
-                        .unwrap_or(DEFAULT_RATE_LIMIT_RETRY_AFTER_MS);
-                    let remaining = self
-                        .deadline
-                        .saturating_duration_since(tokio::time::Instant::now());
-                    if let Some(wait) =
-                        compute_inline_rate_limit_sleep(retry_ms, remaining, rate_limit_attempt)
-                    {
-                        rate_limit_attempt = rate_limit_attempt.saturating_add(1);
-                        tokio::time::sleep(wait).await;
-                        continue;
+                    if structured.retryable {
+                        let retry_ms = structured
+                            .retry_after_ms
+                            .unwrap_or(DEFAULT_RATE_LIMIT_RETRY_AFTER_MS);
+                        let remaining = self
+                            .deadline
+                            .saturating_duration_since(tokio::time::Instant::now());
+                        if let Some(wait) =
+                            compute_inline_rate_limit_sleep(retry_ms, remaining, rate_limit_attempt)
+                        {
+                            rate_limit_attempt = rate_limit_attempt.saturating_add(1);
+                            tokio::time::sleep(wait).await;
+                            continue;
+                        }
                     }
                     return Err(structured.into_app_error(Some(tool_name)));
                 }
@@ -2698,18 +2700,20 @@ pub(crate) async fn execute_prepared_streamable_http_mcp_call(
                 continue;
             }
             Err(StreamableHttpRpcError::RateLimited(structured)) => {
-                let retry_ms = structured
-                    .retry_after_ms
-                    .unwrap_or(DEFAULT_RATE_LIMIT_RETRY_AFTER_MS);
-                let remaining = prepared
-                    .deadline
-                    .saturating_duration_since(tokio::time::Instant::now());
-                if let Some(wait) =
-                    compute_inline_rate_limit_sleep(retry_ms, remaining, rate_limit_attempt)
-                {
-                    rate_limit_attempt = rate_limit_attempt.saturating_add(1);
-                    tokio::time::sleep(wait).await;
-                    continue;
+                if structured.retryable {
+                    let retry_ms = structured
+                        .retry_after_ms
+                        .unwrap_or(DEFAULT_RATE_LIMIT_RETRY_AFTER_MS);
+                    let remaining = prepared
+                        .deadline
+                        .saturating_duration_since(tokio::time::Instant::now());
+                    if let Some(wait) =
+                        compute_inline_rate_limit_sleep(retry_ms, remaining, rate_limit_attempt)
+                    {
+                        rate_limit_attempt = rate_limit_attempt.saturating_add(1);
+                        tokio::time::sleep(wait).await;
+                        continue;
+                    }
                 }
                 if let Some(p) = permit.take() {
                     p.record_non_tripping_outcome();
