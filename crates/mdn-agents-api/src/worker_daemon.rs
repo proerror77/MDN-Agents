@@ -176,11 +176,31 @@ where
         .filter(|value| !value.is_empty())
 }
 
+pub(crate) async fn drain_worker_telemetry_on_exit(
+    exporter: &dyn crate::observability::TelemetryExporter,
+    otlp_enabled: bool,
+    timeout: Duration,
+) -> bool {
+    if !otlp_enabled {
+        return true;
+    }
+    let drained = exporter.flush_and_shutdown(timeout).await;
+    if !drained {
+        tracing::warn!(
+            timeout_ms = timeout.as_millis() as u64,
+            "OTLP telemetry drain timed out on worker exit; continuing shutdown"
+        );
+    }
+    drained
+}
+
 pub(crate) async fn run_worker_daemon(state: AppState) -> Result<()> {
     let config = WorkerDaemonConfig::from_env()?;
     if !matches!(state.store, StoreBackend::Postgres(_)) {
         bail!("MDN_AGENTS_PROCESS_ROLE=worker requires Postgres-backed state");
     }
+    let telemetry_exporter = state.telemetry_exporter.clone();
+    let otlp_enabled = state.observability_config.is_enabled();
     let headers = config.worker_headers(state.configured_tenant_id())?;
     let worker = ManagedWorker::new(
         state,
@@ -188,14 +208,21 @@ pub(crate) async fn run_worker_daemon(state: AppState) -> Result<()> {
         config.worker_id.clone(),
         config.lease_seconds,
     );
-    let processed = run_worker(
+    let run_result = run_worker(
         &worker,
         config.concurrency,
         config.poll_interval,
         config.max_jobs,
         config.run_once,
     )
-    .await?;
+    .await;
+    let _ = drain_worker_telemetry_on_exit(
+        telemetry_exporter.as_ref(),
+        otlp_enabled,
+        crate::observability::otlp_shutdown_drain_timeout(),
+    )
+    .await;
+    let processed = run_result?;
     println!("mdn-agents worker processed {processed} job(s)");
     Ok(())
 }
@@ -485,6 +512,7 @@ fn worker_claim_rejected(error: &crate::AppError) -> bool {
         error.status,
         axum::http::StatusCode::BAD_REQUEST
             | axum::http::StatusCode::NOT_FOUND
+            | axum::http::StatusCode::CONFLICT
             | axum::http::StatusCode::TOO_MANY_REQUESTS
     )
 }

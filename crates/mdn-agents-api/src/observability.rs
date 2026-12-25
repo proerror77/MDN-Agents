@@ -16,7 +16,17 @@ use crate::AppError;
 
 pub(crate) const DEFAULT_OTLP_QUEUE_CAPACITY: usize = 1024;
 pub(crate) const DEFAULT_OTLP_EXPORT_TIMEOUT_MS: u64 = 2_000;
+pub(crate) const DEFAULT_OTLP_SHUTDOWN_DRAIN_TIMEOUT_MS: u64 = 2_000;
 const DEFAULT_OTLP_HEALTH_TIMEOUT_MS: u64 = 3_000;
+
+pub(crate) fn otlp_shutdown_drain_timeout() -> Duration {
+    let ms = std::env::var("MDN_AGENTS_OTEL_SHUTDOWN_DRAIN_TIMEOUT_MS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .map(|value| value.clamp(50, 10_000))
+        .unwrap_or(DEFAULT_OTLP_SHUTDOWN_DRAIN_TIMEOUT_MS);
+    Duration::from_millis(ms)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -106,6 +116,12 @@ pub(crate) trait TelemetryExporter: Send + Sync {
 
     fn metrics_snapshot(&self) -> OtlpExportMetricsSnapshot {
         OtlpExportMetricsSnapshot::default()
+    }
+
+    /// Bounded drain of queued background telemetry on normal process/worker exit.
+    /// Returns `true` if all queued/in-flight telemetry drained within `timeout`.
+    async fn flush_and_shutdown(&self, _timeout: Duration) -> bool {
+        true
     }
 }
 
@@ -373,7 +389,6 @@ impl OtlpBackgroundDispatcher {
         }
     }
 
-    #[cfg(test)]
     async fn wait_idle(&self, timeout: Duration) -> bool {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
@@ -622,6 +637,10 @@ impl TelemetryExporter for HttpTelemetryExporter {
 
     fn metrics_snapshot(&self) -> OtlpExportMetricsSnapshot {
         self.dispatcher.snapshot()
+    }
+
+    async fn flush_and_shutdown(&self, timeout: Duration) -> bool {
+        self.dispatcher.wait_idle(timeout).await
     }
 }
 

@@ -714,7 +714,7 @@ fn harness_recent_foundry_changes(
     events
         .iter()
         .rev()
-        .filter(|event| is_foundry_change_wake_event(&event.event_type))
+        .filter(|event| is_foundry_harness_context_event(&event.event_type))
         .filter(|event| pending_event_seq_end.is_none_or(|end| event.seq <= end))
         .map(|event| {
             json!({
@@ -1066,7 +1066,7 @@ pub(crate) async fn build_harness_context(
             })
     });
     let refresh_context = pending_events.iter().any(|event| {
-        event.event_type == "user.message" || is_foundry_change_wake_event(&event.event_type)
+        event.event_type == "user.message" || is_foundry_harness_context_event(&event.event_type)
     }) || context_packet_refresh_is_deferred(events);
     let (task_grant_id, context_packet_id, rendered_context_packet, provider_tool_names) =
         build_provider_context_packet(state, session_id, refresh_context).await?;

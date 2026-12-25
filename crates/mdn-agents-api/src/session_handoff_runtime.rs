@@ -26,6 +26,11 @@ pub(crate) fn is_foundry_change_wake_event(event_type: &str) -> bool {
     )
 }
 
+pub(crate) fn is_foundry_harness_context_event(event_type: &str) -> bool {
+    is_foundry_change_wake_event(event_type)
+        || event_type == crate::foundry_event_ingestion::FOUNDRY_BRIDGE_INGESTED_EVENT_TYPE
+}
+
 pub(crate) fn derive_foundry_wake_idempotency_key(
     subscription: Uuid,
     commits_after: &str,

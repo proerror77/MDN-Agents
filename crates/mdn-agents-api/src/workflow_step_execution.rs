@@ -2313,7 +2313,8 @@ async fn collect_inbound_delta_events(
             "execution.completed"
             | "execution.failed"
             | "foundry.ontology_changes"
-            | "foundry.machinery_replanned" => {
+            | "foundry.machinery_replanned"
+            | "foundry.bridge.event" => {
                 delta.push(InboundRuntimeEvent::BusinessEvent {
                     event_seq: event.seq,
                     event_type: event.event_type.clone(),

@@ -15,6 +15,7 @@ CREATE TABLE IF NOT EXISTS foundry_bridge_cursors (
     stream_key TEXT NOT NULL CHECK (char_length(trim(stream_key)) BETWEEN 1 AND 256),
     session_id UUID NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
     cursor_value TEXT NOT NULL DEFAULT '' CHECK (char_length(cursor_value) <= 4096),
+    revision BIGINT NOT NULL DEFAULT 0 CHECK (revision >= 0),
     last_event_id TEXT NULL CHECK (last_event_id IS NULL OR char_length(last_event_id) <= 256),
     last_event_digest TEXT NULL CHECK (last_event_digest IS NULL OR char_length(last_event_digest) <= 128),
     last_triage_verdict TEXT NULL CHECK (

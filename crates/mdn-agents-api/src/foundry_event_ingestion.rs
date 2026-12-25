@@ -966,6 +966,7 @@ pub(crate) async fn ingest_foundry_bridge_events(
             input.session_id,
         )
         .await?;
+    let expected_revision = existing_cursor.as_ref().map(|record| record.revision);
     let cursor_before = existing_cursor
         .as_ref()
         .map(|record| record.cursor_value.clone())
@@ -1159,6 +1160,7 @@ pub(crate) async fn ingest_foundry_bridge_events(
                 stream_key: stream_key.clone(),
                 session_id: input.session_id,
                 cursor_value: committed_cursor.clone(),
+                expected_revision,
                 last_event_id,
                 last_event_digest,
                 last_triage_verdict: last_verdict,

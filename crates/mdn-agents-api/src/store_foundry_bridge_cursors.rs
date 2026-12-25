@@ -14,6 +14,7 @@ pub(crate) struct FoundryBridgeCursorRecord {
     pub(crate) stream_key: String,
     pub(crate) session_id: Uuid,
     pub(crate) cursor_value: String,
+    pub(crate) revision: i64,
     pub(crate) last_event_id: Option<String>,
     pub(crate) last_event_digest: Option<String>,
     pub(crate) last_triage_verdict: Option<String>,
@@ -43,6 +44,13 @@ pub(crate) struct UpsertFoundryBridgeCursor {
     pub(crate) stream_key: String,
     pub(crate) session_id: Uuid,
     pub(crate) cursor_value: String,
+    /// Optimistic CAS revision observed before polling the Foundry stream:
+    /// - `None` requires that no cursor row exists yet (inserts with `revision = 1`).
+    /// - `Some(rev)` requires `revision == rev` (updates atomically to `rev + 1`).
+    ///
+    /// Prevents slower overlapping ingestion requests from reverting a newer cursor
+    /// or overwriting newer duplicate/digest/cooldown triage state.
+    pub(crate) expected_revision: Option<i64>,
     pub(crate) last_event_id: Option<String>,
     pub(crate) last_event_digest: Option<String>,
     pub(crate) last_triage_verdict: Option<String>,
@@ -61,6 +69,7 @@ fn foundry_bridge_cursor_from_row(row: PgRow) -> Result<FoundryBridgeCursorRecor
         stream_key: row.try_get("stream_key")?,
         session_id: row.try_get("session_id")?,
         cursor_value: row.try_get("cursor_value")?,
+        revision: row.try_get("revision")?,
         last_event_id: row.try_get("last_event_id")?,
         last_event_digest: row.try_get("last_event_digest")?,
         last_triage_verdict: row.try_get("last_triage_verdict")?,
@@ -99,7 +108,7 @@ impl AppState {
             StoreBackend::Postgres(pool) => {
                 let row = sqlx::query(
                     "SELECT id, mcp_server_id, stream_kind, stream_key, session_id,
-                            cursor_value, last_event_id, last_event_digest, last_triage_verdict,
+                            cursor_value, revision, last_event_id, last_event_digest, last_triage_verdict,
                             dispatched_count, dropped_count, last_accepted_at, last_polled_at,
                             triage_state, created_at, updated_at
                      FROM foundry_bridge_cursors
@@ -155,7 +164,7 @@ impl AppState {
             StoreBackend::Postgres(pool) => {
                 let rows = sqlx::query(
                     "SELECT id, mcp_server_id, stream_kind, stream_key, session_id,
-                            cursor_value, last_event_id, last_event_digest, last_triage_verdict,
+                            cursor_value, revision, last_event_id, last_event_digest, last_triage_verdict,
                             dispatched_count, dropped_count, last_accepted_at, last_polled_at,
                             triage_state, created_at, updated_at
                      FROM foundry_bridge_cursors
@@ -178,6 +187,9 @@ impl AppState {
         }
     }
 
+    /// Commits cursor & triage state advancement using optimistic revision CAS so
+    /// slower overlapping ingestion requests can never revert a newer cursor or
+    /// clobber newer duplicate/digest/cooldown suppression history.
     pub(crate) async fn upsert_foundry_bridge_cursor(
         &self,
         input: UpsertFoundryBridgeCursor,
@@ -203,97 +215,162 @@ impl AppState {
                             && cursor.session_id == input.session_id
                     })
                     .map(|cursor| cursor.id);
-                if let Some(id) = existing_id
-                    && let Some(cursor) = store.foundry_bridge_cursors.get_mut(&id)
-                {
-                    cursor.cursor_value = input.cursor_value;
-                    if input.last_event_id.is_some() {
-                        cursor.last_event_id = input.last_event_id;
+                match (existing_id, input.expected_revision) {
+                    (Some(_), None) => Err(AppError::conflict(
+                        "stale foundry bridge cursor revision: concurrent ingestion already initialized stream cursor",
+                    )),
+                    (None, Some(_)) => Err(AppError::conflict(
+                        "stale foundry bridge cursor revision: expected stream cursor no longer exists",
+                    )),
+                    (Some(id), Some(expected_rev)) => {
+                        let cursor =
+                            store.foundry_bridge_cursors.get_mut(&id).ok_or_else(|| {
+                                AppError::not_found("foundry bridge cursor not found")
+                            })?;
+                        if cursor.revision != expected_rev {
+                            return Err(AppError::conflict(format!(
+                                "stale foundry bridge cursor revision: expected {expected_rev}, current {}",
+                                cursor.revision
+                            )));
+                        }
+                        cursor.cursor_value = input.cursor_value;
+                        cursor.revision = cursor.revision.saturating_add(1);
+                        if input.last_event_id.is_some() {
+                            cursor.last_event_id = input.last_event_id;
+                        }
+                        if input.last_event_digest.is_some() {
+                            cursor.last_event_digest = input.last_event_digest;
+                        }
+                        if input.last_triage_verdict.is_some() {
+                            cursor.last_triage_verdict = input.last_triage_verdict;
+                        }
+                        cursor.dispatched_count =
+                            cursor.dispatched_count.saturating_add(dispatched_delta);
+                        cursor.dropped_count = cursor.dropped_count.saturating_add(dropped_delta);
+                        if input.last_accepted_at.is_some() {
+                            cursor.last_accepted_at = input.last_accepted_at;
+                        }
+                        cursor.last_polled_at = input.last_polled_at.or(Some(now));
+                        cursor.triage_state = triage_state;
+                        cursor.updated_at = now;
+                        Ok(cursor.clone())
                     }
-                    if input.last_event_digest.is_some() {
-                        cursor.last_event_digest = input.last_event_digest;
+                    (None, None) => {
+                        let record = FoundryBridgeCursorRecord {
+                            id: Uuid::new_v4(),
+                            mcp_server_id: input.mcp_server_id,
+                            stream_kind: input.stream_kind,
+                            stream_key: input.stream_key,
+                            session_id: input.session_id,
+                            cursor_value: input.cursor_value,
+                            revision: 1,
+                            last_event_id: input.last_event_id,
+                            last_event_digest: input.last_event_digest,
+                            last_triage_verdict: input.last_triage_verdict,
+                            dispatched_count: dispatched_delta,
+                            dropped_count: dropped_delta,
+                            last_accepted_at: input.last_accepted_at,
+                            last_polled_at: input.last_polled_at.or(Some(now)),
+                            triage_state,
+                            created_at: now,
+                            updated_at: now,
+                        };
+                        store
+                            .foundry_bridge_cursors
+                            .insert(record.id, record.clone());
+                        Ok(record)
                     }
-                    if input.last_triage_verdict.is_some() {
-                        cursor.last_triage_verdict = input.last_triage_verdict;
-                    }
-                    cursor.dispatched_count =
-                        cursor.dispatched_count.saturating_add(dispatched_delta);
-                    cursor.dropped_count = cursor.dropped_count.saturating_add(dropped_delta);
-                    if input.last_accepted_at.is_some() {
-                        cursor.last_accepted_at = input.last_accepted_at;
-                    }
-                    cursor.last_polled_at = input.last_polled_at.or(Some(now));
-                    cursor.triage_state = triage_state;
-                    cursor.updated_at = now;
-                    return Ok(cursor.clone());
                 }
-                let record = FoundryBridgeCursorRecord {
-                    id: Uuid::new_v4(),
-                    mcp_server_id: input.mcp_server_id,
-                    stream_kind: input.stream_kind,
-                    stream_key: input.stream_key,
-                    session_id: input.session_id,
-                    cursor_value: input.cursor_value,
-                    last_event_id: input.last_event_id,
-                    last_event_digest: input.last_event_digest,
-                    last_triage_verdict: input.last_triage_verdict,
-                    dispatched_count: dispatched_delta,
-                    dropped_count: dropped_delta,
-                    last_accepted_at: input.last_accepted_at,
-                    last_polled_at: input.last_polled_at.or(Some(now)),
-                    triage_state,
-                    created_at: now,
-                    updated_at: now,
-                };
-                store
-                    .foundry_bridge_cursors
-                    .insert(record.id, record.clone());
-                Ok(record)
             }
             StoreBackend::Postgres(pool) => {
-                let row = sqlx::query(
-                    "INSERT INTO foundry_bridge_cursors (
-                        id, tenant_id, mcp_server_id, stream_kind, stream_key, session_id,
-                        cursor_value, last_event_id, last_event_digest, last_triage_verdict,
-                        dispatched_count, dropped_count, last_accepted_at, last_polled_at,
-                        triage_state, created_at, updated_at
+                let tenant_id = self.current_tenant_id();
+                let row = match input.expected_revision {
+                    None => sqlx::query(
+                        "INSERT INTO foundry_bridge_cursors (
+                            id, tenant_id, mcp_server_id, stream_kind, stream_key, session_id,
+                            cursor_value, revision, last_event_id, last_event_digest, last_triage_verdict,
+                            dispatched_count, dropped_count, last_accepted_at, last_polled_at,
+                            triage_state, created_at, updated_at
+                        )
+                        VALUES ($1, $2, $3, $4, $5, $6, $7, 1, $8, $9, $10, $11, $12, $13, $14, $15, $16, $16)
+                        ON CONFLICT (tenant_id, mcp_server_id, stream_kind, stream_key, session_id)
+                        DO NOTHING
+                        RETURNING id, mcp_server_id, stream_kind, stream_key, session_id,
+                                  cursor_value, revision, last_event_id, last_event_digest, last_triage_verdict,
+                                  dispatched_count, dropped_count, last_accepted_at, last_polled_at,
+                                  triage_state, created_at, updated_at",
                     )
-                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $16)
-                    ON CONFLICT (tenant_id, mcp_server_id, stream_kind, stream_key, session_id)
-                    DO UPDATE SET
-                        cursor_value = EXCLUDED.cursor_value,
-                        last_event_id = COALESCE(EXCLUDED.last_event_id, foundry_bridge_cursors.last_event_id),
-                        last_event_digest = COALESCE(EXCLUDED.last_event_digest, foundry_bridge_cursors.last_event_digest),
-                        last_triage_verdict = COALESCE(EXCLUDED.last_triage_verdict, foundry_bridge_cursors.last_triage_verdict),
-                        dispatched_count = foundry_bridge_cursors.dispatched_count + EXCLUDED.dispatched_count,
-                        dropped_count = foundry_bridge_cursors.dropped_count + EXCLUDED.dropped_count,
-                        last_accepted_at = COALESCE(EXCLUDED.last_accepted_at, foundry_bridge_cursors.last_accepted_at),
-                        last_polled_at = COALESCE(EXCLUDED.last_polled_at, now()),
-                        triage_state = EXCLUDED.triage_state,
-                        updated_at = EXCLUDED.updated_at
-                    RETURNING id, mcp_server_id, stream_kind, stream_key, session_id,
-                              cursor_value, last_event_id, last_event_digest, last_triage_verdict,
-                              dispatched_count, dropped_count, last_accepted_at, last_polled_at,
-                              triage_state, created_at, updated_at",
-                )
-                .bind(Uuid::new_v4())
-                .bind(self.current_tenant_id())
-                .bind(input.mcp_server_id)
-                .bind(&input.stream_kind)
-                .bind(&input.stream_key)
-                .bind(input.session_id)
-                .bind(&input.cursor_value)
-                .bind(input.last_event_id.as_deref())
-                .bind(input.last_event_digest.as_deref())
-                .bind(input.last_triage_verdict.as_deref())
-                .bind(dispatched_delta)
-                .bind(dropped_delta)
-                .bind(input.last_accepted_at)
-                .bind(input.last_polled_at.or(Some(now)))
-                .bind(&triage_state)
-                .bind(now)
-                .fetch_one(pool)
-                .await?;
+                    .bind(Uuid::new_v4())
+                    .bind(tenant_id)
+                    .bind(input.mcp_server_id)
+                    .bind(&input.stream_kind)
+                    .bind(&input.stream_key)
+                    .bind(input.session_id)
+                    .bind(&input.cursor_value)
+                    .bind(input.last_event_id.as_deref())
+                    .bind(input.last_event_digest.as_deref())
+                    .bind(input.last_triage_verdict.as_deref())
+                    .bind(dispatched_delta)
+                    .bind(dropped_delta)
+                    .bind(input.last_accepted_at)
+                    .bind(input.last_polled_at.or(Some(now)))
+                    .bind(&triage_state)
+                    .bind(now)
+                    .fetch_optional(pool)
+                    .await?
+                    .ok_or_else(|| {
+                        AppError::conflict(
+                            "stale foundry bridge cursor revision: concurrent ingestion already initialized stream cursor",
+                        )
+                    })?,
+                    Some(expected_rev) => sqlx::query(
+                        "UPDATE foundry_bridge_cursors
+                         SET cursor_value = $6,
+                             revision = foundry_bridge_cursors.revision + 1,
+                             last_event_id = COALESCE($7, foundry_bridge_cursors.last_event_id),
+                             last_event_digest = COALESCE($8, foundry_bridge_cursors.last_event_digest),
+                             last_triage_verdict = COALESCE($9, foundry_bridge_cursors.last_triage_verdict),
+                             dispatched_count = foundry_bridge_cursors.dispatched_count + $10,
+                             dropped_count = foundry_bridge_cursors.dropped_count + $11,
+                             last_accepted_at = COALESCE($12, foundry_bridge_cursors.last_accepted_at),
+                             last_polled_at = COALESCE($13, now()),
+                             triage_state = $14,
+                             updated_at = $15
+                         WHERE tenant_id = $1
+                           AND mcp_server_id = $2
+                           AND stream_kind = $3
+                           AND stream_key = $4
+                           AND session_id = $5
+                           AND revision = $16
+                         RETURNING id, mcp_server_id, stream_kind, stream_key, session_id,
+                                   cursor_value, revision, last_event_id, last_event_digest, last_triage_verdict,
+                                   dispatched_count, dropped_count, last_accepted_at, last_polled_at,
+                                   triage_state, created_at, updated_at",
+                    )
+                    .bind(tenant_id)
+                    .bind(input.mcp_server_id)
+                    .bind(&input.stream_kind)
+                    .bind(&input.stream_key)
+                    .bind(input.session_id)
+                    .bind(&input.cursor_value)
+                    .bind(input.last_event_id.as_deref())
+                    .bind(input.last_event_digest.as_deref())
+                    .bind(input.last_triage_verdict.as_deref())
+                    .bind(dispatched_delta)
+                    .bind(dropped_delta)
+                    .bind(input.last_accepted_at)
+                    .bind(input.last_polled_at.or(Some(now)))
+                    .bind(&triage_state)
+                    .bind(now)
+                    .bind(expected_rev)
+                    .fetch_optional(pool)
+                    .await?
+                    .ok_or_else(|| {
+                        AppError::conflict(format!(
+                            "stale foundry bridge cursor revision: expected {expected_rev}, concurrent ingestion already advanced stream cursor"
+                        ))
+                    })?,
+                };
                 foundry_bridge_cursor_from_row(row)
             }
         }

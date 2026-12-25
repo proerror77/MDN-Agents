@@ -165,6 +165,7 @@ const HARNESS_EVENT_TYPES: &[&str] = &[
     "context_packet.refresh_completed",
     "foundry.ontology_changes",
     "foundry.machinery_replanned",
+    "foundry.bridge.event",
 ];
 const HARNESS_GOAL_TYPES: &[&str] = &[
     "session.goal.created",
@@ -176,8 +177,11 @@ const HARNESS_REFRESH_TYPES: &[&str] = &[
     "context_packet.refresh_deferred",
     "context_packet.refresh_completed",
 ];
-const HARNESS_FOUNDRY_CHANGE_TYPES: &[&str] =
-    &["foundry.ontology_changes", "foundry.machinery_replanned"];
+const HARNESS_FOUNDRY_CHANGE_TYPES: &[&str] = &[
+    "foundry.ontology_changes",
+    "foundry.machinery_replanned",
+    "foundry.bridge.event",
+];
 
 pub(crate) struct HarnessEventHistory {
     pub(crate) event_count: usize,

@@ -221,7 +221,30 @@ async fn run_session_loop_job_as_worker(
     let job = state.get_session_loop_job(id).await?;
     enforce_worker_environment_binding(state, headers, job.session_id, job.environment_id).await?;
     enforce_worker_pool_binding(state, headers, job.session_id, job.environment_id).await?;
-    let running = state.start_session_loop_job(id, worker_id).await?;
+    let running = if job.status == crate::SessionLoopJobStatus::Running
+        && job
+            .lease_expires_at
+            .is_some_and(|expires_at| expires_at > chrono::Utc::now())
+    {
+        if job.worker_id.as_deref() == Some(worker_id) {
+            // Claim-aware execution: validate live ownership via lease renewal without
+            // calling start_session_loop_job or consuming an extra attempt.
+            state
+                .renew_session_loop_job_lease(
+                    job.id,
+                    worker_id,
+                    job.attempt_count,
+                    crate::worker_execution_runtime::WORKER_JOB_LEASE_SECONDS,
+                )
+                .await?
+        } else {
+            return Err(AppError::conflict(
+                "session loop job is currently claimed by another worker",
+            ));
+        }
+    } else {
+        state.start_session_loop_job(id, worker_id).await?
+    };
     if !session_accepts_worker_execution(state, job.session_id).await? {
         let outcome = crate::resume_recorded_workflow_completion(state, &running)
             .await?
@@ -290,7 +313,35 @@ async fn run_execution_job_as_worker(
     if job.status == ExecutionJobStatus::Executing {
         return recover_expired_execution_with_durable_outcome(state, &job, worker_id).await;
     }
-    let finished = run_execution_job_with_lease_renewal(state, id, worker_id).await?;
+    let finished = if job.status == ExecutionJobStatus::Running
+        && job
+            .lease_expires_at
+            .is_some_and(|expires_at| expires_at > chrono::Utc::now())
+    {
+        if job.worker_id.as_deref() == Some(worker_id) {
+            // Claim-aware execution: validate live ownership via lease renewal without
+            // calling start or consuming an extra attempt.
+            let renewed = state
+                .execution_queue
+                .renew_started(
+                    job.id,
+                    worker_id,
+                    job.claim_generation,
+                    crate::worker_execution_runtime::WORKER_JOB_LEASE_SECONDS,
+                )
+                .await?;
+            crate::worker_execution_runtime::run_claimed_execution_job_with_lease_renewal(
+                state, renewed, worker_id,
+            )
+            .await?
+        } else {
+            return Err(AppError::conflict(
+                "execution job is currently claimed by another worker",
+            ));
+        }
+    } else {
+        run_execution_job_with_lease_renewal(state, id, worker_id).await?
+    };
     if finished.status == ExecutionJobStatus::CancelRequested {
         return finalize_execution_cancellation(state, &finished).await;
     }
@@ -424,6 +475,48 @@ async fn ensure_execution_cancellation_claim(
     }
 }
 
+async fn resolve_worker_fair_share_scope(
+    state: &AppState,
+    principal: &crate::Principal,
+    headers: &HeaderMap,
+) -> Result<crate::worker_fairshare::WorkerFairShareScope, AppError> {
+    let has_worker_scope = worker_scope_headers_present(headers)?;
+    if principal.roles.contains(&Role::Worker)
+        && worker_environment_scope_required()
+        && !has_worker_scope
+    {
+        return Err(AppError::bad_request(
+            "worker polling requires x-mdn-agents-environment-id or x-mdn-agents-worker-pool",
+        ));
+    }
+    let worker_environment_id = worker_environment_id_from_headers(headers)?;
+    let worker_pool = worker_pool_from_headers(headers);
+    let worker_pool_environment_ids =
+        worker_pool_environment_ids(state, worker_pool.as_deref()).await?;
+    let visible_session_ids = visible_session_ids_for_principal(state, principal).await?;
+
+    let environment_filter = if let Some(env_id) = worker_environment_id {
+        if worker_pool.is_some() && !worker_pool_environment_ids.contains(&env_id) {
+            crate::store_session_loop_jobs::WorkerEnvironmentFilter::Pool(Vec::new())
+        } else {
+            crate::store_session_loop_jobs::WorkerEnvironmentFilter::Exact(env_id)
+        }
+    } else if worker_pool.is_some() {
+        crate::store_session_loop_jobs::WorkerEnvironmentFilter::Pool(
+            worker_pool_environment_ids.into_iter().collect(),
+        )
+    } else if !has_worker_scope && worker_environment_scope_required() {
+        crate::store_session_loop_jobs::WorkerEnvironmentFilter::UnscopedOnly
+    } else {
+        crate::store_session_loop_jobs::WorkerEnvironmentFilter::Any
+    };
+
+    Ok(crate::worker_fairshare::WorkerFairShareScope {
+        visible_session_ids,
+        environment_filter,
+    })
+}
+
 async fn claim_next_execution_job_route(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -438,15 +531,17 @@ async fn claim_next_execution_job_route(
         ));
     }
     let worker_id = trusted_worker_id(&headers)?;
+    let scope = resolve_worker_fair_share_scope(&state, &principal, &headers).await?;
     let StoreBackend::Postgres(pool) = &state.store else {
         return Ok(Json(json!({"claimed": false, "job": Value::Null})));
     };
     let config = crate::worker_fairshare::WorkerBulkheadConfig::from_env();
-    let claimed = crate::worker_fairshare::claim_next_execution_job_fair_share(
+    let claimed = crate::worker_fairshare::claim_next_execution_job_fair_share_scoped(
         pool,
         &worker_id,
         &[state.current_tenant_id()],
         config,
+        Some(&scope),
     )
     .await?;
     Ok(Json(match claimed {
@@ -473,15 +568,17 @@ async fn claim_next_session_loop_job_route(
         ));
     }
     let worker_id = trusted_worker_id(&headers)?;
+    let scope = resolve_worker_fair_share_scope(&state, &principal, &headers).await?;
     let StoreBackend::Postgres(pool) = &state.store else {
         return Ok(Json(json!({"claimed": false, "job": Value::Null})));
     };
     let config = crate::worker_fairshare::WorkerBulkheadConfig::from_env();
-    let claimed = crate::worker_fairshare::claim_next_session_loop_job_fair_share(
+    let claimed = crate::worker_fairshare::claim_next_session_loop_job_fair_share_scoped(
         pool,
         &worker_id,
         &[state.current_tenant_id()],
         config,
+        Some(&scope),
     )
     .await?;
     Ok(Json(match claimed {

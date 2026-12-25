@@ -118,6 +118,7 @@ fn foundry_bridge_cursors_and_worker_fairshare_migration_enforces_rls_and_indexe
         "../../../../db/migrations/0108_foundry_bridge_cursors_and_worker_fairshare.sql"
     );
     assert!(migration.contains("CREATE TABLE IF NOT EXISTS foundry_bridge_cursors"));
+    assert!(migration.contains("revision BIGINT NOT NULL DEFAULT 0"));
     assert!(migration.contains("ALTER TABLE foundry_bridge_cursors ENABLE ROW LEVEL SECURITY"));
     assert!(migration.contains("ALTER TABLE foundry_bridge_cursors FORCE ROW LEVEL SECURITY"));
     assert!(migration.contains("CREATE POLICY tenant_isolation_foundry_bridge_cursors"));
