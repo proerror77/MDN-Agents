@@ -9,6 +9,7 @@ on:
       - "release/three-repo-manifest.json"
       - "scripts/verify-three-repo-live-gate.mjs"
       - "scripts/lib/three-repo-live-gate-foundry-runtime.mjs"
+      - "scripts/lib/three-repo-live-gate-foundry-pages.mjs"
       - "scripts/pack-apollo-release.mjs"
       - "scripts/pack-apollo-release.test.mjs"
       - "deploy/apollo/**"
@@ -30,6 +31,8 @@ permissions:
   contents: read
 
 env:
+  # Additional candidate for native event reads. Keep the official release manifest pinned separately.
+  MDN_EVENT_PAGE_FOUNDRY_SHA: "75eb6044c801e6184e7e4a501e6c6cc792729903"
   CARGO_INCREMENTAL: "0"
   CARGO_TERM_COLOR: always
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
@@ -82,10 +85,12 @@ jobs:
           FOUNDRY_SHA="$(node -e 'const m=JSON.parse(require("fs").readFileSync("release/three-repo-manifest.json","utf8")); console.log(m.repos.mdnFoundry.sha)')"
           APOLLO_REPO="$(node -e 'const m=JSON.parse(require("fs").readFileSync("release/three-repo-manifest.json","utf8")); console.log(m.repos.mdnApollo.repository)')"
           APOLLO_SHA="$(node -e 'const m=JSON.parse(require("fs").readFileSync("release/three-repo-manifest.json","utf8")); console.log(m.repos.mdnApollo.sha)')"
-          echo "foundry_repo=${FOUNDRY_REPO}" >> "$GITHUB_OUTPUT"
-          echo "foundry_sha=${FOUNDRY_SHA}" >> "$GITHUB_OUTPUT"
-          echo "apollo_repo=${APOLLO_REPO}" >> "$GITHUB_OUTPUT"
-          echo "apollo_sha=${APOLLO_SHA}" >> "$GITHUB_OUTPUT"
+          {
+            echo "foundry_repo=${FOUNDRY_REPO}"
+            echo "foundry_sha=${FOUNDRY_SHA}"
+            echo "apollo_repo=${APOLLO_REPO}"
+            echo "apollo_sha=${APOLLO_SHA}"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Checkout pinned MDN-Foundry
         uses: actions/checkout@v6
@@ -93,6 +98,14 @@ jobs:
           repository: ${{ steps.manifest.outputs.foundry_repo }}
           ref: ${{ steps.manifest.outputs.foundry_sha }}
           path: _siblings/MDN-Foundry
+
+      - name: Checkout native event-page provider
+        uses: actions/checkout@v6
+        with:
+          repository: ${{ steps.manifest.outputs.foundry_repo }}
+          ref: ${{ env.MDN_EVENT_PAGE_FOUNDRY_SHA }}
+          path: _siblings/MDN-Foundry-events
+          persist-credentials: false
 
       - name: Checkout pinned MDN-Apollo
         uses: actions/checkout@v6
@@ -104,6 +117,13 @@ jobs:
       - name: Install and build MDN-Foundry
         working-directory: _siblings/MDN-Foundry
         run: |
+          npm ci
+          npm run build
+
+      - name: Build native event-page provider
+        working-directory: _siblings/MDN-Foundry-events
+        run: |
+          test "$(git rev-parse HEAD)" = "$MDN_EVENT_PAGE_FOUNDRY_SHA"
           npm ci
           npm run build
 
@@ -133,6 +153,7 @@ jobs:
       - name: Run zero-skip 3-repo live integration gate
         env:
           MDN_FOUNDRY_DIR: ${{ github.workspace }}/_siblings/MDN-Foundry
+          MDN_EVENT_PAGE_FOUNDRY_DIR: ${{ github.workspace }}/_siblings/MDN-Foundry-events
           MDN_APOLLO_DIR: ${{ github.workspace }}/_siblings/MDN-Apollo
           THREE_REPO_GATE_POSTGRES_URL: postgres://postgres:synthetic-only@127.0.0.1:5432/postgres
           THREE_REPO_GATE_VAULT_ADDR: http://127.0.0.1:8200
@@ -156,7 +177,13 @@ jobs:
               durationMs: r.durationMs,
               scenarios: r.scenarios.map(s => ({ name: s.name, status: s.status, durationMs: s.durationMs })),
             }, null, 2));
-            if (r.status !== "passed" || r.failedScenarios !== 0 || r.skippedScenarios !== 0 || r.passedScenarios < 9) {
+            const native = r.scenarios.find(s => s.name === "1.6_native_foundry_event_pages");
+            if (r.status !== "passed" || r.failedScenarios !== 0 || r.skippedScenarios !== 0 ||
+                r.passedScenarios !== r.scenarios.length || new Set(r.scenarios.map(s => s.name)).size < 10 ||
+                r.scenarios.some(s => s.status !== "passed") ||
+                r.repos.mdnFoundryEventPages?.sha !== process.env.MDN_EVENT_PAGE_FOUNDRY_SHA ||
+                native?.details?.sessionEvents !== 6 || native.details.replayedWakes !== 4 ||
+                Object.keys(native.details.cursors).length !== 3) {
               process.exit(1);
             }
           '

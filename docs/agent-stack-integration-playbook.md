@@ -147,6 +147,21 @@ node scripts/verify-ui-api-truth-gate.mjs
 node scripts/verify-three-repo-live-gate.mjs
 ```
 
+CI runs the release matrix plus a separate Foundry candidate for native event reads.
+For the same local coverage, set `MDN_EVENT_PAGE_FOUNDRY_SHA` to the exact candidate
+commit in `.github/workflows/three-repo-live-gate.yml` and `MDN_EVENT_PAGE_FOUNDRY_DIR`
+to its checkout after `npm ci && npm run build`. Keep `MDN_FOUNDRY_DIR` and
+`MDN_APOLLO_DIR` on the official manifest pins. With both candidate variables unset,
+a non-CI run covers only the original release matrix. The candidate scenario pulls
+change, process and receipt pages through the MCP gateway with a read-only principal.
+The fixture selects the `/mcp/admin` tool profile because the default `agent-core`
+profile exposes neither event reader and `ingest` exposes only inbound receipts.
+The synthetic principal has only `ontology:read` and `tasks:read` scopes. Agents
+restricts the server to `ontology_list_change_subscriptions` and
+`ontology_inbound_listener_deliveries`. The gate checks persisted cursors,
+a final empty poll and push replay into the same session while the queue worker
+is stopped. It makes no production readiness claim.
+
 ### `MDN-Foundry` (Waves 1, 3, 4)
 
 ```bash
