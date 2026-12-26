@@ -16,7 +16,7 @@ use crate::{
     AppError, AppState, McpServerRecord, Principal,
     canonical_json::jcs_string,
     deterministic_record_id,
-    foundry_bridge::{validate_foundry_bounded_text, validate_governed_foundry_server},
+    foundry_bridge::validate_governed_foundry_server,
     mcp_gateway::{StreamableHttpMcpTraceContext, call_streamable_http_mcp_tool},
     new_audit_log, project_session_event_to_loop, resolve_mcp_runtime_secrets,
     secrets::SecretValue,
@@ -25,13 +25,11 @@ use crate::{
 
 pub(crate) const FOUNDRY_TOOL_INBOUND_LISTENER_DELIVERIES: &str =
     "ontology_inbound_listener_deliveries";
-pub(crate) const FOUNDRY_TOOL_SUBSCRIBE_CHANGES: &str = "subscribe_changes";
-pub(crate) const FOUNDRY_TOOL_WATCH_MACHINERY_PROCESS: &str = "watch_machinery_process";
+pub(crate) const FOUNDRY_TOOL_LIST_CHANGE_SUBSCRIPTIONS: &str =
+    "ontology_list_change_subscriptions";
 
 pub(crate) const FOUNDRY_BRIDGE_INGESTED_EVENT_TYPE: &str = "foundry.bridge.event";
-const MAX_BRIDGE_STREAM_KEY_LEN: usize = 256;
-const MAX_BRIDGE_CURSOR_LEN: usize = 4096;
-const MAX_BRIDGE_BATCH_LIMIT: u32 = 250;
+const MAX_BRIDGE_BATCH_LIMIT: u32 = 100;
 const DEFAULT_BRIDGE_BATCH_LIMIT: u32 = 50;
 const MAX_TRIAGE_RECENT_ENTRIES: usize = 256;
 
@@ -69,27 +67,32 @@ impl FoundryEventStreamKind {
     pub(crate) fn default_mcp_tool(self) -> &'static str {
         match self {
             Self::InboundListeners => FOUNDRY_TOOL_INBOUND_LISTENER_DELIVERIES,
-            Self::SubscribeChanges => FOUNDRY_TOOL_SUBSCRIBE_CHANGES,
-            Self::WatchMachineryProcess => FOUNDRY_TOOL_WATCH_MACHINERY_PROCESS,
+            Self::SubscribeChanges | Self::WatchMachineryProcess => {
+                FOUNDRY_TOOL_LIST_CHANGE_SUBSCRIPTIONS
+            }
         }
     }
 
-    pub(crate) fn allowed_mcp_tools(self) -> &'static [&'static str] {
-        match self {
-            Self::InboundListeners => &[
-                FOUNDRY_TOOL_INBOUND_LISTENER_DELIVERIES,
-                "inbound_listeners",
-                "InboundListeners",
-            ],
-            Self::SubscribeChanges => {
-                &[FOUNDRY_TOOL_SUBSCRIBE_CHANGES, "ontology_subscribe_changes"]
-            }
-            Self::WatchMachineryProcess => &[
-                FOUNDRY_TOOL_WATCH_MACHINERY_PROCESS,
-                "ontology_watch_machinery_process",
-                "ontology_machinery_processes",
-            ],
+    fn read_args(self, key: &str, limit: u32, cursor: &str) -> Value {
+        let mut page = json!({"version":1});
+        if !cursor.is_empty() {
+            page["cursor"] = json!(cursor);
         }
+        match self {
+            Self::InboundListeners => json!({"listenerId":key,"limit":limit,"eventPage":page}),
+            Self::SubscribeChanges | Self::WatchMachineryProcess => {
+                page["subscriptionId"] = json!(key);
+                page["streamKind"] = json!(self.as_str());
+                page["limit"] = json!(limit);
+                json!({"eventPage":page})
+            }
+        }
+    }
+
+    fn cursor_position(self, key: &str, cursor: &str) -> Option<u64> {
+        let suffix = cursor.strip_prefix(&format!("v1:{}:{key}:", self.as_str()))?;
+        let position: u64 = suffix.parse().ok()?;
+        (suffix == position.to_string() && position <= i64::MAX as u64).then_some(position)
     }
 
     pub(crate) fn default_session_event_type(self) -> &'static str {
@@ -696,6 +699,7 @@ pub(crate) fn global_foundry_bridge_triage_metrics() -> &'static FoundryBridgeTr
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct IngestFoundryBridgeEventsRequest {
     pub(crate) mcp_server_id: Uuid,
     pub(crate) session_id: Uuid,
@@ -776,17 +780,8 @@ fn extract_string_field(obj: &Map<String, Value>, keys: &[&str]) -> Option<Strin
     None
 }
 
-fn normalize_foundry_stream_events(
-    stream_kind: FoundryEventStreamKind,
-    response: &Value,
-) -> Result<(Vec<NormalizedFoundryStreamEvent>, Option<String>, bool), AppError> {
-    let Some(obj) = response.as_object() else {
-        return Err(AppError::bad_gateway(
-            "Foundry bridge stream response must be a JSON object",
-        ));
-    };
-    let degraded = obj
-        .get("degraded")
+fn degraded_page(obj: &Value) -> bool {
+    obj.get("degraded")
         .and_then(Value::as_bool)
         .unwrap_or(false)
         || obj
@@ -803,34 +798,13 @@ fn normalize_foundry_stream_events(
                 s.trim().to_ascii_lowercase().as_str(),
                 "degraded" | "partial" | "error" | "failed"
             )
-        });
+        })
+}
 
-    let next_cursor = extract_string_field(
-        obj,
-        &[
-            "next_cursor",
-            "nextCursor",
-            "cursor",
-            "through",
-            "high_watermark",
-            "highWatermark",
-        ],
-    );
-
-    let raw_items = obj
-        .get("events")
-        .or_else(|| obj.get("deliveries"))
-        .or_else(|| obj.get("changes"))
-        .or_else(|| obj.get("transitions"))
-        .or_else(|| obj.get("items"))
-        .or_else(|| obj.get("processes"))
-        .and_then(Value::as_array)
-        .ok_or_else(|| {
-            AppError::bad_gateway(
-                "Foundry bridge stream response missing events/deliveries/changes/items array",
-            )
-        })?;
-
+fn normalize_foundry_stream_events(
+    stream_kind: FoundryEventStreamKind,
+    raw_items: &[Value],
+) -> Result<Vec<NormalizedFoundryStreamEvent>, AppError> {
     let mut normalized = Vec::with_capacity(raw_items.len());
     for (idx, item) in raw_items.iter().enumerate() {
         let Some(item_obj) = item.as_object() else {
@@ -922,7 +896,87 @@ fn normalize_foundry_stream_events(
         });
     }
 
-    Ok((normalized, next_cursor, degraded))
+    Ok(normalized)
+}
+
+// A page is an atomic validation unit. Never append the valid prefix of an
+// invalid page, and never use a batch watermark beyond its last durable event.
+fn validate_event_page(
+    kind: FoundryEventStreamKind,
+    key: &str,
+    limit: u32,
+    cursor_before: &str,
+    page: &Value,
+) -> Result<(Vec<NormalizedFoundryStreamEvent>, String), AppError> {
+    let invalid = || AppError::bad_gateway("invalid or mismatched Foundry event page");
+    if page["schemaVersion"] != "foundry_event_page.v1"
+        || page["streamKind"] != kind.as_str()
+        || page["streamKey"] != key
+    {
+        return Err(invalid());
+    }
+    let items = page["events"].as_array().ok_or_else(invalid)?;
+    let has_more = page["hasMore"].as_bool().ok_or_else(invalid)?;
+    if items.len() > limit as usize || (has_more && items.is_empty()) {
+        return Err(invalid());
+    }
+    let events = normalize_foundry_stream_events(kind, items)?;
+    let mut previous = kind.cursor_position(key, cursor_before);
+    let mut seen = HashSet::new();
+    let mut last = cursor_before;
+    for (event, raw) in events.iter().zip(items) {
+        let cursor = raw["cursor"].as_str().ok_or_else(invalid)?;
+        let position = kind.cursor_position(key, cursor).ok_or_else(invalid)?;
+        if previous.is_some_and(|p| position <= p)
+            || event.cursor.as_deref() != Some(cursor)
+            || raw["eventId"] != event.event_id
+            || raw["eventType"] != event.event_type
+            || !seen.insert(&event.event_id)
+            || !raw["payload"].is_object()
+        {
+            return Err(invalid());
+        }
+        let payload = &event.payload;
+        match kind {
+            FoundryEventStreamKind::InboundListeners => {
+                if event.event_type != "inbound_delivery"
+                    || event.event_id.chars().count() > 200
+                    || event.event_id.chars().any(char::is_control)
+                    || payload["listenerId"] != key
+                    || payload["deliveryId"] != event.event_id
+                    || !matches!(
+                        payload["state"].as_str(),
+                        Some("accepted" | "enqueued" | "rejected" | "dead_letter")
+                    )
+                {
+                    return Err(invalid());
+                }
+            }
+            FoundryEventStreamKind::SubscribeChanges
+            | FoundryEventStreamKind::WatchMachineryProcess => {
+                if payload["subscription"] != key
+                    || payload["event"] != event.event_type
+                    || payload["commits"]["after"] != position.to_string()
+                    || payload["request_id"] != format!("subscription:{key}:{position}")
+                {
+                    return Err(invalid());
+                }
+                crate::validate_and_canonicalize_foundry_change_wake(
+                    kind.default_session_event_type(),
+                    payload,
+                    Some(&event.event_id),
+                    None,
+                )
+                .map_err(|_| invalid())?;
+            }
+        }
+        previous = Some(position);
+        last = cursor;
+    }
+    if page["nextCursor"] != last {
+        return Err(invalid());
+    }
+    Ok((events, last.to_owned()))
 }
 
 pub(crate) async fn ingest_foundry_bridge_events(
@@ -931,25 +985,32 @@ pub(crate) async fn ingest_foundry_bridge_events(
     server: &McpServerRecord,
     input: IngestFoundryBridgeEventsRequest,
 ) -> Result<FoundryBridgeIngestResult, AppError> {
-    let stream_key =
-        validate_foundry_bounded_text(&input.stream_key, "stream_key", MAX_BRIDGE_STREAM_KEY_LEN)?;
-    let tool_name = match input
+    let stream_key = Uuid::parse_str(&input.stream_key)
+        .map_err(|_| {
+            AppError::bad_request("stream_key must be a subscription, watch or listener UUID")
+        })?
+        .to_string();
+    let tool_name = input.stream_kind.default_mcp_tool().to_string();
+    if input
         .tool_name
         .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .is_some_and(|name| name != tool_name)
+        || input
+            .stream_params
+            .as_ref()
+            .is_some_and(|params| !params.as_object().is_some_and(Map::is_empty))
     {
-        Some(custom) => {
-            if !input.stream_kind.allowed_mcp_tools().contains(&custom) {
-                return Err(AppError::bad_request(format!(
-                    "tool_name '{custom}' is not valid for Foundry stream_kind '{}'",
-                    input.stream_kind.as_str()
-                )));
-            }
-            custom.to_string()
-        }
-        None => input.stream_kind.default_mcp_tool().to_string(),
-    };
+        return Err(AppError::bad_request(
+            "native Foundry reads require the matching read-only tool and no stream_params",
+        ));
+    }
+    crate::readonly_wake::ensure_not_bridge(&principal.subject_id)?;
+    if principal.roles.contains(&crate::Role::ReadonlyWake) {
+        return Err(AppError::forbidden("bound ontology change required"));
+    }
+    if input.stream_kind != FoundryEventStreamKind::InboundListeners {
+        crate::authorize_foundry_change_wake_ingress(principal)?;
+    }
     let limit = input
         .limit
         .unwrap_or(DEFAULT_BRIDGE_BATCH_LIMIT)
@@ -959,6 +1020,13 @@ pub(crate) async fn ingest_foundry_bridge_events(
     let _session = state.get_session(input.session_id).await?;
     crate::readonly_wake::ensure_ordinary_session(state, input.session_id).await?;
     let server_cfg = validate_governed_foundry_server(server, &tool_name)?;
+    let annotations =
+        crate::mcp_gateway::discovered_tool_annotations_from_server(server, &tool_name);
+    if crate::mcp_gateway::is_ontology_mutating_mcp_tool(&tool_name, annotations.as_ref(), true) {
+        return Err(AppError::forbidden(
+            "Foundry event reads require a read-only MCP tool",
+        ));
+    }
     let secrets = resolve_mcp_runtime_secrets(state, server).await?;
     let bearer_token = secrets
         .bearer_token
@@ -977,74 +1045,39 @@ pub(crate) async fn ingest_foundry_bridge_events(
     let cursor_before = existing_cursor
         .as_ref()
         .map(|record| record.cursor_value.clone())
-        .or_else(|| {
-            input
-                .initial_cursor
-                .as_deref()
-                .map(str::trim)
-                .map(ToString::to_string)
-        })
+        .or(input.initial_cursor)
         .unwrap_or_default();
-    if cursor_before.len() > MAX_BRIDGE_CURSOR_LEN {
-        return Err(AppError::bad_request(format!(
-            "cursor exceeds maximum length of {MAX_BRIDGE_CURSOR_LEN} bytes"
-        )));
+    if !cursor_before.is_empty()
+        && input
+            .stream_kind
+            .cursor_position(&stream_key, &cursor_before)
+            .is_none()
+    {
+        return Err(AppError::bad_request(
+            "cursor must be a v1 cursor for this Foundry stream",
+        ));
     }
     let mut triage_state = existing_cursor
         .as_ref()
         .map(|record| FoundryBridgeTriageState::from_value(&record.triage_state))
         .unwrap_or_default();
 
-    let mut rpc_args = Map::new();
-    match input.stream_kind {
-        FoundryEventStreamKind::InboundListeners => {
-            rpc_args.insert("listenerId".to_string(), json!(stream_key));
-        }
-        FoundryEventStreamKind::SubscribeChanges => {
-            rpc_args.insert("subscriptionId".to_string(), json!(stream_key));
-        }
-        FoundryEventStreamKind::WatchMachineryProcess => {
-            rpc_args.insert("processId".to_string(), json!(stream_key));
-        }
-    }
-    rpc_args.insert("streamKey".to_string(), json!(stream_key));
-    rpc_args.insert("limit".to_string(), json!(limit));
-    if !cursor_before.is_empty() {
-        rpc_args.insert("cursor".to_string(), json!(cursor_before));
-        rpc_args.insert("after".to_string(), json!(cursor_before));
-    }
-    if let Some(Value::Object(extra)) = input.stream_params {
-        for (k, v) in extra {
-            if matches!(
-                k.as_str(),
-                "_ontology" | "_organizationId" | "organizationId"
-            ) {
-                continue;
-            }
-            rpc_args.entry(k).or_insert(v);
-        }
-    }
-
+    let rpc_args = input
+        .stream_kind
+        .read_args(&stream_key, limit, &cursor_before);
     let trace = StreamableHttpMcpTraceContext {
         tenant_id: Some(state.current_tenant_id()),
         session_id: Some(input.session_id),
         tool_call_id: None,
     };
-    let response = call_streamable_http_mcp_tool(
-        server_cfg,
-        &tool_name,
-        &Value::Object(rpc_args),
-        bearer_token,
-        &trace,
-    )
-    .await?;
+    let response =
+        call_streamable_http_mcp_tool(server_cfg, &tool_name, &rpc_args, bearer_token, &trace)
+            .await?;
 
-    let (events, batch_next_cursor, degraded) =
-        normalize_foundry_stream_events(input.stream_kind, &response.result)?;
     let now = Utc::now();
 
     // Fail-closed cursor rule: NEVER advance cursor on degraded/truncated/partial reads!
-    if degraded {
+    if degraded_page(&response.result) {
         global_foundry_bridge_triage_metrics().record_cursor_hold_degraded();
         return Ok(FoundryBridgeIngestResult {
             mcp_server_id: server.id,
@@ -1057,7 +1090,7 @@ pub(crate) async fn ingest_foundry_bridge_events(
             cursor_after: cursor_before,
             cursor_advanced: false,
             degraded_read: true,
-            fetched_count: events.len(),
+            fetched_count: response.result["events"].as_array().map_or(0, Vec::len),
             dispatched_count: 0,
             dropped_count: 0,
             llm_calls_made: 0,
@@ -1070,91 +1103,109 @@ pub(crate) async fn ingest_foundry_bridge_events(
         });
     }
 
+    let (events, committed_cursor) = validate_event_page(
+        input.stream_kind,
+        &stream_key,
+        limit,
+        &cursor_before,
+        &response.result,
+    )?;
     let fetched_count = events.len();
     let mut dispatched_count = 0usize;
     let mut dropped_count = 0usize;
     let mut triage_breakdown: HashMap<String, usize> = HashMap::new();
     let mut dispatched_event_ids = Vec::new();
     let mut outcomes = Vec::with_capacity(fetched_count);
-    let mut committed_cursor = cursor_before.clone();
     let mut last_event_id: Option<String> = None;
     let mut last_event_digest: Option<String> = None;
     let mut last_verdict: Option<String> = None;
     let mut last_accepted_at: Option<DateTime<Utc>> = None;
 
     for event in &events {
-        let mut candidate_state = triage_state.clone();
-        let outcome =
-            evaluate_foundry_event_triage(event, &input.triage_policy, &mut candidate_state, now);
+        let mut outcome =
+            evaluate_foundry_event_triage(event, &input.triage_policy, &mut triage_state, now);
 
         if outcome.verdict.is_dispatch() {
-            let deterministic_event_id = deterministic_record_id(
-                input.session_id,
-                "foundry-bridge-stream-event-v1",
-                &[
-                    server.id.to_string().as_str(),
-                    input.stream_kind.as_str(),
-                    stream_key.as_str(),
-                    event.event_id.as_str(),
-                ],
-            );
-            let event_payload = json!({
-                "source_system": "mdn-foundry",
-                "mcp_server_id": server.id,
-                "stream_kind": input.stream_kind.as_str(),
-                "stream_key": stream_key,
-                "external_event_id": event.event_id,
-                "external_event_type": event.event_type,
-                "object_type": event.object_type,
-                "object_id": event.object_id,
-                "cursor": event.cursor,
-                "priority": event.priority,
-                "changed_fields": event.changed_fields,
-                "payload_digest": outcome.payload_digest,
-                "triage_verdict": outcome.verdict.as_str(),
-                "payload": event.payload,
-            });
-            let stored = state
-                .append_event_once(
-                    deterministic_event_id,
-                    "system",
-                    Some(server.id),
-                    input.session_id,
-                    input.stream_kind.default_session_event_type(),
-                    event_payload,
-                )
-                .await?;
-            project_session_event_to_loop(state, &stored).await?;
-            dispatched_event_ids.push(stored.id);
-            dispatched_count += 1;
-            last_accepted_at = Some(now);
-        } else {
+            let (stored, replayed) =
+                if input.stream_kind == FoundryEventStreamKind::InboundListeners {
+                    let deterministic_event_id = deterministic_record_id(
+                        input.session_id,
+                        "foundry-bridge-stream-event-v1",
+                        &[
+                            server.id.to_string().as_str(),
+                            input.stream_kind.as_str(),
+                            stream_key.as_str(),
+                            event.event_id.as_str(),
+                        ],
+                    );
+                    let event_payload = json!({
+                        "source_system": "mdn-foundry",
+                        "mcp_server_id": server.id,
+                        "stream_kind": input.stream_kind.as_str(),
+                        "stream_key": stream_key,
+                        "external_event_id": event.event_id,
+                        "external_event_type": event.event_type,
+                        "object_type": event.object_type,
+                        "object_id": event.object_id,
+                        "cursor": event.cursor,
+                        "priority": event.priority,
+                        "changed_fields": event.changed_fields,
+                        "payload_digest": outcome.payload_digest,
+                        "triage_verdict": outcome.verdict.as_str(),
+                        "payload": event.payload,
+                    });
+                    let stored = state
+                        .append_event_once(
+                            deterministic_event_id,
+                            "system",
+                            Some(server.id),
+                            input.session_id,
+                            input.stream_kind.default_session_event_type(),
+                            event_payload,
+                        )
+                        .await?;
+                    (stored, false)
+                } else {
+                    // The same change can arrive by push and pull. Share the existing
+                    // wake identity, audit transaction and replay projection repair.
+                    crate::append_incoming_session_event_with_idempotency(
+                        state,
+                        input.session_id,
+                        crate::IncomingSessionEvent {
+                            event_type: input.stream_kind.default_session_event_type().to_string(),
+                            payload: event.payload.clone(),
+                        },
+                        Some(&event.event_id),
+                        None,
+                        Some(principal),
+                    )
+                    .await?
+                };
+            if !replayed || crate::session_accepts_worker_execution(state, input.session_id).await?
+            {
+                project_session_event_to_loop(state, &stored).await?;
+            }
+            if replayed {
+                outcome.verdict = FoundryBridgeTriageVerdict::DroppedDuplicate;
+                outcome.reason = "wake already accepted by this session".into();
+            } else {
+                dispatched_event_ids.push(stored.id);
+                dispatched_count += 1;
+                last_accepted_at = Some(now);
+            }
+        }
+        if !outcome.verdict.is_dispatch() {
             dropped_count += 1;
         }
 
-        // Only commit triage state & per-event cursor AFTER durable acceptance/triage succeeds.
-        triage_state = candidate_state;
         global_foundry_bridge_triage_metrics().record_verdict(outcome.verdict);
         *triage_breakdown
             .entry(outcome.verdict.as_str().to_string())
             .or_default() += 1;
-        if let Some(ref item_cursor) = event.cursor
-            && !item_cursor.is_empty()
-            && item_cursor.len() <= MAX_BRIDGE_CURSOR_LEN
-        {
-            committed_cursor = item_cursor.clone();
-        }
         last_event_id = Some(outcome.event_id.clone());
         last_event_digest = Some(outcome.payload_digest.clone());
         last_verdict = Some(outcome.verdict.as_str().to_string());
         outcomes.push(outcome);
-    }
-
-    if let Some(next_cursor) = batch_next_cursor
-        && !next_cursor.is_empty()
-        && next_cursor.len() <= MAX_BRIDGE_CURSOR_LEN
-    {
-        committed_cursor = next_cursor;
     }
 
     let cursor_advanced = committed_cursor != cursor_before;
@@ -1239,15 +1290,86 @@ pub(crate) async fn ingest_foundry_bridge_events(
 mod triage_tests {
     use super::*;
 
-    fn normalize(item: Value) -> NormalizedFoundryStreamEvent {
-        normalize_foundry_stream_events(
+    #[test]
+    fn wave2_a4_event_stream_tools_are_reads_and_subscription_creation_is_not() {
+        for kind in [
             FoundryEventStreamKind::SubscribeChanges,
-            &json!({"events":[item]}),
-        )
-        .unwrap()
-        .0
-        .pop()
-        .unwrap()
+            FoundryEventStreamKind::WatchMachineryProcess,
+            FoundryEventStreamKind::InboundListeners,
+        ] {
+            let name = kind.default_mcp_tool();
+            assert!(!crate::mcp_gateway::is_ontology_mutating_mcp_tool(
+                name, None, true
+            ));
+            assert!(crate::mcp_gateway::is_ontology_mutating_mcp_tool(
+                name,
+                Some(&json!({"readOnlyHint":false})),
+                true
+            ));
+        }
+        for name in [
+            "subscribe_changes",
+            "ontology_subscribe_changes",
+            "watch_machinery_process",
+            "ontology_watch_machinery_process",
+        ] {
+            assert!(crate::mcp_gateway::is_ontology_mutating_mcp_tool(
+                name, None, true
+            ));
+        }
+    }
+
+    #[test]
+    fn wave2_a4_event_page_rejects_invalid_anchors_order_and_source_binding() {
+        let kind = FoundryEventStreamKind::InboundListeners;
+        let key = "b66d3a78-edf7-4413-a27c-c559a293b886";
+        let cursor = |i| format!("v1:inbound_listeners:{key}:{i}");
+        let item = |i| {
+            json!({"eventId":format!("delivery-{i}"),"eventType":"inbound_delivery",
+            "cursor":cursor(i),"payload":{"deliveryId":format!("delivery-{i}"),"listenerId":key,"state":"enqueued"}})
+        };
+        let page = json!({"schemaVersion":"foundry_event_page.v1","streamKind":kind.as_str(),
+            "streamKey":key,"events":[item(2),item(10)],"nextCursor":cursor(10),"hasMore":true});
+        let valid = |p: &Value| validate_event_page(kind, key, 2, &cursor(1), p).is_ok();
+        assert!(valid(&page));
+        assert!(validate_event_page(kind, key, 1, &cursor(1), &page).is_err());
+        assert!(validate_event_page(kind, key, 2, &cursor(2), &page).is_err());
+        for (path, value) in [
+            ("/schemaVersion", json!("unknown")),
+            ("/streamKey", json!("other")),
+            ("/streamKind", json!("subscribe_changes")),
+            ("/hasMore", json!("true")),
+            ("/events/0/cursor", json!(cursor(11))),
+            ("/events/0/cursor", json!(cursor(10))),
+            ("/events/0/cursor", json!("v1:inbound_listeners:wrong:2")),
+            (
+                "/events/0/cursor",
+                json!(format!("v1:inbound_listeners:{key}:02")),
+            ),
+            ("/events/0/eventId", json!("delivery-10")),
+            ("/events/1/eventType", json!("other")),
+            ("/events/1/payload/listenerId", json!("wrong")),
+            ("/events/1/payload/state", json!("invalid")),
+            ("/nextCursor", json!(cursor(11))),
+            ("/events", json!([])),
+        ] {
+            let mut invalid = page.clone();
+            *invalid.pointer_mut(path).unwrap() = value;
+            assert!(!valid(&invalid), "{path}");
+        }
+        let mut empty = page;
+        empty["events"] = json!([]);
+        empty["hasMore"] = json!(false);
+        assert!(!valid(&empty));
+        empty["nextCursor"] = json!(cursor(1));
+        assert!(valid(&empty));
+    }
+
+    fn normalize(item: Value) -> NormalizedFoundryStreamEvent {
+        normalize_foundry_stream_events(FoundryEventStreamKind::SubscribeChanges, &[item])
+            .unwrap()
+            .pop()
+            .unwrap()
     }
 
     #[test]
