@@ -6217,10 +6217,17 @@ async fn finish_execution(
     build_evolve_fleet_run_detail(state, principal, run.clone()).await
 }
 
+pub(crate) fn operator_resume_budget_available(run: &EvolveFleetRun) -> bool {
+    run.current_iteration < run.limits.max_iterations
+        && run.total_spend_usd < run.limits.max_spend_usd - FLOAT_EPS
+        && run.status != "budget_exhausted"
+}
+
 pub(crate) async fn resume_evolve_fleet_run(
     state: &AppState,
     principal: &Principal,
     run_id: Uuid,
+    authorized_version: i64,
     input: ResumeEvolveFleetRunRequest,
 ) -> Result<EvolveFleetRunDetail, AppError> {
     let resumer = validate_human_requester_subject(&principal.subject_id)?;
@@ -6242,6 +6249,24 @@ pub(crate) async fn resume_evolve_fleet_run(
             "four-eyes policy violation: only run requester '{}' may resume evolve fleet run {}",
             run.created_by, run.id
         )));
+    }
+    // The last iteration may finish between authorization and dispatch.
+    // Reject the newer snapshot before superseding its proposal or allowing
+    // the admin resume path to implicitly extend an exhausted iteration cap.
+    if !principal.roles.contains(&crate::Role::Admin) {
+        if !operator_resume_budget_available(&run)
+            || input.max_additional_iterations.is_some()
+            || input.additional_spend_usd.is_some()
+        {
+            return Err(AppError::forbidden(
+                "operator resume requires remaining budget within the original limits",
+            ));
+        }
+        if run.version != authorized_version {
+            return Err(AppError::conflict(
+                "evolve fleet run changed after resume authorization",
+            ));
+        }
     }
     if matches!(run.status.as_str(), "running" | "applied" | "cancelled") {
         return Err(AppError::conflict(format!(

@@ -218,7 +218,7 @@ impl Access {
         headers: &HeaderMap,
         id: Uuid,
         action: Action,
-    ) -> Result<Self, AppError> {
+    ) -> Result<(Self, i64), AppError> {
         let access = Self::authorize(state, headers, action, Some(id)).await?;
         let run = state.get_evolve_fleet_run(id).await?;
         ensure_run_visible_to_principal(state, &access.principal, &run).await?;
@@ -231,7 +231,8 @@ impl Access {
             if run.created_by != grant.subject
                 || run.team_id != grant.team_id
                 || run.tenant_id != grant.tenant_id
-                || (action == Action::Resume && run.current_iteration >= run.limits.max_iterations)
+                || (action == Action::Resume
+                    && !crate::evolve_fleet::operator_resume_budget_available(&run))
             {
                 return Err(denied());
             }
@@ -267,7 +268,7 @@ impl Access {
             )
             .await?;
         }
-        Ok(access)
+        Ok((access, run.version))
     }
 
     /// Await exactly one execution. Dropping an HTTP response must not drop

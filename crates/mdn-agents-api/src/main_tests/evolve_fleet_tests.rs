@@ -4291,6 +4291,29 @@ async fn evolve_fleet_operator_grant_is_bound_to_verified_owner_team_and_resourc
     let (st, result) = resume(json!({"instructions":"review","auto_execute":false})).await;
     assert_eq!(st, StatusCode::OK, "{result}");
     assert_eq!(result["run"]["limits"], created["limits"]);
+    // Even with remaining budget, a stale authorization cannot supersede
+    // the newer resume that just completed.
+    let owner = Principal {
+        tenant_id: state.tenant_id,
+        subject_id: OWNER.into(),
+        roles: vec![Role::Operator],
+    };
+    let run_id = Uuid::parse_str(created["id"].as_str().unwrap()).unwrap();
+    let stale = resume_evolve_fleet_run(
+        &state,
+        &owner,
+        run_id,
+        created["version"].as_i64().unwrap(),
+        serde_json::from_value(json!({"instructions":"stale resume","auto_execute":false}))
+            .unwrap(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(stale.status, StatusCode::CONFLICT);
+    assert_eq!(
+        json!(state.get_evolve_fleet_run(run_id).await.unwrap()),
+        result["run"]
+    );
     assert_eq!(
         call(
             "POST",
@@ -4584,6 +4607,41 @@ async fn evolve_fleet_operator_grant_disconnect_finishes_one_routed_execution() 
         );
         assert!(finished.execution_lease_id.is_none());
         assert_eq!(finished.current_iteration, 1);
+        // Dispatch a resume authorized against the earlier in-flight run.
+        // Its last iteration has since finished and produced a pending proposal.
+        let owner = Principal {
+            tenant_id: state.tenant_id,
+            subject_id: OWNER.into(),
+            roles: vec![Role::Operator],
+        };
+        let proposal_id = finished.fde_proposal_id.unwrap();
+        let pending = state.get_fde_proposal(proposal_id).await.unwrap();
+        assert_eq!(pending.status, "awaiting_human_approval");
+        assert!(running.current_iteration < running.limits.max_iterations);
+        assert_eq!(finished.current_iteration, finished.limits.max_iterations);
+        for version in [running.version, finished.version] {
+            let rejected = resume_evolve_fleet_run(
+                &state,
+                &owner,
+                id,
+                version,
+                serde_json::from_value(
+                    json!({"instructions":"no extra budget","auto_execute":false}),
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(rejected.status, StatusCode::FORBIDDEN);
+            assert_eq!(
+                json!(state.get_evolve_fleet_run(id).await.unwrap()),
+                json!(finished)
+            );
+            assert_eq!(
+                json!(state.get_fde_proposal(proposal_id).await.unwrap()),
+                json!(pending)
+            );
+        }
         assert_eq!(
             foundry
                 .calls

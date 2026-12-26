@@ -223,7 +223,7 @@ async fn execute_evolve_fleet_run_handler(
     headers: HeaderMap,
     body: Option<Json<ExecuteEvolveFleetRunRequest>>,
 ) -> Result<Json<EvolveFleetRunDetail>, AppError> {
-    let access = Access::for_run(&state, &headers, id, Action::Execute).await?;
+    let (access, _) = Access::for_run(&state, &headers, id, Action::Execute).await?;
     let input = body.map(|Json(v)| v).unwrap_or_default();
     access.require_execute(!input.candidate_overrides.is_empty())?;
     let detail = access
@@ -267,11 +267,12 @@ async fn resume_evolve_fleet_run_handler(
     headers: HeaderMap,
     Json(input): Json<ResumeEvolveFleetRunRequest>,
 ) -> Result<Json<EvolveFleetRunDetail>, AppError> {
-    let access = Access::for_run(&state, &headers, id, Action::Resume).await?;
+    let (access, authorized_version) =
+        Access::for_run(&state, &headers, id, Action::Resume).await?;
     access.require_resume(&input)?;
     let detail = access
         .finish_execution(move |principal| async move {
-            resume_evolve_fleet_run(&state, &principal, id, input).await
+            resume_evolve_fleet_run(&state, &principal, id, authorized_version, input).await
         })
         .await?;
     Ok(Json(detail))
@@ -283,7 +284,7 @@ async fn cancel_evolve_fleet_run_handler(
     headers: HeaderMap,
     body: Option<Json<CancelEvolveFleetRunRequest>>,
 ) -> Result<Json<EvolveFleetRun>, AppError> {
-    let access = Access::for_run(&state, &headers, id, Action::Cancel).await?;
+    let (access, _) = Access::for_run(&state, &headers, id, Action::Cancel).await?;
     let reason = body.and_then(|Json(v)| v.reason);
     let updated = cancel_evolve_fleet_run(&state, &access.principal, id, reason.as_deref()).await?;
     Ok(Json(updated))
