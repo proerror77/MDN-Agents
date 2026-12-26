@@ -32,7 +32,7 @@ permissions:
 
 env:
   # Additional candidate for native event reads. Keep the official release manifest pinned separately.
-  MDN_EVENT_PAGE_FOUNDRY_SHA: "75eb6044c801e6184e7e4a501e6c6cc792729903"
+  MDN_EVENT_PAGE_FOUNDRY_SHA: "f09218cbb1778a3db3427bfea28ba45163cd163b"
   CARGO_INCREMENTAL: "0"
   CARGO_TERM_COLOR: always
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
@@ -183,7 +183,11 @@ jobs:
                 r.scenarios.some(s => s.status !== "passed") ||
                 r.repos.mdnFoundryEventPages?.sha !== process.env.MDN_EVENT_PAGE_FOUNDRY_SHA ||
                 native?.details?.sessionEvents !== 6 || native.details.replayedWakes !== 4 ||
-                Object.keys(native.details.cursors).length !== 3) {
+                native.details.pushFirstDuplicates !== 2 || native.details.dispatchedAfterReplay !== 2 ||
+                native.details.unsupportedPolicyStatus !== 400 ||
+                Object.keys(native.details.cursors).length !== 3 ||
+                ["subscribe_changes", "watch_machinery_process", "inbound_listeners"].some(
+                  k => !native.details.cursors[k]?.startsWith("v1:" + k + ":"))) {
               process.exit(1);
             }
           '

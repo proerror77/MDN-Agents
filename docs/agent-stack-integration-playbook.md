@@ -158,9 +158,14 @@ The fixture selects the `/mcp/admin` tool profile because the default `agent-cor
 profile exposes neither event reader and `ingest` exposes only inbound receipts.
 The synthetic principal has only `ontology:read` and `tasks:read` scopes. Agents
 restricts the server to `ontology_list_change_subscriptions` and
-`ontology_inbound_listener_deliveries`. The gate checks persisted cursors,
-a final empty poll and push replay into the same session while the queue worker
-is stopped. It makes no production readiness claim.
+`ontology_inbound_listener_deliveries`. With the worker stopped, the gate verifies
+that unsupported field filters leave the session and cursors untouched. It pushes
+the first change and process wakes before polling, then checks that replay does
+not suppress the next matching wake during a 60-second cooldown. It reads back
+single-type and multi-type changes filtered by `Order`, multibyte IDs, both
+receipt states, three persisted cursors and six session events. An empty poll
+and a final push of all four wakes must add no events. These checks run only
+against isolated test services.
 
 ### `MDN-Foundry` (Waves 1, 3, 4)
 
