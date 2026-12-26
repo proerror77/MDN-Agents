@@ -14,6 +14,10 @@ import {
   verifyReleaseEnvelope,
 } from "./pack-apollo-release.mjs";
 
+if (process.env.CI === "true" && !process.env.MDN_APOLLO_DIR) {
+  throw new Error("CI requires MDN_APOLLO_DIR for real loopback Hub registration tests");
+}
+
 const script = fileURLToPath(new URL("./pack-apollo-release.mjs", import.meta.url));
 
 test("canonicalJson conforms to the shared mdn-jcs-v1 vectors", () => {

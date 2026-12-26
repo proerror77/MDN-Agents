@@ -113,7 +113,12 @@ fn validate_clean_foundry_str<'a>(
     let raw = value.and_then(Value::as_str).ok_or_else(|| {
         AppError::bad_request(format!("foundry change wake requires string {label}"))
     })?;
-    if raw.trim().is_empty() || raw.len() > max_len || raw.chars().any(|ch| ch.is_control()) {
+    // Foundry validates string lengths with JavaScript String.length (UTF-16
+    // code units). Counting UTF-8 bytes instead rejects valid multilingual IDs.
+    if raw.trim().is_empty()
+        || raw.encode_utf16().count() > max_len
+        || raw.chars().any(|ch| ch.is_control())
+    {
         return Err(AppError::bad_request(format!(
             "foundry change wake has invalid {label}"
         )));

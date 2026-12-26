@@ -73,7 +73,8 @@ jobs:
       - name: Check JavaScript syntax
         run: |
           node --check scripts/stage2-mock-controller.js
-          node --test scripts/pack-apollo-release.test.mjs
+          node --check scripts/pack-apollo-release.test.mjs
+          node --check scripts/lib/three-repo-live-gate-foundry-pages.mjs
           node --check scripts/verify-three-repo-live-gate.mjs
           node --check scripts/lib/three-repo-live-gate-foundry-runtime.mjs
           node --check scripts/lib/mdn-foundry-e2e-harness.mjs
@@ -99,6 +100,27 @@ jobs:
       - run: scripts/verify-remote-computer-k8s-manifests.sh
       - run: scripts/verify-stage2-evidence-k8s-manifests.sh
       - run: kubectl kustomize deploy/k8s >/tmp/mdn-agents-kustomize.out && wc -l /tmp/mdn-agents-kustomize.out
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+      - name: Read Apollo pin for packer tests
+        id: apollo
+        run: node -e 'console.log("sha=" + require("./release/three-repo-manifest.json").repos.mdnApollo.sha)' >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v6
+        with:
+          repository: proerror77/MDN-Apollo
+          ref: ${{ steps.apollo.outputs.sha }}
+          path: _siblings/MDN-Apollo
+          persist-credentials: false
+      - name: Test packer and loopback Hub registration
+        env:
+          MDN_APOLLO_DIR: ${{ github.workspace }}/_siblings/MDN-Apollo
+          APOLLO_SHA: ${{ steps.apollo.outputs.sha }}
+        run: |
+          test "$(git -C "$MDN_APOLLO_DIR" rev-parse HEAD)" = "$APOLLO_SHA"
+          npm ci --prefix "$MDN_APOLLO_DIR"
+          node --test scripts/pack-apollo-release.test.mjs
 
   rust:
     name: Rust tests

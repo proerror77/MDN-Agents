@@ -565,6 +565,7 @@ impl AppState {
             payload,
         )
         .await
+        .map(|(event, _)| event)
     }
 
     pub(crate) async fn append_event_once(
@@ -576,6 +577,23 @@ impl AppState {
         event_type: &str,
         payload: Value,
     ) -> Result<SessionEvent, AppError> {
+        self.append_event_once_with_replay(
+            event_id, actor_type, actor_id, session_id, event_type, payload,
+        )
+        .await
+        .map(|(event, _)| event)
+    }
+
+    /// Returns an existing event with replayed=true without emitting notifications again.
+    pub(crate) async fn append_event_once_with_replay(
+        &self,
+        event_id: Uuid,
+        actor_type: &str,
+        actor_id: Option<Uuid>,
+        session_id: Uuid,
+        event_type: &str,
+        payload: Value,
+    ) -> Result<(SessionEvent, bool), AppError> {
         self.append_event_with_id(
             event_id, true, None, actor_type, actor_id, session_id, event_type, payload,
         )
@@ -613,6 +631,7 @@ impl AppState {
             payload,
         )
         .await
+        .map(|(event, _)| event)
     }
 
     async fn append_event_with_id(
@@ -625,7 +644,7 @@ impl AppState {
         session_id: Uuid,
         event_type: &str,
         payload: Value,
-    ) -> Result<SessionEvent, AppError> {
+    ) -> Result<(SessionEvent, bool), AppError> {
         let event = match &self.store {
             StoreBackend::Memory(inner) => {
                 let _claim_guard = match execution_claim.as_ref() {
@@ -655,7 +674,7 @@ impl AppState {
                     validate_idempotent_event_identity(
                         existing, actor_type, actor_id, session_id, event_type, &payload,
                     )?;
-                    return Ok(existing.clone());
+                    return Ok((existing.clone(), true));
                 }
                 let seq = store
                     .events
@@ -733,7 +752,7 @@ impl AppState {
                             &event, actor_type, actor_id, session_id, event_type, &payload,
                         )?;
                         tx.commit().await?;
-                        return Ok(event);
+                        return Ok((event, true));
                     }
                 }
                 let row = sqlx::query(
@@ -770,7 +789,7 @@ impl AppState {
         };
         self.emit_committed_session_events(std::slice::from_ref(&event))
             .await;
-        Ok(event)
+        Ok((event, false))
     }
 
     /// Atomically appends a deterministic Foundry change-wake event and its
