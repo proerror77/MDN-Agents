@@ -38,6 +38,7 @@ import { dirname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
+import { verifyNativeEventPages } from "./lib/three-repo-live-gate-foundry-pages.mjs";
 
 const execFileAsync = promisify(execFile);
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -560,6 +561,17 @@ async function main() {
   const gateStartedAt = Date.now();
   const opts = parseCliArgs(process.argv.slice(2));
 
+  // The original release matrix remains runnable locally. CI also requires the
+  // separate, unreleased provider under test and must never omit its scenario.
+  const eventDir = process.env.MDN_EVENT_PAGE_FOUNDRY_DIR;
+  const eventSha = process.env.MDN_EVENT_PAGE_FOUNDRY_SHA;
+  if (process.env.CI === "true" || eventDir || eventSha) {
+    assert.ok(eventDir && /^[a-f0-9]{40}$/.test(eventSha ?? ""),
+      "The event-page gate requires MDN_EVENT_PAGE_FOUNDRY_DIR and MDN_EVENT_PAGE_FOUNDRY_SHA");
+    assert.equal(gitHeadSha(eventDir), eventSha, "Foundry event-page candidate SHA mismatch");
+    console.log("[GATE] Foundry event-page candidate " + eventSha);
+  }
+
   // 1. Validate manifest and pinned sibling repositories (FAIL CLOSED).
   if (!existsSync(opts.manifestPath)) {
     throw new Error(`Pinned three-repo manifest missing: ${opts.manifestPath}`);
@@ -678,6 +690,7 @@ async function main() {
     skippedScenarios: 0,
     repos: {
       mdnFoundry: { repository: manifest.repos.mdnFoundry.repository, sha: actualFoundrySha },
+      ...(eventDir && { mdnFoundryEventPages: { repository: manifest.repos.mdnFoundry.repository, sha: eventSha } }),
       mdnAgents: { repository: manifest.repos.mdnAgents.repository, sha: actualAgentsSha },
       mdnApollo: { repository: manifest.repos.mdnApollo.repository, sha: actualApolloSha },
     },
@@ -1571,9 +1584,15 @@ async function main() {
       }
     });
 
-    // Shut down Part 1 processes cleanly before Part 2.
+    // Stop the queue worker before the synthetic event-page session receives its events.
     await stopChild(worker2Proc, "gate-worker-2");
     worker2Proc = null;
+    if (eventDir) {
+      await runScenario("1.6_native_foundry_event_pages", () => verifyNativeEventPages({
+        foundryDir: eventDir, databaseUrl: foundryDbUrl, foundryToken,
+        apiReq, apiBaseUrl, teamId, vaultSecretPath, bridgeSubject,
+      }));
+    }
     await stopChild(apiProc, "mdn-agents-api");
     apiProc = null;
     await stopChild(foundryProc, "foundry-runtime");

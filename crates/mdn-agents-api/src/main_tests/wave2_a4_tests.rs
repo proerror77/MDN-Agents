@@ -20,10 +20,10 @@ use sqlx::postgres::PgPoolOptions;
 
 use crate::{
     foundry_event_ingestion::{
-        FOUNDRY_TOOL_INBOUND_LISTENER_DELIVERIES, FOUNDRY_TOOL_SUBSCRIBE_CHANGES,
-        FOUNDRY_TOOL_WATCH_MACHINERY_PROCESS, FoundryBridgeIngestResult, FoundryBridgeTriageState,
-        FoundryBridgeTriageVerdict, FoundryEventStreamKind, FoundryEventTriagePolicy,
-        FoundryStateTransitionRule, IngestFoundryBridgeEventsRequest, NormalizedFoundryStreamEvent,
+        FOUNDRY_TOOL_INBOUND_LISTENER_DELIVERIES, FOUNDRY_TOOL_LIST_CHANGE_SUBSCRIPTIONS,
+        FoundryBridgeIngestResult, FoundryBridgeTriageState, FoundryBridgeTriageVerdict,
+        FoundryEventStreamKind, FoundryEventTriagePolicy, FoundryStateTransitionRule,
+        IngestFoundryBridgeEventsRequest, NormalizedFoundryStreamEvent,
         evaluate_foundry_event_triage, ingest_foundry_bridge_events,
     },
     observability::{HttpTelemetryExporter, OtlpBackpressurePolicy},
@@ -37,11 +37,109 @@ use crate::{
     },
 };
 
+const SUB: &str = "82a37536-53ba-4a02-b3ae-f4ed82562924";
+const WATCH: &str = "db4a5a06-4b26-4f11-b003-df950533bda6";
+const LISTENER: &str = "5faab760-25ec-4a01-9c34-1c1a13322d3c";
+
+fn stream_cursor(key: &str, position: u64) -> String {
+    let kind = match key {
+        SUB => "subscribe_changes",
+        WATCH => "watch_machinery_process",
+        LISTENER => "inbound_listeners",
+        _ => unreachable!(),
+    };
+    format!("v1:{kind}:{key}:{position}")
+}
+
+fn wake_entry(key: &str, position: u64, priority: u8) -> Value {
+    let after = position.to_string();
+    let through = (position + 1).to_string();
+    let request_id = format!("subscription:{key}:{after}");
+    let event_id = derive_foundry_wake_idempotency_key(
+        Uuid::parse_str(key).unwrap(),
+        &after,
+        &through,
+        &request_id,
+    );
+    let event = if key == SUB {
+        "ontology_changes"
+    } else {
+        "machinery_replanned"
+    };
+    let mut payload = json!({
+        "schema_version": "foundry_change_wake.v1", "source_system":"mdn-foundry",
+        "event":event, "subscription":key, "request_id":request_id, "conversation_id":"orders",
+        "commits":{"after":after, "through":through}, "summary":"Order changed"
+    });
+    if key == SUB {
+        payload["types"] = json!(["Order"]);
+        payload["links"] = json!([]);
+    } else {
+        payload["object"] = json!({"type":"MachineProcess", "id":"proc-1"});
+        payload["release"] = json!("release-1");
+    }
+    let mut entry = json!({
+        "eventId":event_id, "eventType":event, "cursor":stream_cursor(key,position),
+        "payload":payload, "priority":priority,
+    });
+    if key == WATCH {
+        entry["objectType"] = json!("MachineProcess");
+        entry["objectId"] = json!("proc-1");
+    }
+    entry
+}
+
+#[test]
+fn wave2_a4_wake_unicode_limits_match_foundry_without_truncating_ids() {
+    let validate = |entry: &Value, kind| {
+        validate_and_canonicalize_foundry_change_wake(
+            kind,
+            &entry["payload"],
+            entry["eventId"].as_str(),
+            None,
+        )
+    };
+    let mut watch = wake_entry(WATCH, 19, 90);
+    let machinery = FOUNDRY_MACHINERY_REPLANNED_EVENT_TYPE;
+    watch["payload"]["conversation_id"] = json!("会".repeat(86));
+    watch["payload"]["object"]["id"] = json!("订单🙂".repeat(50));
+    let (_, stored) = validate(&watch, machinery).unwrap();
+    assert_eq!(
+        stored["conversation_id"],
+        watch["payload"]["conversation_id"]
+    );
+    assert_eq!(stored["object"], watch["payload"]["object"]);
+    watch["payload"]["object"]["id"] = json!("🙂".repeat(129));
+    assert!(validate(&watch, machinery).is_err());
+
+    let mut change = wake_entry(SUB, 42, 90);
+    let transitions: Vec<_> = (0..14).map(|i| json!({
+        "transition":"enter", "object":{"type":"Order","id":format!("{}{i:02}", "界".repeat(198))}
+    })).collect();
+    let summary = transitions
+        .iter()
+        .map(|t| format!("enter:Order/{}", t["object"]["id"].as_str().unwrap()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    assert!(summary.len() > 8192);
+    change["payload"]["geofence_transitions"] = json!(transitions);
+    change["payload"]["summary"] = json!(summary);
+    let ontology = FOUNDRY_ONTOLOGY_CHANGES_EVENT_TYPE;
+    let (_, stored) = validate(&change, ontology).unwrap();
+    assert_eq!(stored["summary"], summary);
+    assert_eq!(
+        stored["geofence_transitions"],
+        change["payload"]["geofence_transitions"]
+    );
+    change["payload"]["summary"] = json!("🙂".repeat(4097));
+    assert!(validate(&change, ontology).is_err());
+}
+
 #[derive(Default)]
 struct MockFoundryStreamServerState {
-    received_cursors: Mutex<Vec<(String, Option<String>)>>,
+    received_args: Mutex<Vec<(String, Value)>>,
     degraded_mode: AtomicBool,
-    poll_count: AtomicUsize,
+    override_page: Mutex<Option<Value>>,
 }
 
 async fn mock_foundry_stream_mcp_handler(
@@ -77,164 +175,60 @@ async fn mock_foundry_stream_mcp_handler(
                 .pointer("/params/arguments")
                 .cloned()
                 .unwrap_or(json!({}));
-            let cursor = args
-                .get("cursor")
-                .and_then(Value::as_str)
-                .map(ToString::to_string);
-            mock.received_cursors
+            mock.received_args
                 .lock()
                 .unwrap()
-                .push((tool.to_string(), cursor.clone()));
-            let poll_idx = mock.poll_count.fetch_add(1, Ordering::Relaxed);
-
-            if mock.degraded_mode.load(Ordering::Relaxed) {
-                return (
-                    StatusCode::OK,
-                    headers,
-                    Json(json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": {
-                            "content": [{
-                                "type": "text",
-                                "text": json!({
-                                    "degraded": true,
-                                    "truncated": true,
-                                    "next_cursor": "9999",
-                                    "events": [{
-                                        "event_id": "evt-degraded-1",
-                                        "event_type": "order.updated",
-                                        "object_type": "Order",
-                                        "object_id": "ord-99",
-                                        "cursor": "9999",
-                                        "priority": 90,
-                                        "changed_fields": ["status"],
-                                        "before": {"status": "open"},
-                                        "after": {"status": "escalated"}
-                                    }]
-                                }).to_string()
-                            }]
-                        }
-                    })),
-                );
-            }
-
-            let payload = match (tool, cursor.as_deref()) {
-                (FOUNDRY_TOOL_SUBSCRIBE_CHANGES, None | Some("")) => json!({
-                    "next_cursor": "104",
-                    "changes": [
-                        {
-                            "event_id": "chg-noise-allowlist",
-                            "event_type": "telemetry.heartbeat",
-                            "object_type": "Order",
-                            "object_id": "ord-1",
-                            "cursor": "101",
-                            "priority": 10,
-                            "changed_fields": ["heartbeat_at"],
-                            "before": {"heartbeat_at": 1},
-                            "after": {"heartbeat_at": 2}
-                        },
-                        {
-                            "event_id": "chg-noise-unchanged",
-                            "event_type": "order.updated",
-                            "object_type": "Order",
-                            "object_id": "ord-1",
-                            "cursor": "102",
-                            "priority": 80,
-                            "changed_fields": ["status"],
-                            "before": {"status": "pending"},
-                            "after": {"status": "pending"}
-                        },
-                        {
-                            "event_id": "chg-actionable-1",
-                            "event_type": "order.updated",
-                            "object_type": "Order",
-                            "object_id": "ord-1",
-                            "cursor": "103",
-                            "priority": 85,
-                            "changed_fields": ["status"],
-                            "before": {"status": "pending"},
-                            "after": {"status": "escalated"},
-                            "delivered_at": format!("2026-12-25T00:00:0{poll_idx}Z")
-                        },
-                        {
-                            "event_id": "chg-noise-dup-or-cooldown",
-                            "event_type": "order.updated",
-                            "object_type": "Order",
-                            "object_id": "ord-1",
-                            "cursor": "104",
-                            "priority": 85,
-                            "changed_fields": ["status"],
-                            "before": {"status": "pending"},
-                            "after": {"status": "escalated"},
-                            "delivered_at": "2026-12-25T00:00:09Z"
-                        }
-                    ]
-                }),
-                (FOUNDRY_TOOL_SUBSCRIBE_CHANGES, Some("104")) => json!({
-                    "next_cursor": "105",
-                    "changes": [
-                        {
-                            "event_id": "chg-actionable-2",
-                            "event_type": "order.updated",
-                            "object_type": "Order",
-                            "object_id": "ord-2",
-                            "cursor": "105",
-                            "priority": 90,
-                            "changed_fields": ["status"],
-                            "before": {"status": "pending"},
-                            "after": {"status": "escalated"}
-                        }
-                    ]
-                }),
-                (FOUNDRY_TOOL_WATCH_MACHINERY_PROCESS, None | Some("")) => json!({
-                    "next_cursor": "mach-20",
-                    "transitions": [
-                        {
-                            "event_id": "mach-noise-low-priority",
-                            "event_type": "machinery.step_changed",
-                            "object_type": "MachineProcess",
-                            "object_id": "proc-1",
-                            "cursor": "mach-19",
-                            "priority": 15,
-                            "changed_fields": ["state"],
-                            "before": {"state": "queued"},
-                            "after": {"state": "running"}
-                        },
-                        {
-                            "event_id": "mach-actionable-1",
-                            "event_type": "machinery.step_changed",
-                            "object_type": "MachineProcess",
-                            "object_id": "proc-1",
-                            "cursor": "mach-20",
-                            "priority": 90,
-                            "changed_fields": ["state"],
-                            "before": {"state": "running"},
-                            "after": {"state": "stalled"}
-                        }
-                    ]
-                }),
-                (FOUNDRY_TOOL_INBOUND_LISTENER_DELIVERIES, None | Some("")) => json!({
-                    "next_cursor": "inb-5",
-                    "deliveries": [
-                        {
-                            "delivery_id": "inb-actionable-1",
-                            "event_type": "webhook.alert",
-                            "object_type": "Incident",
-                            "object_id": "inc-7",
-                            "cursor": "inb-5",
-                            "priority": 95,
-                            "changed_fields": ["severity"],
-                            "before": {"severity": "low"},
-                            "after": {"severity": "critical"}
-                        }
-                    ]
-                }),
-                _ => json!({
-                    "next_cursor": cursor.unwrap_or_default(),
-                    "events": []
-                }),
+                .push((tool.to_string(), args.clone()));
+            let page = &args["eventPage"];
+            let cursor = page["cursor"].as_str().unwrap_or_default();
+            let (kind, key, events) = match (tool, page["streamKind"].as_str(), cursor) {
+                ("ontology_list_change_subscriptions", Some("subscribe_changes"), "") => (
+                    "subscribe_changes",
+                    SUB,
+                    vec![
+                        wake_entry(SUB, 101, 10),
+                        wake_entry(SUB, 102, 20),
+                        wake_entry(SUB, 103, 30),
+                        wake_entry(SUB, 104, 80),
+                    ],
+                ),
+                ("ontology_list_change_subscriptions", Some("subscribe_changes"), c)
+                    if c == stream_cursor(SUB, 104) =>
+                {
+                    ("subscribe_changes", SUB, vec![wake_entry(SUB, 105, 90)])
+                }
+                ("ontology_list_change_subscriptions", Some("watch_machinery_process"), "") => (
+                    "watch_machinery_process",
+                    WATCH,
+                    vec![wake_entry(WATCH, 19, 10), wake_entry(WATCH, 20, 90)],
+                ),
+                ("ontology_inbound_listener_deliveries", None, "") => (
+                    "inbound_listeners",
+                    LISTENER,
+                    vec![json!({
+                        "eventId":"inb-actionable-1","eventType":"inbound_delivery",
+                        "cursor":stream_cursor(LISTENER,5),
+                        "payload":{"listenerId":LISTENER,"deliveryId":"inb-actionable-1",
+                                   "state":"enqueued","payloadDigest":"a".repeat(64),
+                                   "indexTransactionId":null,"offset":"8",
+                                   "receivedAt":"2026-01-01T00:00:00.000Z"}
+                    })],
+                ),
+                _ => ("subscribe_changes", SUB, vec![]),
             };
+            let next = events
+                .last()
+                .map(|e| e["cursor"].as_str().unwrap())
+                .unwrap_or(cursor);
+            let mut payload = json!({"schemaVersion":"foundry_event_page.v1","streamKind":kind,
+                "streamKey":key,"events":events,"nextCursor":next,"hasMore":false});
+            if mock.degraded_mode.load(Ordering::Relaxed) {
+                payload["degraded"] = json!(true);
+                payload["nextCursor"] = json!("bogus");
+            }
+            if let Some(custom) = mock.override_page.lock().unwrap().take() {
+                payload = custom;
+            }
 
             (
                 StatusCode::OK,
@@ -309,13 +303,12 @@ async fn register_test_foundry_stream_server(
                 name: format!("foundry-stream-{}", Uuid::new_v4().simple()),
                 transport: "streamable_http".to_string(),
                 tool_allowlist: vec![
-                    FOUNDRY_TOOL_SUBSCRIBE_CHANGES.to_string(),
-                    FOUNDRY_TOOL_WATCH_MACHINERY_PROCESS.to_string(),
+                    FOUNDRY_TOOL_LIST_CHANGE_SUBSCRIPTIONS.to_string(),
                     FOUNDRY_TOOL_INBOUND_LISTENER_DELIVERIES.to_string(),
                 ],
                 config: json!({
                     "endpoint": endpoint_url,
-                    "pinned_ontology": "MDNCompany"
+                    "pinned_ontology": "MDNCompany", "pinned_organization_id":"mdn"
                 }),
             },
         )
@@ -354,9 +347,10 @@ fn wave2_a4_pre_llm_deterministic_triage_drops_noise_with_zero_llm_and_zero_budg
         changed_fields: vec!["status".to_string()],
         before: Some(json!({"status": "pending"})),
         after: Some(json!({"status": "escalated"})),
+        payload_is_envelope: false,
         payload: json!({}),
     };
-    let out1 = evaluate_foundry_event_triage(&ev_allowlist, &policy, &mut triage_state, now);
+    let out1 = evaluate_foundry_event_triage(&ev_allowlist, &policy, &triage_state, now);
     assert_eq!(out1.verdict, FoundryBridgeTriageVerdict::DroppedAllowlist);
     assert_eq!(out1.llm_calls_made, 0);
     assert_eq!(out1.budget_reservations_made, 0);
@@ -372,9 +366,10 @@ fn wave2_a4_pre_llm_deterministic_triage_drops_noise_with_zero_llm_and_zero_budg
         changed_fields: vec!["status".to_string()],
         before: Some(json!({"status": "pending"})),
         after: Some(json!({"status": "escalated"})),
+        payload_is_envelope: false,
         payload: json!({}),
     };
-    let out2 = evaluate_foundry_event_triage(&ev_priority, &policy, &mut triage_state, now);
+    let out2 = evaluate_foundry_event_triage(&ev_priority, &policy, &triage_state, now);
     assert_eq!(out2.verdict, FoundryBridgeTriageVerdict::DroppedPriority);
 
     // 3. Unchanged snapshot -> DroppedUnchanged
@@ -388,9 +383,10 @@ fn wave2_a4_pre_llm_deterministic_triage_drops_noise_with_zero_llm_and_zero_budg
         changed_fields: vec!["status".to_string()],
         before: Some(json!({"status": "pending"})),
         after: Some(json!({"status": "pending"})),
+        payload_is_envelope: false,
         payload: json!({}),
     };
-    let out3 = evaluate_foundry_event_triage(&ev_unchanged, &policy, &mut triage_state, now);
+    let out3 = evaluate_foundry_event_triage(&ev_unchanged, &policy, &triage_state, now);
     assert_eq!(out3.verdict, FoundryBridgeTriageVerdict::DroppedUnchanged);
 
     // 4. Wrong state transition -> DroppedPredicate
@@ -404,9 +400,10 @@ fn wave2_a4_pre_llm_deterministic_triage_drops_noise_with_zero_llm_and_zero_budg
         changed_fields: vec!["status".to_string()],
         before: Some(json!({"status": "pending"})),
         after: Some(json!({"status": "completed"})),
+        payload_is_envelope: false,
         payload: json!({}),
     };
-    let out4 = evaluate_foundry_event_triage(&ev_wrong_transition, &policy, &mut triage_state, now);
+    let out4 = evaluate_foundry_event_triage(&ev_wrong_transition, &policy, &triage_state, now);
     assert_eq!(out4.verdict, FoundryBridgeTriageVerdict::DroppedPredicate);
 
     // 5. Actionable event -> Dispatch
@@ -420,24 +417,27 @@ fn wave2_a4_pre_llm_deterministic_triage_drops_noise_with_zero_llm_and_zero_budg
         changed_fields: vec!["status".to_string()],
         before: Some(json!({"status": "pending"})),
         after: Some(json!({"status": "escalated"})),
+        payload_is_envelope: false,
         payload: json!({"note": "sla breach"}),
     };
-    let out5 = evaluate_foundry_event_triage(&ev_good, &policy, &mut triage_state, now);
+    let out5 = evaluate_foundry_event_triage(&ev_good, &policy, &triage_state, now);
     assert_eq!(out5.verdict, FoundryBridgeTriageVerdict::Dispatch);
+    triage_state.record_outcome(&out5, now);
 
     // 6. Exact duplicate event_id -> DroppedDuplicate
-    let out6 = evaluate_foundry_event_triage(&ev_good, &policy, &mut triage_state, now);
+    let out6 = evaluate_foundry_event_triage(&ev_good, &policy, &triage_state, now);
     assert_eq!(out6.verdict, FoundryBridgeTriageVerdict::DroppedDuplicate);
 
     // 7. New event_id with same canonical payload (only volatile timestamp differs) -> DroppedUnchanged
     let mut ev_same_canonical = ev_good.clone();
     ev_same_canonical.event_id = "e-7".to_string();
+    ev_same_canonical.payload_is_envelope = true;
     ev_same_canonical.payload =
         json!({"note": "sla breach", "delivered_at": "2026-12-25T12:00:00Z"});
     let out7 = evaluate_foundry_event_triage(
         &ev_same_canonical,
         &policy,
-        &mut triage_state,
+        &triage_state,
         now + ChronoDuration::seconds(5),
     );
     assert_eq!(out7.verdict, FoundryBridgeTriageVerdict::DroppedUnchanged);
@@ -453,12 +453,13 @@ fn wave2_a4_pre_llm_deterministic_triage_drops_noise_with_zero_llm_and_zero_budg
         changed_fields: vec!["status".to_string()],
         before: Some(json!({"status": "pending"})),
         after: Some(json!({"status": "failed"})),
+        payload_is_envelope: false,
         payload: json!({"note": "different failure"}),
     };
     let out8 = evaluate_foundry_event_triage(
         &ev_cooldown,
         &policy,
-        &mut triage_state,
+        &triage_state,
         now + ChronoDuration::seconds(10),
     );
     assert_eq!(out8.verdict, FoundryBridgeTriageVerdict::DroppedCooldown);
@@ -470,7 +471,7 @@ fn wave2_a4_pre_llm_deterministic_triage_drops_noise_with_zero_llm_and_zero_budg
     let out9 = evaluate_foundry_event_triage(
         &ev_bypass,
         &policy,
-        &mut triage_state,
+        &triage_state,
         now + ChronoDuration::seconds(11),
     );
     assert_eq!(out9.verdict, FoundryBridgeTriageVerdict::Dispatch);
@@ -479,6 +480,7 @@ fn wave2_a4_pre_llm_deterministic_triage_drops_noise_with_zero_llm_and_zero_budg
 #[tokio::test]
 async fn wave2_a4_foundry_bridge_native_ingestion_streams_cursor_and_degraded_hold() {
     let _env_guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _allow_wake = EnvVarGuard::set(FOUNDRY_WAKE_ALLOWED_SUBJECTS_ENV, "wave2-admin");
     let _allow_loopback = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
 
     let (endpoint_url, mock_state, server_handle) = spawn_mock_foundry_stream_server().await;
@@ -503,6 +505,98 @@ async fn wave2_a4_foundry_bridge_native_ingestion_streams_cursor_and_degraded_ho
         .expect("create session");
     let app = build_router(state.clone());
 
+    let ingest_uri = "/api/foundry/bridge/ingest";
+    let admin_headers = [
+        ("x-mdn-agents-subject", "wave2-admin"),
+        ("x-mdn-agents-roles", "admin"),
+    ];
+    let base = json!({"mcp_server_id":server.id,"session_id":session.id,"stream_kind":"subscribe_changes","stream_key":SUB});
+    for (field, value) in [
+        ("tool_name", json!("ontology_subscribe_changes")),
+        ("tool_name", json!("watch_machinery_process")),
+        ("stream_params", json!({"_organization":"other"})),
+        ("stream_params", json!({"eventPage":{"cursor":"other"}})),
+        ("stream_key", json!("bad-key")),
+        ("initial_cursor", json!(stream_cursor(WATCH, 1))),
+        (
+            "triage_policy",
+            json!({"required_changed_fields":["status"]}),
+        ),
+        (
+            "triage_policy",
+            json!({"required_state_transitions":[{"field":"status","to":["done"]}]}),
+        ),
+    ] {
+        let mut body = base.clone();
+        body[field] = value;
+        let (status, _) = request_value(
+            app.clone(),
+            json_request_with_headers("POST", ingest_uri, body, &admin_headers),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+    let (status, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            ingest_uri,
+            json!({
+                "mcp_server_id":server.id, "session_id":session.id,
+                "stream_kind":"inbound_listeners", "stream_key":LISTENER,
+                "triage_policy":{"allowed_object_types":["Order"]}
+            }),
+            &admin_headers,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            ingest_uri,
+            base.clone(),
+            &[
+                ("x-mdn-agents-subject", "other-admin"),
+                ("x-mdn-agents-roles", "admin"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(mock_state.received_args.lock().unwrap().is_empty());
+
+    // A malformed tail must not permit even the valid first wake to be written.
+    let mut wrong = wake_entry(SUB, 102, 90);
+    wrong["payload"]["subscription"] = json!(WATCH);
+    *mock_state.override_page.lock().unwrap() = Some(json!({
+        "schemaVersion":"foundry_event_page.v1","streamKind":"subscribe_changes",
+        "streamKey":SUB,"nextCursor":stream_cursor(SUB,102),"hasMore":false,
+        "events":[wake_entry(SUB,101,90),wrong]
+    }));
+    let (status, _) = request_value(
+        app.clone(),
+        json_request_with_headers("POST", ingest_uri, base.clone(), &admin_headers),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert!(
+        state
+            .list_foundry_bridge_cursors(&Default::default())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        !state
+            .list_events(session.id)
+            .await
+            .unwrap()
+            .iter()
+            .any(|e| is_foundry_change_wake_event(&e.event_type))
+    );
+
     // 1. subscribe_changes: 4 events fetched -> 3 noise dropped, 1 actionable dispatched, cursor advances to 104
     let ingest1: FoundryBridgeIngestResult = request_json(
         app.clone(),
@@ -517,11 +611,10 @@ async fn wave2_a4_foundry_bridge_native_ingestion_streams_cursor_and_degraded_ho
                     "mcp_server_id": server.id,
                     "session_id": session.id,
                     "stream_kind": "subscribe_changes",
-                    "stream_key": "sub-orders",
+                    "stream_key": SUB,
                     "triage_policy": {
-                        "allowed_event_types": ["order.updated"],
+                        "allowed_event_types": ["ontology_changes"],
                         "allowed_object_types": ["Order"],
-                        "required_changed_fields": ["status"],
                         "min_priority": 50,
                         "suppress_duplicates": true,
                         "suppress_unchanged_payload": true
@@ -537,7 +630,7 @@ async fn wave2_a4_foundry_bridge_native_ingestion_streams_cursor_and_degraded_ho
     assert_eq!(ingest1.dropped_count, 3);
     assert_eq!(ingest1.llm_calls_made, 0);
     assert_eq!(ingest1.budget_reservations_made, 0);
-    assert_eq!(ingest1.cursor_after, "104");
+    assert_eq!(ingest1.cursor_after, stream_cursor(SUB, 104));
     assert!(ingest1.cursor_advanced);
     assert_eq!(ingest1.dispatched_event_ids.len(), 1);
 
@@ -556,7 +649,7 @@ async fn wave2_a4_foundry_bridge_native_ingestion_streams_cursor_and_degraded_ho
                     "mcp_server_id": server.id,
                     "session_id": session.id,
                     "stream_kind": "subscribe_changes",
-                    "stream_key": "sub-orders"
+                    "stream_key": SUB
                 })
                 .to_string(),
             ))
@@ -565,12 +658,12 @@ async fn wave2_a4_foundry_bridge_native_ingestion_streams_cursor_and_degraded_ho
     .await;
     assert!(degraded.degraded_read);
     assert!(!degraded.cursor_advanced);
-    assert_eq!(degraded.cursor_before, "104");
-    assert_eq!(degraded.cursor_after, "104");
+    assert_eq!(degraded.cursor_before, stream_cursor(SUB, 104));
+    assert_eq!(degraded.cursor_after, stream_cursor(SUB, 104));
     assert_eq!(degraded.dispatched_count, 0);
     mock_state.degraded_mode.store(false, Ordering::Relaxed);
 
-    // 3. Follow-up poll resumes cleanly from cursor "104" -> dispatches chg-actionable-2 and advances to "105"
+    // The resumed poll reads only the next wake.
     let ingest2: FoundryBridgeIngestResult = request_json(
         app.clone(),
         Request::builder()
@@ -584,9 +677,9 @@ async fn wave2_a4_foundry_bridge_native_ingestion_streams_cursor_and_degraded_ho
                     "mcp_server_id": server.id,
                     "session_id": session.id,
                     "stream_kind": "subscribe_changes",
-                    "stream_key": "sub-orders",
+                    "stream_key": SUB,
                     "triage_policy": {
-                        "allowed_event_types": ["order.updated"],
+                        "allowed_event_types": ["ontology_changes"],
                         "min_priority": 50
                     }
                 })
@@ -595,11 +688,21 @@ async fn wave2_a4_foundry_bridge_native_ingestion_streams_cursor_and_degraded_ho
             .unwrap(),
     )
     .await;
-    assert_eq!(ingest2.cursor_before, "104");
-    assert_eq!(ingest2.cursor_after, "105");
+    assert_eq!(ingest2.cursor_before, stream_cursor(SUB, 104));
+    assert_eq!(ingest2.cursor_after, stream_cursor(SUB, 105));
     assert_eq!(ingest2.dispatched_count, 1);
 
-    // 4. watch_machinery_process + InboundListeners native streams
+    // 4. A watch is bound to payload.object, including when the outer
+    // projection omits the optional object fields.
+    let mut watch = wake_entry(WATCH, 20, 90);
+    watch.as_object_mut().unwrap().remove("objectType");
+    watch.as_object_mut().unwrap().remove("objectId");
+    watch["payload"]["object"]["id"] = json!("工单🙂".repeat(50));
+    *mock_state.override_page.lock().unwrap() = Some(json!({
+        "schemaVersion":"foundry_event_page.v1", "streamKind":"watch_machinery_process",
+        "streamKey":WATCH,"events":[wake_entry(WATCH,19,10),watch],
+        "nextCursor":stream_cursor(WATCH,20),"hasMore":false
+    }));
     let mach: FoundryBridgeIngestResult = request_json(
         app.clone(),
         Request::builder()
@@ -613,8 +716,8 @@ async fn wave2_a4_foundry_bridge_native_ingestion_streams_cursor_and_degraded_ho
                     "mcp_server_id": server.id,
                     "session_id": session.id,
                     "stream_kind": "watch_machinery_process",
-                    "stream_key": "proc-1",
-                    "triage_policy": { "min_priority": 50 }
+                    "stream_key": WATCH,
+                    "triage_policy": { "min_priority": 50, "allowed_object_types":["MachineProcess"] }
                 })
                 .to_string(),
             ))
@@ -623,7 +726,11 @@ async fn wave2_a4_foundry_bridge_native_ingestion_streams_cursor_and_degraded_ho
     .await;
     assert_eq!(mach.dispatched_count, 1);
     assert_eq!(mach.dropped_count, 1);
-    assert_eq!(mach.cursor_after, "mach-20");
+    assert_eq!(mach.cursor_after, stream_cursor(WATCH, 20));
+    assert_eq!(
+        mach.outcomes[1].entity_key,
+        format!("MachineProcess:{}", "工单🙂".repeat(50))
+    );
 
     let inbound: FoundryBridgeIngestResult = request_json(
         app.clone(),
@@ -638,7 +745,7 @@ async fn wave2_a4_foundry_bridge_native_ingestion_streams_cursor_and_degraded_ho
                     "mcp_server_id": server.id,
                     "session_id": session.id,
                     "stream_kind": "inbound_listeners",
-                    "stream_key": "listener-alerts",
+                    "stream_key": LISTENER,
                     "triage_policy": { "min_priority": 50 }
                 })
                 .to_string(),
@@ -647,7 +754,91 @@ async fn wave2_a4_foundry_bridge_native_ingestion_streams_cursor_and_degraded_ho
     )
     .await;
     assert_eq!(inbound.dispatched_count, 1);
-    assert_eq!(inbound.cursor_after, "inb-5");
+    assert_eq!(inbound.cursor_after, stream_cursor(LISTENER, 5));
+
+    let empty: FoundryBridgeIngestResult = request_json(
+        app.clone(),
+        json_request_with_headers("POST", ingest_uri, base.clone(), &admin_headers),
+    )
+    .await;
+    assert!(!empty.cursor_advanced);
+    assert_eq!(empty.fetched_count, 0);
+    assert_eq!(empty.cursor_after, stream_cursor(SUB, 105));
+    let calls = mock_state.received_args.lock().unwrap().clone();
+    assert_eq!(
+        calls[1],
+        (
+            "ontology_list_change_subscriptions".into(),
+            json!({
+                "_ontology":"MDNCompany","_organization":"mdn",
+                "eventPage":{"version":1,"streamKind":"subscribe_changes","subscriptionId":SUB,"limit":50}
+            })
+        )
+    );
+    assert_eq!(calls[2], calls[3]);
+    assert_eq!(calls[3].1["eventPage"]["cursor"], stream_cursor(SUB, 104));
+    assert_eq!(
+        calls[4],
+        (
+            "ontology_list_change_subscriptions".into(),
+            json!({
+                "_ontology":"MDNCompany","_organization":"mdn",
+                "eventPage":{"version":1,"streamKind":"watch_machinery_process","subscriptionId":WATCH,"limit":50}
+            })
+        )
+    );
+    assert_eq!(
+        calls[5],
+        (
+            "ontology_inbound_listener_deliveries".into(),
+            json!({
+                "_ontology":"MDNCompany","_organization":"mdn",
+                "eventPage":{"version":1},"listenerId":LISTENER,"limit":50
+            })
+        )
+    );
+
+    // Replaying via the push route returns the pulled wake and its existing audit.
+    let change = wake_entry(SUB, 104, 80);
+    let push_body = json!({"events":[{
+        "type": "foundry.ontology_changes",
+        "payload": change["payload"],
+        "idempotency_key": change["eventId"],
+    }]});
+    let pushed: Vec<SessionEvent> = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/sessions/{}/events", session.id),
+            push_body,
+            &admin_headers,
+        ),
+    )
+    .await;
+    assert_eq!(pushed[0].id, ingest1.dispatched_event_ids[0]);
+    assert_eq!(pushed[0].payload["subscription"], SUB);
+    assert_eq!(
+        state
+            .list_audit_logs(Some(session.id))
+            .await
+            .unwrap()
+            .iter()
+            .filter(|a| a.action == FOUNDRY_WAKE_INGESTED_AUDIT_ACTION
+                && a.resource_id == Some(pushed[0].id))
+            .count(),
+        1
+    );
+    assert!(
+        state
+            .list_session_loop_jobs()
+            .await
+            .unwrap()
+            .iter()
+            .any(|job| job.session_id == session.id
+                && job
+                    .pending_event_seq_end
+                    .is_some_and(|seq| seq >= pushed[0].seq))
+    );
 
     // 5. Verify durable cursor list endpoint returns all 3 stream cursors
     let cursors: Vec<FoundryBridgeCursorRecord> = request_json(
@@ -666,6 +857,49 @@ async fn wave2_a4_foundry_bridge_native_ingestion_streams_cursor_and_degraded_ho
     .await;
     assert_eq!(cursors.len(), 3);
 
+    // Simulate a lost cursor commit following a successful receipt append.
+    // Retrying must repair the cursor but not count, broadcast or cool down again.
+    let StoreBackend::Memory(inner) = &state.store else {
+        unreachable!()
+    };
+    inner
+        .write()
+        .await
+        .foundry_bridge_cursors
+        .remove(&inbound.cursor_record.unwrap().id);
+    let crate::store_events::SessionEventSubscription::Memory(mut notifications) =
+        crate::store_events::subscribe_session_events(&state)
+            .await
+            .unwrap()
+    else {
+        unreachable!()
+    };
+    let retried: FoundryBridgeIngestResult = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            ingest_uri,
+            json!({
+                "mcp_server_id":server.id,"session_id":session.id,
+                "stream_kind":"inbound_listeners","stream_key":LISTENER,
+                "triage_policy":{"cooldown_secs":60},
+            }),
+            &admin_headers,
+        ),
+    )
+    .await;
+    assert_eq!(retried.cursor_after, stream_cursor(LISTENER, 5));
+    assert_eq!(retried.dispatched_count, 0);
+    assert_eq!(retried.triage_breakdown["dropped_duplicate"], 1);
+    let retried_state = retried.cursor_record.unwrap().triage_state;
+    assert_eq!(retried_state["entity_dispatch_order"], json!([]));
+    assert_eq!(
+        retried_state["recent_event_ids"],
+        json!(["inb-actionable-1"])
+    );
+    while let Ok(event) = notifications.try_recv() {
+        assert_ne!(event.id, inbound.dispatched_event_ids[0]);
+    }
     server_handle.abort();
 }
 
@@ -949,6 +1183,7 @@ fn wave2_a4_order_fair_share_candidates_enforces_bulkhead_and_fair_order() {
 #[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
 async fn postgres_wave2_a4_foundry_bridge_durable_cursor_force_rls_and_pre_llm_triage() {
     let _env_guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _allow_wake = EnvVarGuard::set(FOUNDRY_WAKE_ALLOWED_SUBJECTS_ENV, "wave2-admin");
     let _allow_loopback = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
     let database_url = std::env::var("MDN_AGENTS_TEST_POSTGRES_URL")
         .expect("MDN_AGENTS_TEST_POSTGRES_URL is required");
@@ -1046,8 +1281,7 @@ async fn postgres_wave2_a4_foundry_bridge_durable_cursor_force_rls_and_pre_llm_t
                 name: format!("pg-foundry-{}", Uuid::new_v4().simple()),
                 transport: "streamable_http".to_string(),
                 tool_allowlist: vec![
-                    FOUNDRY_TOOL_SUBSCRIBE_CHANGES.to_string(),
-                    FOUNDRY_TOOL_WATCH_MACHINERY_PROCESS.to_string(),
+                    FOUNDRY_TOOL_LIST_CHANGE_SUBSCRIPTIONS.to_string(),
                     FOUNDRY_TOOL_INBOUND_LISTENER_DELIVERIES.to_string(),
                 ],
                 config: json!({
@@ -1074,15 +1308,13 @@ async fn postgres_wave2_a4_foundry_bridge_durable_cursor_force_rls_and_pre_llm_t
             mcp_server_id: mcp_server.id,
             session_id: session.id,
             stream_kind: FoundryEventStreamKind::SubscribeChanges,
-            stream_key: "sub-orders".to_string(),
+            stream_key: SUB.to_string(),
             tool_name: None,
             initial_cursor: None,
             limit: Some(50),
             stream_params: None,
             triage_policy: FoundryEventTriagePolicy {
-                allowed_event_types: vec!["order.updated".to_string()],
-                allowed_object_types: vec!["Order".to_string()],
-                required_changed_fields: vec!["status".to_string()],
+                allowed_event_types: vec!["ontology_changes".to_string()],
                 min_priority: Some(50),
                 suppress_duplicates: true,
                 suppress_unchanged_payload: true,
@@ -1095,7 +1327,7 @@ async fn postgres_wave2_a4_foundry_bridge_durable_cursor_force_rls_and_pre_llm_t
     assert_eq!(res1.fetched_count, 4);
     assert_eq!(res1.dispatched_count, 1);
     assert_eq!(res1.dropped_count, 3);
-    assert_eq!(res1.cursor_after, "104");
+    assert_eq!(res1.cursor_after, stream_cursor(SUB, 104));
     assert_eq!(res1.llm_calls_made, 0);
     assert_eq!(res1.budget_reservations_made, 0);
 
@@ -1111,7 +1343,7 @@ async fn postgres_wave2_a4_foundry_bridge_durable_cursor_force_rls_and_pre_llm_t
         "pre-LLM triage must make 0 budget reservations"
     );
 
-    // Degraded read must hold durable PG cursor at "104"
+    // Degraded read must hold the durable PG cursor.
     mock_state.degraded_mode.store(true, Ordering::Relaxed);
     let res_degraded = ingest_foundry_bridge_events(
         &state_a,
@@ -1121,7 +1353,7 @@ async fn postgres_wave2_a4_foundry_bridge_durable_cursor_force_rls_and_pre_llm_t
             mcp_server_id: mcp_server.id,
             session_id: session.id,
             stream_kind: FoundryEventStreamKind::SubscribeChanges,
-            stream_key: "sub-orders".to_string(),
+            stream_key: SUB.to_string(),
             tool_name: None,
             initial_cursor: None,
             limit: Some(50),
@@ -1133,7 +1365,7 @@ async fn postgres_wave2_a4_foundry_bridge_durable_cursor_force_rls_and_pre_llm_t
     .expect("degraded read returns safe hold");
     assert!(res_degraded.degraded_read);
     assert!(!res_degraded.cursor_advanced);
-    assert_eq!(res_degraded.cursor_after, "104");
+    assert_eq!(res_degraded.cursor_after, stream_cursor(SUB, 104));
     mock_state.degraded_mode.store(false, Ordering::Relaxed);
 
     // Simulate process restart with brand-new AppState connected to PG17
@@ -1146,13 +1378,13 @@ async fn postgres_wave2_a4_foundry_bridge_durable_cursor_force_rls_and_pre_llm_t
             mcp_server_id: mcp_server.id,
             session_id: session.id,
             stream_kind: FoundryEventStreamKind::SubscribeChanges,
-            stream_key: "sub-orders".to_string(),
+            stream_key: SUB.to_string(),
             tool_name: None,
             initial_cursor: None,
             limit: Some(50),
             stream_params: None,
             triage_policy: FoundryEventTriagePolicy {
-                allowed_event_types: vec!["order.updated".to_string()],
+                allowed_event_types: vec!["ontology_changes".to_string()],
                 min_priority: Some(50),
                 ..Default::default()
             },
@@ -1160,17 +1392,22 @@ async fn postgres_wave2_a4_foundry_bridge_durable_cursor_force_rls_and_pre_llm_t
     )
     .await
     .expect("post-restart ingest");
-    assert_eq!(res2.cursor_before, "104");
-    assert_eq!(res2.cursor_after, "105");
+    assert_eq!(res2.cursor_before, stream_cursor(SUB, 104));
+    assert_eq!(res2.cursor_after, stream_cursor(SUB, 105));
     assert_eq!(res2.dispatched_count, 1);
 
-    // Fix 5 PG17 CAS proof: stale revision (1) cannot revert cursor "105" (revision 2)
+    assert_eq!(
+        res2.cursor_record.as_ref().unwrap().triage_state["entity_dispatch_order"],
+        json!(["event:ontology_changes"]),
+    );
+
+    // A stale revision cannot revert the committed subscription cursor.
     let pg_stale = state_a_restarted
         .upsert_foundry_bridge_cursor(
             crate::store_foundry_bridge_cursors::UpsertFoundryBridgeCursor {
                 mcp_server_id: mcp_server.id,
                 stream_kind: "subscribe_changes".to_string(),
-                stream_key: "sub-orders".to_string(),
+                stream_key: SUB.to_string(),
                 session_id: session.id,
                 cursor_value: "102".to_string(),
                 expected_revision: Some(1),
@@ -1188,11 +1425,11 @@ async fn postgres_wave2_a4_foundry_bridge_durable_cursor_force_rls_and_pre_llm_t
         .expect_err("PG17 stale cursor revision must return 409 Conflict");
     assert_eq!(pg_stale.status, StatusCode::CONFLICT);
     let pg_cursor_after = state_a_restarted
-        .get_foundry_bridge_cursor(mcp_server.id, "subscribe_changes", "sub-orders", session.id)
+        .get_foundry_bridge_cursor(mcp_server.id, "subscribe_changes", SUB, session.id)
         .await
         .expect("read pg cursor")
         .expect("pg cursor exists");
-    assert_eq!(pg_cursor_after.cursor_value, "105");
+    assert_eq!(pg_cursor_after.cursor_value, stream_cursor(SUB, 105));
     assert_eq!(pg_cursor_after.revision, 2);
 
     // Also ingest watch_machinery_process + InboundListeners on PG17
@@ -1204,7 +1441,7 @@ async fn postgres_wave2_a4_foundry_bridge_durable_cursor_force_rls_and_pre_llm_t
             mcp_server_id: mcp_server.id,
             session_id: session.id,
             stream_kind: FoundryEventStreamKind::WatchMachineryProcess,
-            stream_key: "proc-1".to_string(),
+            stream_key: WATCH.to_string(),
             tool_name: None,
             initial_cursor: None,
             limit: Some(50),
@@ -1219,7 +1456,7 @@ async fn postgres_wave2_a4_foundry_bridge_durable_cursor_force_rls_and_pre_llm_t
     .expect("pg17 watch_machinery_process");
     assert_eq!(mach.dispatched_count, 1);
     assert_eq!(mach.dropped_count, 1);
-    assert_eq!(mach.cursor_after, "mach-20");
+    assert_eq!(mach.cursor_after, stream_cursor(WATCH, 20));
 
     let inbound = ingest_foundry_bridge_events(
         &state_a_restarted,
@@ -1229,7 +1466,7 @@ async fn postgres_wave2_a4_foundry_bridge_durable_cursor_force_rls_and_pre_llm_t
             mcp_server_id: mcp_server.id,
             session_id: session.id,
             stream_kind: FoundryEventStreamKind::InboundListeners,
-            stream_key: "listener-alerts".to_string(),
+            stream_key: LISTENER.to_string(),
             tool_name: None,
             initial_cursor: None,
             limit: Some(50),
@@ -1243,7 +1480,106 @@ async fn postgres_wave2_a4_foundry_bridge_durable_cursor_force_rls_and_pre_llm_t
     .await
     .expect("pg17 inbound_listeners");
     assert_eq!(inbound.dispatched_count, 1);
-    assert_eq!(inbound.cursor_after, "inb-5");
+    assert_eq!(inbound.cursor_after, stream_cursor(LISTENER, 5));
+
+    // A wake posted first must become a replay on pull, even after an AppState restart.
+    let push_session = state_a_restarted
+        .create_session(CreateSession {
+            agent_id: agent.id,
+            environment_id: None,
+            title: "PG17 Push before pull".to_string(),
+            message: None,
+        })
+        .await
+        .unwrap();
+    let wake = wake_entry(WATCH, 19, 90);
+    let (stored, replay) = append_incoming_session_event_with_idempotency(
+        &state_a_restarted,
+        push_session.id,
+        IncomingSessionEvent {
+            event_type: FOUNDRY_MACHINERY_REPLANNED_EVENT_TYPE.to_string(),
+            payload: wake["payload"].clone(),
+        },
+        wake["eventId"].as_str(),
+        None,
+        Some(&principal),
+    )
+    .await
+    .unwrap();
+    assert!(!replay);
+    // A replay must not keep a new change for this same entity on cooldown.
+    *mock_state.override_page.lock().unwrap() = Some(json!({
+        "schemaVersion":"foundry_event_page.v1", "streamKind":"watch_machinery_process",
+        "streamKey":WATCH, "events":[wake,wake_entry(WATCH,20,90)],
+        "nextCursor":stream_cursor(WATCH,20), "hasMore":false
+    }));
+    let state_after_push = make_pg_state(tenant_a);
+    let replayed = ingest_foundry_bridge_events(
+        &state_after_push,
+        &principal,
+        &mcp_server,
+        IngestFoundryBridgeEventsRequest {
+            mcp_server_id: mcp_server.id,
+            session_id: push_session.id,
+            stream_kind: FoundryEventStreamKind::WatchMachineryProcess,
+            stream_key: WATCH.to_string(),
+            tool_name: None,
+            initial_cursor: None,
+            limit: None,
+            stream_params: None,
+            triage_policy: FoundryEventTriagePolicy {
+                min_priority: Some(50),
+                cooldown_secs: Some(60),
+                ..Default::default()
+            },
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(replayed.dispatched_count, 1);
+    assert_eq!(
+        replayed.outcomes[0].verdict,
+        FoundryBridgeTriageVerdict::DroppedDuplicate
+    );
+    assert_eq!(
+        replayed.outcomes[1].verdict,
+        FoundryBridgeTriageVerdict::Dispatch
+    );
+    assert_eq!(replayed.triage_breakdown["dropped_duplicate"], 1);
+    assert_eq!(replayed.cursor_after, stream_cursor(WATCH, 20));
+    let wakes: Vec<_> = state_after_push
+        .list_events(push_session.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|e| is_foundry_change_wake_event(&e.event_type))
+        .collect();
+    assert_eq!(wakes.len(), 2);
+    assert_eq!(wakes[0].id, stored.id);
+    assert_eq!(wakes[1].id, replayed.dispatched_event_ids[0]);
+    assert_eq!(wakes[1].payload["commits"]["after"], "20");
+    assert_eq!(
+        state_after_push
+            .list_audit_logs(Some(push_session.id))
+            .await
+            .unwrap()
+            .iter()
+            .filter(|log| log.action == FOUNDRY_WAKE_INGESTED_AUDIT_ACTION
+                && log.resource_id == Some(stored.id))
+            .count(),
+        1
+    );
+    assert!(
+        state_after_push
+            .list_session_loop_jobs()
+            .await
+            .unwrap()
+            .iter()
+            .any(|job| job.session_id == push_session.id
+                && job
+                    .pending_event_seq_end
+                    .is_some_and(|seq| seq >= stored.seq))
+    );
 
     // Verify tenant B sees ZERO cursors from tenant A (tenant scoping + FORCE RLS)
     let state_b = make_pg_state(tenant_b);
