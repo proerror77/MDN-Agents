@@ -4209,6 +4209,35 @@ async fn evolve_fleet_operator_grant_is_bound_to_verified_owner_team_and_resourc
             StatusCode::FORBIDDEN
         );
     }
+    // A same-name legacy fallback may exist after reconfiguration. Reject
+    // both missing qualifications before creating any session or run.
+    let StoreBackend::Memory(store) = &state.store else {
+        unreachable!()
+    };
+    let original_id = state
+        .get_session(admin_run.session_id)
+        .await
+        .unwrap()
+        .agent_id;
+    let original = state.get_agent(original_id).await.unwrap();
+    let mut non_manager = original.clone();
+    non_manager.agent_role = "specialist".into();
+    let mut unbound = original.clone();
+    unbound.workflow_pack_ids.clear();
+    let initial_sessions = state.list_sessions().await.unwrap().len();
+    for invalid_agent in [non_manager, unbound] {
+        store
+            .write()
+            .await
+            .agents
+            .insert(original_id, invalid_agent);
+        let (st, body) = call("POST", RUNS, input.clone(), OWNER).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
+        assert!(body.to_string().contains("eligible orchestrator"), "{body}");
+        assert_eq!(state.list_sessions().await.unwrap().len(), initial_sessions);
+        assert_eq!(store.read().await.evolve_fleet_runs.len(), 1);
+    }
+    store.write().await.agents.insert(original_id, original);
     let (st, created) = call("POST", RUNS, input.clone(), OWNER).await;
     assert_eq!(st, StatusCode::OK, "{created}");
     assert_eq!(created["created_by"], OWNER);
@@ -4302,9 +4331,40 @@ async fn evolve_fleet_operator_grant_is_bound_to_verified_owner_team_and_resourc
         .update_mcp_server_status(team.id, server.id, "active")
         .await
         .unwrap();
-    let (st, cancelled) = call("POST", &format!("{run}/cancel"), json!({}), OWNER).await;
-    assert_eq!(st, StatusCode::OK, "{cancelled}");
-    assert_eq!(cancelled["status"], "cancelled");
+    // A separate run exercises the ordinary empty execute body using only
+    // the loopback Foundry fixture. The requester cannot approve the result.
+    let (st, trial) = call("POST", RUNS, input.clone(), OWNER).await;
+    assert_eq!(st, StatusCode::OK, "{trial}");
+    let uri = format!("{RUNS}/{}/execute", trial["id"].as_str().unwrap());
+    let (st, detail) = call("POST", &uri, json!({}), OWNER).await;
+    assert_eq!(st, StatusCode::OK, "{detail}");
+    assert_eq!(detail["run"]["status"], "proposal_ready", "{detail}");
+    assert_eq!(detail["run"]["created_by"], OWNER);
+    assert!(
+        foundry
+            .calls
+            .lock()
+            .await
+            .iter()
+            .any(|(name, _)| name == "ontology_get_trial_workflow_receipt")
+    );
+    let proposal = &detail["proposal"];
+    assert_eq!(proposal["status"], "awaiting_human_approval");
+    assert_eq!(proposal["created_by"], OWNER);
+    assert_eq!(proposal["viewer_can_approve"], false);
+    let approve = format!(
+        "/api/fde/proposals/{}/approve",
+        proposal["id"].as_str().unwrap()
+    );
+    assert_eq!(
+        call("POST", &approve, json!({}), OWNER).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let (st, decision) = call("POST", &approve, json!({}), "bob-approver").await;
+    assert_eq!(st, StatusCode::OK, "{decision}");
+    assert_eq!(decision["status"], "approved");
+    assert_eq!(decision["approved_by"], "bob-approver");
+    assert_eq!(*foundry.published_revision.lock().await, 3);
     // Installation visibility depends on the runtime binding. A staged
     // installation alone must not disclose even the manifest or gate data.
     let now = Utc::now();
@@ -4335,11 +4395,19 @@ async fn evolve_fleet_operator_grant_is_bound_to_verified_owner_team_and_resourc
         .unwrap();
     let catalog = || call("GET", "/api/evolve/catalog", json!(null), OWNER);
     assert_eq!(catalog().await.1["packs"], json!([]));
-    let agent_id = state
-        .get_session(admin_run.session_id)
+    let replacement = state
+        .create_agent(
+            serde_json::from_value(json!({
+                "name":"replacement-orchestrator", "agent_role":"manager", "provider":"deepseek",
+                "model":"deepseek-flash", "team_id":team.id, "mcp_server_ids":[server.id],
+                "workflow_pack_ids":["aip-evolve"]
+            }))
+            .unwrap(),
+        )
         .await
-        .unwrap()
-        .agent_id;
+        .unwrap();
+    let agent_id = replacement.id;
+    assert_ne!(agent_id, original_id);
     state
         .create_workflow_pack_bindings(vec![WorkflowPackBinding {
             id: Uuid::new_v4(),
@@ -4362,6 +4430,34 @@ async fn evolve_fleet_operator_grant_is_bound_to_verified_owner_team_and_resourc
         catalog().await.1["packs"],
         json!([{"pack_id":"aip-evolve","status":"staged"}])
     );
+    // The new binding cannot execute the old session. Its owner can still
+    // stop it, subject to the original tenant, team, MCP and session scope.
+    assert_eq!(
+        call("POST", &format!("{run}/execute"), json!({}), OWNER)
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        resume(json!({"instructions":"review","auto_execute":false}))
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        call(
+            "POST",
+            &format!("{run}/cancel"),
+            json!({}),
+            "other-operator"
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    let (st, cancelled) = call("POST", &format!("{run}/cancel"), json!({}), OWNER).await;
+    assert_eq!(st, StatusCode::OK, "{cancelled}");
+    assert_eq!(cancelled["status"], "cancelled");
     drop(_allowed);
     assert_eq!(preview().await.0, StatusCode::FORBIDDEN);
     handle.abort();

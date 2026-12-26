@@ -242,13 +242,16 @@ impl Access {
             {
                 return Err(denied());
             }
-            if !crate::evolve_fleet::is_evolve_orchestrator(
-                state,
-                grant.team_id,
-                grant.mcp_server_id,
-                session.agent_id,
-            )
-            .await?
+            // Cancel acts only on this owner's pinned run and session. It
+            // never invokes an agent, and must survive a pack replacement.
+            if action != Action::Cancel
+                && !crate::evolve_fleet::is_evolve_orchestrator(
+                    state,
+                    grant.team_id,
+                    grant.mcp_server_id,
+                    session.agent_id,
+                )
+                .await?
             {
                 return Err(denied());
             }

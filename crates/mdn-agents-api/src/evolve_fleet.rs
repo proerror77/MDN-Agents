@@ -677,6 +677,17 @@ pub(crate) async fn create_evolve_fleet_run(
         }
     };
 
+    // Name matching is sufficient for legacy admin resolution. For delegated
+    // runs require the same orchestrator contract as execute and resume before
+    // persisting a session or an unexecutable run.
+    if !principal.roles.contains(&crate::Role::Admin)
+        && !is_evolve_orchestrator(state, team_id, server.id, orchestrator_agent.id).await?
+    {
+        return Err(AppError::forbidden(
+            "AIP Evolve requires an eligible orchestrator for the configured team and MCP",
+        ));
+    }
+
     let session = state
         .create_session_with_scope(
             CreateSession {
