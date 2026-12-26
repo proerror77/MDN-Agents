@@ -95,6 +95,12 @@ All three repositories evolved independently and therefore contain overlapping p
 | `watch_machinery_process` | Watch subscription | `ontology_list_change_subscriptions` |
 | `inbound_listeners` | Listener | `ontology_inbound_listener_deliveries` |
 
+The default Foundry `agent-core` catalog does not expose both reads. To use a single server for all three streams, select the `/mcp/admin` catalog, discover in `read_only` mode, then allowlist only the two tools above. Keep the caller's ontology, task, ownership and listener grants scoped to its sources. The catalog itself grants no access.
+
+For `allowed_object_types`, a change wake matches if any changed type or geofence transition object matches. A watch uses its validated `payload.object.type`. Receipts carry no object type. Native v1 pages carry no field snapshots. The API returns HTTP 400 before polling if the policy requires changed fields, state transitions, or an object type on a receipt. Events with no priority use normal priority (50). A replay counts as a duplicate and does not refresh the entity's last dispatch time, digest or cooldown.
+
+Wake identifiers and summaries preserve their full Unicode values. Length limits use UTF-16 code units to match Foundry. No value is truncated during ingestion.
+
 Omit `tool_name` and `stream_params`. The bridge rejects alternate tools and custom arguments. For a first read, omit `initial_cursor` to start at the beginning or provide an exclusive `v1:<stream_kind>:<stream_key>:<position>` cursor from the same source. A persisted cursor takes precedence. Legacy opaque cursors require reconciliation with the source before resuming. A degraded page holds the cursor. A malformed page fails before any events are appended.
 
 Subscription and watch reads enforce the same wake ingress policy as push, including `MDN_AGENTS_FOUNDRY_WAKE_ALLOWED_SUBJECTS`, in addition to bridge permissions. Both paths use the same session-scoped wake ID and acceptance audit. The bridge cannot target a bound read-only wake session.

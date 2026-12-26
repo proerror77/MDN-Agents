@@ -223,6 +223,19 @@ impl FoundryBridgeTriageState {
         serde_json::to_value(self).unwrap_or_else(|_| json!({}))
     }
 
+    // A replay is an observed ID but not a new dispatch. Recording it as one
+    // would restart the cooldown and suppress the next genuinely new event.
+    pub(crate) fn record_outcome(
+        &mut self,
+        outcome: &FoundryEventTriageOutcome,
+        at: DateTime<Utc>,
+    ) {
+        self.record_event_id(&outcome.event_id);
+        if outcome.verdict.is_dispatch() {
+            self.record_entity_dispatch(&outcome.entity_key, outcome.payload_digest.clone(), at);
+        }
+    }
+
     fn record_event_id(&mut self, event_id: &str) {
         if self
             .recent_event_ids
@@ -276,6 +289,28 @@ pub(crate) struct NormalizedFoundryStreamEvent {
 }
 
 impl NormalizedFoundryStreamEvent {
+    fn matches_object_types(&self, allowed: &[String]) -> bool {
+        let matches = |name: &str| allowed.iter().any(|a| a.trim().eq_ignore_ascii_case(name));
+        if self.event_type == "ontology_changes"
+            && self.payload["schema_version"] == crate::FOUNDRY_CHANGE_WAKE_SCHEMA_VERSION
+        {
+            // A subscription wake covers a commit window, potentially for many
+            // types, rather than one object in the outer transport envelope.
+            return self.payload["types"]
+                .as_array()
+                .is_some_and(|types| types.iter().filter_map(Value::as_str).any(matches))
+                || self.payload["geofence_transitions"]
+                    .as_array()
+                    .is_some_and(|entries| {
+                        entries
+                            .iter()
+                            .filter_map(|entry| entry["object"]["type"].as_str())
+                            .any(matches)
+                    });
+        }
+        self.object_type.as_deref().is_some_and(matches)
+    }
+
     pub(crate) fn entity_key(&self) -> String {
         match (&self.object_type, &self.object_id) {
             (Some(ot), Some(oid)) => format!("{ot}:{oid}"),
@@ -427,7 +462,7 @@ fn matches_state_transition(
 pub(crate) fn evaluate_foundry_event_triage(
     event: &NormalizedFoundryStreamEvent,
     policy: &FoundryEventTriagePolicy,
-    state: &mut FoundryBridgeTriageState,
+    state: &FoundryBridgeTriageState,
     now: DateTime<Utc>,
 ) -> FoundryEventTriageOutcome {
     let entity_key = event.entity_key();
@@ -453,7 +488,6 @@ pub(crate) fn evaluate_foundry_event_triage(
             .iter()
             .any(|candidate| candidate.trim().eq_ignore_ascii_case(&event.event_type));
         if !allowed {
-            state.record_event_id(&event.event_id);
             return make_outcome(
                 FoundryBridgeTriageVerdict::DroppedAllowlist,
                 format!(
@@ -465,23 +499,13 @@ pub(crate) fn evaluate_foundry_event_triage(
     }
 
     // 2. Object-type predicate
-    if !policy.allowed_object_types.is_empty() {
-        let matched = event.object_type.as_deref().is_some_and(|ot| {
-            policy
-                .allowed_object_types
-                .iter()
-                .any(|allowed| allowed.trim().eq_ignore_ascii_case(ot))
-        });
-        if !matched {
-            state.record_event_id(&event.event_id);
-            return make_outcome(
-                FoundryBridgeTriageVerdict::DroppedPredicate,
-                format!(
-                    "object_type '{}' is not in allowed_object_types",
-                    event.object_type.as_deref().unwrap_or("<none>")
-                ),
-            );
-        }
+    if !policy.allowed_object_types.is_empty()
+        && !event.matches_object_types(&policy.allowed_object_types)
+    {
+        return make_outcome(
+            FoundryBridgeTriageVerdict::DroppedPredicate,
+            "no event object type matches allowed_object_types".to_string(),
+        );
     }
 
     // 3. Duplicate event ID suppression
@@ -501,7 +525,6 @@ pub(crate) fn evaluate_foundry_event_triage(
     if let Some(min_priority) = policy.min_priority
         && event.priority < min_priority
     {
-        state.record_event_id(&event.event_id);
         return make_outcome(
             FoundryBridgeTriageVerdict::DroppedPriority,
             format!(
@@ -516,7 +539,6 @@ pub(crate) fn evaluate_foundry_event_triage(
         if let (Some(before), Some(after)) = (&event.before, &event.after)
             && before == after
         {
-            state.record_event_id(&event.event_id);
             return make_outcome(
                 FoundryBridgeTriageVerdict::DroppedUnchanged,
                 "event before and after snapshots are identical".to_string(),
@@ -527,7 +549,6 @@ pub(crate) fn evaluate_foundry_event_triage(
             .get(&entity_key)
             .is_some_and(|last_digest| last_digest == &payload_digest)
         {
-            state.record_event_id(&event.event_id);
             return make_outcome(
                 FoundryBridgeTriageVerdict::DroppedUnchanged,
                 format!("canonical payload digest unchanged for entity '{entity_key}'"),
@@ -547,7 +568,6 @@ pub(crate) fn evaluate_foundry_event_triage(
             .iter()
             .any(|required| changed.contains(required.trim()));
         if !matched {
-            state.record_event_id(&event.event_id);
             return make_outcome(
                 FoundryBridgeTriageVerdict::DroppedPredicate,
                 "event did not modify any required_changed_fields".to_string(),
@@ -562,7 +582,6 @@ pub(crate) fn evaluate_foundry_event_triage(
             .iter()
             .any(|rule| matches_state_transition(rule, event));
         if !matched {
-            state.record_event_id(&event.event_id);
             return make_outcome(
                 FoundryBridgeTriageVerdict::DroppedPredicate,
                 "event did not match any required_state_transitions".to_string(),
@@ -581,7 +600,6 @@ pub(crate) fn evaluate_foundry_event_triage(
         {
             let elapsed = now.signed_duration_since(*last_dispatched).num_seconds();
             if elapsed >= 0 && (elapsed as u64) < cooldown_secs {
-                state.record_event_id(&event.event_id);
                 return make_outcome(
                     FoundryBridgeTriageVerdict::DroppedCooldown,
                     format!(
@@ -592,9 +610,7 @@ pub(crate) fn evaluate_foundry_event_triage(
         }
     }
 
-    // Actionable: record state so future duplicates/unchanged/cooldown checks see it.
-    state.record_event_id(&event.event_id);
-    state.record_entity_dispatch(&entity_key, payload_digest.clone(), now);
+    // Dispatch is provisional until the store has resolved idempotency.
     make_outcome(
         FoundryBridgeTriageVerdict::Dispatch,
         "event matched pre-LLM deterministic triage policy".to_string(),
@@ -920,11 +936,11 @@ fn validate_event_page(
     if items.len() > limit as usize || (has_more && items.is_empty()) {
         return Err(invalid());
     }
-    let events = normalize_foundry_stream_events(kind, items)?;
+    let mut events = normalize_foundry_stream_events(kind, items)?;
     let mut previous = kind.cursor_position(key, cursor_before);
     let mut seen = HashSet::new();
     let mut last = cursor_before;
-    for (event, raw) in events.iter().zip(items) {
+    for (event, raw) in events.iter_mut().zip(items) {
         let cursor = raw["cursor"].as_str().ok_or_else(invalid)?;
         let position = kind.cursor_position(key, cursor).ok_or_else(invalid)?;
         if previous.is_some_and(|p| position <= p)
@@ -940,7 +956,7 @@ fn validate_event_page(
         match kind {
             FoundryEventStreamKind::InboundListeners => {
                 if event.event_type != "inbound_delivery"
-                    || event.event_id.chars().count() > 200
+                    || event.event_id.encode_utf16().count() > 200
                     || event.event_id.chars().any(char::is_control)
                     || payload["listenerId"] != key
                     || payload["deliveryId"] != event.event_id
@@ -968,6 +984,16 @@ fn validate_event_page(
                     None,
                 )
                 .map_err(|_| invalid())?;
+                // Use the same object identity as the validated push payload.
+                // A subscription has no single object, and a watch always does.
+                let object = &payload["object"];
+                if raw.get("objectType").is_some_and(|v| v != &object["type"])
+                    || raw.get("objectId").is_some_and(|v| v != &object["id"])
+                {
+                    return Err(invalid());
+                }
+                event.object_type = object["type"].as_str().map(str::to_owned);
+                event.object_id = object["id"].as_str().map(str::to_owned);
             }
         }
         previous = Some(position);
@@ -1010,6 +1036,22 @@ pub(crate) async fn ingest_foundry_bridge_events(
     }
     if input.stream_kind != FoundryEventStreamKind::InboundListeners {
         crate::authorize_foundry_change_wake_ingress(principal)?;
+    }
+    // The native page carries no field snapshots or change set, and a
+    // delivery receipt describes a listener rather than a business object.
+    // Reject unsupported filters before polling or committing any cursor.
+    let policy = &input.triage_policy;
+    if !policy.required_changed_fields.is_empty() || !policy.required_state_transitions.is_empty() {
+        return Err(AppError::bad_request(
+            "native Foundry event pages do not supply changed fields or state transitions",
+        ));
+    }
+    if input.stream_kind == FoundryEventStreamKind::InboundListeners
+        && !policy.allowed_object_types.is_empty()
+    {
+        return Err(AppError::bad_request(
+            "inbound listener receipts do not supply object types",
+        ));
     }
     let limit = input
         .limit
@@ -1122,8 +1164,7 @@ pub(crate) async fn ingest_foundry_bridge_events(
     let mut last_accepted_at: Option<DateTime<Utc>> = None;
 
     for event in &events {
-        let mut outcome =
-            evaluate_foundry_event_triage(event, &input.triage_policy, &mut triage_state, now);
+        let mut outcome = evaluate_foundry_event_triage(event, policy, &triage_state, now);
 
         if outcome.verdict.is_dispatch() {
             let (stored, replayed) =
@@ -1154,8 +1195,8 @@ pub(crate) async fn ingest_foundry_bridge_events(
                         "triage_verdict": outcome.verdict.as_str(),
                         "payload": event.payload,
                     });
-                    let stored = state
-                        .append_event_once(
+                    state
+                        .append_event_once_with_replay(
                             deterministic_event_id,
                             "system",
                             Some(server.id),
@@ -1163,8 +1204,7 @@ pub(crate) async fn ingest_foundry_bridge_events(
                             input.stream_kind.default_session_event_type(),
                             event_payload,
                         )
-                        .await?;
-                    (stored, false)
+                        .await?
                 } else {
                     // The same change can arrive by push and pull. Share the existing
                     // wake identity, audit transaction and replay projection repair.
@@ -1187,7 +1227,7 @@ pub(crate) async fn ingest_foundry_bridge_events(
             }
             if replayed {
                 outcome.verdict = FoundryBridgeTriageVerdict::DroppedDuplicate;
-                outcome.reason = "wake already accepted by this session".into();
+                outcome.reason = "event already accepted by this session".into();
             } else {
                 dispatched_event_ids.push(stored.id);
                 dispatched_count += 1;
@@ -1198,6 +1238,7 @@ pub(crate) async fn ingest_foundry_bridge_events(
             dropped_count += 1;
         }
 
+        triage_state.record_outcome(&outcome, now);
         global_foundry_bridge_triage_metrics().record_verdict(outcome.verdict);
         *triage_breakdown
             .entry(outcome.verdict.as_str().to_string())
@@ -1373,6 +1414,71 @@ mod triage_tests {
     }
 
     #[test]
+    fn wave2_a4_triage_uses_subscription_types_and_geofence_objects() {
+        let policy = FoundryEventTriagePolicy {
+            allowed_object_types: vec!["Order".to_string()],
+            ..Default::default()
+        };
+        for (types, transitions, expected) in [
+            (json!(["Order"]), json!([]), true),
+            (json!(["Shipment", "Order"]), json!([]), true),
+            (json!(["Shipment"]), json!([]), false),
+            (
+                json!([]),
+                json!([{"object":{"type":"Order","id":"one"},"transition":"enter"}]),
+                true,
+            ),
+        ] {
+            let event = normalize(json!({
+                "eventType":"ontology_changes",
+                "payload":{"schema_version":"foundry_change_wake.v1","types":types,
+                           "geofence_transitions":transitions}
+            }));
+            let outcome = evaluate_foundry_event_triage(
+                &event,
+                &policy,
+                &FoundryBridgeTriageState::default(),
+                Utc::now(),
+            );
+            assert_eq!(outcome.verdict.is_dispatch(), expected, "{event:?}");
+        }
+    }
+
+    #[test]
+    fn wave2_a4_replayed_dispatch_does_not_suppress_the_next_change() {
+        let mut state = FoundryBridgeTriageState::default();
+        let policy = FoundryEventTriagePolicy {
+            cooldown_secs: Some(60),
+            ..Default::default()
+        };
+        let now = Utc::now();
+        for (id, replayed) in [("pushed", true), ("new", false)] {
+            let event = normalize(json!({
+                "eventId":id, "eventType":"machinery_replanned",
+                "objectType":"Order", "objectId":"one", "payload":{"revision":id},
+            }));
+            let mut outcome = evaluate_foundry_event_triage(&event, &policy, &state, now);
+            assert_eq!(outcome.verdict, FoundryBridgeTriageVerdict::Dispatch);
+            if replayed {
+                outcome.verdict = FoundryBridgeTriageVerdict::DroppedDuplicate;
+            }
+            state.record_outcome(&outcome, now);
+            assert!(state.recent_event_ids.iter().any(|seen| seen == id));
+            if replayed {
+                assert!(state.entity_last_dispatched_at.is_empty());
+                assert!(state.entity_last_payload_digest.is_empty());
+                assert!(state.entity_dispatch_order.is_empty());
+            } else {
+                assert_eq!(state.entity_last_dispatched_at["Order:one"], now);
+                assert_eq!(
+                    state.entity_last_payload_digest["Order:one"],
+                    outcome.payload_digest
+                );
+            }
+        }
+    }
+
+    #[test]
     fn wave2_a4_triage_preserves_business_fields_in_digests_and_generated_ids() {
         for (first, second) in [
             (json!({"payload":{"seq":1}}), json!({"payload":{"seq":2}})),
@@ -1406,12 +1512,14 @@ mod triage_tests {
             assert_ne!(first.event_id, second.event_id, "{first:?}");
             let mut state = FoundryBridgeTriageState::default();
             for event in [first, second] {
+                let now = Utc::now();
                 let outcome = evaluate_foundry_event_triage(
                     &event,
                     &FoundryEventTriagePolicy::default(),
-                    &mut state,
-                    Utc::now(),
+                    &state,
+                    now,
                 );
+                state.record_outcome(&outcome, now);
                 assert_eq!(
                     outcome.verdict,
                     FoundryBridgeTriageVerdict::Dispatch,
@@ -1456,6 +1564,7 @@ mod triage_tests {
                 now,
             );
             assert_eq!(outcome.verdict, FoundryBridgeTriageVerdict::Dispatch);
+            state.record_outcome(&outcome, now);
         };
         for order in 0..MAX_TRIAGE_RECENT_ENTRIES {
             dispatch(&mut state, order, 0);
@@ -1496,12 +1605,13 @@ mod triage_tests {
             "entity_last_dispatched_at": legacy.entity_last_dispatched_at,
         }));
         let next = normalize(json!({"object_type":"Order","object_id":"new","event_id":"new"}));
-        evaluate_foundry_event_triage(
+        let outcome = evaluate_foundry_event_triage(
             &next,
             &FoundryEventTriagePolicy::default(),
-            &mut restored,
+            &restored,
             now,
         );
+        restored.record_outcome(&outcome, now);
         assert_eq!(restored.recent_event_ids.front().unwrap(), "previous");
         assert_eq!(restored.entity_last_payload_digest["Order:0"], "digest-0");
         assert!(
