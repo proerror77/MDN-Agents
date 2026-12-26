@@ -4462,3 +4462,138 @@ async fn evolve_fleet_operator_grant_is_bound_to_verified_owner_team_and_resourc
     assert_eq!(preview().await.0, StatusCode::FORBIDDEN);
     handle.abort();
 }
+
+#[tokio::test]
+async fn evolve_fleet_operator_grant_disconnect_finishes_one_routed_execution() {
+    use tokio::time::{Duration, sleep, timeout};
+    const OWNER: &str = "workbench-owner";
+    const RUNS: &str = "/api/evolve/runs";
+    let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
+    let _dev = EnvVarGuard::set("MDN_AGENTS_INSECURE_DEV_AUTH", "1");
+    let _admin = EnvVarGuard::remove("MDN_AGENTS_DEV_ADMIN_TOKEN");
+    let _ingress = EnvVarGuard::remove("MDN_AGENTS_TRUSTED_INGRESS_TOKEN");
+    let (addr, foundry, handle) = spawn_mock_evolve_foundry(3, true, "normal").await;
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    let (team, server) = create_evolve_test_team_and_mcp(build_router(state.clone()), addr).await;
+    state
+        .create_membership(
+            team.organization_id,
+            CreateMembership {
+                user_id: OWNER.into(),
+                team_id: Some(team.id),
+                project_id: None,
+                role: "operator".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+    // The router's default tenant cannot see the run. A task that loses its
+    // request-local tenant cannot claim or finish the lease.
+    let mut routed = state.clone();
+    routed.tenant_runtime_mode = TenantRuntimeMode::TenantRouted;
+    routed.tenant_id = Uuid::new_v4();
+    let _secure = EnvVarGuard::set("MDN_AGENTS_INSECURE_DEV_AUTH", "0");
+    let _trust = EnvVarGuard::set("MDN_AGENTS_TRUST_X_MDN_AGENTS_SUBJECT", "1");
+    let _tenant = EnvVarGuard::set("MDN_AGENTS_TRUST_X_MDN_AGENTS_TENANT_ID", "1");
+    let key = "synthetic-loopback-ingress-token-for-evolve-tests";
+    let _token = EnvVarGuard::set("MDN_AGENTS_TRUSTED_INGRESS_TOKEN", key);
+    let _grant = EnvVarGuard::set("MDN_AGENTS_EVOLVE_OPERATOR_GRANT", &json!({
+        "subject":OWNER, "tenant_id":state.tenant_id, "team_id":team.id, "mcp_server_id":server.id,
+        "ontology":"MDNCompany", "actions":["create","execute","resume"]
+    }).to_string());
+    let app = build_router(routed.clone());
+    let post = |uri: &str, body: Value| {
+        request_value(
+            app.clone(),
+            json_request_with_headers(
+                "POST",
+                uri,
+                body,
+                &[
+                    ("authorization", &format!("Bearer {key}")),
+                    ("x-mdn-agents-subject", OWNER),
+                    ("x-mdn-agents-tenant-id", &state.tenant_id.to_string()),
+                ],
+            ),
+        )
+    };
+    for (action, body) in [
+        ("execute", json!({})),
+        (
+            "resume",
+            json!({"instructions":"Resume once with the same limits"}),
+        ),
+    ] {
+        let (status, created) = post(RUNS, json!({
+            "target":{"mcp_server_id":server.id, "target_ontology":"MDNCompany",
+                "workflow_id":"OutreachFollowUpProposalWorkflow", "base_revision":3},
+            "goal":{"kind":"reduce_cost","text":"Reduce workflow cost"},
+            "validation":{"kind":"representative_cases","object_set":Uuid::new_v4(),"count":3},
+            "limits":{"allowed_models":[{"provider":"deepseek","name":"deepseek-flash"}],
+                "allowed_prompt_fields":["systemPrompt","goal"],"max_iterations":1,"max_cases":10,"max_spend_usd":5.0}
+        })).await;
+        assert_eq!(status, StatusCode::OK, "{created}");
+        let id = Uuid::parse_str(created["id"].as_str().unwrap()).unwrap();
+        assert!(routed.get_evolve_fleet_run(id).await.is_err());
+
+        // The mock records the tool call before reading the published revision.
+        // Hold that read until the HTTP future is gone. No wall-clock race.
+        let blocked = foundry.published_revision.lock().await;
+        foundry.calls.lock().await.clear();
+        let mut request = tokio::spawn(post(&format!("{RUNS}/{id}/{action}"), body));
+        tokio::select! {
+            result = &mut request => panic!("request finished before the held MCP read: {result:?}"),
+            result = timeout(Duration::from_secs(10), async {
+                while !foundry.calls.lock().await.iter().any(|(name, _)| name == "ontology_inspect_workflow_revisions") {
+                    sleep(Duration::from_millis(5)).await;
+                }
+            }) => result.expect("executor reached the blocked MCP read"),
+        }
+        let running = state.get_evolve_fleet_run(id).await.unwrap();
+        assert_eq!(running.status, "running");
+        assert!(running.execution_lease_id.is_some());
+        request.abort();
+        assert!(request.await.unwrap_err().is_cancelled());
+        let (st, duplicate) = post(&format!("{RUNS}/{id}/execute"), json!({})).await;
+        assert_eq!(st, StatusCode::CONFLICT, "{duplicate}");
+        assert!(
+            duplicate.to_string().contains("run_already_running"),
+            "{duplicate}"
+        );
+        drop(blocked);
+
+        let finished = timeout(Duration::from_secs(15), async {
+            loop {
+                let run = state.get_evolve_fleet_run(id).await.unwrap();
+                if run.status != "running" {
+                    break run;
+                }
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("disconnected execution should finish lease cleanup");
+        assert_eq!(finished.id, id);
+        assert_eq!(finished.tenant_id, state.tenant_id);
+        assert_eq!(
+            finished.status, "proposal_ready",
+            "{:?}",
+            finished.stop_reason
+        );
+        assert!(finished.execution_lease_id.is_none());
+        assert_eq!(finished.current_iteration, 1);
+        assert_eq!(
+            foundry
+                .calls
+                .lock()
+                .await
+                .iter()
+                .filter(|(name, _)| name == "ontology_trial_workflow_step")
+                .count(),
+            1
+        );
+    }
+    handle.abort();
+}

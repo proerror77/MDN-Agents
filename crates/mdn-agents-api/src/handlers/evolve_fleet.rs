@@ -226,7 +226,11 @@ async fn execute_evolve_fleet_run_handler(
     let access = Access::for_run(&state, &headers, id, Action::Execute).await?;
     let input = body.map(|Json(v)| v).unwrap_or_default();
     access.require_execute(!input.candidate_overrides.is_empty())?;
-    let detail = execute_evolve_fleet_run(&state, &access.principal, id, input).await?;
+    let detail = access
+        .finish_execution(move |principal| async move {
+            execute_evolve_fleet_run(&state, &principal, id, input).await
+        })
+        .await?;
     Ok(Json(detail))
 }
 
@@ -265,7 +269,11 @@ async fn resume_evolve_fleet_run_handler(
 ) -> Result<Json<EvolveFleetRunDetail>, AppError> {
     let access = Access::for_run(&state, &headers, id, Action::Resume).await?;
     access.require_resume(&input)?;
-    let detail = resume_evolve_fleet_run(&state, &access.principal, id, input).await?;
+    let detail = access
+        .finish_execution(move |principal| async move {
+            resume_evolve_fleet_run(&state, &principal, id, input).await
+        })
+        .await?;
     Ok(Json(detail))
 }
 

@@ -7,8 +7,9 @@ use uuid::Uuid;
 
 use super::{authorize_resource, ensure_run_visible_to_principal};
 use crate::{
-    AppError, AppState, CreateEvolveFleetRunRequest, EvolveFleetTargetInput, McpServerRecord,
-    Permission, Principal, ResumeEvolveFleetRunRequest, Role, principal_from_request,
+    AppError, AppState, CreateEvolveFleetRunRequest, EvolveFleetRunDetail, EvolveFleetTargetInput,
+    McpServerRecord, Permission, Principal, ResumeEvolveFleetRunRequest, Role,
+    principal_from_request,
 };
 
 #[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
@@ -267,6 +268,29 @@ impl Access {
             .await?;
         }
         Ok(access)
+    }
+
+    /// Await exactly one execution. Dropping an HTTP response must not drop
+    /// an operator's in-flight lease cleanup. An explicit cancel still uses
+    /// the run's CAS transition, while admin requests keep running inline.
+    pub(super) async fn finish_execution<F>(
+        self,
+        operation: impl FnOnce(Principal) -> F,
+    ) -> Result<EvolveFleetRunDetail, AppError>
+    where
+        F: std::future::Future<Output = Result<EvolveFleetRunDetail, AppError>> + Send + 'static,
+    {
+        let tenant_id = self.principal.tenant_id;
+        let execution = Box::pin(operation(self.principal));
+        if self.grant.is_none() {
+            return execution.await;
+        }
+        // Tokio tasks do not inherit the request's task-local tenant.
+        tokio::spawn(crate::request_auth::scope_request_tenant_id(
+            tenant_id, execution,
+        ))
+        .await
+        .map_err(|_| AppError::internal("AIP Evolve execution task did not finish"))?
     }
 
     pub(super) fn require_execute(&self, has_overrides: bool) -> Result<(), AppError> {
