@@ -165,6 +165,7 @@ const HARNESS_EVENT_TYPES: &[&str] = &[
     "context_packet.refresh_completed",
     "foundry.ontology_changes",
     "foundry.machinery_replanned",
+    "foundry.bridge.event",
 ];
 const HARNESS_GOAL_TYPES: &[&str] = &[
     "session.goal.created",
@@ -176,8 +177,11 @@ const HARNESS_REFRESH_TYPES: &[&str] = &[
     "context_packet.refresh_deferred",
     "context_packet.refresh_completed",
 ];
-const HARNESS_FOUNDRY_CHANGE_TYPES: &[&str] =
-    &["foundry.ontology_changes", "foundry.machinery_replanned"];
+const HARNESS_FOUNDRY_CHANGE_TYPES: &[&str] = &[
+    "foundry.ontology_changes",
+    "foundry.machinery_replanned",
+    "foundry.bridge.event",
+];
 
 pub(crate) struct HarnessEventHistory {
     pub(crate) event_count: usize,
@@ -330,17 +334,54 @@ impl AppState {
                 let Some(events) = store.events.get(&session_id) else {
                     return Ok(false);
                 };
-                let hidden_tool_call_ids =
-                    jobs.iter()
-                        .filter(|job| {
-                            job.session_id == session_id && !events.iter().any(|event| {
-                                crate::session_loop_runtime::execution_completion_event_matches_job(
-                                    event, job,
-                                )
-                            })
-                        })
-                        .map(|job| job.tool_call_id)
-                        .collect::<std::collections::HashSet<_>>();
+                let completed_jobs: std::collections::HashSet<(Uuid, Uuid, i32, i64)> = events
+                    .iter()
+                    .filter(|event| {
+                        event.event_type == "execution.completed"
+                            && event.actor_type == "worker"
+                            && event.payload.get("status").and_then(Value::as_str)
+                                == Some("completed")
+                    })
+                    .filter_map(|event| {
+                        let job_id = event.actor_id?;
+                        let payload_job_id = event
+                            .payload
+                            .get("execution_job_id")
+                            .and_then(Value::as_str)
+                            .and_then(|raw| Uuid::parse_str(raw).ok())?;
+                        if payload_job_id != job_id {
+                            return None;
+                        }
+                        let tool_call_id = event
+                            .payload
+                            .get("tool_call_id")
+                            .and_then(Value::as_str)
+                            .and_then(|raw| Uuid::parse_str(raw).ok())?;
+                        let attempt_count = event
+                            .payload
+                            .get("attempt_count")
+                            .and_then(Value::as_i64)
+                            .and_then(|v| i32::try_from(v).ok())?;
+                        let claim_generation = event
+                            .payload
+                            .get("claim_generation")
+                            .and_then(Value::as_i64)?;
+                        Some((job_id, tool_call_id, attempt_count, claim_generation))
+                    })
+                    .collect();
+                let hidden_tool_call_ids = jobs
+                    .iter()
+                    .filter(|job| {
+                        job.session_id == session_id
+                            && !completed_jobs.contains(&(
+                                job.id,
+                                job.tool_call_id,
+                                job.attempt_count,
+                                job.claim_generation,
+                            ))
+                    })
+                    .map(|job| job.tool_call_id)
+                    .collect::<std::collections::HashSet<_>>();
                 Ok(events.iter().any(|event| {
                     event.seq <= event_seq
                         && event.event_type == "tool.result"
@@ -396,6 +437,69 @@ impl AppState {
         session_id: Uuid,
     ) -> Result<Vec<SessionEvent>, AppError> {
         self.list_events_after(session_id, None).await
+    }
+
+    pub(crate) async fn list_all_events(&self) -> Result<Vec<SessionEvent>, AppError> {
+        match &self.store {
+            StoreBackend::Memory(inner) => {
+                let store = inner.read().await;
+                let total: usize = store.events.values().map(Vec::len).sum();
+                let mut all = Vec::with_capacity(total);
+                for events in store.events.values() {
+                    all.extend(events.iter().cloned());
+                }
+                Ok(all)
+            }
+            StoreBackend::Postgres(pool) => {
+                let rows = sqlx::query(
+                    "SELECT id, session_id, seq, parent_event_id, actor_type, actor_id, event_type, payload, created_at
+                     FROM session_events
+                     WHERE tenant_id = $1
+                     ORDER BY session_id ASC, seq ASC",
+                )
+                .bind(self.current_tenant_id())
+                .fetch_all(pool)
+                .await?;
+                rows.into_iter().map(event_from_row).collect()
+            }
+        }
+    }
+
+    pub(crate) async fn list_llm_events_since(
+        &self,
+        since: chrono::DateTime<Utc>,
+    ) -> Result<Vec<SessionEvent>, AppError> {
+        match &self.store {
+            StoreBackend::Memory(inner) => {
+                let store = inner.read().await;
+                let mut matching = Vec::new();
+                for events in store.events.values() {
+                    for event in events {
+                        if event.created_at >= since
+                            && matches!(event.event_type.as_str(), "llm.request" | "llm.response")
+                        {
+                            matching.push(event.clone());
+                        }
+                    }
+                }
+                Ok(matching)
+            }
+            StoreBackend::Postgres(pool) => {
+                let rows = sqlx::query(
+                    "SELECT id, session_id, seq, parent_event_id, actor_type, actor_id, event_type, payload, created_at
+                     FROM session_events
+                     WHERE tenant_id = $1
+                       AND event_type IN ('llm.request', 'llm.response')
+                       AND created_at >= $2
+                     ORDER BY created_at ASC, seq ASC",
+                )
+                .bind(self.current_tenant_id())
+                .bind(since)
+                .fetch_all(pool)
+                .await?;
+                rows.into_iter().map(event_from_row).collect()
+            }
+        }
     }
 
     pub(crate) async fn list_events_after(
@@ -753,29 +857,64 @@ impl AppState {
             StoreBackend::Postgres(pool) => {
                 let tenant_id = self.current_tenant_id();
                 let mut tx = pool.begin().await?;
-                sqlx::query(
+                let result = append_wake_tx(
+                    &mut tx, tenant_id, session_id, event_id, event_type, payload, audit_log,
+                )
+                .await?;
+                tx.commit().await?;
+                result
+            }
+        };
+        if !replayed {
+            self.emit_committed_session_events(std::slice::from_ref(&event))
+                .await;
+        }
+        Ok((event, replayed))
+    }
+
+    pub(crate) async fn emit_committed_session_events(&self, events: &[SessionEvent]) {
+        for event in events {
+            self.emit_telemetry_event(event).await;
+            if matches!(&self.store, StoreBackend::Memory(_)) {
+                publish_session_event(event);
+            }
+        }
+    }
+}
+
+pub(crate) async fn append_wake_tx(
+    conn: &mut sqlx::PgConnection,
+    tenant_id: Uuid,
+    session_id: Uuid,
+    event_id: Uuid,
+    event_type: &str,
+    payload: Value,
+    audit_log: AuditLog,
+) -> Result<(SessionEvent, bool), AppError> {
+    validate_foundry_wake_audit_log(&audit_log, session_id, event_id)?;
+    sqlx::query(
                     "SELECT pg_advisory_xact_lock(hashtextextended($1::uuid::text || ':' || $2::uuid::text, 0))",
                 )
                 .bind(tenant_id)
                 .bind(session_id)
-                .execute(&mut *tx)
+                .execute(&mut *conn)
                 .await?;
-                let session_status = sqlx::query_scalar::<_, String>(
-                    "SELECT status FROM sessions WHERE tenant_id = $1 AND id = $2 FOR SHARE",
-                )
-                .bind(tenant_id)
-                .bind(session_id)
-                .fetch_optional(&mut *tx)
-                .await?
-                .ok_or_else(|| AppError::not_found("session not found"))?;
-                if let Some(row) = sqlx::query(
+    let session_status = sqlx::query_scalar::<_, String>(
+        "SELECT status FROM sessions WHERE tenant_id = $1 AND id = $2 FOR SHARE",
+    )
+    .bind(tenant_id)
+    .bind(session_id)
+    .fetch_optional(&mut *conn)
+    .await?
+    .ok_or_else(|| AppError::not_found("session not found"))?;
+    if let Some(row) = sqlx::query(
                     "SELECT id, session_id, seq, parent_event_id, actor_type, actor_id, event_type, payload, created_at
                      FROM session_events
                      WHERE tenant_id = $1 AND id = $2",
                 )
                 .bind(tenant_id)
                 .bind(event_id)
-                .fetch_optional(&mut *tx)
+                .fetch_optional(&mut *conn)
                 .await?
                 {
                     let event = event_from_row(row)?;
@@ -800,7 +939,7 @@ impl AppState {
                     .bind(audit_log.id)
                     .bind(FOUNDRY_WAKE_INGESTED_AUDIT_ACTION)
                     .bind(event_id)
-                    .fetch_optional(&mut *tx)
+                    .fetch_optional(&mut *conn)
                     .await?;
                     if existing_audit.is_none() {
                         let backfill = backfill_foundry_wake_audit_log(&event, &audit_log);
@@ -820,18 +959,17 @@ impl AppState {
                         .bind(backfill.resource_id)
                         .bind(&backfill.details)
                         .bind(backfill.created_at)
-                        .execute(&mut *tx)
+                        .execute(&mut *conn)
                         .await?;
                     }
-                    tx.commit().await?;
                     return Ok((event, true));
                 }
-                if matches!(session_status.as_str(), "terminated" | "failed") {
-                    return Err(AppError::conflict(
-                        "session is terminal and cannot accept new Foundry change wake events",
-                    ));
-                }
-                let row = sqlx::query(
+    if matches!(session_status.as_str(), "terminated" | "failed") {
+        return Err(AppError::conflict(
+            "session is terminal and cannot accept new Foundry change wake events",
+        ));
+    }
+    let row = sqlx::query(
                     "WITH next_seq AS (
                         SELECT COALESCE(MAX(seq), 0) + 1 AS seq
                         FROM session_events
@@ -849,10 +987,29 @@ impl AppState {
                 .bind(event_type)
                 .bind(payload)
                 .bind(Utc::now())
-                .fetch_one(&mut *tx)
+                .fetch_one(&mut *conn)
                 .await?;
-                let event = event_from_row(row)?;
-                sqlx::query(
+    let event = event_from_row(row)?;
+    // The general event trigger (0095) also fires for subscription events.
+    // It treats in-flight ends as projected. For read-only wakes no worker
+    // may see that provisional cursor, including between insert and HTTP
+    // projection. We still hold the same advisory lock as job claim.
+    sqlx::query(
+                    "WITH acknowledged AS (
+                         SELECT MAX(processed_event_seq) AS cursor
+                         FROM session_loop_jobs WHERE tenant_id=$1 AND session_id=$2 AND status='completed'
+                     )
+                     UPDATE session_loop_jobs AS job
+                     SET processed_event_seq=acknowledged.cursor,
+                         pending_event_seq_start=COALESCE(acknowledged.cursor,0)+1
+                     FROM acknowledged, sessions s JOIN agent_versions v
+                       ON v.id=s.agent_version_id AND v.agent_id=s.agent_id
+                     WHERE s.tenant_id=$1 AND s.id=$2 AND v.runtime_config ? 'readonly_wake'
+                       AND job.tenant_id=$1 AND job.session_id=$2
+                       AND job.status='queued' AND job.trigger_event_id=$3")
+                    .bind(tenant_id).bind(session_id).bind(event_id)
+                    .execute(&mut *conn).await?;
+    sqlx::query(
                     "INSERT INTO audit_logs
                         (id, tenant_id, session_id, actor_type, actor_id, action, resource_type, resource_id, details, created_at)
                      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
@@ -868,32 +1025,14 @@ impl AppState {
                 .bind(audit_log.resource_id)
                 .bind(&audit_log.details)
                 .bind(audit_log.created_at)
-                .execute(&mut *tx)
+                .execute(&mut *conn)
                 .await?;
-                sqlx::query("SELECT pg_notify($1, $2)")
-                    .bind(POSTGRES_SESSION_EVENT_CHANNEL)
-                    .bind(session_event_notify_payload(tenant_id, &event))
-                    .execute(&mut *tx)
-                    .await?;
-                tx.commit().await?;
-                (event, false)
-            }
-        };
-        if !replayed {
-            self.emit_committed_session_events(std::slice::from_ref(&event))
-                .await;
-        }
-        Ok((event, replayed))
-    }
-
-    pub(crate) async fn emit_committed_session_events(&self, events: &[SessionEvent]) {
-        for event in events {
-            self.emit_telemetry_event(event).await;
-            if matches!(&self.store, StoreBackend::Memory(_)) {
-                publish_session_event(event);
-            }
-        }
-    }
+    sqlx::query("SELECT pg_notify($1, $2)")
+        .bind(POSTGRES_SESSION_EVENT_CHANNEL)
+        .bind(session_event_notify_payload(tenant_id, &event))
+        .execute(&mut *conn)
+        .await?;
+    Ok((event, false))
 }
 
 fn validate_foundry_wake_audit_log(
@@ -915,7 +1054,10 @@ fn validate_foundry_wake_audit_log(
     Ok(())
 }
 
-fn backfill_foundry_wake_audit_log(existing: &SessionEvent, incoming_audit: &AuditLog) -> AuditLog {
+pub(crate) fn backfill_foundry_wake_audit_log(
+    existing: &SessionEvent,
+    incoming_audit: &AuditLog,
+) -> AuditLog {
     let mut backfill = incoming_audit.clone();
     backfill.id = derive_foundry_wake_audit_id(existing.id);
     backfill.session_id = Some(existing.session_id);
@@ -975,7 +1117,7 @@ pub(crate) fn arm_foundry_wake_audit_write_failure_once(event_id: Uuid) {
 }
 
 #[cfg(test)]
-fn maybe_fail_foundry_wake_audit_write(event_id: Uuid) -> Result<(), AppError> {
+pub(crate) fn maybe_fail_foundry_wake_audit_write(event_id: Uuid) -> Result<(), AppError> {
     if let Some(set) = FOUNDRY_WAKE_AUDIT_FAIL_EVENT_IDS.get()
         && set
             .lock()

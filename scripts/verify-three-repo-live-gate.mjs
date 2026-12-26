@@ -1859,10 +1859,10 @@ process.exit(0);
       // Verify on-disk tamper & missing pack file rejection (Step 1 MDN-Apollo #6 live on REAL packed artifacts!).
       const livePacksDir = realpathSync(join(vmFull.stateDir, "packs"));
       assert.equal(lstatSync(join(vmFull.stateDir, "packs")).isSymbolicLink(), true);
-      const targetPackFile = join(livePacksDir, "ai-governance/package.yaml");
+      const targetPackFile = join(livePacksDir, "aip-evolve/package.yaml");
       const origPackBytes = readFileSync(targetPackFile);
 
-      // (1) Tamper a real file inside ai-governance -> verify MUST fail closed!
+      // (1) Tamper a real file inside aip-evolve -> verify MUST fail closed!
       writeFileSync(targetPackFile, `${origPackBytes.toString("utf8")}\n# TAMPERED_BY_GATE\n`);
       assert.throws(
         () =>
@@ -1874,11 +1874,11 @@ process.exit(0);
       );
       writeFileSync(targetPackFile, origPackBytes);
 
-      // (2) Remove a declared pack directory (legal) -> verify MUST fail closed!
-      const legalDir = join(livePacksDir, "legal");
-      const legalBackup = join(fullDir, "legal-backup");
-      cpSync(legalDir, legalBackup, { recursive: true });
-      rmSync(legalDir, { recursive: true, force: true });
+      // (2) Remove a declared pack directory (swe-review) -> verify MUST fail closed!
+      const removedPackDir = join(livePacksDir, "swe-review");
+      const removedPackBackup = join(fullDir, "swe-review-backup");
+      cpSync(removedPackDir, removedPackBackup, { recursive: true });
+      rmSync(removedPackDir, { recursive: true, force: true });
       assert.throws(
         () =>
           execFileSync("bash", [rolloutAdapter, "verify", fullTarget, packsV1.archiveDigest], {
@@ -1887,7 +1887,7 @@ process.exit(0);
           }),
         "Missing declared pack directory MUST be rejected by mdn-rollout verify",
       );
-      cpSync(legalBackup, legalDir, { recursive: true });
+      cpSync(removedPackBackup, removedPackDir, { recursive: true });
 
       // (3) Restored valid pack verifies cleanly!
       const packVerifyOk = JSON.parse(

@@ -1,4 +1,4 @@
-use std::{str::FromStr, sync::Arc};
+use std::{collections::HashMap, str::FromStr, sync::Arc};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -54,6 +54,17 @@ impl ExecutionQueue {
         worker_id: &str,
     ) -> Result<ExecutionJob, AppError> {
         self.backend.start(job_id, worker_id).await
+    }
+
+    pub(crate) async fn start_with_runner_token(
+        &self,
+        job_id: Uuid,
+        worker_id: &str,
+        runner_token: Uuid,
+    ) -> Result<ExecutionJob, AppError> {
+        self.backend
+            .start_with_runner_token(job_id, worker_id, runner_token)
+            .await
     }
 
     #[allow(dead_code)]
@@ -219,6 +230,36 @@ impl ExecutionQueue {
             .await
     }
 
+    pub(crate) async fn acquire_claimed_runner(
+        &self,
+        job_id: Uuid,
+        worker_id: &str,
+        claim_generation: i64,
+        runner_token: Uuid,
+        lease_seconds: i64,
+    ) -> Result<ExecutionJob, AppError> {
+        validate_execution_lease_seconds(lease_seconds)?;
+        self.backend
+            .acquire_claimed_runner(
+                job_id,
+                worker_id,
+                claim_generation,
+                runner_token,
+                lease_seconds,
+            )
+            .await
+    }
+
+    pub(crate) async fn release_claimed_runner(
+        &self,
+        job_id: Uuid,
+        runner_token: Uuid,
+    ) -> Result<(), AppError> {
+        self.backend
+            .release_claimed_runner(job_id, runner_token)
+            .await
+    }
+
     #[allow(dead_code)]
     pub(crate) async fn fail(&self, job_id: Uuid) -> Result<ExecutionJob, AppError> {
         self.backend.fail(job_id).await
@@ -311,6 +352,15 @@ pub(crate) trait ExecutionQueueBackend: Send + Sync {
     async fn enqueue(&self, request: ExecutionJobRequest) -> Result<ExecutionJob, AppError>;
 
     async fn start(&self, job_id: Uuid, worker_id: &str) -> Result<ExecutionJob, AppError>;
+
+    async fn start_with_runner_token(
+        &self,
+        job_id: Uuid,
+        worker_id: &str,
+        _runner_token: Uuid,
+    ) -> Result<ExecutionJob, AppError> {
+        self.start(job_id, worker_id).await
+    }
 
     async fn complete(&self, job_id: Uuid) -> Result<ExecutionJob, AppError>;
 
@@ -437,6 +487,27 @@ pub(crate) trait ExecutionQueueBackend: Send + Sync {
         Err(AppError::bad_request(
             "execution queue backend does not support lease renewal",
         ))
+    }
+
+    async fn acquire_claimed_runner(
+        &self,
+        _job_id: Uuid,
+        _worker_id: &str,
+        _claim_generation: i64,
+        _runner_token: Uuid,
+        _lease_seconds: i64,
+    ) -> Result<ExecutionJob, AppError> {
+        Err(AppError::bad_request(
+            "execution queue backend does not support exclusive runner acquisition",
+        ))
+    }
+
+    async fn release_claimed_runner(
+        &self,
+        _job_id: Uuid,
+        _runner_token: Uuid,
+    ) -> Result<(), AppError> {
+        Ok(())
     }
 
     async fn fail(&self, job_id: Uuid) -> Result<ExecutionJob, AppError>;
@@ -729,6 +800,7 @@ mod tests {
 #[derive(Default)]
 pub(crate) struct ExecutionQueueState {
     jobs: Vec<ExecutionJob>,
+    active_runners: HashMap<Uuid, Uuid>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -920,7 +992,7 @@ fn validate_execution_lease_seconds(lease_seconds: i64) -> Result<(), AppError> 
     Ok(())
 }
 
-fn execution_job_from_row(row: PgRow) -> Result<ExecutionJob, AppError> {
+pub(crate) fn execution_job_from_row(row: PgRow) -> Result<ExecutionJob, AppError> {
     let status_value: String = row.try_get("status")?;
     let status = status_value.parse().map_err(|_| {
         AppError::internal(format!(
@@ -962,8 +1034,23 @@ impl ExecutionQueueBackend for MemoryExecutionQueue {
     }
 
     async fn start(&self, job_id: Uuid, worker_id: &str) -> Result<ExecutionJob, AppError> {
-        self.update(job_id, ExecutionJobStatus::Running, Some(worker_id))
+        self.update_with_runner_token(job_id, ExecutionJobStatus::Running, Some(worker_id), None)
             .await
+    }
+
+    async fn start_with_runner_token(
+        &self,
+        job_id: Uuid,
+        worker_id: &str,
+        runner_token: Uuid,
+    ) -> Result<ExecutionJob, AppError> {
+        self.update_with_runner_token(
+            job_id,
+            ExecutionJobStatus::Running,
+            Some(worker_id),
+            Some(runner_token),
+        )
+        .await
     }
 
     async fn complete(&self, job_id: Uuid) -> Result<ExecutionJob, AppError> {
@@ -1142,7 +1229,17 @@ impl ExecutionQueueBackend for MemoryExecutionQueue {
             job.started_at = None;
             job.completed_at = None;
             job.worker_id = None;
-            let backoff = execution_job_retry_backoff_duration(job.attempt_count);
+            let (_, max_ms) = execution_job_retry_backoff_bounds_ms();
+            let backoff = if let Some(retry_after_ms) = job
+                .finalization_details
+                .get("retry_after_ms")
+                .and_then(Value::as_u64)
+            {
+                let bounded_ms = retry_after_ms.clamp(1, max_ms.max(1));
+                chrono::Duration::milliseconds(bounded_ms.min(i64::MAX as u64) as i64)
+            } else {
+                execution_job_retry_backoff_duration(job.attempt_count)
+            };
             job.available_at = if backoff > chrono::Duration::zero() {
                 Some(now + backoff)
             } else {
@@ -1154,7 +1251,9 @@ impl ExecutionQueueBackend for MemoryExecutionQueue {
             job.available_at = None;
         }
         job.lease_expires_at = None;
-        Ok(job.clone())
+        let cloned = job.clone();
+        state.active_runners.remove(&job_id);
+        Ok(cloned)
     }
 
     async fn set_finalizing_failure(
@@ -1304,6 +1403,62 @@ impl ExecutionQueueBackend for MemoryExecutionQueue {
         Ok(job.clone())
     }
 
+    async fn acquire_claimed_runner(
+        &self,
+        job_id: Uuid,
+        worker_id: &str,
+        claim_generation: i64,
+        runner_token: Uuid,
+        lease_seconds: i64,
+    ) -> Result<ExecutionJob, AppError> {
+        let now = Utc::now();
+        let mut state = self.inner.write().await;
+        let idx = state
+            .jobs
+            .iter()
+            .position(|job| job.id == job_id)
+            .ok_or_else(|| AppError::not_found("execution job not found"))?;
+        let job = &state.jobs[idx];
+        let live_lease = job
+            .lease_expires_at
+            .is_some_and(|lease_expires_at| lease_expires_at > now);
+        if matches!(
+            job.status,
+            ExecutionJobStatus::Running
+                | ExecutionJobStatus::Executing
+                | ExecutionJobStatus::Finalizing
+                | ExecutionJobStatus::CancelRequested
+        ) && live_lease
+        {
+            if job.status != ExecutionJobStatus::Running
+                || job.worker_id.as_deref() != Some(worker_id)
+                || job.claim_generation != claim_generation
+                || state.active_runners.contains_key(&job_id)
+            {
+                return Err(AppError::conflict(
+                    "execution job is already actively executing",
+                ));
+            }
+            state.active_runners.insert(job_id, runner_token);
+            let job_mut = &mut state.jobs[idx];
+            job_mut.lease_expires_at = Some(now + chrono::Duration::seconds(lease_seconds));
+            return Ok(job_mut.clone());
+        }
+        Err(AppError::not_found("execution job not found"))
+    }
+
+    async fn release_claimed_runner(
+        &self,
+        job_id: Uuid,
+        runner_token: Uuid,
+    ) -> Result<(), AppError> {
+        let mut state = self.inner.write().await;
+        if state.active_runners.get(&job_id) == Some(&runner_token) {
+            state.active_runners.remove(&job_id);
+        }
+        Ok(())
+    }
+
     async fn fail(&self, job_id: Uuid) -> Result<ExecutionJob, AppError> {
         self.update(job_id, ExecutionJobStatus::Failed, None).await
     }
@@ -1439,7 +1594,9 @@ impl ExecutionQueueBackend for MemoryExecutionQueue {
             job.lease_expires_at = None;
             job.available_at = None;
         }
-        Ok(job.clone())
+        let cloned = job.clone();
+        state.active_runners.remove(&job_id);
+        Ok(cloned)
     }
 
     async fn list(&self) -> Result<Vec<ExecutionJob>, AppError> {
@@ -1503,26 +1660,95 @@ impl MemoryExecutionQueue {
         status: ExecutionJobStatus,
         worker_id: Option<&str>,
     ) -> Result<ExecutionJob, AppError> {
+        self.update_with_runner_token(job_id, status, worker_id, None)
+            .await
+    }
+
+    async fn update_with_runner_token(
+        &self,
+        job_id: Uuid,
+        status: ExecutionJobStatus,
+        worker_id: Option<&str>,
+        runner_token: Option<Uuid>,
+    ) -> Result<ExecutionJob, AppError> {
         let mut state = self.inner.write().await;
-        let job = state
-            .jobs
-            .iter_mut()
-            .find(|job| job.id == job_id)
-            .ok_or_else(|| AppError::not_found("execution job not found"))?;
         let now = Utc::now();
-        if status == ExecutionJobStatus::Running
-            && (job.attempt_count >= job.max_attempts
-                || !((job.status == ExecutionJobStatus::Queued
-                    && job
-                        .available_at
-                        .is_none_or(|available_at| available_at <= now))
-                    || (job.status == ExecutionJobStatus::Running
-                        && job
+        if status == ExecutionJobStatus::Running {
+            let bulkhead = crate::worker_fairshare::WorkerBulkheadConfig::from_env();
+            let active_count = state
+                .jobs
+                .iter()
+                .filter(|existing| {
+                    existing.id != job_id
+                        && matches!(
+                            existing.status,
+                            ExecutionJobStatus::Running
+                                | ExecutionJobStatus::Executing
+                                | ExecutionJobStatus::Finalizing
+                                | ExecutionJobStatus::CancelRequested
+                        )
+                        && existing
                             .lease_expires_at
-                            .is_none_or(|lease_expires_at| lease_expires_at <= now))))
-        {
-            return Err(AppError::not_found("execution job not found"));
+                            .is_none_or(|lease_expires_at| lease_expires_at > now)
+                })
+                .count();
+            if let Some(global_cap) = bulkhead.global_max_in_flight
+                && active_count >= global_cap
+            {
+                crate::worker_fairshare::global_worker_fairshare_metrics()
+                    .record_global_pool_saturation();
+                return Err(AppError::too_many_requests(
+                    "global worker bulkhead concurrency cap reached",
+                ));
+            }
+            if active_count >= bulkhead.max_in_flight_per_tenant {
+                crate::worker_fairshare::global_worker_fairshare_metrics()
+                    .record_tenant_bulkhead_rejection();
+                return Err(AppError::too_many_requests(
+                    "tenant worker bulkhead concurrency cap reached",
+                ));
+            }
         }
+        let idx = state
+            .jobs
+            .iter()
+            .position(|job| job.id == job_id)
+            .ok_or_else(|| AppError::not_found("execution job not found"))?;
+        {
+            let job = &state.jobs[idx];
+            if status == ExecutionJobStatus::Running {
+                let in_backoff = matches!(
+                    job.status,
+                    ExecutionJobStatus::Queued | ExecutionJobStatus::Failed
+                ) && job
+                    .available_at
+                    .is_some_and(|available_at| available_at > now);
+                let claimable = job.attempt_count < job.max_attempts
+                    && ((job.status == ExecutionJobStatus::Queued && !in_backoff)
+                        || (job.status == ExecutionJobStatus::Running
+                            && job
+                                .lease_expires_at
+                                .is_none_or(|lease_expires_at| lease_expires_at <= now)));
+                let active_contention = matches!(
+                    job.status,
+                    ExecutionJobStatus::Executing
+                        | ExecutionJobStatus::Finalizing
+                        | ExecutionJobStatus::CancelRequested
+                ) || (job.status == ExecutionJobStatus::Running
+                    && job
+                        .lease_expires_at
+                        .is_none_or(|lease_expires_at| lease_expires_at > now));
+                if !claimable {
+                    if runner_token.is_some() && active_contention {
+                        return Err(AppError::conflict(
+                            "execution job is already actively claimed or executing",
+                        ));
+                    }
+                    return Err(AppError::not_found("execution job not found"));
+                }
+            }
+        }
+        let job = &mut state.jobs[idx];
         job.status = status;
         match job.status {
             ExecutionJobStatus::Running => {
@@ -1534,6 +1760,11 @@ impl MemoryExecutionQueue {
                 job.attempt_count += 1;
                 job.last_error = None;
                 job.finalization_details = json!({});
+                let cloned = job.clone();
+                state
+                    .active_runners
+                    .insert(job_id, runner_token.unwrap_or_else(Uuid::new_v4));
+                return Ok(cloned);
             }
             ExecutionJobStatus::Executing | ExecutionJobStatus::Finalizing => {
                 return Err(AppError::bad_request(
@@ -1547,12 +1778,18 @@ impl MemoryExecutionQueue {
             | ExecutionJobStatus::Canceled => {
                 job.completed_at = Some(Utc::now());
                 job.lease_expires_at = None;
+                let cloned = job.clone();
+                state.active_runners.remove(&job_id);
+                return Ok(cloned);
             }
             ExecutionJobStatus::Queued => {
                 job.started_at = None;
                 job.completed_at = None;
                 job.worker_id = None;
                 job.lease_expires_at = None;
+                let cloned = job.clone();
+                state.active_runners.remove(&job_id);
+                return Ok(cloned);
             }
         }
         Ok(job.clone())
@@ -1608,8 +1845,23 @@ impl ExecutionQueueBackend for PostgresExecutionQueue {
     }
 
     async fn start(&self, job_id: Uuid, worker_id: &str) -> Result<ExecutionJob, AppError> {
-        self.update(job_id, ExecutionJobStatus::Running, Some(worker_id))
+        self.update_with_runner_token(job_id, ExecutionJobStatus::Running, Some(worker_id), None)
             .await
+    }
+
+    async fn start_with_runner_token(
+        &self,
+        job_id: Uuid,
+        worker_id: &str,
+        runner_token: Uuid,
+    ) -> Result<ExecutionJob, AppError> {
+        self.update_with_runner_token(
+            job_id,
+            ExecutionJobStatus::Running,
+            Some(worker_id),
+            Some(runner_token),
+        )
+        .await
     }
 
     async fn complete(&self, job_id: Uuid) -> Result<ExecutionJob, AppError> {
@@ -1796,6 +2048,14 @@ impl ExecutionQueueBackend for PostgresExecutionQueue {
                      ELSE worker_id
                  END,
                  available_at = CASE
+                     WHEN last_error IS NOT NULL AND $5 AND attempt_count < max_attempts
+                          AND (finalization_details ->> 'retry_after_ms') ~ '^[0-9]+$'
+                         THEN now() + (
+                             LEAST(
+                                 GREATEST((finalization_details ->> 'retry_after_ms')::double precision, 1.0),
+                                 GREATEST($7::double precision, 1.0)
+                             ) * interval '1 millisecond'
+                         )
                      WHEN last_error IS NOT NULL AND $5 AND attempt_count < max_attempts AND $6::bigint > 0 AND $7::bigint > 0
                          THEN now() + (
                              GREATEST(
@@ -1808,7 +2068,8 @@ impl ExecutionQueueBackend for PostgresExecutionQueue {
                          )
                      ELSE NULL
                  END,
-                 lease_expires_at = NULL
+                 lease_expires_at = NULL,
+                 active_runner_token = NULL
              WHERE tenant_id = $1
                AND id = $2
                AND status = 'finalizing'
@@ -1859,6 +2120,80 @@ impl ExecutionQueueBackend for PostgresExecutionQueue {
         execution_job_from_row(row)
     }
 
+    async fn acquire_claimed_runner(
+        &self,
+        job_id: Uuid,
+        worker_id: &str,
+        claim_generation: i64,
+        runner_token: Uuid,
+        lease_seconds: i64,
+    ) -> Result<ExecutionJob, AppError> {
+        let tenant_id = self.current_tenant_id();
+        let row = sqlx::query(
+            "UPDATE execution_jobs
+             SET active_runner_token = $1,
+                 lease_expires_at = now() + $2 * interval '1 second'
+             WHERE tenant_id = $3
+               AND id = $4
+               AND status = 'running'
+               AND worker_id = $5
+               AND claim_generation = $6
+               AND lease_expires_at > now()
+               AND active_runner_token IS NULL
+             RETURNING id, session_id, environment_id, approval_id, tool_call_id, tool_name, status, enqueued_at, started_at, completed_at, worker_id, lease_expires_at, available_at, claim_generation, finalization_details, attempt_count, max_attempts, last_error",
+        )
+        .bind(runner_token)
+        .bind(lease_seconds)
+        .bind(tenant_id)
+        .bind(job_id)
+        .bind(worker_id)
+        .bind(claim_generation)
+        .fetch_optional(&self.pool)
+        .await?;
+        if let Some(row) = row {
+            return execution_job_from_row(row);
+        }
+        // Distinguish active overlap / foreign ownership (409) from missing/expired job (404).
+        let active: Option<bool> = sqlx::query_scalar(
+            "SELECT (
+                status IN ('running', 'executing', 'finalizing', 'cancel_requested')
+                AND (lease_expires_at IS NULL OR lease_expires_at > now())
+             )
+             FROM execution_jobs
+             WHERE tenant_id = $1 AND id = $2",
+        )
+        .bind(tenant_id)
+        .bind(job_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        if active == Some(true) {
+            return Err(AppError::conflict(
+                "execution job is already actively executing",
+            ));
+        }
+        Err(AppError::not_found("execution job not found"))
+    }
+
+    async fn release_claimed_runner(
+        &self,
+        job_id: Uuid,
+        runner_token: Uuid,
+    ) -> Result<(), AppError> {
+        sqlx::query(
+            "UPDATE execution_jobs
+             SET active_runner_token = NULL
+             WHERE tenant_id = $1
+               AND id = $2
+               AND active_runner_token = $3",
+        )
+        .bind(self.current_tenant_id())
+        .bind(job_id)
+        .bind(runner_token)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     async fn set_finalizing_failure(
         &self,
         job_id: Uuid,
@@ -1902,6 +2237,7 @@ impl ExecutionQueueBackend for PostgresExecutionQueue {
              SET status = 'outcome_unknown',
                  completed_at = COALESCE(completed_at, now()),
                  lease_expires_at = NULL,
+                 active_runner_token = NULL,
                  last_error = $1
              WHERE tenant_id = $2
                AND id = $3
@@ -1953,7 +2289,7 @@ impl ExecutionQueueBackend for PostgresExecutionQueue {
     ) -> Result<ExecutionJob, AppError> {
         let row = sqlx::query(
             "UPDATE execution_jobs
-             SET status = 'canceled', completed_at = COALESCE(completed_at, now()), lease_expires_at = NULL
+             SET status = 'canceled', completed_at = COALESCE(completed_at, now()), lease_expires_at = NULL, active_runner_token = NULL
              WHERE tenant_id = $1
                AND id = $2
                AND status = 'cancel_requested'
@@ -2051,6 +2387,7 @@ impl ExecutionQueueBackend for PostgresExecutionQueue {
                      ELSE NULL
                  END,
                  lease_expires_at = NULL,
+                 active_runner_token = NULL,
                  last_error = $1
              WHERE tenant_id = $2 AND id = $3
              RETURNING id, session_id, environment_id, approval_id, tool_call_id, tool_name, status, enqueued_at, started_at, completed_at, worker_id, lease_expires_at, available_at, claim_generation, finalization_details, attempt_count, max_attempts, last_error",
@@ -2115,30 +2452,163 @@ impl PostgresExecutionQueue {
         status: ExecutionJobStatus,
         worker_id: Option<&str>,
     ) -> Result<ExecutionJob, AppError> {
+        self.update_with_runner_token(job_id, status, worker_id, None)
+            .await
+    }
+
+    async fn update_with_runner_token(
+        &self,
+        job_id: Uuid,
+        status: ExecutionJobStatus,
+        worker_id: Option<&str>,
+        runner_token: Option<Uuid>,
+    ) -> Result<ExecutionJob, AppError> {
         let row = match status {
-            ExecutionJobStatus::Running => sqlx::query(
-                "UPDATE execution_jobs
-                 SET status = 'running', started_at = COALESCE(started_at, now()), completed_at = NULL, worker_id = $1, lease_expires_at = now() + interval '5 minutes', available_at = NULL, claim_generation = claim_generation + 1, finalization_details = '{}'::jsonb, attempt_count = attempt_count + 1, last_error = NULL
-                 WHERE tenant_id = $2
-                   AND id = $3
-                   AND attempt_count < max_attempts
-                   AND (
-                       (status = 'queued' AND (available_at IS NULL OR available_at <= now()))
-                       OR (status = 'running' AND (lease_expires_at IS NULL OR lease_expires_at <= now()))
-                   )
-             RETURNING id, session_id, environment_id, approval_id, tool_call_id, tool_name, status, enqueued_at, started_at, completed_at, worker_id, lease_expires_at, available_at, claim_generation, finalization_details, attempt_count, max_attempts, last_error",
-            )
-            .bind(worker_id.unwrap_or("api"))
-            .bind(self.current_tenant_id())
-            .bind(job_id)
-            .fetch_optional(&self.pool)
-            .await?,
+            ExecutionJobStatus::Running => {
+                let bulkhead = crate::worker_fairshare::WorkerBulkheadConfig::from_env();
+                let tenant_id = self.current_tenant_id();
+                let tenant_text = tenant_id.to_string();
+                let mut tx = self.pool.begin().await?;
+                sqlx::query("SELECT set_config('mandoforge.tenant_id', $1, true)")
+                    .bind(&tenant_text)
+                    .execute(&mut *tx)
+                    .await?;
+                // Acquire global admission lock BEFORE per-tenant lock (strict lock order
+                // matching worker_fairshare.rs) so direct start and claim-next never deadlock
+                // and cannot breach global_max_in_flight across tenants.
+                sqlx::query(
+                    "SELECT pg_advisory_xact_lock(hashtextextended('mdn-bulkhead:exec:global', 0))",
+                )
+                .execute(&mut *tx)
+                .await?;
+                sqlx::query(
+                    "SELECT pg_advisory_xact_lock(hashtextextended('mdn-bulkhead:exec:tenant:' || $1, 0))",
+                )
+                .bind(&tenant_text)
+                .execute(&mut *tx)
+                .await?;
+                if let Some(global_cap) = bulkhead.global_max_in_flight {
+                    let active_global: i64 = sqlx::query_scalar(
+                        "SELECT mandoforge_global_inflight_count('execution', $1)",
+                    )
+                    .bind(job_id)
+                    .fetch_one(&mut *tx)
+                    .await?;
+                    if active_global >= global_cap as i64 {
+                        tx.rollback().await?;
+                        crate::worker_fairshare::global_worker_fairshare_metrics()
+                            .record_global_pool_saturation();
+                        return Err(AppError::too_many_requests(
+                            "global worker bulkhead concurrency cap reached",
+                        ));
+                    }
+                }
+                let active_tenant: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*)
+                     FROM execution_jobs
+                     WHERE tenant_id = $1
+                       AND id <> $2
+                       AND status IN ('running', 'executing', 'finalizing', 'cancel_requested')
+                       AND (lease_expires_at IS NULL OR lease_expires_at > now())",
+                )
+                .bind(tenant_id)
+                .bind(job_id)
+                .fetch_one(&mut *tx)
+                .await?;
+                if active_tenant >= bulkhead.max_in_flight_per_tenant as i64 {
+                    tx.rollback().await?;
+                    crate::worker_fairshare::global_worker_fairshare_metrics()
+                        .record_tenant_bulkhead_rejection();
+                    return Err(AppError::too_many_requests(
+                        "tenant worker bulkhead concurrency cap reached",
+                    ));
+                }
+                let active_agent: Option<i64> = sqlx::query_scalar(
+                    "SELECT COUNT(*)
+                     FROM execution_jobs j
+                     JOIN sessions s ON s.tenant_id = j.tenant_id AND s.id = j.session_id
+                     WHERE j.tenant_id = $1
+                       AND j.id <> $2
+                       AND j.status IN ('running', 'executing', 'finalizing', 'cancel_requested')
+                       AND (j.lease_expires_at IS NULL OR j.lease_expires_at > now())
+                       AND s.agent_id = (
+                           SELECT target_s.agent_id
+                           FROM execution_jobs target_j
+                           JOIN sessions target_s
+                             ON target_s.tenant_id = target_j.tenant_id
+                            AND target_s.id = target_j.session_id
+                           WHERE target_j.tenant_id = $1 AND target_j.id = $2
+                       )",
+                )
+                .bind(tenant_id)
+                .bind(job_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+                if active_agent.is_some_and(|count| count >= bulkhead.max_in_flight_per_agent as i64)
+                {
+                    tx.rollback().await?;
+                    crate::worker_fairshare::global_worker_fairshare_metrics()
+                        .record_agent_bulkhead_rejection();
+                    return Err(AppError::too_many_requests(
+                        "agent worker bulkhead concurrency cap reached",
+                    ));
+                }
+                let direct_runner_token = runner_token.unwrap_or_else(Uuid::new_v4);
+                let row = sqlx::query(
+                    "UPDATE execution_jobs
+                     SET status = 'running', started_at = COALESCE(started_at, now()), completed_at = NULL, worker_id = $1, lease_expires_at = now() + interval '5 minutes', available_at = NULL, claim_generation = claim_generation + 1, finalization_details = '{}'::jsonb, attempt_count = attempt_count + 1, last_error = NULL, active_runner_token = $4
+                     WHERE tenant_id = $2
+                       AND id = $3
+                       AND attempt_count < max_attempts
+                       AND (
+                           (status = 'queued' AND (available_at IS NULL OR available_at <= now()))
+                           OR (status = 'running' AND (lease_expires_at IS NULL OR lease_expires_at <= now()))
+                       )
+                 RETURNING id, session_id, environment_id, approval_id, tool_call_id, tool_name, status, enqueued_at, started_at, completed_at, worker_id, lease_expires_at, available_at, claim_generation, finalization_details, attempt_count, max_attempts, last_error",
+                )
+                .bind(worker_id.unwrap_or("api"))
+                .bind(tenant_id)
+                .bind(job_id)
+                .bind(direct_runner_token)
+                .fetch_optional(&mut *tx)
+                .await?;
+                if row.is_none() {
+                    // Explicit positive conflict classification: return 409 Conflict ONLY when
+                    // the job is actively in flight (running with live lease, executing,
+                    // finalizing, or cancel_requested). All pre-existing terminal states
+                    // (completed, failed, canceled, outcome_unknown), exhausted queued rows,
+                    // retry-backoff rows, and missing rows consistently return 404 Not Found.
+                    let active_contention: Option<bool> = sqlx::query_scalar(
+                        "SELECT (
+                             status IN ('executing', 'finalizing', 'cancel_requested')
+                             OR (status = 'running' AND (lease_expires_at IS NULL OR lease_expires_at > now()))
+                         )
+                         FROM execution_jobs
+                         WHERE tenant_id = $1 AND id = $2",
+                    )
+                    .bind(tenant_id)
+                    .bind(job_id)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                    tx.rollback().await?;
+                    if active_contention == Some(true) {
+                        return Err(AppError::conflict(
+                            "execution job is already actively claimed or executing",
+                        ));
+                    }
+                    return Err(AppError::not_found("execution job not found"));
+                }
+                tx.commit().await?;
+                crate::worker_fairshare::global_worker_fairshare_metrics()
+                    .record_claim_succeeded();
+                row
+            }
             ExecutionJobStatus::Completed
             | ExecutionJobStatus::Failed
             | ExecutionJobStatus::OutcomeUnknown
             | ExecutionJobStatus::Canceled => sqlx::query(
                 "UPDATE execution_jobs
-                 SET status = $1, completed_at = COALESCE(completed_at, now()), lease_expires_at = NULL
+                 SET status = $1, completed_at = COALESCE(completed_at, now()), lease_expires_at = NULL, active_runner_token = NULL
                  WHERE tenant_id = $2 AND id = $3
              RETURNING id, session_id, environment_id, approval_id, tool_call_id, tool_name, status, enqueued_at, started_at, completed_at, worker_id, lease_expires_at, available_at, claim_generation, finalization_details, attempt_count, max_attempts, last_error",
             )
@@ -2149,7 +2619,7 @@ impl PostgresExecutionQueue {
             .await?,
             ExecutionJobStatus::Queued => sqlx::query(
                 "UPDATE execution_jobs
-                 SET status = 'queued', started_at = NULL, completed_at = NULL, worker_id = NULL, lease_expires_at = NULL
+                 SET status = 'queued', started_at = NULL, completed_at = NULL, worker_id = NULL, lease_expires_at = NULL, active_runner_token = NULL
                  WHERE tenant_id = $1 AND id = $2
              RETURNING id, session_id, environment_id, approval_id, tool_call_id, tool_name, status, enqueued_at, started_at, completed_at, worker_id, lease_expires_at, available_at, claim_generation, finalization_details, attempt_count, max_attempts, last_error",
             )

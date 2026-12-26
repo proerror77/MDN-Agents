@@ -118,6 +118,16 @@ still requires deployment and runtime evidence per
   store (`customer_grade: false`) with optional HTTP `EvalJudge` grading;
   containerized multi-service external target staging drills remain
   target-specific (`customer_grade: false`).
+- A capped live replay reserves each OpenAI-compatible call against the remaining
+  run budget before dispatch. Configure positive prompt and completion rates in
+  cents per 1,000 tokens and any per-request fee. Pricing uses the stored tariff,
+  one token per serialized request byte plus 128 framing tokens, and the maximum
+  output token count. This bounds admission under those assumptions. It cannot
+  enforce a remote vendor invoice. Capped runs disable stream-options retry and
+  reject external judges because their contracts lack a bounded charge.
+  Unresolved usage or a cost above the reservation blocks further capped calls.
+  Match trial `provider_receipts` to `GET /v1/budgets/ledger?run_id=<eval-run-id>`
+  by reservation and entry IDs. A held reservation is not settled usage.
 - Any specific deployment readiness claim still needs live target-environment
   restart/resume, TLS/OIDC, durable storage, and controller evidence against
   that deployment target, not only CI or local core drills.

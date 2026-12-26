@@ -203,6 +203,10 @@ where
 {
     let (db_ok, db_check) = check_database_readiness(&state.store, timeout).await;
     let (secrets_ok, secrets_check) = check_secrets_readiness(lookup, timeout).await;
+    let circuit_breakers = serde_json::to_value(
+        crate::mcp_circuit_breaker::global_warm_mcp_circuit_breaker().aggregate_counts(),
+    )
+    .unwrap_or_else(|_| json!({}));
     if db_ok && secrets_ok {
         (
             StatusCode::OK,
@@ -211,6 +215,7 @@ where
                 "checks": {
                     "database": db_check,
                     "secrets": secrets_check,
+                    "warm_mcp_circuit_breakers": circuit_breakers,
                 }
             }),
         )
@@ -222,6 +227,7 @@ where
                 "checks": {
                     "database": db_check,
                     "secrets": secrets_check,
+                    "warm_mcp_circuit_breakers": circuit_breakers,
                 }
             }),
         )

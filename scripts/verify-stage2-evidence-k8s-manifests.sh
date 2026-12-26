@@ -868,8 +868,6 @@ for contract_primary_script in \
   scripts/stage2-production-evidence-preflight.sh \
   scripts/tenant-isolation-evidence-gate.sh \
   scripts/vault-evidence-gate.sh \
-  scripts/verify-ecommerce-platform-closed-loop.sh \
-  scripts/verify-ecommerce-tmall-context-os.sh \
   scripts/verify-stage2-evidence-archive.sh \
   scripts/verify-stage2-evidence-k8s-manifests.sh \
   scripts/verify-static-ui-actionbook.sh \
@@ -923,12 +921,6 @@ if ! grep -q "live-connector-production-semantics-gate.sh" docs/enterprise-produ
 fi
 
 for connector_manifest in \
-  packs/ecommerce-tmall/connectors/tmall-top.yaml \
-  packs/ecommerce-taobao/connectors/taobao-open-platform.yaml \
-  packs/ecommerce-xiaohongshu/connectors/xiaohongshu-shop.yaml \
-  packs/ecommerce-xianyu/connectors/xianyu-goofish.yaml \
-  packs/ecommerce-tiktok-shop/connectors/tiktok-shop-open-api.yaml \
-  packs/ecommerce-amazon/connectors/amazon-selling-partner-api.yaml \
   packs/swe-review/connectors/github-connector.yaml; do
   if ! grep -q "required_evidence_class: customer_grade" "$connector_manifest" \
     || ! grep -q "fail_closed_without_evidence: true" "$connector_manifest" \
@@ -2213,11 +2205,6 @@ fi
 
 if ! grep -q "observability-ops-production/summary.json" "$stage2_readiness_source" || ! grep -q "observability-ops-production/summary.json" scripts/stage2-completion-audit-gate.sh || ! grep -q "observability-ops-production/summary.json" scripts/verify-stage2-evidence-archive.sh; then
   echo "Stage 2 readiness, completion audit, and archive verifier must require observability ops summary evidence" >&2
-  exit 1
-fi
-
-if ! grep -q "live-connector-production-semantics/tmall-top/summary.json" "$stage2_readiness_source" || ! grep -q "live-connector-production-semantics/tmall-top/summary.json" scripts/stage2-completion-audit-gate.sh || ! grep -q "live-connector-production-semantics/tmall-top/summary.json" scripts/verify-stage2-evidence-archive.sh; then
-  echo "Stage 2 readiness, completion audit, and archive verifier must require live connector summary evidence" >&2
   exit 1
 fi
 

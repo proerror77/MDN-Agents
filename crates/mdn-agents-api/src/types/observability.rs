@@ -18,6 +18,14 @@ pub(crate) struct ObservabilitySummary {
     pub(crate) event_categories: HashMap<String, usize>,
     pub(crate) recent_error_events: Vec<ObservabilityErrorEvent>,
     pub(crate) backpressure: ObservabilityBackpressure,
+    #[serde(default)]
+    pub(crate) warm_mcp_circuit_breakers: Value,
+    #[serde(default)]
+    pub(crate) foundry_bridge_triage: Value,
+    #[serde(default)]
+    pub(crate) otlp_export: Value,
+    #[serde(default)]
+    pub(crate) worker_fairshare_bulkhead: Value,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

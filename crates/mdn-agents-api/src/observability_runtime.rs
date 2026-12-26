@@ -1505,20 +1505,24 @@ pub(crate) async fn build_observability_summary(
     let mut sessions_by_status = HashMap::new();
     let mut event_categories = HashMap::new();
     let mut recent_error_events = Vec::new();
+    let session_ids: HashSet<Uuid> = sessions.iter().map(|session| session.id).collect();
     for session in &sessions {
         increment_count(&mut sessions_by_status, session.status.as_str());
-        for event in state.list_events(session.id).await? {
-            let category = event.event_type.split('.').next().unwrap_or("event");
-            increment_count(&mut event_categories, category);
-            if telemetry_status_for_event(&event) == "error" {
-                recent_error_events.push(ObservabilityErrorEvent {
-                    session_id: event.session_id,
-                    event_type: event.event_type,
-                    seq: event.seq,
-                    status: "error".to_string(),
-                    created_at: event.created_at,
-                });
-            }
+    }
+    for event in state.list_all_events().await? {
+        if !session_ids.contains(&event.session_id) {
+            continue;
+        }
+        let category = event.event_type.split('.').next().unwrap_or("event");
+        increment_count(&mut event_categories, category);
+        if telemetry_status_for_event(&event) == "error" {
+            recent_error_events.push(ObservabilityErrorEvent {
+                session_id: event.session_id,
+                event_type: event.event_type,
+                seq: event.seq,
+                status: "error".to_string(),
+                created_at: event.created_at,
+            });
         }
     }
     recent_error_events.sort_by(|left, right| {
@@ -1627,6 +1631,21 @@ pub(crate) async fn build_observability_summary(
             failed_tool_calls,
             oldest_queued_job_age_seconds,
         },
+        warm_mcp_circuit_breakers: serde_json::to_value(
+            crate::mcp_circuit_breaker::global_warm_mcp_circuit_breaker().summary(),
+        )
+        .unwrap_or_else(|_| json!({})),
+        foundry_bridge_triage: serde_json::to_value(
+            crate::foundry_event_ingestion::global_foundry_bridge_triage_metrics().snapshot(),
+        )
+        .unwrap_or_else(|_| json!({})),
+        otlp_export: serde_json::to_value(state.telemetry_exporter.metrics_snapshot())
+            .unwrap_or_else(|_| json!({})),
+        worker_fairshare_bulkhead: serde_json::to_value(
+            crate::worker_fairshare::global_worker_fairshare_metrics()
+                .snapshot(&crate::worker_fairshare::WorkerBulkheadConfig::from_env()),
+        )
+        .unwrap_or_else(|_| json!({})),
     })
 }
 

@@ -2,6 +2,7 @@ use anyhow::Result;
 use chrono::Utc;
 use serde_json::Value;
 use serde_json::json;
+use sha2::Digest;
 use sqlx::{Row, postgres::PgRow};
 use uuid::Uuid;
 
@@ -60,6 +61,108 @@ fn eval_evolve_proposal_from_row(row: PgRow) -> Result<EvalEvolveProposal, AppEr
     })
 }
 
+fn extract_trimmed_string(obj: &serde_json::Map<String, Value>, keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|key| {
+        obj.get(*key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(ToString::to_string)
+    })
+}
+
+fn normalize_optional_trimmed(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(ToString::to_string)
+}
+
+fn normalize_eval_evidence_binding(
+    explicit: Option<&crate::EvaluationEvidence>,
+    target_ref: &Value,
+) -> Option<crate::EvaluationEvidence> {
+    let ref_obj = target_ref.as_object();
+    let candidate_bundle_digest = explicit
+        .and_then(|ev| normalize_optional_trimmed(ev.candidate_bundle_digest.as_deref()))
+        .or_else(|| {
+            ref_obj.and_then(|obj| {
+                extract_trimmed_string(
+                    obj,
+                    &[
+                        "candidate_bundle_digest",
+                        "candidateBundleDigest",
+                        "bundle_digest",
+                        "bundleDigest",
+                    ],
+                )
+            })
+        });
+    let ontology_release = explicit
+        .and_then(|ev| normalize_optional_trimmed(ev.ontology_release.as_deref()))
+        .or_else(|| {
+            ref_obj.and_then(|obj| {
+                extract_trimmed_string(obj, &["ontology_release", "ontologyRelease"])
+            })
+        });
+    let agent_version = explicit
+        .and_then(|ev| normalize_optional_trimmed(ev.agent_version.as_deref()))
+        .or_else(|| {
+            ref_obj.and_then(|obj| extract_trimmed_string(obj, &["agent_version", "agentVersion"]))
+        });
+    let workflow_version = explicit
+        .and_then(|ev| normalize_optional_trimmed(ev.workflow_version.as_deref()))
+        .or_else(|| {
+            ref_obj.and_then(|obj| {
+                extract_trimmed_string(obj, &["workflow_version", "workflowVersion"])
+            })
+        });
+    let dataset_revision = explicit
+        .and_then(|ev| normalize_optional_trimmed(ev.dataset_revision.as_deref()))
+        .or_else(|| {
+            ref_obj.and_then(|obj| {
+                extract_trimmed_string(obj, &["dataset_revision", "datasetRevision"])
+            })
+        });
+    let evaluation_suite_digest = explicit
+        .and_then(|ev| normalize_optional_trimmed(ev.evaluation_suite_digest.as_deref()))
+        .or_else(|| {
+            ref_obj.and_then(|obj| {
+                extract_trimmed_string(obj, &["evaluation_suite_digest", "evaluationSuiteDigest"])
+            })
+        });
+    let policy_digest = explicit
+        .and_then(|ev| normalize_optional_trimmed(ev.policy_digest.as_deref()))
+        .or_else(|| {
+            ref_obj.and_then(|obj| extract_trimmed_string(obj, &["policy_digest", "policyDigest"]))
+        });
+    let execution_result =
+        explicit.and_then(|ev| normalize_optional_trimmed(ev.execution_result.as_deref()));
+
+    if candidate_bundle_digest.is_none()
+        && ontology_release.is_none()
+        && agent_version.is_none()
+        && workflow_version.is_none()
+        && dataset_revision.is_none()
+        && evaluation_suite_digest.is_none()
+        && policy_digest.is_none()
+        && execution_result.is_none()
+    {
+        None
+    } else {
+        Some(crate::EvaluationEvidence {
+            candidate_bundle_digest,
+            ontology_release,
+            agent_version,
+            workflow_version,
+            dataset_revision,
+            evaluation_suite_digest,
+            policy_digest,
+            execution_result,
+        })
+    }
+}
+
 pub(crate) struct ResolvedEvalRunTarget {
     pub(crate) agent_id: Uuid,
     pub(crate) agent_version: Option<crate::AgentVersion>,
@@ -72,6 +175,7 @@ pub(crate) struct ResolvedEvalRunTarget {
     pub(crate) live_config: LiveReplayConfig,
     pub(crate) live_provider: Option<ResolvedLiveEvalProvider>,
     pub(crate) foundry_target: Option<ResolvedFoundryTrialTarget>,
+    pub(crate) evaluation_evidence: Option<crate::EvaluationEvidence>,
 }
 
 pub(crate) fn interception_mode_rank(mode: PreActionInterceptionMode) -> u8 {
@@ -716,8 +820,13 @@ impl AppState {
                         "execution_mode='live_replay' requires agent_version or model_config target",
                     )
                 })?;
-                let prov =
-                    resolve_live_eval_provider(self, av, live_config.timeout_seconds).await?;
+                let prov = resolve_live_eval_provider(
+                    self,
+                    av,
+                    live_config.timeout_seconds,
+                    live_config.max_cost_usd.is_some(),
+                )
+                .await?;
                 (Some(prov), None)
             }
             EvalExecutionMode::FoundryTrial => {
@@ -734,6 +843,9 @@ impl AppState {
             EvalExecutionMode::TrajectoryReplay => (None, None),
         };
 
+        let evaluation_evidence =
+            normalize_eval_evidence_binding(input.evaluation_evidence.as_ref(), &target_ref);
+
         Ok(ResolvedEvalRunTarget {
             agent_id: resolved_agent_id,
             agent_version,
@@ -746,6 +858,7 @@ impl AppState {
             live_config,
             live_provider,
             foundry_target,
+            evaluation_evidence,
         })
     }
 
@@ -777,7 +890,7 @@ impl AppState {
             agent_id,
             agent_version,
             target_kind,
-            target_ref,
+            mut target_ref,
             runtime_adapter: resolved_runtime_adapter,
             runtime_profile_id: resolved_profile_id,
             label,
@@ -785,6 +898,7 @@ impl AppState {
             live_config,
             live_provider,
             foundry_target,
+            evaluation_evidence: requested_evaluation_evidence,
         } = resolved;
 
         if let Some(cap) = live_config.max_cost_usd
@@ -1085,6 +1199,18 @@ impl AppState {
             let mut prompt_tokens_total: i64 = 0;
             let mut completion_tokens_total: i64 = 0;
             let mut total_tokens_total: i64 = 0;
+            let mut meter =
+                crate::eval_live_replay::ReplayMeter::new(eval_run_id, live_config.max_cost_usd);
+            if live_config.max_cost_usd.is_some()
+                && (live_config.use_judge
+                    || cases
+                        .iter()
+                        .any(|case| case.grading_policy["kind"] == "judge"))
+            {
+                return Err(AppError::bad_request(
+                    "live_replay max_cost_usd cannot bound an external judge",
+                ));
+            }
             let mut cumulative_cost_usd: f64 = 0.0;
             let mut judge_cases: usize = 0;
             let mut judge_passed: usize = 0;
@@ -1094,7 +1220,7 @@ impl AppState {
             for case in cases {
                 let mut outcomes = Vec::with_capacity(trials_per_case as usize);
                 for trial_idx in 1..=trials_per_case {
-                    let outcome = Box::pin(execute_and_grade_live_case(
+                    let mut outcome = Box::pin(execute_and_grade_live_case(
                         self,
                         case,
                         av,
@@ -1102,11 +1228,13 @@ impl AppState {
                         &policy,
                         &provider,
                         &live_config,
+                        &mut meter,
                         total_tokens_total,
                         cumulative_cost_usd,
                         &target_ref,
                     ))
                     .await;
+                    meter.finish_trial(&mut outcome);
                     total_latency_ms = total_latency_ms.saturating_add(outcome.latency_ms);
                     prompt_tokens_total = prompt_tokens_total.saturating_add(outcome.prompt_tokens);
                     completion_tokens_total =
@@ -1589,10 +1717,71 @@ impl AppState {
             }
         };
         let completed_at = Utc::now();
+        let dataset_revision = compute_eval_dataset_snapshot_digest(cases);
+        let default_suite_digest = {
+            let suite_seed = json!({
+                "dataset_id": dataset_id,
+                "dataset_revision": dataset_revision,
+                "target_kind": target_kind.as_str(),
+                "execution_mode": execution_mode.as_str(),
+                "trials_per_case": trials_per_case,
+            });
+            let mut hasher = sha2::Sha256::new();
+            hasher.update(suite_seed.to_string().as_bytes());
+            hasher
+                .finalize()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        };
+        let requested_ev = requested_evaluation_evidence.unwrap_or_default();
+        let actual_agent_version =
+            (!agent_version_id.is_nil()).then(|| agent_version_id.to_string());
+        if let (Some(requested_ver), Some(actual_ver)) = (
+            requested_ev
+                .agent_version
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty()),
+            actual_agent_version.as_deref(),
+        ) && requested_ver != actual_ver
+        {
+            return Err(AppError::bad_request(format!(
+                "evaluation_evidence.agent_version ({requested_ver}) conflicts with resolved agent_version_id ({actual_ver})"
+            )));
+        }
+        let resolved_agent_version = actual_agent_version.or(requested_ev.agent_version.clone());
+        let bound_evaluation_evidence = crate::EvaluationEvidence {
+            candidate_bundle_digest: requested_ev.candidate_bundle_digest.clone(),
+            ontology_release: requested_ev.ontology_release.clone(),
+            agent_version: resolved_agent_version,
+            workflow_version: requested_ev.workflow_version.clone(),
+            dataset_revision: Some(dataset_revision.clone()),
+            evaluation_suite_digest: requested_ev
+                .evaluation_suite_digest
+                .clone()
+                .or(Some(default_suite_digest)),
+            policy_digest: requested_ev.policy_digest.clone(),
+            execution_result: Some(status.to_string()),
+        };
+        if let Some(obj) = target_ref.as_object_mut() {
+            if let Some(ref digest) = bound_evaluation_evidence.candidate_bundle_digest
+                && !obj.contains_key("candidate_bundle_digest")
+            {
+                obj.insert("candidate_bundle_digest".to_string(), json!(digest));
+            }
+            if let Some(ref rel) = bound_evaluation_evidence.ontology_release
+                && !obj.contains_key("ontology_release")
+            {
+                obj.insert("ontology_release".to_string(), json!(rel));
+            }
+        }
         let mut details = json!({
             "execution_mode": execution_mode.as_str(),
             "target_kind": target_kind.as_str(),
             "target_ref": target_ref,
+            "dataset_revision": dataset_revision,
+            "evaluation_evidence": bound_evaluation_evidence,
             "runner": runner,
             "completed_at": completed_at.to_rfc3339(),
             "side_effects_executed": false,

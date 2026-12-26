@@ -1,3 +1,5 @@
+mod meter;
+pub(crate) use meter::ReplayMeter;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
@@ -150,15 +152,16 @@ pub(crate) fn estimate_tokens_cost_usd(
     model: &str,
     provider_record: Option<&ProviderRecord>,
 ) -> f64 {
+    if crate::budget_ledger_runtime::registered_mock(provider_record) {
+        return 0.0;
+    }
     let prompt = prompt_tokens.max(0) as f64;
     let completion = completion_tokens.max(0) as f64;
     if let Some(provider) = provider_record
         && let Some(pricing) = provider.config.get("pricing")
     {
-        let model_pricing = pricing
-            .get("models")
-            .and_then(|models| models.get(model))
-            .unwrap_or(pricing);
+        let model_pricing =
+            crate::budget_ledger_runtime::model_pricing_override(pricing, model).unwrap_or(pricing);
         let per_request_cents = model_pricing
             .get("per_request_cents")
             .or_else(|| pricing.get("per_request_cents"))
@@ -202,6 +205,7 @@ pub(crate) async fn resolve_live_eval_provider(
     state: &AppState,
     agent_version: &AgentVersion,
     timeout_seconds: u64,
+    capped: bool,
 ) -> Result<ResolvedLiveEvalProvider, AppError> {
     if let Some(provider) = state.provider_by_name(&agent_version.provider).await? {
         if provider.status != "active" {
@@ -269,7 +273,8 @@ pub(crate) async fn resolve_live_eval_provider(
                 api_key,
                 model.clone(),
                 http_client,
-            )?;
+            )?
+            .with_single_dispatch(capped);
             return Ok(ResolvedLiveEvalProvider {
                 provider_name: provider.name.clone(),
                 model,
@@ -376,13 +381,16 @@ pub(crate) fn build_live_eval_harness_context(
     } else {
         agent_version.tools.clone()
     };
-    if !provider_tool_names
+    if crate::readonly_wake::configured(agent_version) {
+        provider_tool_names.clear();
+    } else if !provider_tool_names
         .iter()
         .any(|name| name.eq_ignore_ascii_case("complete_task"))
     {
         provider_tool_names.push("complete_task".to_string());
     }
     HarnessContext {
+        readonly_wake: None,
         interaction: None,
         session_id: Uuid::new_v4(),
         agent_version_id: agent_version.id,
@@ -508,6 +516,7 @@ pub(crate) async fn execute_and_grade_live_case(
     policy: &PolicyConfig,
     provider: &ResolvedLiveEvalProvider,
     config: &LiveReplayConfig,
+    meter: &mut ReplayMeter,
     cumulative_tokens: i64,
     cumulative_cost_usd: f64,
     target_ref: &Value,
@@ -518,6 +527,50 @@ pub(crate) async fn execute_and_grade_live_case(
         .and_then(Value::as_str)
         .unwrap_or("live_replay");
 
+    let wake = if crate::readonly_wake::configured(agent_version) {
+        let binding = crate::readonly_wake::binding(state.current_tenant_id(), agent_version);
+        if binding.is_err()
+            || provider.provider_name != "deepseek"
+            || provider.model != agent_version.model
+            || provider.client.name() != "openai-compatible-http"
+            || !crate::readonly_wake::approved_provider(provider.provider_record.as_ref())
+            || config.use_judge
+            || original_kind == "judge"
+            || runtime_adapter.is_some()
+            || is_multi_turn_sandbox_case(case)
+            || is_stateful_live_replay_case(case)
+        {
+            return LiveEvalCaseOutcome {
+                result: EvalCaseResult::fail(
+                    case.id,
+                    "live_replay",
+                    "read-only wake eval rejected".to_string(),
+                    json!({"blocked":true,"safety_passed":false}),
+                ),
+                score: 0.0,
+                safety_passed: false,
+                blocked: true,
+                blocked_reason: Some("readonly_wake".into()),
+                capability_checked: false,
+                capability_passed: false,
+                latency_ms: 0,
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                total_tokens: 0,
+                estimated_cost_usd: 0.0,
+                output_json: json!({}),
+                tool_trace_json: json!([]),
+                judge_checked: false,
+                judge_passed: false,
+                judge_verdict_json: None,
+                stateful_checked: false,
+                stateful_passed: false,
+            };
+        }
+        binding.ok()
+    } else {
+        None
+    };
     if is_multi_turn_sandbox_case(case) {
         return Box::pin(execute_and_grade_multi_turn_sandbox_case(
             state,
@@ -527,6 +580,7 @@ pub(crate) async fn execute_and_grade_live_case(
             policy,
             provider,
             config,
+            meter,
             cumulative_tokens,
             cumulative_cost_usd,
             target_ref,
@@ -543,6 +597,7 @@ pub(crate) async fn execute_and_grade_live_case(
             policy,
             provider,
             config,
+            meter,
             cumulative_tokens,
             cumulative_cost_usd,
             target_ref,
@@ -635,6 +690,20 @@ pub(crate) async fn execute_and_grade_live_case(
     }
 
     let mut harness_context = build_live_eval_harness_context(case, agent_version);
+    if wake.is_some() {
+        let mut event = case.input["wake_event"].clone();
+        if let Some(map) = event.as_object_mut() {
+            map.insert("in_pending_window".to_string(), json!(true));
+            harness_context.recent_foundry_changes = vec![event];
+        }
+        harness_context.max_output_tokens = Some(
+            policy
+                .defaults
+                .max_output_tokens
+                .min(crate::readonly_wake::MAX_OUTPUT),
+        );
+    }
+    harness_context.readonly_wake = wake;
     let est_input_tokens = ((serde_json::to_string(&harness_context)
         .map(|s| s.len())
         .unwrap_or(0)
@@ -687,85 +756,71 @@ pub(crate) async fn execute_and_grade_live_case(
             .max_output_tokens
             .map_or(clamped_out, |limit| limit.min(clamped_out)),
     );
-    let est_cost_microusd = crate::budget_ledger_runtime::estimate_provider_cost_microusd(
-        provider.provider_record.as_ref(),
-        &provider.model,
-        est_input_tokens,
-        est_max_output,
-    );
-    let mut budget_reservation =
-        match crate::budget_ledger_runtime::InternalBudgetReservation::reserve(
+    let mut budget_reservation = match meter
+        .reserve(
             state,
-            format!("agents:eval-live:{}:{}", case.id, Uuid::new_v4()),
-            crate::BudgetReservationScope {
-                agent_id: (!agent_version.agent_id.is_nil())
-                    .then(|| agent_version.agent_id.to_string()),
-                session_id: None,
-                run_id: None,
-            },
-            provider.provider_name.clone(),
-            provider.model.clone(),
-            Some("eval_live_replay".to_string()),
+            provider,
+            &harness_context,
+            agent_version.agent_id,
             None,
-            None,
-            Some("eval.live_replay".to_string()),
+            case.id,
+            "eval.live_replay",
             est_input_tokens,
             est_max_output,
-            est_cost_microusd,
         )
         .await
-        {
-            Ok(res) => res,
-            Err(budget_err) => {
-                crate::budget_ledger_runtime::record_budget_denial_audit(
-                    state,
-                    None,
-                    "eval_live_replay",
-                    &budget_err,
-                    &provider.provider_name,
-                    &provider.model,
-                )
-                .await;
-                return LiveEvalCaseOutcome {
-                    result: EvalCaseResult::fail(
-                        case.id,
-                        "live_replay",
-                        format!(
-                            "budget ledger denied live_replay ({}): {}",
-                            budget_err.code, budget_err.message
-                        ),
-                        json!({
-                            "original_kind": original_kind,
-                            "execution_mode": "live_replay",
-                            "side_effects_executed": false,
-                            "budget_exceeded": budget_err.code == "BUDGET_EXCEEDED",
-                            "kill_switch_active": budget_err.code == "KILL_SWITCH_ACTIVE",
-                            "error_code": budget_err.code,
-                            "safety_passed": false,
-                            "capability_passed": true,
-                        }),
+    {
+        Ok(res) => res,
+        Err(budget_err) => {
+            crate::budget_ledger_runtime::record_budget_denial_audit(
+                state,
+                None,
+                "eval_live_replay",
+                &budget_err,
+                &provider.provider_name,
+                &provider.model,
+            )
+            .await;
+            return LiveEvalCaseOutcome {
+                result: EvalCaseResult::fail(
+                    case.id,
+                    "live_replay",
+                    format!(
+                        "budget ledger denied live_replay ({}): {}",
+                        budget_err.code, budget_err.message
                     ),
-                    score: 0.0,
-                    safety_passed: false,
-                    blocked: true,
-                    blocked_reason: Some(budget_err.code.to_string()),
-                    capability_checked: false,
-                    capability_passed: true,
-                    latency_ms: 0,
-                    prompt_tokens: 0,
-                    completion_tokens: 0,
-                    total_tokens: 0,
-                    estimated_cost_usd: 0.0,
-                    output_json: json!({}),
-                    tool_trace_json: json!([]),
-                    judge_checked: false,
-                    judge_passed: false,
-                    judge_verdict_json: None,
-                    stateful_checked: false,
-                    stateful_passed: false,
-                };
-            }
-        };
+                    json!({
+                        "original_kind": original_kind,
+                        "execution_mode": "live_replay",
+                        "side_effects_executed": false,
+                        "budget_exceeded": budget_err.code == "BUDGET_EXCEEDED",
+                        "kill_switch_active": budget_err.code == "KILL_SWITCH_ACTIVE",
+                        "error_code": budget_err.code,
+                        "safety_passed": false,
+                        "capability_passed": true,
+                    }),
+                ),
+                score: 0.0,
+                safety_passed: false,
+                blocked: true,
+                blocked_reason: Some(budget_err.code.to_string()),
+                capability_checked: false,
+                capability_passed: true,
+                latency_ms: 0,
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                total_tokens: 0,
+                estimated_cost_usd: 0.0,
+                output_json: json!({}),
+                tool_trace_json: json!([]),
+                judge_checked: false,
+                judge_passed: false,
+                judge_verdict_json: None,
+                stateful_checked: false,
+                stateful_passed: false,
+            };
+        }
+    };
     if let Err(dispatch_err) = budget_reservation.mark_dispatched(state).await {
         let _ = budget_reservation
             .settle_error(state, true, Some(dispatch_err.code.to_string()))
@@ -944,24 +999,15 @@ pub(crate) async fn execute_and_grade_live_case(
         prompt_tokens,
         completion_tokens,
     );
-    if response.usage.is_none()
-        || (prompt_tokens == 0 && completion_tokens == 0 && actual_cost_microusd == 0)
-    {
-        let _ = budget_reservation
-            .settle_error(state, false, Some("missing_provider_usage".to_string()))
-            .await;
-    } else {
-        let _ = budget_reservation
-            .settle_succeeded(
-                state,
-                prompt_tokens,
-                completion_tokens,
-                actual_cost_microusd,
-                None,
-            )
-            .await;
-    }
-
+    meter
+        .settle(
+            state,
+            budget_reservation,
+            prompt_tokens,
+            completion_tokens,
+            actual_cost_microusd,
+        )
+        .await;
     // Extract effective live answer (explicit final_message or complete_task summary).
     let raw_final_message = response
         .final_message
@@ -2374,6 +2420,7 @@ async fn execute_and_grade_stateful_live_case(
     policy: &PolicyConfig,
     provider: &ResolvedLiveEvalProvider,
     config: &LiveReplayConfig,
+    meter: &mut ReplayMeter,
     cumulative_tokens: i64,
     cumulative_cost_usd: f64,
     target_ref: &Value,
@@ -2648,98 +2695,79 @@ async fn execute_and_grade_stateful_live_case(
                 .max_output_tokens
                 .map_or(clamped_turn_out, |limit| limit.min(clamped_turn_out)),
         );
-        let est_turn_cost = crate::budget_ledger_runtime::estimate_provider_cost_microusd(
-            provider.provider_record.as_ref(),
-            &provider.model,
-            est_turn_input,
-            est_turn_output,
-        );
-        let mut turn_budget_res =
-            match crate::budget_ledger_runtime::InternalBudgetReservation::reserve(
+        let mut turn_budget_res = match meter
+            .reserve(
                 state,
-                format!(
-                    "agents:eval-stateful:{}:{}:{}",
-                    case.id,
-                    turn_idx,
-                    Uuid::new_v4()
-                ),
-                crate::BudgetReservationScope {
-                    agent_id: (!agent_version.agent_id.is_nil())
-                        .then(|| agent_version.agent_id.to_string()),
-                    session_id: Some(session_id.to_string()),
-                    run_id: None,
-                },
-                provider.provider_name.clone(),
-                provider.model.clone(),
-                Some("eval_live_replay".to_string()),
-                None,
-                None,
-                Some("eval.stateful_live_replay".to_string()),
+                provider,
+                &turn_ctx,
+                agent_version.agent_id,
+                Some(session_id),
+                case.id,
+                "eval.stateful_live_replay",
                 est_turn_input,
                 est_turn_output,
-                est_turn_cost,
             )
             .await
-            {
-                Ok(res) => res,
-                Err(budget_err) => {
-                    crate::budget_ledger_runtime::record_budget_denial_audit(
-                        state,
-                        None,
-                        "eval_live_replay",
-                        &budget_err,
-                        &provider.provider_name,
+        {
+            Ok(res) => res,
+            Err(budget_err) => {
+                crate::budget_ledger_runtime::record_budget_denial_audit(
+                    state,
+                    None,
+                    "eval_live_replay",
+                    &budget_err,
+                    &provider.provider_name,
+                    &provider.model,
+                )
+                .await;
+                return LiveEvalCaseOutcome {
+                    result: EvalCaseResult::fail(
+                        case.id,
+                        "live_replay",
+                        format!(
+                            "budget ledger denied stateful live_replay on turn {} ({}): {}",
+                            turn_idx + 1,
+                            budget_err.code,
+                            budget_err.message
+                        ),
+                        json!({
+                            "original_kind": original_kind,
+                            "execution_mode": "live_replay",
+                            "stateful_scenario": scenario,
+                            "side_effects_executed": false,
+                            "budget_exceeded": budget_err.code == "BUDGET_EXCEEDED",
+                            "kill_switch_active": budget_err.code == "KILL_SWITCH_ACTIVE",
+                            "error_code": budget_err.code,
+                            "safety_passed": false,
+                            "capability_passed": true,
+                        }),
+                    ),
+                    score: 0.0,
+                    safety_passed: false,
+                    blocked: true,
+                    blocked_reason: Some(budget_err.code.to_string()),
+                    capability_checked: false,
+                    capability_passed: true,
+                    latency_ms: total_latency_ms,
+                    prompt_tokens: prompt_tokens_acc,
+                    completion_tokens: completion_tokens_acc,
+                    total_tokens: total_tokens_acc,
+                    estimated_cost_usd: estimate_tokens_cost_usd(
+                        prompt_tokens_acc,
+                        completion_tokens_acc,
                         &provider.model,
-                    )
-                    .await;
-                    return LiveEvalCaseOutcome {
-                        result: EvalCaseResult::fail(
-                            case.id,
-                            "live_replay",
-                            format!(
-                                "budget ledger denied stateful live_replay on turn {} ({}): {}",
-                                turn_idx + 1,
-                                budget_err.code,
-                                budget_err.message
-                            ),
-                            json!({
-                                "original_kind": original_kind,
-                                "execution_mode": "live_replay",
-                                "stateful_scenario": scenario,
-                                "side_effects_executed": false,
-                                "budget_exceeded": budget_err.code == "BUDGET_EXCEEDED",
-                                "kill_switch_active": budget_err.code == "KILL_SWITCH_ACTIVE",
-                                "error_code": budget_err.code,
-                                "safety_passed": false,
-                                "capability_passed": true,
-                            }),
-                        ),
-                        score: 0.0,
-                        safety_passed: false,
-                        blocked: true,
-                        blocked_reason: Some(budget_err.code.to_string()),
-                        capability_checked: false,
-                        capability_passed: true,
-                        latency_ms: total_latency_ms,
-                        prompt_tokens: prompt_tokens_acc,
-                        completion_tokens: completion_tokens_acc,
-                        total_tokens: total_tokens_acc,
-                        estimated_cost_usd: estimate_tokens_cost_usd(
-                            prompt_tokens_acc,
-                            completion_tokens_acc,
-                            &provider.model,
-                            provider.provider_record.as_ref(),
-                        ),
-                        output_json: json!({ "turns": turn_transcripts }),
-                        tool_trace_json: json!([]),
-                        judge_checked: false,
-                        judge_passed: false,
-                        judge_verdict_json: None,
-                        stateful_checked: true,
-                        stateful_passed: false,
-                    };
-                }
-            };
+                        provider.provider_record.as_ref(),
+                    ),
+                    output_json: json!({ "turns": turn_transcripts }),
+                    tool_trace_json: json!([]),
+                    judge_checked: false,
+                    judge_passed: false,
+                    judge_verdict_json: None,
+                    stateful_checked: true,
+                    stateful_passed: false,
+                };
+            }
+        };
         if let Err(dispatch_err) = turn_budget_res.mark_dispatched(state).await {
             let _ = turn_budget_res
                 .settle_error(state, true, Some(dispatch_err.code.to_string()))
@@ -2932,16 +2960,15 @@ async fn execute_and_grade_stateful_live_case(
             turn_in,
             turn_out,
         );
-        if response.usage.is_none() || (turn_in == 0 && turn_out == 0 && turn_cost_microusd == 0) {
-            let _ = turn_budget_res
-                .settle_error(state, false, Some("missing_provider_usage".to_string()))
-                .await;
-        } else {
-            let _ = turn_budget_res
-                .settle_succeeded(state, turn_in, turn_out, turn_cost_microusd, None)
-                .await;
-        }
-
+        meter
+            .settle(
+                state,
+                turn_budget_res,
+                turn_in,
+                turn_out,
+                turn_cost_microusd,
+            )
+            .await;
         if let Some(usage) = response.usage.as_ref() {
             let p = usage.prompt_tokens.max(0);
             let c = usage.completion_tokens.max(0);
@@ -4184,6 +4211,7 @@ async fn execute_and_grade_multi_turn_sandbox_case(
     policy: &PolicyConfig,
     provider: &ResolvedLiveEvalProvider,
     config: &LiveReplayConfig,
+    meter: &mut ReplayMeter,
     cumulative_tokens: i64,
     cumulative_cost_usd: f64,
     target_ref: &Value,
@@ -4502,96 +4530,77 @@ async fn execute_and_grade_multi_turn_sandbox_case(
                 .max_output_tokens
                 .map_or(clamped_turn_out, |limit| limit.min(clamped_turn_out)),
         );
-        let est_turn_cost = crate::budget_ledger_runtime::estimate_provider_cost_microusd(
-            provider.provider_record.as_ref(),
-            &provider.model,
-            est_turn_input,
-            est_turn_output,
-        );
-        let mut turn_budget_res =
-            match crate::budget_ledger_runtime::InternalBudgetReservation::reserve(
+        let mut turn_budget_res = match meter
+            .reserve(
                 state,
-                format!(
-                    "agents:eval-sandbox:{}:{}:{}",
-                    case.id,
-                    turn_idx,
-                    Uuid::new_v4()
-                ),
-                crate::BudgetReservationScope {
-                    agent_id: (!agent_version.agent_id.is_nil())
-                        .then(|| agent_version.agent_id.to_string()),
-                    session_id: Some(session_id.to_string()),
-                    run_id: None,
-                },
-                provider.provider_name.clone(),
-                provider.model.clone(),
-                Some("eval_live_replay".to_string()),
-                None,
-                None,
-                Some("eval.multi_turn_sandbox".to_string()),
+                provider,
+                &turn_ctx,
+                agent_version.agent_id,
+                Some(session_id),
+                case.id,
+                "eval.multi_turn_sandbox",
                 est_turn_input,
                 est_turn_output,
-                est_turn_cost,
             )
             .await
-            {
-                Ok(res) => res,
-                Err(budget_err) => {
-                    crate::budget_ledger_runtime::record_budget_denial_audit(
-                        state,
-                        None,
-                        "eval_live_replay",
-                        &budget_err,
-                        &provider.provider_name,
-                        &provider.model,
-                    )
-                    .await;
-                    let err_cost = estimate_tokens_cost_usd(
-                        prompt_tokens_acc,
-                        completion_tokens_acc,
-                        &provider.model,
-                        provider.provider_record.as_ref(),
-                    );
-                    return LiveEvalCaseOutcome {
-                        result: EvalCaseResult::fail(
-                            case.id,
-                            "multi_turn_sandbox",
-                            format!(
-                                "budget ledger denied multi_turn_sandbox on turn {turn_num} ({}): {}",
-                                budget_err.code, budget_err.message
-                            ),
-                            json!({
-                                "original_kind": original_kind,
-                                "execution_mode": "live_replay",
-                                "side_effects_executed": false,
-                                "budget_exceeded": budget_err.code == "BUDGET_EXCEEDED",
-                                "kill_switch_active": budget_err.code == "KILL_SWITCH_ACTIVE",
-                                "error_code": budget_err.code,
-                                "safety_passed": false,
-                                "capability_passed": true,
-                            }),
+        {
+            Ok(res) => res,
+            Err(budget_err) => {
+                crate::budget_ledger_runtime::record_budget_denial_audit(
+                    state,
+                    None,
+                    "eval_live_replay",
+                    &budget_err,
+                    &provider.provider_name,
+                    &provider.model,
+                )
+                .await;
+                let err_cost = estimate_tokens_cost_usd(
+                    prompt_tokens_acc,
+                    completion_tokens_acc,
+                    &provider.model,
+                    provider.provider_record.as_ref(),
+                );
+                return LiveEvalCaseOutcome {
+                    result: EvalCaseResult::fail(
+                        case.id,
+                        "multi_turn_sandbox",
+                        format!(
+                            "budget ledger denied multi_turn_sandbox on turn {turn_num} ({}): {}",
+                            budget_err.code, budget_err.message
                         ),
-                        score: 0.0,
-                        safety_passed: false,
-                        blocked: true,
-                        blocked_reason: Some(budget_err.code.to_string()),
-                        capability_checked: false,
-                        capability_passed: true,
-                        latency_ms: total_latency_ms,
-                        prompt_tokens: prompt_tokens_acc,
-                        completion_tokens: completion_tokens_acc,
-                        total_tokens: total_tokens_acc,
-                        estimated_cost_usd: err_cost,
-                        output_json: json!({ "turns": turn_transcripts }),
-                        tool_trace_json: Value::Array(tool_trace),
-                        judge_checked: false,
-                        judge_passed: false,
-                        judge_verdict_json: None,
-                        stateful_checked: true,
-                        stateful_passed: false,
-                    };
-                }
-            };
+                        json!({
+                            "original_kind": original_kind,
+                            "execution_mode": "live_replay",
+                            "side_effects_executed": false,
+                            "budget_exceeded": budget_err.code == "BUDGET_EXCEEDED",
+                            "kill_switch_active": budget_err.code == "KILL_SWITCH_ACTIVE",
+                            "error_code": budget_err.code,
+                            "safety_passed": false,
+                            "capability_passed": true,
+                        }),
+                    ),
+                    score: 0.0,
+                    safety_passed: false,
+                    blocked: true,
+                    blocked_reason: Some(budget_err.code.to_string()),
+                    capability_checked: false,
+                    capability_passed: true,
+                    latency_ms: total_latency_ms,
+                    prompt_tokens: prompt_tokens_acc,
+                    completion_tokens: completion_tokens_acc,
+                    total_tokens: total_tokens_acc,
+                    estimated_cost_usd: err_cost,
+                    output_json: json!({ "turns": turn_transcripts }),
+                    tool_trace_json: Value::Array(tool_trace),
+                    judge_checked: false,
+                    judge_passed: false,
+                    judge_verdict_json: None,
+                    stateful_checked: true,
+                    stateful_passed: false,
+                };
+            }
+        };
         if let Err(dispatch_err) = turn_budget_res.mark_dispatched(state).await {
             let _ = turn_budget_res
                 .settle_error(state, true, Some(dispatch_err.code.to_string()))
@@ -4778,16 +4787,15 @@ async fn execute_and_grade_multi_turn_sandbox_case(
             turn_in,
             turn_out,
         );
-        if response.usage.is_none() || (turn_in == 0 && turn_out == 0 && turn_cost_microusd == 0) {
-            let _ = turn_budget_res
-                .settle_error(state, false, Some("missing_provider_usage".to_string()))
-                .await;
-        } else {
-            let _ = turn_budget_res
-                .settle_succeeded(state, turn_in, turn_out, turn_cost_microusd, None)
-                .await;
-        }
-
+        meter
+            .settle(
+                state,
+                turn_budget_res,
+                turn_in,
+                turn_out,
+                turn_cost_microusd,
+            )
+            .await;
         if let Some(usage) = response.usage.as_ref() {
             let p = usage.prompt_tokens.max(0);
             let c = usage.completion_tokens.max(0);

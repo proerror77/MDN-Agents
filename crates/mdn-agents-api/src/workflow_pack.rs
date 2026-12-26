@@ -1578,7 +1578,7 @@ fn enforce_worker_role_tool_scope(agent: &AgentRef) -> Result<()> {
                 &agent.id,
                 "reader read",
                 &agent.tool_scope.read,
-                &["connector.read", "file.read"],
+                &["connector.read", "file.read", "profile.read", "schema.read"],
             )?;
             if !agent.tool_scope.write.is_empty() || !agent.tool_scope.external_write.is_empty() {
                 bail!("reader agent {} cannot declare write tool scopes", agent.id);
@@ -1854,88 +1854,83 @@ mod tests {
     fn fixture_manifest_path() -> std::path::PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../..")
-            .join("packs/ai-governance/package.yaml")
+            .join("packs/aip-evolve/package.yaml")
     }
 
-    fn ecommerce_tmall_manifest_path() -> std::path::PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../..")
-            .join("packs/ecommerce-tmall/package.yaml")
-    }
-
-    fn ecommerce_manifest_path(pack_id: &str) -> std::path::PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../..")
-            .join("packs")
-            .join(pack_id)
-            .join("package.yaml")
-    }
-
-    fn legal_manifest_path() -> std::path::PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../..")
-            .join("packs/legal/package.yaml")
+    fn native_connector_domain_pack_yaml() -> &'static str {
+        r#"
+schema_version: workflowpack.mdn-agents.dev/v1
+kind: DomainPack
+id: synthetic-domain-pack
+name: Synthetic Domain Pack
+version: 0.1.0
+description: synthetic domain pack for native connector scope validation
+capabilities:
+  - domain-actions
+semantic_scopes:
+  domain_scope: synthetic
+  workflow_scope: ops
+  share_policy: isolated
+workflows:
+  - id: ops-triage
+    path: workflows/ops-triage.workflow.yaml
+    entry_agent: domain-executor
+agents:
+  - id: domain-executor
+    path: agents/executor.agent.yaml
+    role: executor
+    tool_scope:
+      read: [connector.read]
+      external_write: [native.connector.call]
+  - id: response-writer
+    path: agents/writer.agent.yaml
+    role: writer
+    tool_scope:
+      read: [profile.read]
+      write: [artifact.write]
+connectors:
+  - id: ops-connector
+    kind: native
+    path: connectors/ops-connector.yaml
+    required_permissions: [ops.read]
+    writes:
+      enabled: true
+      approval_required: true
+    provenance:
+      required: true
+    tenant_scope:
+      tenant_id: required
+      workspace_id: required
+    prompt_injection_boundary:
+      treat_results_as_data: true
+actions:
+  - id: ops-commit
+    path: actions/ops-commit.action.yaml
+    required: true
+evals:
+  - id: domain-eval
+    path: evals/golden.jsonl
+    gate:
+      required: true
+      min_score: 1.0
+release_gates:
+  - id: eval-gate
+    gate_type: eval
+    required: true
+"#
     }
 
     #[test]
-    fn validates_ai_governance_workflow_pack_fixture() {
+    fn validates_aip_evolve_workflow_pack_fixture() {
         let report = validate_workflow_pack_manifest_path(&fixture_manifest_path())
-            .expect("AI Governance workflow pack fixture should validate");
+            .expect("AIP Evolve workflow pack fixture should validate");
 
-        assert_eq!(report.pack_id, "ai-governance");
+        assert_eq!(report.pack_id, "aip-evolve");
         assert_eq!(report.schema_version, SUPPORTED_SCHEMA_VERSION);
-        assert_eq!(report.agent_count, 3);
+        assert_eq!(report.agent_count, 7);
         assert_eq!(report.connector_count, 1);
         assert_eq!(report.required_eval_gate_count, 2);
-        assert!(report.validated_file_count >= 10);
-    }
-
-    #[test]
-    fn validates_ecommerce_tmall_domain_pack_fixture() {
-        let report = validate_workflow_pack_manifest_path(&ecommerce_tmall_manifest_path())
-            .expect("Tmall ecommerce domain pack fixture should validate");
-
-        assert_eq!(report.pack_id, "ecommerce-tmall");
-        assert_eq!(report.schema_version, SUPPORTED_SCHEMA_VERSION);
-        assert_eq!(report.agent_count, 5);
-        assert_eq!(report.connector_count, 1);
-        assert_eq!(report.required_eval_gate_count, 2);
-        assert!(report.validated_file_count >= 30);
-    }
-
-    #[test]
-    fn validates_ecommerce_expansion_domain_pack_fixtures() {
-        for pack_id in [
-            "ecommerce-core",
-            "ecommerce-taobao",
-            "ecommerce-xiaohongshu",
-            "ecommerce-xianyu",
-            "ecommerce-tiktok-shop",
-            "ecommerce-amazon",
-        ] {
-            let report = validate_workflow_pack_manifest_path(&ecommerce_manifest_path(pack_id))
-                .unwrap_or_else(|error| panic!("{pack_id} should validate: {error}"));
-
-            assert_eq!(report.pack_id, pack_id);
-            assert_eq!(report.schema_version, SUPPORTED_SCHEMA_VERSION);
-            assert_eq!(report.agent_count, 3);
-            assert_eq!(report.connector_count, 1);
-            assert_eq!(report.required_eval_gate_count, 1);
-            assert!(report.validated_file_count >= 20);
-        }
-    }
-
-    #[test]
-    fn validates_legal_domain_pack_fixture() {
-        let report = validate_workflow_pack_manifest_path(&legal_manifest_path())
-            .expect("Legal domain pack fixture should validate");
-
-        assert_eq!(report.pack_id, "legal");
-        assert_eq!(report.schema_version, SUPPORTED_SCHEMA_VERSION);
-        assert_eq!(report.agent_count, 3);
-        assert_eq!(report.connector_count, 1);
-        assert_eq!(report.required_eval_gate_count, 2);
-        assert!(report.validated_file_count >= 30);
+        assert!(report.validated_file_count >= 25);
     }
 
     #[test]
@@ -2029,71 +2024,14 @@ mod tests {
 
     #[test]
     fn rejects_high_risk_handoff_without_approval() {
-        let input = r#"
-schema_version: workflowpack.mdn-agents.dev/v1
-kind: WorkflowPack
-id: bad-pack
-name: Bad Pack
-version: 0.1.0
-description: invalid high-risk handoff
-capabilities:
-  - ai-governance
-agents:
-  - id: reader
-    path: agents/reader.agent.yaml
-    role: reader
-    tool_scope:
-      read: [connector.read, file.read]
-    handoffs:
-      - target_agent: writer
-        intents: [publish]
-        risk_level: high
-        approval_required: false
-        schema: schemas/handoff.schema.json
-  - id: analyzer
-    path: agents/analyzer.agent.yaml
-    role: analyzer
-    tool_scope:
-      read: [profile.read, schema.read]
-  - id: writer
-    path: agents/writer.agent.yaml
-    role: writer
-    tool_scope:
-      read: [profile.read]
-      write: [artifact.write]
-policies:
-  - id: tool-scope
-    path: policies/tool_scope.yaml
-workflows:
-  - id: triage
-    path: workflows/triage.workflow.yaml
-    entry_agent: reader
-connectors:
-  - id: docs
-    kind: mcp
-    path: connectors/mcp.yaml
-    required_permissions: [document.read]
-    writes:
-      enabled: false
-    provenance:
-      required: true
-    tenant_scope:
-      tenant_id: required
-      workspace_id: required
-    prompt_injection_boundary:
-      treat_results_as_data: true
-evals:
-  - id: regression
-    path: evals/golden_cases.jsonl
-    gate:
-      required: true
-      min_score: 1.0
-release_gates:
-  - id: eval-gate
-    gate_type: eval
-    required: true
-"#;
-        let manifest = WorkflowPackManifest::from_yaml_str(input).expect("manifest parses");
+        let input = std::fs::read_to_string(fixture_manifest_path()).expect("fixture manifest");
+        let mut manifest = WorkflowPackManifest::from_yaml_str(&input).expect("manifest parses");
+        let evaluation_agent = manifest
+            .agents
+            .iter_mut()
+            .find(|agent| agent.id == "evaluation")
+            .expect("evaluation agent");
+        evaluation_agent.handoffs[0].approval_required = false;
         let error = manifest
             .validate_package_dir(fixture_manifest_path().parent().unwrap())
             .expect_err("high-risk handoff without approval must fail");
@@ -2106,8 +2044,8 @@ release_gates:
         let input = std::fs::read_to_string(fixture_manifest_path()).expect("fixture manifest");
         let mut manifest = WorkflowPackManifest::from_yaml_str(&input).expect("manifest parses");
         manifest.agents[0].handoffs.push(HandoffRule {
-            target_agent: "analyzer".to_string(),
-            intents: vec!["classify-ai-use-case".to_string()],
+            target_agent: "analysis".to_string(),
+            intents: vec!["analyze-workflow-baseline".to_string()],
             risk_level: RiskLevel::Low,
             approval_required: false,
             schema: "schemas/handoff.schema.json".to_string(),
@@ -2117,18 +2055,15 @@ release_gates:
             .validate_package_dir(fixture_manifest_path().parent().unwrap())
             .expect_err("duplicate handoff target and intent must fail");
 
-        assert!(
-            error
-                .to_string()
-                .contains("declares duplicate handoff to analyzer for intent classify-ai-use-case")
-        );
+        assert!(error.to_string().contains(
+            "declares duplicate handoff to analysis for intent analyze-workflow-baseline"
+        ));
     }
 
     #[test]
     fn rejects_ambiguous_native_connector_action_scope() {
-        let input = std::fs::read_to_string(ecommerce_tmall_manifest_path())
-            .expect("tmall fixture manifest");
-        let mut manifest = WorkflowPackManifest::from_yaml_str(&input).expect("manifest parses");
+        let mut manifest = WorkflowPackManifest::from_yaml_str(native_connector_domain_pack_yaml())
+            .expect("manifest parses");
         let second_executor = manifest
             .agents
             .iter_mut()
@@ -2151,14 +2086,13 @@ release_gates:
 
     #[test]
     fn rejects_unknown_native_connector_action_scope() {
-        let input = std::fs::read_to_string(ecommerce_tmall_manifest_path())
-            .expect("tmall fixture manifest");
-        let mut manifest = WorkflowPackManifest::from_yaml_str(&input).expect("manifest parses");
+        let mut manifest = WorkflowPackManifest::from_yaml_str(native_connector_domain_pack_yaml())
+            .expect("manifest parses");
         let executor = manifest
             .agents
             .iter_mut()
-            .find(|agent| agent.id == "tmall-executor")
-            .expect("tmall executor");
+            .find(|agent| agent.id == "domain-executor")
+            .expect("domain executor");
         executor.native_connector_actions = vec!["missing-action".to_string()];
 
         let error = manifest

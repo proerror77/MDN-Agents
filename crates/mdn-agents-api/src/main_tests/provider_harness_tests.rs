@@ -141,7 +141,7 @@ fn harness_task_grant(session_id: Uuid, agent_id: Uuid) -> TaskGrant {
     }
 }
 
-async fn persisted_harness_task_grant(state: &AppState, session: &Session) -> TaskGrant {
+pub(super) async fn persisted_harness_task_grant(state: &AppState, session: &Session) -> TaskGrant {
     let now = Utc::now();
     let definition = state
         .create_workflow_definition(WorkflowDefinition {
@@ -269,7 +269,11 @@ async fn set_harness_workflow_run_status(state: &AppState, grant: &TaskGrant, st
     }
 }
 
-async fn set_harness_workflow_step_status(state: &AppState, grant: &TaskGrant, status: &str) {
+pub(super) async fn set_harness_workflow_step_status(
+    state: &AppState,
+    grant: &TaskGrant,
+    status: &str,
+) {
     let step_id = grant
         .workflow_step_run_id
         .expect("provider harness workflow step");
@@ -7011,4 +7015,1301 @@ async fn complete_task_blocked_transitions_to_requires_action_with_zero_runaway_
     );
 
     provider_handle.abort();
+}
+
+#[test]
+fn readonly_wake_only_expiring_zero_capability_roots_can_idle_between_executions() {
+    let mut grant = harness_task_grant(Uuid::new_v4(), Uuid::new_v4());
+    grant.issuer_subject = "system:foundry-readonly-v1".into();
+    grant.expires_at = Some(grant.created_at + ChronoDuration::hours(24));
+    grant.max_runtime_seconds = Some(1);
+    grant.tool_scope = default_task_grant_tool_scope();
+    grant.memory_scope = default_task_grant_memory_scope();
+    grant.connector_scope = default_task_grant_connector_scope();
+    grant.external_effects = default_task_grant_external_effects();
+    let later = grant.created_at + ChronoDuration::minutes(1);
+    let denied =
+        |g: &TaskGrant| crate::store_workflows::task_grant_runtime_denial(g, later).is_some();
+    assert!(!denied(&grant));
+    assert!(
+        crate::store_workflows::task_grant_runtime_denial(&grant, grant.expires_at.unwrap())
+            .is_some()
+    );
+    let mut ordinary = grant.clone();
+    ordinary.issuer_subject = "system".into();
+    assert!(denied(&ordinary));
+    let mut unsafe_scope = grant.clone();
+    unsafe_scope.tool_scope = json!({"write":["file.write"]});
+    assert!(denied(&unsafe_scope));
+    let mut child = grant.clone();
+    child.parent_grant_id = Some(Uuid::new_v4());
+    assert!(denied(&child));
+    let mut terminated = grant.clone();
+    terminated.status = "cancelled".into();
+    assert!(denied(&terminated));
+    let mut exhausted = grant;
+    exhausted.max_cost_usd_micros = Some(1);
+    exhausted.cost_usd_micros_used = 1;
+    assert!(denied(&exhausted));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn readonly_wake_consumes_consecutive_deliveries_and_coalesced_windows() {
+    Box::pin(exercise_readonly_wake(
+        harness_test_session().await.0,
+        WakeScenario::Consecutive,
+    ))
+    .await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn readonly_wake_running_pause_and_retry_preserve_cursor() {
+    Box::pin(exercise_readonly_wake(
+        harness_test_session().await.0,
+        WakeScenario::Pause,
+    ))
+    .await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn readonly_wake_unknown_dispatch_cannot_rebill_or_double_charge_turn() {
+    Box::pin(exercise_readonly_wake(
+        harness_test_session().await.0,
+        WakeScenario::Unknown,
+    ))
+    .await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_readonly_wake_running_pause_and_retry_preserve_cursor() {
+    run_pg_wake_scenario(WakeScenario::Pause).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_readonly_wake_membership_delivers_only_bound_events() {
+    run_pg_wake_scenario(WakeScenario::Membership).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn readonly_wake_serializes_admission_and_revocation_in_both_orders() {
+    for locked in [false, true] {
+        Box::pin(exercise_readonly_wake(
+            harness_test_session().await.0,
+            WakeScenario::Race(locked),
+        ))
+        .await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_readonly_wake_serializes_admission_and_revocation_in_both_orders() {
+    for locked in [false, true] {
+        run_pg_wake_scenario(WakeScenario::Race(locked)).await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn readonly_wake_revocation_is_exact_atomic_and_idempotent() {
+    Box::pin(exercise_readonly_wake(
+        harness_test_session().await.0,
+        WakeScenario::Revoke,
+    ))
+    .await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_readonly_wake_revocation_is_exact_atomic_and_idempotent() {
+    run_pg_wake_scenario(WakeScenario::Revoke).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn readonly_wake_membership_delivers_only_bound_events() {
+    Box::pin(exercise_readonly_wake(
+        harness_test_session().await.0,
+        WakeScenario::Membership,
+    ))
+    .await;
+}
+
+#[cfg(unix)]
+async fn run_pg_wake_scenario(scenario: WakeScenario) {
+    let (mut state, _) = postgres_harness_test_session().await;
+    let StoreBackend::Postgres(pool) = &state.store else {
+        unreachable!()
+    };
+    let tenant = Uuid::new_v4();
+    sqlx::query("INSERT INTO tenants (id, name, slug) VALUES ($1, 'Wake isolation test', $2)")
+        .bind(tenant)
+        .bind(format!("wake-isolation-{tenant}"))
+        .execute(pool)
+        .await
+        .unwrap();
+    state.tenant_id = tenant;
+    state.execution_queue = ExecutionQueue::postgres(pool.clone(), tenant);
+    Box::pin(exercise_readonly_wake(state, scenario)).await;
+}
+
+#[cfg(unix)]
+#[derive(PartialEq)]
+enum WakeScenario {
+    Race(bool),
+    Revoke,
+    Membership,
+    Consecutive,
+    Pause,
+    Unknown,
+}
+
+#[cfg(unix)]
+async fn exercise_readonly_wake(state: AppState, scenario: WakeScenario) {
+    let test_pause = scenario == WakeScenario::Pause;
+    use std::os::unix::fs::PermissionsExt;
+    let _env = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _key = EnvVarGuard::set("MDN_AGENTS_TEST_FOUNDRY_WAKE_KEY", "isolated-test");
+    let _allowed = EnvVarGuard::set("MDN_AGENTS_FOUNDRY_WAKE_ALLOWED_SUBJECTS", "test-bridge");
+    let agent = state
+        .create_agent(
+            serde_json::from_value(json!({
+                "name":format!("wake-fixture-{}",Uuid::new_v4()), "provider":"deepseek",
+                "model":"deepseek-flash", "runtime_config":{"readonly_wake":"MDNCompany"},
+                "system_prompt":"Classify only."
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let agent_id = agent.id;
+    let version = state.list_agent_versions(agent_id).await.unwrap()[0].id;
+    let now = Utc::now();
+    let subscription = Uuid::new_v4();
+    let mut bindings = json!([{
+        "tenant_id":state.current_tenant_id(),"agent_version_id":version,"session_id":null,
+        "ontology":"MDNCompany","source_subject":"test-bridge","subscriptions":[{"id":subscription,"conversation_id":"queue","after":"100"}]
+    }]);
+    let _bootstrap = EnvVarGuard::set("MDN_AGENTS_READONLY_WAKE_BINDINGS", &bindings.to_string());
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("fixture/campaign-budget");
+    fs::create_dir_all(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let ledger = dir.join("ledger.json");
+    let lock = dir.join("meter.lock");
+    fs::write(&lock, b"").unwrap();
+    let initial = json!({"campaign":"fixture","openingNanoUSD":0,"ceilingNanoUSD":5_000_000_000u64,"entries":[]});
+    fs::write(&ledger, initial.to_string()).unwrap();
+    for path in [&ledger, &lock] {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let _ledger = EnvVarGuard::set("MDN_AGENTS_READONLY_WAKE_LEDGER", dir.to_str().unwrap());
+    state
+        .create_provider(CreateProviderRecord {
+            name: "deepseek".into(),
+            provider_type: "openai_compatible".into(),
+            base_url: Some("https://api.deepseek.com".into()),
+            default_model: Some("deepseek-flash".into()),
+            config: json!({"api_key_env":"MDN_AGENTS_TEST_FOUNDRY_WAKE_KEY"}),
+        })
+        .await
+        .unwrap();
+    let release:AgentRelease=serde_json::from_value(json!({
+        "id":Uuid::new_v4(),"agent_id":agent_id,"agent_version_id":version,"environment":"production",
+        "status":"promoted","min_score":1.0,"automation_policy":{},"created_at":now
+    })).unwrap();
+    match &state.store {
+        StoreBackend::Memory(inner) => {
+            inner
+                .write()
+                .await
+                .agent_releases
+                .insert(release.id, release);
+        }
+        StoreBackend::Postgres(pool) => {
+            let mut tx = pool.begin().await.unwrap();
+            crate::store_releases::insert_or_get_promoted_agent_release_tx(
+                &mut tx,
+                state.current_tenant_id(),
+                &release,
+            )
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+        }
+    }
+    let definition = state
+        .create_workflow_definition(WorkflowDefinition {
+            id: Uuid::new_v4(),
+            pack_installation_id: None,
+            pack_id: None,
+            pack_version: None,
+            name: "Provider harness TaskGrant".to_string(),
+            entrypoint: format!("provider-harness-{}", Uuid::new_v4()),
+            trigger_type: "manual".to_string(),
+            default_agent_id: agent_id,
+            default_environment_id: None,
+            input_schema_ref: None,
+            output_schema_ref: None,
+            step_graph: json!({}),
+            handoff_rules: json!({"root_task_grant":{"max_turns": if test_pause {4} else {13}}}),
+            execution_strategy: "native_steps".to_string(),
+            runtime_adapter: None,
+            runtime_mode: None,
+            runtime_capability_contract: json!({}),
+            event_ingestion_policy: default_event_ingestion_policy(),
+            approval_policy_ref: None,
+            eval_gate_refs: Vec::new(),
+            release_state: "released".to_string(),
+            created_at: now,
+            updated_at: now,
+            archived_at: None,
+        })
+        .await
+        .expect("create provider harness workflow definition");
+
+    let run = Box::pin(create_workflow_run_from_definition(
+        &state,
+        &definition,
+        "classify".into(),
+        json!({}),
+        json!({}),
+    ))
+    .await
+    .unwrap();
+    let id = run.primary_session_id;
+    let grant = run.root_task_grant_id.unwrap();
+    let app = build_router(state.clone());
+    let send = |list: Vec<Value>| {
+        request_value(
+            app.clone(),
+            json_request_with_headers(
+                "POST",
+                &format!("/api/sessions/{id}/events"),
+                json!({"events":list}),
+                &[
+                    ("x-mdn-agents-subject", "test-bridge"),
+                    ("x-mdn-agents-roles", "operator"),
+                ],
+            ),
+        )
+    };
+    let event = |seq: u32| {
+        sample_foundry_ontology_changes_event(
+            subscription,
+            "queue",
+            &seq.to_string(),
+            &(seq + 1).to_string(),
+            &format!("test-{seq}"),
+            None,
+        )
+        .1
+    };
+    assert_eq!(send(vec![event(100)]).await.0, StatusCode::FORBIDDEN);
+    bindings[0]["session_id"] = json!(Uuid::new_v4());
+    {
+        let _wrong = EnvVarGuard::set("MDN_AGENTS_READONLY_WAKE_BINDINGS", &bindings.to_string());
+        assert_eq!(send(vec![event(100)]).await.0, StatusCode::FORBIDDEN);
+    }
+    bindings[0]["session_id"] = json!(id);
+    let _bound = EnvVarGuard::set("MDN_AGENTS_READONLY_WAKE_BINDINGS", &bindings.to_string());
+    if let WakeScenario::Race(locked) = scenario {
+        let delivery = send(vec![event(100), event(101)]);
+        let revoke = request_value(
+            app.clone(),
+            json_request_with_headers(
+                "POST",
+                &format!("/api/task-grants/{grant}/revoke-readonly-wake"),
+                json!({"workflow_run_id":run.id, "session_id":id}),
+                &[
+                    ("x-mdn-agents-subject", "wake-maintainer"),
+                    ("x-mdn-agents-roles", "operator"),
+                ],
+            ),
+        );
+        let race = Box::pin(race_wake_revocation(locked, delivery, revoke));
+        let (delivered, revoked) = tokio::time::timeout(std::time::Duration::from_secs(20), race)
+            .await
+            .expect("ingress and revoke deadlocked");
+        assert_eq!(revoked.0, StatusCode::OK, "{revoked:?}");
+        assert_eq!(state.get_task_grant(grant).await.unwrap().status, "revoked");
+        assert_eq!(
+            delivered.0,
+            if locked {
+                StatusCode::OK
+            } else {
+                StatusCode::FORBIDDEN
+            },
+            "{delivered:?}"
+        );
+        assert_eq!(send(vec![event(102)]).await.0, StatusCode::FORBIDDEN);
+        let count = if locked { 2 } else { 0 };
+        let events = state.list_events(id).await.unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| is_foundry_change_wake_event(&e.event_type))
+                .count(),
+            count
+        );
+        assert_eq!(
+            state
+                .list_audit_logs(Some(id))
+                .await
+                .unwrap()
+                .iter()
+                .filter(|a| a.action == FOUNDRY_WAKE_INGESTED_AUDIT_ACTION)
+                .count(),
+            count
+        );
+        let jobs = state.list_session_loop_jobs_for_session(id).await.unwrap();
+        assert_eq!(jobs.len(), usize::from(locked));
+        if locked {
+            assert_eq!(
+                jobs[0].pending_event_seq_end,
+                delivered.1[1]["seq"].as_i64()
+            );
+        }
+        let book: Value = serde_json::from_slice(&fs::read(&ledger).unwrap()).unwrap();
+        assert_eq!(book["entries"].as_array().unwrap().len(), count);
+        return;
+    }
+    if scenario == WakeScenario::Revoke {
+        Box::pin(check_wake_revocation(&state, &run, &definition, &bindings)).await;
+        assert_eq!(send(vec![event(100)]).await.0, StatusCode::FORBIDDEN);
+        assert!(
+            !state
+                .list_events(id)
+                .await
+                .unwrap()
+                .iter()
+                .any(|e| is_foundry_change_wake_event(&e.event_type))
+        );
+        return;
+    }
+    if scenario == WakeScenario::Membership {
+        Box::pin(check_wake_membership(
+            &state,
+            app,
+            id,
+            grant,
+            bindings,
+            event(100),
+            reply,
+        ))
+        .await;
+        return;
+    }
+    let before_sessions = state.list_sessions().await.unwrap().len();
+    let before_runs = state.list_workflow_runs().await.unwrap().len();
+    assert!(
+        Box::pin(create_workflow_run_from_definition(
+            &state,
+            &definition,
+            "duplicate".into(),
+            json!({}),
+            json!({}),
+        ))
+        .await
+        .is_err()
+    );
+    assert_eq!(state.list_sessions().await.unwrap().len(), before_sessions);
+    assert_eq!(state.list_workflow_runs().await.unwrap().len(), before_runs);
+    assert_eq!(send(vec![event(99)]).await.0, StatusCode::FORBIDDEN);
+    let mut oversized = event(100);
+    oversized["payload"]["summary"] = json!("x".repeat(8192));
+    assert_eq!(
+        send(vec![event(100), oversized]).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    let held = std::fs::File::open(&lock).unwrap();
+    held.try_lock().unwrap();
+    assert_eq!(
+        send(vec![event(100)]).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    drop(held);
+    let mut full = initial.clone();
+    full["openingNanoUSD"] = json!(5_000_000_000u64);
+    fs::write(&ledger, full.to_string()).unwrap();
+    assert_eq!(send(vec![event(100)]).await.0, StatusCode::CONFLICT);
+    fs::write(&ledger, initial.to_string()).unwrap();
+    assert!(
+        !state
+            .list_events(id)
+            .await
+            .unwrap()
+            .iter()
+            .any(|e| is_foundry_change_wake_event(&e.event_type))
+    );
+    fn reply(wire: &[u8]) -> Value {
+        let request: Value = serde_json::from_slice(wire).unwrap();
+        assert!(request.get("tools").is_none());
+        let turn: Value =
+            serde_json::from_str(request["messages"][1]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(turn["event"]["payload"]["types"][0], "Order");
+        let decision = json!({"event_id":turn["event"]["event_id"],"decision":"review","reason_code":"object_changed","evidence":"Order","actions":[]});
+        json!({"model":"deepseek-flash","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":decision.to_string()}}],
+            "usage":{"prompt_tokens":500,"completion_tokens":60,"total_tokens":560}})
+    }
+    for (start, end) in [(100, 101), (101, 102), (102, 113)] {
+        let (status, body) = send((start..end).map(event).collect()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let queued = state
+            .list_session_loop_jobs_for_session(id)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|j| j.status == SessionLoopJobStatus::Queued)
+            .unwrap();
+        let running = state
+            .start_session_loop_job(queued.id, "fixture")
+            .await
+            .unwrap();
+        if scenario == WakeScenario::Unknown {
+            // A reply without usage may already have been billed. Re-entering the
+            // same in-flight window must neither send again nor debit another turn.
+            let first = crate::readonly_wake::OFFLINE_REPLY
+                .scope(missing_usage, Box::pin(run_session_loop(&state, &running)))
+                .await;
+            assert!(first.is_err());
+            assert_eq!(state.get_task_grant(grant).await.unwrap().turns_used, 1);
+            assert_eq!(send(vec![event(start)]).await, (StatusCode::OK, body));
+            let second = crate::readonly_wake::OFFLINE_REPLY
+                .scope(
+                    |_| panic!("unknown dispatch was retried"),
+                    Box::pin(run_session_loop(&state, &running)),
+                )
+                .await;
+            assert!(
+                second.as_ref().is_err_and(crate::readonly_wake::is_paused),
+                "{second:?}"
+            );
+            assert_eq!(state.get_task_grant(grant).await.unwrap().turns_used, 1);
+            let readback: Value = serde_json::from_slice(&fs::read(&ledger).unwrap()).unwrap();
+            assert_eq!(readback["entries"].as_array().unwrap().len(), 1);
+            assert_eq!(readback["entries"][0]["status"], "reserved");
+            assert!(
+                !state
+                    .list_events(id)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|event| event.event_type == "foundry.wake.consumed")
+            );
+            return;
+        }
+        if test_pause && start == 101 {
+            let cursor = running.processed_event_seq.unwrap();
+            let a = body[0]["seq"].as_i64().unwrap();
+            assert!(cursor < a);
+            // Hold A across more than the bridge retry limit. The first B and every
+            // redelivery must acknowledge the same durable event without claiming it.
+            let (status, accepted) = send(vec![event(102)]).await;
+            assert_eq!(status, StatusCode::OK, "{accepted}");
+            for _ in 0..4 {
+                assert_eq!(
+                    send(vec![event(102)]).await,
+                    (StatusCode::OK, accepted.clone())
+                );
+                assert_eq!(send(vec![event(101)]).await, (StatusCode::OK, body.clone()));
+            }
+            assert_eq!(state.get_task_grant(grant).await.unwrap().turns_used, 1);
+            assert!(
+                state
+                    .list_events(id)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .all(|e| e.seq < a || e.event_type != "foundry.wake.consumed")
+            );
+            let jobs = state.list_session_loop_jobs_for_session(id).await.unwrap();
+            let waiting = jobs
+                .iter()
+                .find(|j| j.status == SessionLoopJobStatus::Queued)
+                .unwrap();
+            assert_eq!(waiting.processed_event_seq, Some(cursor));
+            assert_eq!(waiting.pending_event_seq_start, Some(cursor + 1));
+            assert!(
+                state
+                    .start_session_loop_job(waiting.id, "overlap")
+                    .await
+                    .is_err()
+            );
+            assert_eq!(
+                jobs.iter().filter_map(|j| j.processed_event_seq).max(),
+                Some(cursor)
+            );
+            let held = std::fs::File::open(&lock).unwrap();
+            held.try_lock().unwrap();
+            assert_eq!(
+                send(vec![event(102)]).await,
+                (StatusCode::OK, accepted.clone())
+            );
+            let mut collision = event(102);
+            collision["payload"]["summary"] = json!("different");
+            assert_eq!(send(vec![collision]).await.0, StatusCode::BAD_REQUEST);
+            let outcome = crate::readonly_wake::OFFLINE_REPLY
+                .scope(reply, Box::pin(run_session_loop(&state, &running)))
+                .await;
+            drop(held);
+            assert!(
+                outcome.as_ref().is_err_and(crate::readonly_wake::is_paused),
+                "{outcome:?}"
+            );
+            let paused = Box::pin(settle_session_loop_attempt(
+                &state, &running, "fixture", &outcome, None,
+            ))
+            .await
+            .unwrap();
+            assert_eq!(paused.session.status, SessionStatus::RequiresAction);
+            assert_eq!(paused.job.processed_event_seq, Some(cursor));
+            assert!(!session_accepts_worker_execution(&state, id).await.unwrap());
+            assert!(
+                state
+                    .start_session_loop_job(waiting.id, "paused")
+                    .await
+                    .is_err()
+            );
+            assert_eq!(send(vec![event(99)]).await.0, StatusCode::FORBIDDEN);
+            assert_eq!(
+                send(vec![event(102)]).await,
+                (StatusCode::OK, accepted.clone())
+            );
+            assert_eq!(
+                send(vec![event(103)]).await.0,
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+            assert_eq!(state.get_task_grant(grant).await.unwrap().turns_used, 1);
+            assert_eq!(
+                state.get_session(id).await.unwrap().status,
+                SessionStatus::RequiresAction
+            );
+            let events = state.list_events(id).await.unwrap();
+            let pending: Vec<_> = events
+                .iter()
+                .filter(|e| e.seq >= a && is_foundry_change_wake_event(&e.event_type))
+                .collect();
+            assert_eq!(pending.len(), 2);
+            assert!(
+                !events
+                    .iter()
+                    .any(|e| e.seq >= a && e.event_type == "foundry.wake.consumed")
+            );
+            // Model a separately authorized resume; retry B with its unchanged idempotency key.
+            set_managed_session_status(&state, id, SessionStatus::Idle, "fixture resume")
+                .await
+                .unwrap();
+            let (status, retry) = send(vec![event(102)]).await;
+            assert_eq!(status, StatusCode::OK, "{retry}");
+            assert_eq!(retry[0]["id"], json!(pending[1].id));
+            let retry_job = state
+                .list_session_loop_jobs_for_session(id)
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|j| j.status == SessionLoopJobStatus::Queued)
+                .unwrap();
+            assert_eq!(retry_job.processed_event_seq, Some(cursor));
+            assert_eq!(retry_job.pending_event_seq_start, Some(cursor + 1));
+            assert_eq!(retry_job.pending_event_seq_end, Some(pending[1].seq));
+            let retry_running = state
+                .start_session_loop_job(retry_job.id, "retry")
+                .await
+                .unwrap();
+            let outcome = crate::readonly_wake::OFFLINE_REPLY
+                .scope(reply, Box::pin(run_session_loop(&state, &retry_running)))
+                .await;
+            assert_eq!(outcome.as_ref().unwrap().status, SessionStatus::Idle);
+            let settled = Box::pin(settle_session_loop_attempt(
+                &state,
+                &retry_running,
+                "retry",
+                &outcome,
+                None,
+            ))
+            .await
+            .unwrap();
+            assert_eq!(settled.job.processed_event_seq, Some(pending[1].seq));
+            let log = state.list_events(id).await.unwrap();
+            let receipts: Vec<_> = log
+                .iter()
+                .filter(|e| e.seq >= a && e.event_type == "foundry.wake.consumed")
+                .map(|e| e.payload["event_id"].clone())
+                .collect();
+            assert_eq!(receipts, vec![json!(pending[0].id), json!(pending[1].id)]);
+            let readback: Value = serde_json::from_slice(&fs::read(&ledger).unwrap()).unwrap();
+            assert_eq!(readback["entries"].as_array().unwrap().len(), 3);
+            assert_eq!(state.get_task_grant(grant).await.unwrap().turns_used, 3);
+            assert_eq!(send(vec![event(102)]).await, (StatusCode::OK, accepted));
+            // The fourth and final turn must remain usable on a pre-dispatch lock miss.
+            let (status, last) = send(vec![event(103)]).await;
+            assert_eq!(status, StatusCode::OK, "{last}");
+            let claim_last = || async {
+                let jobs = state.list_session_loop_jobs_for_session(id).await.unwrap();
+                let job = jobs
+                    .iter()
+                    .find(|j| j.status == SessionLoopJobStatus::Queued)
+                    .unwrap();
+                state.start_session_loop_job(job.id, "last").await.unwrap()
+            };
+            let running = claim_last().await;
+            let held = std::fs::File::open(&lock).unwrap();
+            held.try_lock().unwrap();
+            let outcome = crate::readonly_wake::OFFLINE_REPLY
+                .scope(
+                    |_| panic!("ledger lock miss must precede dispatch"),
+                    Box::pin(run_session_loop(&state, &running)),
+                )
+                .await;
+            drop(held);
+            assert!(outcome.as_ref().is_err_and(crate::readonly_wake::is_paused));
+            let paused = Box::pin(settle_session_loop_attempt(
+                &state, &running, "last", &outcome, None,
+            ))
+            .await
+            .unwrap();
+            assert_eq!(paused.session.status, SessionStatus::RequiresAction);
+            assert_eq!(state.get_task_grant(grant).await.unwrap().turns_used, 3);
+            set_managed_session_status(&state, id, SessionStatus::Idle, "last turn resume")
+                .await
+                .unwrap();
+            assert_eq!(send(vec![event(103)]).await, (StatusCode::OK, last.clone()));
+            let running = claim_last().await;
+            let outcome = crate::readonly_wake::OFFLINE_REPLY
+                .scope(reply, Box::pin(run_session_loop(&state, &running)))
+                .await;
+            assert_eq!(outcome.as_ref().unwrap().status, SessionStatus::Idle);
+            let settled = Box::pin(settle_session_loop_attempt(
+                &state, &running, "last", &outcome, None,
+            ))
+            .await
+            .unwrap();
+            assert_eq!(settled.job.processed_event_seq, last[0]["seq"].as_i64());
+            assert_eq!(state.get_task_grant(grant).await.unwrap().turns_used, 4);
+            assert_eq!(send(vec![event(103)]).await, (StatusCode::OK, last.clone()));
+            assert_eq!(send(vec![event(104)]).await.0, StatusCode::CONFLICT);
+            let log = state.list_events(id).await.unwrap();
+            assert_eq!(
+                log.iter()
+                    .filter(|e| e.event_type == "foundry.wake.consumed"
+                        && e.payload["event_id"] == last[0]["id"])
+                    .count(),
+                1
+            );
+            assert_eq!(
+                log.iter()
+                    .filter(|e| e.event_type == "llm.response")
+                    .count(),
+                4
+            );
+            assert!(
+                !state
+                    .list_session_loop_jobs_for_session(id)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|job| job.status == SessionLoopJobStatus::Queued)
+            );
+            return;
+        }
+        let outcome = crate::readonly_wake::OFFLINE_REPLY
+            .scope(reply, Box::pin(run_session_loop(&state, &running)))
+            .await;
+        assert_eq!(outcome.as_ref().unwrap().status, SessionStatus::Idle);
+        let settled = Box::pin(settle_session_loop_attempt(
+            &state, &running, "fixture", &outcome, None,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(settled.job.status, SessionLoopJobStatus::Completed);
+        assert_eq!(
+            settled.job.processed_event_seq,
+            running.pending_event_seq_end
+        );
+        let log = state.list_events(id).await.unwrap();
+        for e in body.as_array().unwrap() {
+            let receipt = log
+                .iter()
+                .find(|x| {
+                    x.event_type == "foundry.wake.consumed" && x.payload["event_id"] == e["id"]
+                })
+                .unwrap();
+            assert_eq!(receipt.payload["grant_id"], json!(grant));
+            let message = log
+                .iter()
+                .find(|x| json!(x.id) == receipt.payload["reply_id"])
+                .unwrap();
+            let content: Value =
+                serde_json::from_str(message.payload["message"].as_str().unwrap()).unwrap();
+            assert_eq!(content["event_id"], e["id"]);
+            assert_eq!(content["evidence"], "Order");
+        }
+    }
+    assert_eq!(send(vec![event(113)]).await.0, StatusCode::CONFLICT);
+    let current = state.get_task_grant(grant).await.unwrap();
+    assert_eq!(current.turns_used, 13);
+    assert_eq!(current.tool_calls_used, 0);
+    assert_eq!(
+        state.get_session(id).await.unwrap().status,
+        SessionStatus::Idle
+    );
+    let readback: Value = serde_json::from_slice(&fs::read(&ledger).unwrap()).unwrap();
+    assert_eq!(readback["entries"].as_array().unwrap().len(), 13);
+    // Simulate admission racing an unavailable meter at execution time.
+    // The worker must retain the previous cursor and leave the grant recoverable.
+    let queued = state
+        .enqueue_session_loop_job_from(id, None, "paused fixture", None)
+        .await
+        .unwrap();
+    let running = state
+        .start_session_loop_job(queued.id, "fixture")
+        .await
+        .unwrap();
+    let pause = crate::readonly_wake::admit(
+        &dir,
+        &crate::readonly_wake::binding(
+            state.current_tenant_id(),
+            &state.agent_version_for_session(id).await.unwrap(),
+        )
+        .unwrap(),
+        &current,
+        13,
+        &["extra".into()],
+    )
+    .unwrap_err();
+    assert!(crate::readonly_wake::is_paused(&pause));
+    let paused = Box::pin(settle_session_loop_attempt(
+        &state,
+        &running,
+        "fixture",
+        &Err(pause),
+        None,
+    ))
+    .await
+    .unwrap();
+    assert_eq!(paused.session.status, SessionStatus::RequiresAction);
+    assert_eq!(paused.job.processed_event_seq, running.processed_event_seq);
+    assert_eq!(state.get_task_grant(grant).await.unwrap().status, "active");
+    assert!(state.list_events(id).await.unwrap().iter().any(|e|e.event_type=="foundry.wake.paused" && e.payload["window_consumed"]==false));
+
+    // A synthetic eval is independent of the live session grant. Even without a separate
+    // per-run cap, the campaign must hold one charge and block retries on missing usage.
+    let av = state.agent_version_for_session(id).await.unwrap();
+    let policy = state.active_policy().await.unwrap();
+    let case = EvalCase {
+        id: Uuid::new_v4(),
+        dataset_id: Uuid::new_v4(),
+        input: json!({"prompt":"classify","wake_event":{
+            "event_id":Uuid::new_v4(),"payload":{"types":["Order"]}
+        }}),
+        expected: None,
+        grading_policy: json!({}),
+        created_at: Utc::now(),
+    };
+    let provider = crate::eval_live_replay::ResolvedLiveEvalProvider {
+        provider_name: av.provider.clone(),
+        model: av.model.clone(),
+        provider_record: state.provider_by_name("deepseek").await.unwrap(),
+        client: Box::new(
+            crate::provider::OpenAiCompatibleProviderClient::from_parts(
+                "https://api.deepseek.com",
+                "offline-only",
+                &av.model,
+            )
+            .unwrap(),
+        ),
+        secrets_to_redact: vec![],
+    };
+    fn missing_usage(wire: &[u8]) -> Value {
+        let mut raw = reply(wire);
+        raw.as_object_mut().unwrap().remove("usage");
+        raw
+    }
+    for cap in [Some(5.0), None] {
+        let config = crate::eval_live_replay::LiveReplayConfig {
+            timeout_seconds: 5,
+            max_cases: 1,
+            max_total_tokens: 10000,
+            trials_per_case: 2,
+            max_cost_usd: cap,
+            use_judge: false,
+            judge_profile: None,
+        };
+        let mut meter = crate::eval_live_replay::ReplayMeter::new(Uuid::new_v4(), cap);
+        for _ in 0..2 {
+            let mut outcome = crate::readonly_wake::OFFLINE_REPLY
+                .scope(
+                    missing_usage,
+                    Box::pin(crate::eval_live_replay::execute_and_grade_live_case(
+                        &state,
+                        &case,
+                        &av,
+                        None,
+                        &policy,
+                        &provider,
+                        &config,
+                        &mut meter,
+                        0,
+                        0.0,
+                        &json!({}),
+                    )),
+                )
+                .await;
+            meter.finish_trial(&mut outcome);
+            assert!(outcome.blocked && !outcome.result.passed);
+        }
+        let after: Value = serde_json::from_slice(&fs::read(&ledger).unwrap()).unwrap();
+        let entries = after["entries"].as_array().unwrap();
+        // No explicit pricing is configured, so capped replay must not dispatch at all.
+        assert_eq!(entries.len(), if cap.is_some() { 13 } else { 14 });
+        assert_eq!(&entries[..13], &readback["entries"].as_array().unwrap()[..]);
+        if cap.is_none() {
+            assert!(entries[13]["sessionId"].is_null() && entries[13]["grantId"].is_null());
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn check_wake_membership(
+    state: &AppState,
+    app: Router,
+    id: Uuid,
+    grant: Uuid,
+    bindings: Value,
+    event: Value,
+    reply: fn(&[u8]) -> Value,
+) {
+    let _dev = EnvVarGuard::set("MDN_AGENTS_INSECURE_DEV_AUTH", "false");
+    let _admin = EnvVarGuard::remove("MDN_AGENTS_DEV_ADMIN_TOKEN");
+    let _trusted = EnvVarGuard::set("MDN_AGENTS_TRUST_X_MDN_AGENTS_SUBJECT", "true");
+    let secret = "bound-wake-dedicated-transport-test-token";
+    let _peer = EnvVarGuard::set("MDN_AGENTS_TRUSTED_INGRESS_TOKEN", secret);
+    let bearer = format!("Bearer {secret}");
+    let subject = "test-bridge";
+    let headers = [
+        ("authorization", bearer.as_str()),
+        ("x-mdn-agents-subject", subject),
+    ];
+    let path = format!("/api/sessions/{id}/events");
+    let valid = json!({"events":[event]});
+    let post = |body: Value, h: &[(&str, &str)]| {
+        request_value(
+            app.clone(),
+            json_request_with_headers("POST", &path, body, h),
+        )
+    };
+    let deliver = || post(valid.clone(), &headers);
+    assert_eq!(deliver().await.0, StatusCode::FORBIDDEN);
+    let org = state
+        .create_organization(
+            CreateOrganization {
+                name: "Dedicated bridge".into(),
+                slug: format!("bridge-{id}"),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let membership = |role: &str| CreateMembership {
+        user_id: subject.into(),
+        team_id: None,
+        project_id: None,
+        role: role.into(),
+    };
+    // An older reader must fail on an unrecognised role, never substitute a writer.
+    let unknown = state
+        .create_membership(org.id, membership("unsupported_future_wake"))
+        .await
+        .unwrap();
+    assert_eq!(deliver().await.0, StatusCode::BAD_REQUEST);
+    state.delete_membership(unknown.id).await.unwrap();
+    let member = state
+        .create_membership(org.id, membership("readonly_wake"))
+        .await
+        .unwrap();
+    let extra = state
+        .create_membership(org.id, membership("operator"))
+        .await
+        .unwrap();
+    assert_eq!(deliver().await.0, StatusCode::FORBIDDEN);
+    state.delete_membership(extra.id).await.unwrap();
+    if let StoreBackend::Memory(inner) = &state.store {
+        // Binding the session does not supersede the agent's team boundary.
+        let agent_id = state.get_session(id).await.unwrap().agent_id;
+        inner
+            .write()
+            .await
+            .agents
+            .get_mut(&agent_id)
+            .unwrap()
+            .team_id = Some(Uuid::new_v4());
+        assert_eq!(deliver().await.0, StatusCode::FORBIDDEN);
+        inner
+            .write()
+            .await
+            .agents
+            .get_mut(&agent_id)
+            .unwrap()
+            .team_id = None;
+    }
+    assert_eq!(
+        post(valid.clone(), &headers[1..]).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        post(valid.clone(), &headers[..1]).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    {
+        let _no_peer = EnvVarGuard::remove("MDN_AGENTS_TRUSTED_INGRESS_TOKEN");
+        assert_eq!(deliver().await.0, StatusCode::FORBIDDEN);
+    }
+    for (field, value) in [
+        ("tenant_id", json!(Uuid::new_v4())),
+        ("agent_version_id", json!(Uuid::new_v4())),
+        ("session_id", Value::Null),
+        ("session_id", json!(Uuid::new_v4())),
+        ("ontology", json!("PersonalLife")),
+        ("source_subject", json!("other")),
+    ] {
+        let mut changed = bindings.clone();
+        changed[0][field] = value;
+        let _changed = EnvVarGuard::set("MDN_AGENTS_READONLY_WAKE_BINDINGS", &changed.to_string());
+        assert_eq!(deliver().await.0, StatusCode::FORBIDDEN, "{field}");
+    }
+    {
+        let _off = EnvVarGuard::remove("MDN_AGENTS_READONLY_WAKE_BINDINGS");
+        assert_eq!(deliver().await.0, StatusCode::FORBIDDEN);
+        assert_eq!(
+            post(
+                json!({"events":[{"type":"user.message","payload":{"content":"ordinary"}}]}),
+                &headers
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+    }
+    {
+        let _deny = EnvVarGuard::set("MDN_AGENTS_FOUNDRY_WAKE_ALLOWED_SUBJECTS", "other");
+        assert_eq!(deliver().await.0, StatusCode::FORBIDDEN);
+    }
+    let ordinary = json!({"type":"user.message","payload":{"content":"ordinary"}});
+    for batch in [json!([ordinary]), json!([event, ordinary])] {
+        assert_eq!(
+            post(json!({"events":batch}), &headers).await.0,
+            StatusCode::FORBIDDEN
+        );
+    }
+    for (method, route, data) in [
+        ("GET", path.clone(), Value::Null),
+        ("GET", format!("/api/sessions/{id}"), Value::Null),
+        (
+            "POST",
+            "/api/invitations/accept".into(),
+            json!({"token":"test-only"}),
+        ),
+        (
+            "POST",
+            format!("/api/sessions/{id}/messages"),
+            json!({"message":"ordinary"}),
+        ),
+        (
+            "POST",
+            format!("/api/sessions/{}/events", Uuid::new_v4()),
+            valid.clone(),
+        ),
+    ] {
+        let (status, body) = request_value(
+            app.clone(),
+            json_request_with_headers(method, &route, data, &headers),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{route} {body}");
+    }
+    let before = state.list_events(id).await.unwrap();
+    assert!(
+        !before
+            .iter()
+            .any(|e| is_foundry_change_wake_event(&e.event_type))
+    );
+    let accepted = deliver().await;
+    assert_eq!(accepted.0, StatusCode::OK, "{}", accepted.1);
+    assert_eq!(accepted, deliver().await);
+    let after = state.list_events(id).await.unwrap();
+    assert_eq!(
+        after
+            .iter()
+            .filter(|e| is_foundry_change_wake_event(&e.event_type))
+            .count(),
+        1
+    );
+    assert!(
+        !after
+            .iter()
+            .any(|e| e.event_type == "foundry.wake.consumed")
+    );
+    let jobs = state.list_session_loop_jobs_for_session(id).await.unwrap();
+    let queued: Vec<_> = jobs
+        .iter()
+        .filter(|job| job.status == SessionLoopJobStatus::Queued)
+        .collect();
+    assert_eq!(queued.len(), 1);
+    let running = state
+        .start_session_loop_job(queued[0].id, "fixture")
+        .await
+        .unwrap();
+    let outcome = crate::readonly_wake::OFFLINE_REPLY
+        .scope(reply, Box::pin(run_session_loop(state, &running)))
+        .await;
+    assert_eq!(outcome.as_ref().unwrap().status, SessionStatus::Idle);
+    let settled = Box::pin(settle_session_loop_attempt(
+        state, &running, "fixture", &outcome, None,
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        settled.job.processed_event_seq,
+        running.pending_event_seq_end
+    );
+    assert_eq!(accepted, deliver().await);
+    let log = state.list_events(id).await.unwrap();
+    let receipts: Vec<_> = log
+        .iter()
+        .filter(|e| e.event_type == "foundry.wake.consumed")
+        .collect();
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0].payload["event_id"], accepted.1[0]["id"]);
+    assert_eq!(receipts[0].payload["grant_id"], json!(grant));
+    assert_eq!(state.get_task_grant(grant).await.unwrap().turns_used, 1);
+    let terminal = match &state.store {
+        StoreBackend::Memory(_) => "expired",
+        StoreBackend::Postgres(_) => "revoked",
+    };
+    state
+        .update_task_grant_status(grant, terminal)
+        .await
+        .unwrap();
+    assert_eq!(deliver().await.0, StatusCode::FORBIDDEN);
+    state.delete_membership(member.id).await.unwrap();
+    assert!(
+        state
+            .membership_roles_for_subject(subject)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[cfg(unix)]
+async fn check_wake_revocation(
+    state: &AppState,
+    run: &WorkflowRun,
+    definition: &WorkflowDefinition,
+    bindings: &Value,
+) {
+    let session = run.primary_session_id;
+    let id = run.root_task_grant_id.unwrap();
+    let app = build_router(state.clone());
+    let before = state.get_task_grant(id).await.unwrap();
+    let session_before = state.get_session(session).await.unwrap();
+    let run_before = state.get_workflow_run(run.id).await.unwrap();
+    assert_eq!(run_before.status, "queued");
+    assert!(
+        state
+            .list_workflow_step_runs(run.id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Two real grants from the same definition and tenant must never be interchangeable.
+    let sibling = {
+        let mut bootstrap = bindings.clone();
+        bootstrap[0]["session_id"] = Value::Null;
+        let _bootstrap =
+            EnvVarGuard::set("MDN_AGENTS_READONLY_WAKE_BINDINGS", &bootstrap.to_string());
+        Box::pin(create_workflow_run_from_definition(
+            state,
+            definition,
+            "other".into(),
+            json!({}),
+            json!({}),
+        ))
+        .await
+        .unwrap()
+    };
+    let other = sibling.root_task_grant_id.unwrap();
+    let other_before = state.get_task_grant(other).await.unwrap();
+    let request = |grant: Uuid, run_id: Uuid, sid: Uuid, headers: &[(&str, &str)]| {
+        request_value(
+            app.clone(),
+            json_request_with_headers(
+                "POST",
+                &format!("/api/task-grants/{grant}/revoke-readonly-wake"),
+                json!({"workflow_run_id":run_id, "session_id":sid}),
+                headers,
+            ),
+        )
+    };
+    let operator = [
+        ("x-mdn-agents-subject", "wake-maintainer"),
+        ("x-mdn-agents-roles", "operator"),
+    ];
+    let revoke = || request(id, run.id, session, &operator);
+    for (subject, role) in [
+        ("reader", "viewer"),
+        ("job", "worker"),
+        ("test-bridge", "operator"),
+    ] {
+        let headers = [
+            ("x-mdn-agents-subject", subject),
+            ("x-mdn-agents-roles", role),
+        ];
+        assert_eq!(
+            request(id, run.id, session, &headers).await.0,
+            StatusCode::FORBIDDEN
+        );
+    }
+    let wrong_tenant = Uuid::new_v4().to_string();
+    assert_eq!(
+        request(
+            id,
+            run.id,
+            session,
+            &[
+                operator[0],
+                operator[1],
+                ("x-mdn-agents-tenant-id", &wrong_tenant)
+            ]
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    for (grant, workflow, sid) in [
+        (other, run.id, session),
+        (id, sibling.id, session),
+        (id, run.id, sibling.primary_session_id),
+        (other, sibling.id, sibling.primary_session_id),
+    ] {
+        assert_eq!(
+            request(grant, workflow, sid, &operator).await.0,
+            StatusCode::FORBIDDEN
+        );
+    }
+    for (field, value) in [
+        ("tenant_id", json!(Uuid::new_v4())),
+        ("ontology", json!("PersonalLife")),
+        ("agent_version_id", json!(Uuid::new_v4())),
+    ] {
+        let mut changed = bindings.clone();
+        changed[0][field] = value;
+        let _changed = EnvVarGuard::set("MDN_AGENTS_READONLY_WAKE_BINDINGS", &changed.to_string());
+        assert_eq!(revoke().await.0, StatusCode::FORBIDDEN);
+    }
+    // Fail only our own audit insert and verify the preceding status update rolls back.
+    if let StoreBackend::Postgres(pool) = &state.store {
+        let name = format!("fail_revoke_{}", Uuid::new_v4().simple());
+        sqlx::raw_sql(&format!(
+            "CREATE FUNCTION {name}() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN RAISE EXCEPTION 'test audit failure'; END; $$;
+             CREATE TRIGGER {name} BEFORE INSERT ON audit_logs FOR EACH ROW
+             WHEN (NEW.resource_id = '{id}'::uuid AND NEW.action = 'task_grant.readonly_wake_revoked')
+             EXECUTE FUNCTION {name}();"
+        )).execute(pool).await.unwrap();
+        let failed = revoke().await;
+        sqlx::raw_sql(&format!(
+            "DROP TRIGGER {name} ON audit_logs; DROP FUNCTION {name}();"
+        ))
+        .execute(pool)
+        .await
+        .unwrap();
+        assert!(failed.0.is_server_error(), "{failed:?}");
+    }
+    assert_eq!(
+        json!(before),
+        json!(state.get_task_grant(id).await.unwrap())
+    );
+    let (first, retry) = tokio::join!(revoke(), revoke());
+    assert_eq!(first.0, StatusCode::OK, "{first:?}");
+    assert_eq!(first, retry);
+    assert_eq!(first, revoke().await);
+    assert_eq!(first.1["status"], "revoked");
+    assert_eq!(first.1, json!(state.get_task_grant(id).await.unwrap()));
+    assert!(state.reserve_task_grant_turn(id).await.is_err());
+    assert_eq!(
+        json!(session_before),
+        json!(state.get_session(session).await.unwrap())
+    );
+    assert_eq!(
+        json!(run_before),
+        json!(state.get_workflow_run(run.id).await.unwrap())
+    );
+    assert_eq!(
+        json!(other_before),
+        json!(state.get_task_grant(other).await.unwrap())
+    );
+    let audit: Vec<_> = state
+        .list_audit_logs(Some(session))
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|a| a.action == "task_grant.readonly_wake_revoked")
+        .collect();
+    assert_eq!(audit.len(), 1);
+    assert_eq!(audit[0].resource_type, "task_grant");
+    assert_eq!(audit[0].resource_id, Some(id));
+    assert_eq!(
+        audit[0].details,
+        json!({
+            "task_grant_id":id, "workflow_run_id":run.id, "requested_by":"wake-maintainer",
+            "status":"revoked", "issuer_subject":before.issuer_subject,
+        })
+    );
+}
+
+#[cfg(unix)]
+async fn race_wake_revocation(
+    locked: bool,
+    delivery: impl std::future::Future<Output = (StatusCode, Value)>,
+    revoke: impl std::future::Future<Output = (StatusCode, Value)>,
+) -> ((StatusCode, Value), (StatusCode, Value)) {
+    let gate = Arc::new(tokio::sync::Barrier::new(2));
+    let gated = crate::readonly_wake::INGRESS_GATE.scope((locked, gate.clone()), delivery);
+    let control = async {
+        gate.wait().await;
+        if locked {
+            // Ingress owns the lock. Poll revoke, which must wait until the batch is durable.
+            tokio::pin!(revoke);
+            tokio::select! {
+                biased;
+                result = &mut revoke => panic!("revoke failed to wait for ingress {result:?}"),
+                _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
+            }
+            gate.wait().await;
+            revoke.await
+        } else {
+            // HTTP preflight was valid. Complete revocation before ingress acquires the lock.
+            let result = revoke.await;
+            gate.wait().await;
+            result
+        }
+    };
+    tokio::join!(gated, control)
 }

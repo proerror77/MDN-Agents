@@ -116,6 +116,46 @@ pub(crate) async fn settle_session_loop_attempt(
             WORKER_JOB_LEASE_SECONDS,
         )
         .await?;
+    // A read-only admission may lose its ledger lock or exhaust its allowance
+    // after enqueue. Keep its cursor and grant, and never report consumption.
+    if result.as_ref().is_err_and(crate::readonly_wake::is_paused) && workflow_step.is_none() {
+        let id = running.session_id;
+        let session = state.get_session(id).await?;
+        if matches!(
+            session.status,
+            SessionStatus::Idle
+                | SessionStatus::Running
+                | SessionStatus::Rescheduling
+                | SessionStatus::RequiresAction
+        ) && crate::readonly_wake::configured(&state.agent_version_for_session(id).await?)
+        {
+            let session = set_managed_session_status(
+                state,
+                id,
+                SessionStatus::RequiresAction,
+                "read-only wake paused",
+            )
+            .await?;
+            let job = state
+                .fail_session_loop_job(
+                    running.id,
+                    worker_id,
+                    running.attempt_count,
+                    "read-only wake paused",
+                )
+                .await?;
+            state.append_event("worker",Some(job.id),id,"foundry.wake.paused",json!({
+                "session_loop_job_id":job.id,"pending_event_seq_start":job.pending_event_seq_start,
+                "pending_event_seq_end":job.pending_event_seq_end,"processed_event_seq":job.processed_event_seq,
+                "window_consumed":false
+            })).await?;
+            return Ok(SettledSessionLoop {
+                session,
+                job,
+                workflow_step: None,
+            });
+        }
+    }
     let mut outcome = running.clone();
     outcome.status = if result.is_ok() {
         SessionLoopJobStatus::Completed
@@ -268,6 +308,15 @@ pub(crate) async fn run_execution_job_with_lease_renewal(
     worker_id: &str,
 ) -> Result<crate::execution_queue::ExecutionJob, AppError> {
     let claimed = claim_execution_job(state, job_id, worker_id).await?;
+    run_claimed_execution_job_with_lease_renewal(state, claimed, worker_id).await
+}
+
+pub(crate) async fn run_claimed_execution_job_with_lease_renewal(
+    state: &AppState,
+    claimed: crate::execution_queue::ExecutionJob,
+    worker_id: &str,
+) -> Result<crate::execution_queue::ExecutionJob, AppError> {
+    let job_id = claimed.id;
     let claim_generation = claimed.claim_generation;
     let work = run_claimed_execution_job(state, &claimed, worker_id);
     tokio::pin!(work);
@@ -623,12 +672,10 @@ mod tests {
             handle_lease_renewal::<()>(
                 &mut deadline,
                 300,
-                Err(AppError {
-                    status: axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                    message: "temporary store failure".to_string(),
-                    execution_outcome_known: false,
-                    execution_retry_safe: false,
-                }),
+                Err(AppError::from_status(
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    "temporary store failure",
+                )),
                 "test lease",
             )
             .is_ok()
@@ -639,12 +686,10 @@ mod tests {
             handle_lease_renewal::<()>(
                 &mut deadline,
                 300,
-                Err(AppError {
-                    status: axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                    message: "persistent store failure".to_string(),
-                    execution_outcome_known: false,
-                    execution_retry_safe: false,
-                }),
+                Err(AppError::from_status(
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    "persistent store failure",
+                )),
                 "test lease",
             )
             .is_err()

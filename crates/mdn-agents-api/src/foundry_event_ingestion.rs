@@ -1,0 +1,1229 @@
+use std::{
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    sync::{
+        OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
+
+use crate::{
+    AppError, AppState, McpServerRecord, Principal,
+    canonical_json::jcs_string,
+    deterministic_record_id,
+    foundry_bridge::{validate_foundry_bounded_text, validate_governed_foundry_server},
+    mcp_gateway::{StreamableHttpMcpTraceContext, call_streamable_http_mcp_tool},
+    new_audit_log, project_session_event_to_loop, resolve_mcp_runtime_secrets,
+    secrets::SecretValue,
+    store_foundry_bridge_cursors::{FoundryBridgeCursorRecord, UpsertFoundryBridgeCursor},
+};
+
+pub(crate) const FOUNDRY_TOOL_INBOUND_LISTENER_DELIVERIES: &str =
+    "ontology_inbound_listener_deliveries";
+pub(crate) const FOUNDRY_TOOL_SUBSCRIBE_CHANGES: &str = "subscribe_changes";
+pub(crate) const FOUNDRY_TOOL_WATCH_MACHINERY_PROCESS: &str = "watch_machinery_process";
+
+pub(crate) const FOUNDRY_BRIDGE_INGESTED_EVENT_TYPE: &str = "foundry.bridge.event";
+const MAX_BRIDGE_STREAM_KEY_LEN: usize = 256;
+const MAX_BRIDGE_CURSOR_LEN: usize = 4096;
+const MAX_BRIDGE_BATCH_LIMIT: u32 = 250;
+const DEFAULT_BRIDGE_BATCH_LIMIT: u32 = 50;
+const MAX_TRIAGE_RECENT_ENTRIES: usize = 256;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum FoundryEventStreamKind {
+    #[serde(alias = "InboundListeners")]
+    InboundListeners,
+    #[serde(alias = "subscribeChanges")]
+    SubscribeChanges,
+    #[serde(alias = "watchMachineryProcess")]
+    WatchMachineryProcess,
+}
+
+impl FoundryEventStreamKind {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::InboundListeners => "inbound_listeners",
+            Self::SubscribeChanges => "subscribe_changes",
+            Self::WatchMachineryProcess => "watch_machinery_process",
+        }
+    }
+
+    pub(crate) fn parse(raw: &str) -> Result<Self, AppError> {
+        match raw.trim() {
+            "inbound_listeners" | "InboundListeners" => Ok(Self::InboundListeners),
+            "subscribe_changes" | "subscribeChanges" => Ok(Self::SubscribeChanges),
+            "watch_machinery_process" | "watchMachineryProcess" => Ok(Self::WatchMachineryProcess),
+            other => Err(AppError::bad_request(format!(
+                "unsupported Foundry event stream_kind '{other}'; expected inbound_listeners, subscribe_changes, or watch_machinery_process"
+            ))),
+        }
+    }
+
+    pub(crate) fn default_mcp_tool(self) -> &'static str {
+        match self {
+            Self::InboundListeners => FOUNDRY_TOOL_INBOUND_LISTENER_DELIVERIES,
+            Self::SubscribeChanges => FOUNDRY_TOOL_SUBSCRIBE_CHANGES,
+            Self::WatchMachineryProcess => FOUNDRY_TOOL_WATCH_MACHINERY_PROCESS,
+        }
+    }
+
+    pub(crate) fn allowed_mcp_tools(self) -> &'static [&'static str] {
+        match self {
+            Self::InboundListeners => &[
+                FOUNDRY_TOOL_INBOUND_LISTENER_DELIVERIES,
+                "inbound_listeners",
+                "InboundListeners",
+            ],
+            Self::SubscribeChanges => {
+                &[FOUNDRY_TOOL_SUBSCRIBE_CHANGES, "ontology_subscribe_changes"]
+            }
+            Self::WatchMachineryProcess => &[
+                FOUNDRY_TOOL_WATCH_MACHINERY_PROCESS,
+                "ontology_watch_machinery_process",
+                "ontology_machinery_processes",
+            ],
+        }
+    }
+
+    pub(crate) fn default_session_event_type(self) -> &'static str {
+        match self {
+            Self::InboundListeners => FOUNDRY_BRIDGE_INGESTED_EVENT_TYPE,
+            Self::SubscribeChanges => crate::FOUNDRY_ONTOLOGY_CHANGES_EVENT_TYPE,
+            Self::WatchMachineryProcess => crate::FOUNDRY_MACHINERY_REPLANNED_EVENT_TYPE,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct FoundryStateTransitionRule {
+    pub(crate) field: String,
+    #[serde(default)]
+    pub(crate) from: Option<String>,
+    #[serde(default)]
+    pub(crate) to: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct FoundryEventTriagePolicy {
+    #[serde(default)]
+    pub(crate) allowed_event_types: Vec<String>,
+    #[serde(default)]
+    pub(crate) allowed_object_types: Vec<String>,
+    #[serde(default)]
+    pub(crate) required_changed_fields: Vec<String>,
+    #[serde(default)]
+    pub(crate) required_state_transitions: Vec<FoundryStateTransitionRule>,
+    #[serde(default)]
+    pub(crate) min_priority: Option<u8>,
+    #[serde(default = "default_true")]
+    pub(crate) suppress_duplicates: bool,
+    #[serde(default = "default_true")]
+    pub(crate) suppress_unchanged_payload: bool,
+    #[serde(default)]
+    pub(crate) cooldown_secs: Option<u64>,
+    #[serde(default)]
+    pub(crate) cooldown_bypass_min_priority: Option<u8>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for FoundryEventTriagePolicy {
+    fn default() -> Self {
+        Self {
+            allowed_event_types: Vec::new(),
+            allowed_object_types: Vec::new(),
+            required_changed_fields: Vec::new(),
+            required_state_transitions: Vec::new(),
+            min_priority: None,
+            suppress_duplicates: true,
+            suppress_unchanged_payload: true,
+            cooldown_secs: None,
+            cooldown_bypass_min_priority: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum FoundryBridgeTriageVerdict {
+    Dispatch,
+    DroppedAllowlist,
+    DroppedPredicate,
+    DroppedDuplicate,
+    DroppedUnchanged,
+    DroppedCooldown,
+    DroppedPriority,
+}
+
+impl FoundryBridgeTriageVerdict {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Dispatch => "dispatch",
+            Self::DroppedAllowlist => "dropped_allowlist",
+            Self::DroppedPredicate => "dropped_predicate",
+            Self::DroppedDuplicate => "dropped_duplicate",
+            Self::DroppedUnchanged => "dropped_unchanged",
+            Self::DroppedCooldown => "dropped_cooldown",
+            Self::DroppedPriority => "dropped_priority",
+        }
+    }
+
+    pub(crate) fn is_dispatch(self) -> bool {
+        self == Self::Dispatch
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub(crate) struct FoundryBridgeTriageState {
+    #[serde(default)]
+    pub(crate) recent_event_ids: VecDeque<String>,
+    #[serde(default)]
+    pub(crate) entity_last_payload_digest: BTreeMap<String, String>,
+    #[serde(default)]
+    pub(crate) entity_last_dispatched_at: BTreeMap<String, DateTime<Utc>>,
+}
+
+impl FoundryBridgeTriageState {
+    pub(crate) fn from_value(value: &Value) -> Self {
+        serde_json::from_value(value.clone()).unwrap_or_default()
+    }
+
+    pub(crate) fn to_value(&self) -> Value {
+        serde_json::to_value(self).unwrap_or_else(|_| json!({}))
+    }
+
+    fn record_event_id(&mut self, event_id: &str) {
+        if self
+            .recent_event_ids
+            .iter()
+            .any(|existing| existing == event_id)
+        {
+            return;
+        }
+        self.recent_event_ids.push_back(event_id.to_string());
+        while self.recent_event_ids.len() > MAX_TRIAGE_RECENT_ENTRIES {
+            self.recent_event_ids.pop_front();
+        }
+    }
+
+    fn record_entity_digest(&mut self, entity_key: &str, digest: String) {
+        self.entity_last_payload_digest
+            .insert(entity_key.to_string(), digest);
+        while self.entity_last_payload_digest.len() > MAX_TRIAGE_RECENT_ENTRIES {
+            if let Some(first_key) = self.entity_last_payload_digest.keys().next().cloned() {
+                self.entity_last_payload_digest.remove(&first_key);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn record_entity_dispatched(&mut self, entity_key: &str, at: DateTime<Utc>) {
+        self.entity_last_dispatched_at
+            .insert(entity_key.to_string(), at);
+        while self.entity_last_dispatched_at.len() > MAX_TRIAGE_RECENT_ENTRIES {
+            if let Some(oldest_key) = self
+                .entity_last_dispatched_at
+                .iter()
+                .min_by_key(|(_, ts)| *ts)
+                .map(|(k, _)| k.clone())
+            {
+                self.entity_last_dispatched_at.remove(&oldest_key);
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct NormalizedFoundryStreamEvent {
+    pub(crate) event_id: String,
+    pub(crate) event_type: String,
+    pub(crate) object_type: Option<String>,
+    pub(crate) object_id: Option<String>,
+    pub(crate) cursor: Option<String>,
+    pub(crate) priority: u8,
+    pub(crate) changed_fields: Vec<String>,
+    pub(crate) before: Option<Value>,
+    pub(crate) after: Option<Value>,
+    pub(crate) payload: Value,
+}
+
+impl NormalizedFoundryStreamEvent {
+    pub(crate) fn entity_key(&self) -> String {
+        match (&self.object_type, &self.object_id) {
+            (Some(ot), Some(oid)) => format!("{ot}:{oid}"),
+            (Some(ot), None) => format!("{ot}:*"),
+            (None, Some(oid)) => format!("*:{oid}"),
+            (None, None) => format!("event:{}", self.event_type),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct FoundryEventTriageOutcome {
+    pub(crate) event_id: String,
+    pub(crate) event_type: String,
+    pub(crate) entity_key: String,
+    pub(crate) verdict: FoundryBridgeTriageVerdict,
+    pub(crate) reason: String,
+    pub(crate) payload_digest: String,
+    pub(crate) cursor: Option<String>,
+    pub(crate) llm_calls_made: u64,
+    pub(crate) budget_reservations_made: u64,
+}
+
+pub(crate) fn canonical_foundry_event_digest(event: &NormalizedFoundryStreamEvent) -> String {
+    let semantic = json!({
+        "event_type": event.event_type,
+        "object_type": event.object_type,
+        "object_id": event.object_id,
+        "changed_fields": event.changed_fields,
+        "before": event.before,
+        "after": event.after,
+        "payload": strip_volatile_transport_fields(&event.payload),
+    });
+    let serialized = jcs_string(&semantic);
+    let digest = Sha256::digest(serialized.as_bytes());
+    hex::encode(digest)
+}
+
+fn strip_volatile_transport_fields(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut clean = Map::new();
+            for (k, v) in map {
+                if matches!(
+                    k.as_str(),
+                    "event_id"
+                        | "eventId"
+                        | "delivery_id"
+                        | "deliveryId"
+                        | "delivered_at"
+                        | "delivery_timestamp"
+                        | "polled_at"
+                        | "received_at"
+                        | "poll_seq"
+                        | "request_id"
+                        | "cursor"
+                        | "seq"
+                        | "offset"
+                ) {
+                    continue;
+                }
+                clean.insert(k.clone(), strip_volatile_transport_fields(v));
+            }
+            Value::Object(clean)
+        }
+        Value::Array(items) => {
+            Value::Array(items.iter().map(strip_volatile_transport_fields).collect())
+        }
+        other => other.clone(),
+    }
+}
+
+fn extract_changed_fields(
+    explicit_fields: &[String],
+    before: Option<&Value>,
+    after: Option<&Value>,
+) -> HashSet<String> {
+    let mut changed: HashSet<String> = explicit_fields
+        .iter()
+        .map(|field| field.trim().to_string())
+        .filter(|field| !field.is_empty())
+        .collect();
+    if let (Some(Value::Object(before_map)), Some(Value::Object(after_map))) = (before, after) {
+        for (key, after_val) in after_map {
+            if before_map.get(key) != Some(after_val) {
+                changed.insert(key.clone());
+            }
+        }
+        for key in before_map.keys() {
+            if !after_map.contains_key(key) {
+                changed.insert(key.clone());
+            }
+        }
+    }
+    changed
+}
+
+fn scalar_string_value(val: Option<&Value>) -> Option<String> {
+    match val? {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        Value::Bool(b) => Some(b.to_string()),
+        _ => None,
+    }
+}
+
+fn matches_state_transition(
+    rule: &FoundryStateTransitionRule,
+    event: &NormalizedFoundryStreamEvent,
+) -> bool {
+    let field = rule.field.trim();
+    if field.is_empty() {
+        return false;
+    }
+    let before_val = event
+        .before
+        .as_ref()
+        .and_then(|v| v.get(field))
+        .or_else(|| event.payload.get("previous_state"))
+        .or_else(|| event.payload.get("from_state"));
+    let after_val = event
+        .after
+        .as_ref()
+        .and_then(|v| v.get(field))
+        .or_else(|| event.payload.get("new_state"))
+        .or_else(|| event.payload.get("to_state"))
+        .or_else(|| event.payload.get(field));
+
+    let before_str = scalar_string_value(before_val);
+    let after_str = scalar_string_value(after_val);
+    let Some(after_str) = after_str else {
+        return false;
+    };
+    if before_str.as_deref() == Some(after_str.as_str()) {
+        return false;
+    }
+    if let Some(expected_from) = rule
+        .from
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && before_str.as_deref() != Some(expected_from)
+    {
+        return false;
+    }
+    if !rule.to.is_empty() && !rule.to.iter().any(|target| target.trim() == after_str) {
+        return false;
+    }
+    true
+}
+
+/// Pure-Rust, zero-LLM, zero-budget-reservation deterministic triage stage.
+/// Evaluates allowlist, object-type, field-change, state-transition, priority,
+/// duplicate-event, unchanged-payload, and entity cooldown rules before any
+/// session wake or model turn can be scheduled.
+pub(crate) fn evaluate_foundry_event_triage(
+    event: &NormalizedFoundryStreamEvent,
+    policy: &FoundryEventTriagePolicy,
+    state: &mut FoundryBridgeTriageState,
+    now: DateTime<Utc>,
+) -> FoundryEventTriageOutcome {
+    let entity_key = event.entity_key();
+    let payload_digest = canonical_foundry_event_digest(event);
+
+    let make_outcome =
+        |verdict: FoundryBridgeTriageVerdict, reason: String| FoundryEventTriageOutcome {
+            event_id: event.event_id.clone(),
+            event_type: event.event_type.clone(),
+            entity_key: entity_key.clone(),
+            verdict,
+            reason,
+            payload_digest: payload_digest.clone(),
+            cursor: event.cursor.clone(),
+            llm_calls_made: 0,
+            budget_reservations_made: 0,
+        };
+
+    // 1. Event-type allowlist
+    if !policy.allowed_event_types.is_empty() {
+        let allowed = policy
+            .allowed_event_types
+            .iter()
+            .any(|candidate| candidate.trim().eq_ignore_ascii_case(&event.event_type));
+        if !allowed {
+            state.record_event_id(&event.event_id);
+            return make_outcome(
+                FoundryBridgeTriageVerdict::DroppedAllowlist,
+                format!(
+                    "event_type '{}' is not in allowed_event_types",
+                    event.event_type
+                ),
+            );
+        }
+    }
+
+    // 2. Object-type predicate
+    if !policy.allowed_object_types.is_empty() {
+        let matched = event.object_type.as_deref().is_some_and(|ot| {
+            policy
+                .allowed_object_types
+                .iter()
+                .any(|allowed| allowed.trim().eq_ignore_ascii_case(ot))
+        });
+        if !matched {
+            state.record_event_id(&event.event_id);
+            return make_outcome(
+                FoundryBridgeTriageVerdict::DroppedPredicate,
+                format!(
+                    "object_type '{}' is not in allowed_object_types",
+                    event.object_type.as_deref().unwrap_or("<none>")
+                ),
+            );
+        }
+    }
+
+    // 3. Duplicate event ID suppression
+    if policy.suppress_duplicates
+        && state
+            .recent_event_ids
+            .iter()
+            .any(|seen| seen == &event.event_id)
+    {
+        return make_outcome(
+            FoundryBridgeTriageVerdict::DroppedDuplicate,
+            format!("event_id '{}' already triaged", event.event_id),
+        );
+    }
+
+    // 4. Priority threshold
+    if let Some(min_priority) = policy.min_priority
+        && event.priority < min_priority
+    {
+        state.record_event_id(&event.event_id);
+        return make_outcome(
+            FoundryBridgeTriageVerdict::DroppedPriority,
+            format!(
+                "event priority {} is below minimum threshold {}",
+                event.priority, min_priority
+            ),
+        );
+    }
+
+    // 5. Unchanged payload suppression (before == after or identical canonical digest for entity)
+    if policy.suppress_unchanged_payload {
+        if let (Some(before), Some(after)) = (&event.before, &event.after)
+            && before == after
+        {
+            state.record_event_id(&event.event_id);
+            return make_outcome(
+                FoundryBridgeTriageVerdict::DroppedUnchanged,
+                "event before and after snapshots are identical".to_string(),
+            );
+        }
+        if state
+            .entity_last_payload_digest
+            .get(&entity_key)
+            .is_some_and(|last_digest| last_digest == &payload_digest)
+        {
+            state.record_event_id(&event.event_id);
+            return make_outcome(
+                FoundryBridgeTriageVerdict::DroppedUnchanged,
+                format!("canonical payload digest unchanged for entity '{entity_key}'"),
+            );
+        }
+    }
+
+    // 6. Field-change predicate
+    if !policy.required_changed_fields.is_empty() {
+        let changed = extract_changed_fields(
+            &event.changed_fields,
+            event.before.as_ref(),
+            event.after.as_ref(),
+        );
+        let matched = policy
+            .required_changed_fields
+            .iter()
+            .any(|required| changed.contains(required.trim()));
+        if !matched {
+            state.record_event_id(&event.event_id);
+            return make_outcome(
+                FoundryBridgeTriageVerdict::DroppedPredicate,
+                "event did not modify any required_changed_fields".to_string(),
+            );
+        }
+    }
+
+    // 7. State-transition predicate
+    if !policy.required_state_transitions.is_empty() {
+        let matched = policy
+            .required_state_transitions
+            .iter()
+            .any(|rule| matches_state_transition(rule, event));
+        if !matched {
+            state.record_event_id(&event.event_id);
+            return make_outcome(
+                FoundryBridgeTriageVerdict::DroppedPredicate,
+                "event did not match any required_state_transitions".to_string(),
+            );
+        }
+    }
+
+    // 8. Cooldown suppression
+    if let Some(cooldown_secs) = policy.cooldown_secs
+        && cooldown_secs > 0
+    {
+        let bypassed = policy
+            .cooldown_bypass_min_priority
+            .is_some_and(|threshold| event.priority >= threshold);
+        if !bypassed && let Some(last_dispatched) = state.entity_last_dispatched_at.get(&entity_key)
+        {
+            let elapsed = now.signed_duration_since(*last_dispatched).num_seconds();
+            if elapsed >= 0 && (elapsed as u64) < cooldown_secs {
+                state.record_event_id(&event.event_id);
+                return make_outcome(
+                    FoundryBridgeTriageVerdict::DroppedCooldown,
+                    format!(
+                        "entity '{entity_key}' is within {cooldown_secs}s cooldown window ({elapsed}s elapsed)"
+                    ),
+                );
+            }
+        }
+    }
+
+    // Actionable: record state so future duplicates/unchanged/cooldown checks see it.
+    state.record_event_id(&event.event_id);
+    state.record_entity_digest(&entity_key, payload_digest.clone());
+    state.record_entity_dispatched(&entity_key, now);
+    make_outcome(
+        FoundryBridgeTriageVerdict::Dispatch,
+        "event matched pre-LLM deterministic triage policy".to_string(),
+    )
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct FoundryBridgeTriageMetrics {
+    total_polled: AtomicU64,
+    total_dispatched: AtomicU64,
+    total_dropped: AtomicU64,
+    dropped_allowlist: AtomicU64,
+    dropped_predicate: AtomicU64,
+    dropped_duplicate: AtomicU64,
+    dropped_unchanged: AtomicU64,
+    dropped_cooldown: AtomicU64,
+    dropped_priority: AtomicU64,
+    cursor_advances: AtomicU64,
+    cursor_holds_degraded: AtomicU64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct FoundryBridgeTriageMetricsSnapshot {
+    pub(crate) total_polled: u64,
+    pub(crate) total_dispatched: u64,
+    pub(crate) total_dropped: u64,
+    pub(crate) zero_llm_triage_savings: u64,
+    pub(crate) dropped_allowlist: u64,
+    pub(crate) dropped_predicate: u64,
+    pub(crate) dropped_duplicate: u64,
+    pub(crate) dropped_unchanged: u64,
+    pub(crate) dropped_cooldown: u64,
+    pub(crate) dropped_priority: u64,
+    pub(crate) cursor_advances: u64,
+    pub(crate) cursor_holds_degraded: u64,
+}
+
+impl FoundryBridgeTriageMetrics {
+    pub(crate) fn record_verdict(&self, verdict: FoundryBridgeTriageVerdict) {
+        self.total_polled.fetch_add(1, Ordering::Relaxed);
+        match verdict {
+            FoundryBridgeTriageVerdict::Dispatch => {
+                self.total_dispatched.fetch_add(1, Ordering::Relaxed);
+            }
+            FoundryBridgeTriageVerdict::DroppedAllowlist => {
+                self.total_dropped.fetch_add(1, Ordering::Relaxed);
+                self.dropped_allowlist.fetch_add(1, Ordering::Relaxed);
+            }
+            FoundryBridgeTriageVerdict::DroppedPredicate => {
+                self.total_dropped.fetch_add(1, Ordering::Relaxed);
+                self.dropped_predicate.fetch_add(1, Ordering::Relaxed);
+            }
+            FoundryBridgeTriageVerdict::DroppedDuplicate => {
+                self.total_dropped.fetch_add(1, Ordering::Relaxed);
+                self.dropped_duplicate.fetch_add(1, Ordering::Relaxed);
+            }
+            FoundryBridgeTriageVerdict::DroppedUnchanged => {
+                self.total_dropped.fetch_add(1, Ordering::Relaxed);
+                self.dropped_unchanged.fetch_add(1, Ordering::Relaxed);
+            }
+            FoundryBridgeTriageVerdict::DroppedCooldown => {
+                self.total_dropped.fetch_add(1, Ordering::Relaxed);
+                self.dropped_cooldown.fetch_add(1, Ordering::Relaxed);
+            }
+            FoundryBridgeTriageVerdict::DroppedPriority => {
+                self.total_dropped.fetch_add(1, Ordering::Relaxed);
+                self.dropped_priority.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    pub(crate) fn record_cursor_advance(&self) {
+        self.cursor_advances.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_cursor_hold_degraded(&self) {
+        self.cursor_holds_degraded.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn snapshot(&self) -> FoundryBridgeTriageMetricsSnapshot {
+        let total_dropped = self.total_dropped.load(Ordering::Relaxed);
+        FoundryBridgeTriageMetricsSnapshot {
+            total_polled: self.total_polled.load(Ordering::Relaxed),
+            total_dispatched: self.total_dispatched.load(Ordering::Relaxed),
+            total_dropped,
+            zero_llm_triage_savings: total_dropped,
+            dropped_allowlist: self.dropped_allowlist.load(Ordering::Relaxed),
+            dropped_predicate: self.dropped_predicate.load(Ordering::Relaxed),
+            dropped_duplicate: self.dropped_duplicate.load(Ordering::Relaxed),
+            dropped_unchanged: self.dropped_unchanged.load(Ordering::Relaxed),
+            dropped_cooldown: self.dropped_cooldown.load(Ordering::Relaxed),
+            dropped_priority: self.dropped_priority.load(Ordering::Relaxed),
+            cursor_advances: self.cursor_advances.load(Ordering::Relaxed),
+            cursor_holds_degraded: self.cursor_holds_degraded.load(Ordering::Relaxed),
+        }
+    }
+}
+
+pub(crate) fn global_foundry_bridge_triage_metrics() -> &'static FoundryBridgeTriageMetrics {
+    static METRICS: OnceLock<FoundryBridgeTriageMetrics> = OnceLock::new();
+    METRICS.get_or_init(FoundryBridgeTriageMetrics::default)
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct IngestFoundryBridgeEventsRequest {
+    pub(crate) mcp_server_id: Uuid,
+    pub(crate) session_id: Uuid,
+    pub(crate) stream_kind: FoundryEventStreamKind,
+    pub(crate) stream_key: String,
+    #[serde(default)]
+    pub(crate) tool_name: Option<String>,
+    #[serde(default)]
+    pub(crate) initial_cursor: Option<String>,
+    #[serde(default)]
+    pub(crate) limit: Option<u32>,
+    #[serde(default)]
+    pub(crate) stream_params: Option<Value>,
+    #[serde(default)]
+    pub(crate) triage_policy: FoundryEventTriagePolicy,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct FoundryBridgeIngestResult {
+    pub(crate) mcp_server_id: Uuid,
+    pub(crate) mcp_server_name: String,
+    pub(crate) session_id: Uuid,
+    pub(crate) stream_kind: FoundryEventStreamKind,
+    pub(crate) stream_key: String,
+    pub(crate) tool_name: String,
+    pub(crate) cursor_before: String,
+    pub(crate) cursor_after: String,
+    pub(crate) cursor_advanced: bool,
+    pub(crate) degraded_read: bool,
+    pub(crate) fetched_count: usize,
+    pub(crate) dispatched_count: usize,
+    pub(crate) dropped_count: usize,
+    pub(crate) llm_calls_made: u64,
+    pub(crate) budget_reservations_made: u64,
+    pub(crate) triage_breakdown: HashMap<String, usize>,
+    pub(crate) dispatched_event_ids: Vec<Uuid>,
+    pub(crate) outcomes: Vec<FoundryEventTriageOutcome>,
+    pub(crate) cursor_record: Option<FoundryBridgeCursorRecord>,
+    pub(crate) ingested_at: DateTime<Utc>,
+}
+
+fn parse_priority_from_value(item: &Value) -> u8 {
+    if let Some(num) = item.get("priority").and_then(Value::as_u64) {
+        return num.min(100) as u8;
+    }
+    let severity = item
+        .get("severity")
+        .or_else(|| item.get("priority"))
+        .and_then(Value::as_str)
+        .unwrap_or("normal")
+        .trim()
+        .to_ascii_lowercase();
+    match severity.as_str() {
+        "critical" | "urgent" | "p0" => 100,
+        "high" | "p1" => 75,
+        "normal" | "medium" | "p2" => 50,
+        "low" | "p3" => 25,
+        "info" | "debug" | "noise" | "p4" => 10,
+        _ => 50,
+    }
+}
+
+fn extract_string_field(obj: &Map<String, Value>, keys: &[&str]) -> Option<String> {
+    for key in keys {
+        if let Some(val) = obj.get(*key) {
+            if let Some(s) = val.as_str() {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            } else if let Some(n) = val.as_i64() {
+                return Some(n.to_string());
+            } else if let Some(n) = val.as_u64() {
+                return Some(n.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn normalize_foundry_stream_events(
+    stream_kind: FoundryEventStreamKind,
+    response: &Value,
+) -> Result<(Vec<NormalizedFoundryStreamEvent>, Option<String>, bool), AppError> {
+    let Some(obj) = response.as_object() else {
+        return Err(AppError::bad_gateway(
+            "Foundry bridge stream response must be a JSON object",
+        ));
+    };
+    let degraded = obj
+        .get("degraded")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || obj
+            .get("truncated")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        || obj.get("partial").and_then(Value::as_bool).unwrap_or(false)
+        || obj
+            .get("incomplete")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        || obj.get("status").and_then(Value::as_str).is_some_and(|s| {
+            matches!(
+                s.trim().to_ascii_lowercase().as_str(),
+                "degraded" | "partial" | "error" | "failed"
+            )
+        });
+
+    let next_cursor = extract_string_field(
+        obj,
+        &[
+            "next_cursor",
+            "nextCursor",
+            "cursor",
+            "through",
+            "high_watermark",
+            "highWatermark",
+        ],
+    );
+
+    let raw_items = obj
+        .get("events")
+        .or_else(|| obj.get("deliveries"))
+        .or_else(|| obj.get("changes"))
+        .or_else(|| obj.get("transitions"))
+        .or_else(|| obj.get("items"))
+        .or_else(|| obj.get("processes"))
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            AppError::bad_gateway(
+                "Foundry bridge stream response missing events/deliveries/changes/items array",
+            )
+        })?;
+
+    let mut normalized = Vec::with_capacity(raw_items.len());
+    for (idx, item) in raw_items.iter().enumerate() {
+        let Some(item_obj) = item.as_object() else {
+            return Err(AppError::bad_gateway(format!(
+                "Foundry bridge stream item #{idx} is not a JSON object"
+            )));
+        };
+        let event_type = extract_string_field(
+            item_obj,
+            &["event_type", "eventType", "type", "event", "kind"],
+        )
+        .unwrap_or_else(|| stream_kind.as_str().to_string());
+        let object_type = extract_string_field(
+            item_obj,
+            &["object_type", "objectType", "entityType", "processType"],
+        )
+        .or_else(|| {
+            item_obj
+                .get("object")
+                .and_then(Value::as_object)
+                .and_then(|o| extract_string_field(o, &["type", "objectType"]))
+        });
+        let object_id = extract_string_field(
+            item_obj,
+            &["object_id", "objectId", "entityId", "processId"],
+        )
+        .or_else(|| {
+            item_obj
+                .get("object")
+                .and_then(Value::as_object)
+                .and_then(|o| extract_string_field(o, &["id", "objectId"]))
+        });
+        let item_cursor =
+            extract_string_field(item_obj, &["cursor", "seq", "commit", "offset", "version"]);
+        let event_id = extract_string_field(
+            item_obj,
+            &["event_id", "eventId", "delivery_id", "deliveryId", "id"],
+        )
+        .unwrap_or_else(|| {
+            let fallback_seed = json!({
+                "idx": idx,
+                "cursor": item_cursor,
+                "event_type": event_type,
+                "object_type": object_type,
+                "object_id": object_id,
+                "item": strip_volatile_transport_fields(item),
+            });
+            let digest = Sha256::digest(jcs_string(&fallback_seed).as_bytes());
+            format!("evt-{}", &hex::encode(digest)[..24])
+        });
+        let changed_fields = item_obj
+            .get("changed_fields")
+            .or_else(|| item_obj.get("changedFields"))
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let before = item_obj
+            .get("before")
+            .or_else(|| item_obj.get("previous"))
+            .cloned();
+        let after = item_obj
+            .get("after")
+            .or_else(|| item_obj.get("current"))
+            .cloned();
+        let payload = item_obj
+            .get("payload")
+            .cloned()
+            .unwrap_or_else(|| item.clone());
+
+        normalized.push(NormalizedFoundryStreamEvent {
+            event_id,
+            event_type,
+            object_type,
+            object_id,
+            cursor: item_cursor,
+            priority: parse_priority_from_value(item),
+            changed_fields,
+            before,
+            after,
+            payload,
+        });
+    }
+
+    Ok((normalized, next_cursor, degraded))
+}
+
+pub(crate) async fn ingest_foundry_bridge_events(
+    state: &AppState,
+    principal: &Principal,
+    server: &McpServerRecord,
+    input: IngestFoundryBridgeEventsRequest,
+) -> Result<FoundryBridgeIngestResult, AppError> {
+    let stream_key =
+        validate_foundry_bounded_text(&input.stream_key, "stream_key", MAX_BRIDGE_STREAM_KEY_LEN)?;
+    let tool_name = match input
+        .tool_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(custom) => {
+            if !input.stream_kind.allowed_mcp_tools().contains(&custom) {
+                return Err(AppError::bad_request(format!(
+                    "tool_name '{custom}' is not valid for Foundry stream_kind '{}'",
+                    input.stream_kind.as_str()
+                )));
+            }
+            custom.to_string()
+        }
+        None => input.stream_kind.default_mcp_tool().to_string(),
+    };
+    let limit = input
+        .limit
+        .unwrap_or(DEFAULT_BRIDGE_BATCH_LIMIT)
+        .clamp(1, MAX_BRIDGE_BATCH_LIMIT);
+
+    // Ensure session exists, belongs to current tenant, and is not a locked readonly_wake session.
+    let _session = state.get_session(input.session_id).await?;
+    crate::readonly_wake::ensure_ordinary_session(state, input.session_id).await?;
+    let server_cfg = validate_governed_foundry_server(server, &tool_name)?;
+    let secrets = resolve_mcp_runtime_secrets(state, server).await?;
+    let bearer_token = secrets
+        .bearer_token
+        .as_ref()
+        .map(SecretValue::expose_for_provider_use);
+
+    let existing_cursor = state
+        .get_foundry_bridge_cursor(
+            server.id,
+            input.stream_kind.as_str(),
+            &stream_key,
+            input.session_id,
+        )
+        .await?;
+    let expected_revision = existing_cursor.as_ref().map(|record| record.revision);
+    let cursor_before = existing_cursor
+        .as_ref()
+        .map(|record| record.cursor_value.clone())
+        .or_else(|| {
+            input
+                .initial_cursor
+                .as_deref()
+                .map(str::trim)
+                .map(ToString::to_string)
+        })
+        .unwrap_or_default();
+    if cursor_before.len() > MAX_BRIDGE_CURSOR_LEN {
+        return Err(AppError::bad_request(format!(
+            "cursor exceeds maximum length of {MAX_BRIDGE_CURSOR_LEN} bytes"
+        )));
+    }
+    let mut triage_state = existing_cursor
+        .as_ref()
+        .map(|record| FoundryBridgeTriageState::from_value(&record.triage_state))
+        .unwrap_or_default();
+
+    let mut rpc_args = Map::new();
+    match input.stream_kind {
+        FoundryEventStreamKind::InboundListeners => {
+            rpc_args.insert("listenerId".to_string(), json!(stream_key));
+        }
+        FoundryEventStreamKind::SubscribeChanges => {
+            rpc_args.insert("subscriptionId".to_string(), json!(stream_key));
+        }
+        FoundryEventStreamKind::WatchMachineryProcess => {
+            rpc_args.insert("processId".to_string(), json!(stream_key));
+        }
+    }
+    rpc_args.insert("streamKey".to_string(), json!(stream_key));
+    rpc_args.insert("limit".to_string(), json!(limit));
+    if !cursor_before.is_empty() {
+        rpc_args.insert("cursor".to_string(), json!(cursor_before));
+        rpc_args.insert("after".to_string(), json!(cursor_before));
+    }
+    if let Some(Value::Object(extra)) = input.stream_params {
+        for (k, v) in extra {
+            if matches!(
+                k.as_str(),
+                "_ontology" | "_organizationId" | "organizationId"
+            ) {
+                continue;
+            }
+            rpc_args.entry(k).or_insert(v);
+        }
+    }
+
+    let trace = StreamableHttpMcpTraceContext {
+        tenant_id: Some(state.current_tenant_id()),
+        session_id: Some(input.session_id),
+        tool_call_id: None,
+    };
+    let response = call_streamable_http_mcp_tool(
+        server_cfg,
+        &tool_name,
+        &Value::Object(rpc_args),
+        bearer_token,
+        &trace,
+    )
+    .await?;
+
+    let (events, batch_next_cursor, degraded) =
+        normalize_foundry_stream_events(input.stream_kind, &response.result)?;
+    let now = Utc::now();
+
+    // Fail-closed cursor rule: NEVER advance cursor on degraded/truncated/partial reads!
+    if degraded {
+        global_foundry_bridge_triage_metrics().record_cursor_hold_degraded();
+        return Ok(FoundryBridgeIngestResult {
+            mcp_server_id: server.id,
+            mcp_server_name: server.name.clone(),
+            session_id: input.session_id,
+            stream_kind: input.stream_kind,
+            stream_key,
+            tool_name,
+            cursor_before: cursor_before.clone(),
+            cursor_after: cursor_before,
+            cursor_advanced: false,
+            degraded_read: true,
+            fetched_count: events.len(),
+            dispatched_count: 0,
+            dropped_count: 0,
+            llm_calls_made: 0,
+            budget_reservations_made: 0,
+            triage_breakdown: HashMap::new(),
+            dispatched_event_ids: Vec::new(),
+            outcomes: Vec::new(),
+            cursor_record: existing_cursor,
+            ingested_at: now,
+        });
+    }
+
+    let fetched_count = events.len();
+    let mut dispatched_count = 0usize;
+    let mut dropped_count = 0usize;
+    let mut triage_breakdown: HashMap<String, usize> = HashMap::new();
+    let mut dispatched_event_ids = Vec::new();
+    let mut outcomes = Vec::with_capacity(fetched_count);
+    let mut committed_cursor = cursor_before.clone();
+    let mut last_event_id: Option<String> = None;
+    let mut last_event_digest: Option<String> = None;
+    let mut last_verdict: Option<String> = None;
+    let mut last_accepted_at: Option<DateTime<Utc>> = None;
+
+    for event in &events {
+        let mut candidate_state = triage_state.clone();
+        let outcome =
+            evaluate_foundry_event_triage(event, &input.triage_policy, &mut candidate_state, now);
+
+        if outcome.verdict.is_dispatch() {
+            let deterministic_event_id = deterministic_record_id(
+                input.session_id,
+                "foundry-bridge-stream-event-v1",
+                &[
+                    server.id.to_string().as_str(),
+                    input.stream_kind.as_str(),
+                    stream_key.as_str(),
+                    event.event_id.as_str(),
+                ],
+            );
+            let event_payload = json!({
+                "source_system": "mdn-foundry",
+                "mcp_server_id": server.id,
+                "stream_kind": input.stream_kind.as_str(),
+                "stream_key": stream_key,
+                "external_event_id": event.event_id,
+                "external_event_type": event.event_type,
+                "object_type": event.object_type,
+                "object_id": event.object_id,
+                "cursor": event.cursor,
+                "priority": event.priority,
+                "changed_fields": event.changed_fields,
+                "payload_digest": outcome.payload_digest,
+                "triage_verdict": outcome.verdict.as_str(),
+                "payload": event.payload,
+            });
+            let stored = state
+                .append_event_once(
+                    deterministic_event_id,
+                    "system",
+                    Some(server.id),
+                    input.session_id,
+                    input.stream_kind.default_session_event_type(),
+                    event_payload,
+                )
+                .await?;
+            project_session_event_to_loop(state, &stored).await?;
+            dispatched_event_ids.push(stored.id);
+            dispatched_count += 1;
+            last_accepted_at = Some(now);
+        } else {
+            dropped_count += 1;
+        }
+
+        // Only commit triage state & per-event cursor AFTER durable acceptance/triage succeeds.
+        triage_state = candidate_state;
+        global_foundry_bridge_triage_metrics().record_verdict(outcome.verdict);
+        *triage_breakdown
+            .entry(outcome.verdict.as_str().to_string())
+            .or_default() += 1;
+        if let Some(ref item_cursor) = event.cursor
+            && !item_cursor.is_empty()
+            && item_cursor.len() <= MAX_BRIDGE_CURSOR_LEN
+        {
+            committed_cursor = item_cursor.clone();
+        }
+        last_event_id = Some(outcome.event_id.clone());
+        last_event_digest = Some(outcome.payload_digest.clone());
+        last_verdict = Some(outcome.verdict.as_str().to_string());
+        outcomes.push(outcome);
+    }
+
+    if let Some(next_cursor) = batch_next_cursor
+        && !next_cursor.is_empty()
+        && next_cursor.len() <= MAX_BRIDGE_CURSOR_LEN
+    {
+        committed_cursor = next_cursor;
+    }
+
+    let cursor_advanced = committed_cursor != cursor_before;
+    let should_persist = cursor_advanced || fetched_count > 0 || existing_cursor.is_none();
+    let cursor_record = if should_persist {
+        let saved = state
+            .upsert_foundry_bridge_cursor(UpsertFoundryBridgeCursor {
+                mcp_server_id: server.id,
+                stream_kind: input.stream_kind.as_str().to_string(),
+                stream_key: stream_key.clone(),
+                session_id: input.session_id,
+                cursor_value: committed_cursor.clone(),
+                expected_revision,
+                last_event_id,
+                last_event_digest,
+                last_triage_verdict: last_verdict,
+                dispatched_delta: dispatched_count as i64,
+                dropped_delta: dropped_count as i64,
+                last_accepted_at,
+                last_polled_at: Some(now),
+                triage_state: triage_state.to_value(),
+            })
+            .await?;
+        if cursor_advanced {
+            global_foundry_bridge_triage_metrics().record_cursor_advance();
+        }
+        Some(saved)
+    } else {
+        existing_cursor
+    };
+
+    state
+        .append_audit_log(new_audit_log(
+            Some(input.session_id),
+            "user",
+            None,
+            "foundry.bridge_events_ingested",
+            "foundry_bridge_cursor",
+            cursor_record.as_ref().map(|r| r.id),
+            json!({
+                "subject": principal.subject_id,
+                "mcp_server_id": server.id,
+                "stream_kind": input.stream_kind.as_str(),
+                "stream_key": stream_key,
+                "tool_name": tool_name,
+                "cursor_before": cursor_before,
+                "cursor_after": committed_cursor,
+                "cursor_advanced": cursor_advanced,
+                "fetched_count": fetched_count,
+                "dispatched_count": dispatched_count,
+                "dropped_count": dropped_count,
+                "triage_breakdown": triage_breakdown,
+            }),
+        ))
+        .await?;
+
+    Ok(FoundryBridgeIngestResult {
+        mcp_server_id: server.id,
+        mcp_server_name: server.name.clone(),
+        session_id: input.session_id,
+        stream_kind: input.stream_kind,
+        stream_key,
+        tool_name,
+        cursor_before,
+        cursor_after: committed_cursor,
+        cursor_advanced,
+        degraded_read: false,
+        fetched_count,
+        dispatched_count,
+        dropped_count,
+        llm_calls_made: 0,
+        budget_reservations_made: 0,
+        triage_breakdown,
+        dispatched_event_ids,
+        outcomes,
+        cursor_record,
+        ingested_at: now,
+    })
+}

@@ -354,6 +354,50 @@ pub(crate) async fn run_claimed_execution_job(
         )
         .await;
     }
+    // Choke point D (TOCTOU defense): re-evaluate current OagPolicy before running any approved job.
+    {
+        let current_policy = state.policy_for_session(job.session_id).await?;
+        let session = state.get_session(job.session_id).await?;
+        let agent = state.get_agent(session.agent_id).await?;
+        let agent_version = state.agent_version_for_session(job.session_id).await.ok();
+        let scoped_server = if tool_call.tool_name == "mcp.call" {
+            if let Ok(req) = serde_json::from_value::<McpCallRequest>(tool_call.args.clone()) {
+                state
+                    .mcp_server_for_session_tool(job.session_id, &req.server, &req.tool)
+                    .await
+                    .ok()
+                    .flatten()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Err(error) = crate::oag_policy::enforce_runtime_tool_invocation(
+            state,
+            &current_policy,
+            job.session_id,
+            &agent,
+            agent_version.as_ref(),
+            &tool_call.tool_name,
+            &tool_call.args,
+            scoped_server.as_ref(),
+            "execution_worker_revalidation",
+            "worker",
+            Some(tool_call.id),
+        )
+        .await
+        {
+            return retry_or_fail_started_execution_job(
+                state,
+                job,
+                None,
+                error,
+                json!({"stage": "oag_policy_revalidation"}),
+            )
+            .await;
+        }
+    }
     if tool_call.normalized_args_hash.is_some() {
         let commit_token = match state.approval_commit_token_for_approval(approval.id).await {
             Ok(token) => token,
@@ -629,14 +673,25 @@ pub(crate) async fn run_claimed_execution_job(
             .await
         }
         Err(error) => {
+            fn stage_details(stage: &str, err: &AppError) -> Value {
+                let mut details = json!({ "stage": stage });
+                if let Some(code) = err.error_code.as_deref() {
+                    details["error_code"] = json!(code);
+                }
+                if let Some(retry_after_ms) = err.retry_after_ms {
+                    details["retry_after_ms"] = json!(retry_after_ms);
+                }
+                details
+            }
             if let Some(executing) = commit.started() {
                 if error.execution_retry_safe {
+                    let details = stage_details("tool_precommit_retry", &error);
                     return retry_or_fail_started_execution_job(
                         state,
                         executing,
                         remote_computer_assignment.as_ref(),
                         error,
-                        json!({"stage": "tool_precommit_retry"}),
+                        details,
                     )
                     .await;
                 }
@@ -659,12 +714,13 @@ pub(crate) async fn run_claimed_execution_job(
                         if error.execution_outcome_known
                             || job.tool_name == "native.connector.call" =>
                     {
+                        let details = stage_details("tool_known_failure", &error);
                         retry_or_fail_started_execution_job(
                             state,
                             executing,
                             remote_computer_assignment.as_ref(),
                             error,
-                            json!({"stage": "tool_known_failure"}),
+                            details,
                         )
                         .await
                     }
@@ -674,12 +730,13 @@ pub(crate) async fn run_claimed_execution_job(
                     }
                 }
             } else {
+                let details = stage_details("tool_precommit_validation", &error);
                 retry_or_fail_started_execution_job(
                     state,
                     job,
                     remote_computer_assignment.as_ref(),
                     error,
-                    json!({"stage": "tool_precommit_validation"}),
+                    details,
                 )
                 .await
             }
@@ -846,10 +903,8 @@ async fn record_known_tool_failure_if_missing(
     }
     let event_type = "tool.error";
     let event_id = execution_attempt_event_id(job, event_type);
-    let error_payload = json!({
-        "error": error.message,
-        "execution_outcome_known": true,
-    });
+    let mut error_payload = error.to_tool_error_payload();
+    error_payload["execution_outcome_known"] = json!(true);
     state
         .append_event_once_for_execution_claim(
             job,
@@ -1174,7 +1229,18 @@ async fn execute_approved_mcp_call(
         .mcp_server_for_session_tool(approval.session_id, &request.server, &request.tool)
         .await?;
 
-    if crate::mcp_gateway::is_ontology_write_action_tool(&request.tool) {
+    let current_policy = state.policy_for_session(approval.session_id).await?;
+    let current_oag = current_policy.effective_oag_policy();
+    let fail_closed_write = current_oag.mode == crate::policy::OagMode::Strict
+        && current_oag.fail_closed_write_classification;
+    let discovered_annotations = scoped_server.as_ref().and_then(|server| {
+        crate::mcp_gateway::discovered_tool_annotations_from_server(server, &request.tool)
+    });
+    if crate::mcp_gateway::is_ontology_mutating_mcp_tool(
+        &request.tool,
+        discovered_annotations.as_ref(),
+        fail_closed_write,
+    ) {
         let session = state.get_session(approval.session_id).await?;
         let agent = state.get_agent(session.agent_id).await?;
         let agent_version = state
@@ -1268,8 +1334,15 @@ async fn execute_approved_mcp_call(
                 return Err(err);
             }
         };
-        let response =
-            execute_prepared_streamable_http_mcp_call(prepared, bearer_token, &trace).await?;
+        let response = execute_prepared_streamable_http_mcp_call(prepared, bearer_token, &trace)
+            .await
+            .map_err(|err| {
+                if err.execution_outcome_known {
+                    err.without_execution_retry_safe()
+                } else {
+                    err
+                }
+            })?;
         let result = json!({
             "approval": "approved",
             "status": "called",
@@ -1326,7 +1399,17 @@ async fn execute_approved_mcp_call(
     let token =
         crate::consume_valid_approval_commit_token_for_tool_call(state, approval, tool_call)
             .await?;
-    let response = state.mcp_gateway_client.call(config, request).await?;
+    let response = state
+        .mcp_gateway_client
+        .call(config, request)
+        .await
+        .map_err(|err| {
+            if err.execution_outcome_known {
+                err.without_execution_retry_safe()
+            } else {
+                err
+            }
+        })?;
     let result = json!({
         "approval": "approved",
         "status": "called",
@@ -1373,7 +1456,8 @@ async fn finish_finalizing_execution_job(
     let failed = job.last_error.is_some();
     let committed_known_failure = details["stage"] == "tool_known_failure"
         && reconcile_durable_tool_outcome(state, job).await? == DurableToolOutcome::Failure;
-    let retryable_failure = failed && !committed_known_failure;
+    let non_retryable_policy_failure = details["stage"] == "oag_policy_revalidation";
+    let retryable_failure = failed && !committed_known_failure && !non_retryable_policy_failure;
     let terminal_failure = failed && (!retryable_failure || job.attempt_count >= job.max_attempts);
     let queue_backend = state.execution_queue.backend_kind();
     let mut finalizing = job.clone();

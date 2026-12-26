@@ -13,6 +13,7 @@ pub(crate) enum Role {
     Worker,
     Approver,
     Viewer,
+    ReadonlyWake,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -24,6 +25,7 @@ pub(crate) enum Permission {
     SessionsRead,
     SessionsRun,
     SessionsWrite,
+    DeliverBoundWake,
     ToolsExecute,
     ApprovalsDecide,
     ExecutionJobsRun,
@@ -73,6 +75,15 @@ impl Authorizer for RoleBasedAuthorizer {
                 "principal tenant does not match requested tenant",
             ));
         }
+        if principal.roles.contains(&Role::ReadonlyWake)
+            && (principal.roles.as_slice() != [Role::ReadonlyWake]
+                || request.resource_type != "session"
+                || request.resource_id.is_none())
+        {
+            return Err(AppError::forbidden(
+                "dedicated session wake membership required",
+            ));
+        }
         if principal
             .roles
             .iter()
@@ -115,6 +126,7 @@ fn role_allows_permission(role: Role, permission: Permission) -> bool {
                 | Permission::ApprovalsDecide
                 | Permission::AuditRead
         ),
+        Role::ReadonlyWake => permission == Permission::DeliverBoundWake,
         Role::Viewer => matches!(
             permission,
             Permission::AgentsRead | Permission::SessionsRead | Permission::AuditRead
@@ -170,6 +182,41 @@ mod tests {
             Role::Operator,
             Permission::AgentsWrite
         ));
+    }
+
+    #[tokio::test]
+    async fn readonly_wake_requires_exclusive_role_and_session_resource() {
+        let tenant_id = Uuid::new_v4();
+        let mut principal = Principal {
+            tenant_id,
+            subject_id: "delivery".into(),
+            roles: vec![Role::ReadonlyWake],
+        };
+        let mut request = AuthorizationRequest {
+            tenant_id,
+            permission: Permission::DeliverBoundWake,
+            resource_type: "session".into(),
+            resource_id: Some(Uuid::new_v4()),
+        };
+        let authorizer = RoleBasedAuthorizer;
+        authorizer.authorize(&principal, &request).await.unwrap();
+        for permission in [
+            Permission::SessionsRead,
+            Permission::SessionsWrite,
+            Permission::SessionsRun,
+            Permission::ToolsExecute,
+            Permission::Admin,
+        ] {
+            assert!(!role_allows_permission(Role::ReadonlyWake, permission));
+        }
+        principal.roles.push(Role::Admin);
+        assert!(authorizer.authorize(&principal, &request).await.is_err());
+        principal.roles.pop();
+        request.resource_type = "agent".into();
+        assert!(authorizer.authorize(&principal, &request).await.is_err());
+        request.resource_type = "session".into();
+        request.resource_id = None;
+        assert!(authorizer.authorize(&principal, &request).await.is_err());
     }
 
     #[tokio::test]

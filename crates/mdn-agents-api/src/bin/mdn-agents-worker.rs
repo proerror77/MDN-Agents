@@ -149,6 +149,9 @@ impl WorkerBackend for Worker {
             .map(|job| Work {
                 id: job.id,
                 session_id: Some(job.session_id),
+                tenant_id: None,
+                agent_id: None,
+                priority: 0,
                 kind: WorkKind::SessionLoop,
             });
         let execution_work = executions
@@ -157,6 +160,9 @@ impl WorkerBackend for Worker {
             .map(|job| Work {
                 id: job.id,
                 session_id: Some(job.session_id),
+                tenant_id: None,
+                agent_id: None,
+                priority: 0,
                 kind: WorkKind::Execution,
             });
         let mut step_work = Vec::new();
@@ -193,6 +199,9 @@ impl WorkerBackend for Worker {
             step_work.push(Work {
                 id: item.workflow_step_run_id,
                 session_id,
+                tenant_id: None,
+                agent_id: Some(agent_id.clone()),
+                priority: 0,
                 kind: WorkKind::WorkflowStep { agent_id },
             });
         }
@@ -228,7 +237,10 @@ impl WorkerBackend for Worker {
             .with_context(|| format!("run {}", work.key()))?;
         if matches!(
             response.status(),
-            StatusCode::NOT_FOUND | StatusCode::BAD_REQUEST | StatusCode::CONFLICT
+            StatusCode::NOT_FOUND
+                | StatusCode::BAD_REQUEST
+                | StatusCode::CONFLICT
+                | StatusCode::TOO_MANY_REQUESTS
         ) {
             eprintln!("work no longer claimable: {}", work.key());
             return Ok(false);

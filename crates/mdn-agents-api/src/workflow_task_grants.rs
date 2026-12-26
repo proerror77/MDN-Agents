@@ -48,7 +48,7 @@ pub(crate) async fn issue_root_task_grant_for_workflow_run(
                 value.min(defaults.max_cost_usd_micros)
             }),
     );
-    let grant = TaskGrant {
+    let mut grant = TaskGrant {
         id: Uuid::new_v4(),
         workflow_run_id: run.id,
         workflow_step_run_id: None,
@@ -104,8 +104,20 @@ pub(crate) async fn issue_root_task_grant_for_workflow_run(
         created_at: now,
         updated_at: now,
     };
+    if session.target_ontology.is_some() {
+        crate::readonly_wake::issue(state, session, run, &mut grant).await?;
+    }
     validate_task_grant_scope_objects(&grant)?;
     validate_task_grant_budgets(&grant)?;
+    let grantee_version = state.agent_version_for_session(session.id).await.ok();
+    crate::oag_policy::enforce_task_grant_admission(
+        state,
+        &policy,
+        &grantee_agent,
+        grantee_version.as_ref(),
+        &grant,
+    )
+    .await?;
     let grant = state.create_task_grant(grant).await?;
     record_task_grant_issued(state, &grant, run.primary_session_id).await?;
     Ok(grant)

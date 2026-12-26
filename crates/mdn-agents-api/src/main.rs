@@ -79,11 +79,15 @@ mod execution_queue;
 mod fde_modes;
 mod foundry_bridge;
 mod foundry_compute_ml;
+mod foundry_error;
+mod foundry_event_ingestion;
 mod foundry_impact;
 mod handlers;
 mod http_shell;
+mod mcp_circuit_breaker;
 mod mcp_gateway;
 mod native_connectors;
+mod oag_policy;
 mod observability;
 mod observability_runtime;
 mod ontology_read_guard;
@@ -95,6 +99,7 @@ mod process_control;
 mod provider;
 mod provider_governance_runtime;
 mod provider_mcp_runtime;
+mod readonly_wake;
 mod remote_computer_events;
 mod remote_computer_execution_transport;
 mod remote_computer_production;
@@ -140,6 +145,7 @@ mod store_events;
 mod store_evolve_fleet;
 mod store_evolve_jobs;
 mod store_fde_proposals;
+mod store_foundry_bridge_cursors;
 mod store_foundry_dependencies;
 mod store_github_bindings;
 mod store_governance;
@@ -173,6 +179,7 @@ mod vault_kms_runtime;
 mod vault_readiness_runtime;
 mod worker_daemon;
 mod worker_execution_runtime;
+mod worker_fairshare;
 mod worker_load_validation;
 mod worker_readiness;
 mod worker_scheduler;
@@ -428,9 +435,9 @@ pub(crate) use types::eval::{
     EvalEvolveReleaseRequest, EvalGateDecision, EvalGateRequest, EvalRun, EvalRunAggregateStats,
     EvalRunCaseDetail, EvalRunCaseTrace, EvalRunCaseTrial, EvalRunDetail, EvalRunExportQuery,
     EvalRunTraceStep, EvalRunTracesQuery, EvalRunTracesResponse, EvalSuiteBootstrap,
-    EvalTargetKind, EvolveAggregateMetrics, EvolveCaseDiagnostic, EvolveComputeRelease,
-    EvolveConstraints, EvolveDeliveryMode, EvolveExecutionConfig, EvolveJob, EvolveJobDetail,
-    EvolveJobRound, EvolveObjective, EvolveTargetKind, GenerateEvalCasesRequest,
+    EvalTargetKind, EvaluationEvidence, EvolveAggregateMetrics, EvolveCaseDiagnostic,
+    EvolveComputeRelease, EvolveConstraints, EvolveDeliveryMode, EvolveExecutionConfig, EvolveJob,
+    EvolveJobDetail, EvolveJobRound, EvolveObjective, EvolveTargetKind, GenerateEvalCasesRequest,
     GenerateEvalCasesResponse, IngestMlFeedbackRequest, IngestMlFeedbackResponse,
     ObserveEvolveJobLiveRequest, RejectEvalEvolveProposal, ReleaseIdentityReadbackReport,
     ReleaseIdentityStageCheck, RequestEvolveComputeRelease, RequestReleaseFromEvolveProposal,

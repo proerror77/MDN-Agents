@@ -6,9 +6,20 @@ use crate::{AppState, SessionEvent, TelemetryEvent};
 
 impl AppState {
     pub(crate) async fn emit_telemetry_event(&self, event: &SessionEvent) {
-        if !self.observability_config.is_enabled() || self.observability_config.sample_ratio <= 0.0
-        {
+        if !self.observability_config.is_enabled() {
             return;
+        }
+        let ratio = self.observability_config.sample_ratio;
+        if ratio <= 0.0 {
+            self.telemetry_exporter.record_sampled_out();
+            return;
+        }
+        if ratio < 1.0 {
+            let bucket = (event.id.as_u128() % 10_000) as f64 / 10_000.0;
+            if bucket >= ratio {
+                self.telemetry_exporter.record_sampled_out();
+                return;
+            }
         }
         let telemetry_event = TelemetryEvent {
             name: event.event_type.clone(),

@@ -31,7 +31,7 @@ impl AppState {
                 "artifact.create".to_string(),
                 "mcp.call".to_string(),
             ],
-            tool_policy: json!({}),
+            tool_policy: json!({"execution_lane": "coding_sandbox"}),
             mcp_server_ids: Vec::new(),
             skill_ids: Vec::new(),
             workflow_pack_ids: Vec::new(),

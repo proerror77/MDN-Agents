@@ -2353,3 +2353,2362 @@ async fn warm_streamable_http_mcp_session_pool_reuses_handshake_and_recovers_on_
 
     server_handle.abort();
 }
+
+#[tokio::test]
+async fn wave1_a3_error_classification_graph_limits_and_warm_mcp_circuit_breaker_e2e() {
+    let _env_guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _g_hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
+
+    let wire_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let recorded_wire_args: Arc<tokio::sync::Mutex<Vec<(String, Value)>>> =
+        Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let transient_429_remaining = Arc::new(std::sync::atomic::AtomicUsize::new(1));
+    let mode = Arc::new(tokio::sync::Mutex::new("normal".to_string()));
+
+    let wc = Arc::clone(&wire_calls);
+    let rwa = Arc::clone(&recorded_wire_args);
+    let t429 = Arc::clone(&transient_429_remaining);
+    let mode_clone = Arc::clone(&mode);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind a3 mock foundry");
+    let addr = listener.local_addr().expect("a3 mock addr");
+    let endpoint_url = format!("http://{addr}/mcp");
+
+    let router = Router::new()
+        .route("/health", get(|| async { Json(json!({ "status": "ok" })) }))
+        .route(
+            "/mcp",
+            post(move |Json(payload): Json<Value>| {
+                let wc = Arc::clone(&wc);
+                let rwa = Arc::clone(&rwa);
+                let t429 = Arc::clone(&t429);
+                let mode_clone = Arc::clone(&mode_clone);
+                async move {
+                    let method = payload
+                        .get("method")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let id = payload.get("id").cloned().unwrap_or(json!(1));
+                    let current_mode = mode_clone.lock().await.clone();
+
+                    if method == "notifications/initialized" {
+                        return StatusCode::ACCEPTED.into_response();
+                    }
+                    if method == "initialize" {
+                        if current_mode == "init_503" {
+                            wc.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            return (StatusCode::SERVICE_UNAVAILABLE, "foundry down")
+                                .into_response();
+                        }
+                        if current_mode == "init_429" {
+                            wc.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            return (
+                                StatusCode::TOO_MANY_REQUESTS,
+                                [(axum::http::header::RETRY_AFTER, "2")],
+                                Json(json!({
+                                    "error": {
+                                        "code": "RATE_LIMITED",
+                                        "message": "init rate limited",
+                                        "retryable": true,
+                                        "retryAfterMs": 1200
+                                    }
+                                })),
+                            )
+                                .into_response();
+                        }
+                        return (
+                            StatusCode::OK,
+                            [("mcp-session-id", "a3-warm-sess-1")],
+                            Json(json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "protocolVersion": "2025-06-18",
+                                    "capabilities": { "tools": {} },
+                                    "serverInfo": { "name": "a3-mock-foundry", "version": "1.0.0" }
+                                }
+                            })),
+                        )
+                            .into_response();
+                    }
+
+                    if method == "tools/call" {
+                        wc.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let tool_name = payload["params"]["name"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_string();
+                        let args = payload["params"]["arguments"].clone();
+                        rwa.lock().await.push((tool_name.clone(), args.clone()));
+
+                        match current_mode.as_str() {
+                            "transient_429" => {
+                                if t429.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) > 0 {
+                                    return (
+                                        StatusCode::TOO_MANY_REQUESTS,
+                                        Json(json!({
+                                            "error": {
+                                                "code": "RATE_LIMITED",
+                                                "message": "transient burst",
+                                                "retryable": true,
+                                                "retryAfterMs": 60
+                                            }
+                                        })),
+                                    )
+                                        .into_response();
+                                }
+                            }
+                            "persistent_429_long" => {
+                                return (
+                                    StatusCode::TOO_MANY_REQUESTS,
+                                    [(axum::http::header::RETRY_AFTER, "999999")],
+                                    Json(json!({
+                                        "error": {
+                                            "code": "RATE_LIMITED",
+                                            "message": "quota exhausted",
+                                            "retryable": true,
+                                            "retryAfter": 999999
+                                        }
+                                    })),
+                                )
+                                    .into_response();
+                            }
+                            "conflict_409" => {
+                                return (
+                                    StatusCode::CONFLICT,
+                                    Json(json!({
+                                        "error": {
+                                            "code": "CONFLICT",
+                                            "message": "stale revision conflict"
+                                        }
+                                    })),
+                                )
+                                    .into_response();
+                            }
+                            "object_set_limit_409" => {
+                                return (
+                                    StatusCode::CONFLICT,
+                                    Json(json!({
+                                        "error": {
+                                            "code": "OBJECT_SET_LIMIT_EXCEEDED",
+                                            "message": "graph fan-out exceeded 10000 objects",
+                                            "limit": 10000
+                                        }
+                                    })),
+                                )
+                                    .into_response();
+                            }
+                            "paginated_graph" => {
+                                return Json(json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "structuredContent": {
+                                            "items": [{"type": "Opportunity", "id": "opp-1"}],
+                                            "hasMore": true,
+                                            "nextCursor": "cursor-page-2"
+                                        },
+                                        "isError": false
+                                    }
+                                }))
+                                .into_response();
+                            }
+                            "client_400" => {
+                                return (
+                                    StatusCode::BAD_REQUEST,
+                                    Json(json!({
+                                        "error": {
+                                            "code": "VALIDATION_ERROR",
+                                            "message": "invalid filter syntax"
+                                        }
+                                    })),
+                                )
+                                    .into_response();
+                            }
+                            "infra_503" => {
+                                return (StatusCode::SERVICE_UNAVAILABLE, "upstream overloaded")
+                                    .into_response();
+                            }
+                            "slow_timeout" => {
+                                tokio::time::sleep(Duration::from_secs(3)).await;
+                                return StatusCode::OK.into_response();
+                            }
+                            _ => {}
+                        }
+
+                        return Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "structuredContent": {
+                                    "ok": true,
+                                    "tool": tool_name,
+                                    "echo_args": args
+                                },
+                                "isError": false
+                            }
+                        }))
+                        .into_response();
+                    }
+
+                    StatusCode::BAD_REQUEST.into_response()
+                }
+            }),
+        );
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    crate::mcp_circuit_breaker::global_warm_mcp_circuit_breaker().reset_endpoint(&endpoint_url);
+
+    let cfg = crate::mcp_gateway::StreamableHttpMcpServerConfig::from_config(&json!({
+        "endpoint": endpoint_url,
+        "health_url": format!("http://{addr}/health"),
+        "timeout_seconds": 1,
+        "pinned_ontology": "OperationForge",
+        "circuit_breaker": {
+            "failure_threshold": 3,
+            "open_cooldown_ms": 120,
+            "half_open_max_probes": 1
+        }
+    }))
+    .expect("valid a3 server config");
+    let trace = crate::mcp_gateway::StreamableHttpMcpTraceContext::default();
+
+    // 1. Unbounded graph traversal omits `limit` -> Agents injects bounded default `limit` on wire;
+    //    over-limit value is clamped to platform max!
+    let follow_resp = crate::mcp_gateway::call_streamable_http_mcp_tool(
+        cfg.clone(),
+        "ontology_follow_links",
+        &json!({ "object": { "type": "Account", "id": "acc-1" }, "link": "hasOpportunities" }),
+        None,
+        &trace,
+    )
+    .await
+    .expect("follow_links should succeed");
+    assert_eq!(follow_resp.result["echo_args"]["limit"], json!(50));
+
+    let explore_resp = crate::mcp_gateway::call_streamable_http_mcp_tool(
+        cfg.clone(),
+        "ontology_explore_graph",
+        &json!({ "object": { "type": "Account", "id": "acc-1" }, "limit": 50000 }),
+        None,
+        &trace,
+    )
+    .await
+    .expect("explore_graph should clamp limit");
+    assert_eq!(explore_resp.result["echo_args"]["limit"], json!(150));
+
+    let query_resp = crate::mcp_gateway::call_streamable_http_mcp_tool(
+        cfg.clone(),
+        "query_ontology",
+        &json!({ "query": { "type": "Account" } }),
+        None,
+        &trace,
+    )
+    .await
+    .expect("query_ontology should inject query.limit");
+    assert_eq!(query_resp.result["echo_args"]["query"]["limit"], json!(50));
+    assert!(query_resp.result["echo_args"].get("limit").is_none());
+
+    // 2. Transient 429 RATE_LIMITED with retryAfterMs=60 honors backoff and succeeds transparently.
+    *mode.lock().await = "transient_429".to_string();
+    let t_start = std::time::Instant::now();
+    let retry_ok = crate::mcp_gateway::call_streamable_http_mcp_tool(
+        cfg.clone(),
+        "query_ontology",
+        &json!({ "query": { "type": "Account" } }),
+        None,
+        &trace,
+    )
+    .await
+    .expect("transient 429 should succeed after bounded retryAfter backoff");
+    assert!(
+        t_start.elapsed() >= Duration::from_millis(45),
+        "must honor bounded retryAfterMs backoff"
+    );
+    assert_eq!(retry_ok.result["ok"], json!(true));
+
+    // Persistent 429 with huge Retry-After -> capped safely, NOT OutcomeUnknown, does NOT stall worker!
+    *mode.lock().await = "persistent_429_long".to_string();
+    let t_long = std::time::Instant::now();
+    let rate_err = crate::mcp_gateway::call_streamable_http_mcp_tool(
+        cfg.clone(),
+        "apply_ontology_action",
+        &json!({ "action": "AdvanceStage" }),
+        None,
+        &trace,
+    )
+    .await
+    .expect_err("persistent 429 must fail deterministically");
+    assert!(
+        t_long.elapsed() < Duration::from_secs(1),
+        "long Retry-After must fail fast without stalling worker"
+    );
+    assert_eq!(rate_err.status, StatusCode::TOO_MANY_REQUESTS);
+    assert!(
+        rate_err.execution_outcome_known,
+        "429 must NEVER be OutcomeUnknown"
+    );
+    assert!(rate_err.execution_retry_safe);
+    assert_eq!(rate_err.error_code.as_deref(), Some("RATE_LIMITED"));
+    assert_eq!(
+        rate_err.retry_after_ms,
+        Some(crate::foundry_error::DEFAULT_MAX_FOUNDRY_RETRY_AFTER_MS)
+    );
+
+    // 3. 409 CONFLICT -> deterministic failure, NOT OutcomeUnknown;
+    //    409 OBJECT_SET_LIMIT_EXCEEDED on graph traversal -> graceful degradation (truncated: true);
+    //    Paginated 200 graph response -> enriched with truncated: true, applied_limit, next_cursor, narrowing_hint!
+    *mode.lock().await = "conflict_409".to_string();
+    let conflict_err = crate::mcp_gateway::call_streamable_http_mcp_tool(
+        cfg.clone(),
+        "apply_ontology_action",
+        &json!({ "action": "AdvanceStage" }),
+        None,
+        &trace,
+    )
+    .await
+    .expect_err("409 CONFLICT on action must fail deterministically");
+    assert_eq!(conflict_err.status, StatusCode::CONFLICT);
+    assert!(
+        conflict_err.execution_outcome_known,
+        "409 must NEVER be OutcomeUnknown"
+    );
+    assert!(!conflict_err.execution_retry_safe);
+    assert_eq!(conflict_err.error_code.as_deref(), Some("CONFLICT"));
+
+    *mode.lock().await = "object_set_limit_409".to_string();
+    let degraded = crate::mcp_gateway::call_streamable_http_mcp_tool(
+        cfg.clone(),
+        "ontology_follow_links",
+        &json!({ "object": { "type": "Account", "id": "acc-1" }, "link": "hasOpportunities" }),
+        None,
+        &trace,
+    )
+    .await
+    .expect("OBJECT_SET_LIMIT_EXCEEDED on graph traversal must degrade gracefully");
+    assert_eq!(degraded.result["truncated"], json!(true));
+    assert_eq!(degraded.result["degraded"], json!(true));
+    assert_eq!(
+        degraded.result["reason"],
+        json!("OBJECT_SET_LIMIT_EXCEEDED")
+    );
+    assert_eq!(degraded.result["applied_limit"], json!(50));
+    assert_eq!(degraded.result["upstream_limit"], json!(10000));
+    assert!(degraded.result["narrowing_hint"].is_string());
+
+    *mode.lock().await = "paginated_graph".to_string();
+    let paginated = crate::mcp_gateway::call_streamable_http_mcp_tool(
+        cfg.clone(),
+        "ontology_follow_links",
+        &json!({ "object": { "type": "Account", "id": "acc-1" }, "link": "hasOpportunities" }),
+        None,
+        &trace,
+    )
+    .await
+    .expect("paginated graph traversal should succeed");
+    assert_eq!(paginated.result["truncated"], json!(true));
+    assert_eq!(paginated.result["applied_limit"], json!(50));
+    assert_eq!(paginated.result["next_cursor"], json!("cursor-page-2"));
+    assert!(paginated.result["narrowing_hint"].is_string());
+
+    // 4. Warm MCP Circuit Breaker:
+    //    Multiple 4xx business errors (400/409/429) must NEVER trip the breaker!
+    *mode.lock().await = "client_400".to_string();
+    for _ in 0..5 {
+        let err = crate::mcp_gateway::call_streamable_http_mcp_tool(
+            cfg.clone(),
+            "apply_ontology_action",
+            &json!({ "action": "AdvanceStage" }),
+            None,
+            &trace,
+        )
+        .await
+        .expect_err("400 validation error expected");
+        assert!(err.execution_outcome_known);
+        assert_eq!(err.error_code.as_deref(), Some("VALIDATION_ERROR"));
+    }
+    let snap_after_4xx = crate::mcp_circuit_breaker::global_warm_mcp_circuit_breaker()
+        .snapshot_for_endpoint(&endpoint_url);
+    assert_eq!(snap_after_4xx.state, "closed");
+    assert_eq!(snap_after_4xx.consecutive_failures, 0);
+    assert!(snap_after_4xx.total_ignored_client_errors >= 5);
+
+    // 3 consecutive 503 infrastructure failures trip Closed -> Open AND remain OutcomeUnknown!
+    *mode.lock().await = "infra_503".to_string();
+    for _ in 0..3 {
+        let err = crate::mcp_gateway::call_streamable_http_mcp_tool(
+            cfg.clone(),
+            "apply_ontology_action",
+            &json!({ "action": "AdvanceStage" }),
+            None,
+            &trace,
+        )
+        .await
+        .expect_err("503 infrastructure error expected");
+        assert!(
+            !err.execution_outcome_known,
+            "503 after post-send must remain OutcomeUnknown"
+        );
+    }
+
+    // Subsequent call while Open MUST fail fast with 0 downstream wire calls and MCP_CIRCUIT_OPEN (NOT OutcomeUnknown)!
+    let calls_before_open = wire_calls.load(std::sync::atomic::Ordering::SeqCst);
+    let open_err = crate::mcp_gateway::call_streamable_http_mcp_tool(
+        cfg.clone(),
+        "apply_ontology_action",
+        &json!({ "action": "AdvanceStage" }),
+        None,
+        &trace,
+    )
+    .await
+    .expect_err("open circuit must fail fast");
+    assert_eq!(
+        wire_calls.load(std::sync::atomic::Ordering::SeqCst),
+        calls_before_open,
+        "open circuit must make 0 downstream wire calls"
+    );
+    assert_eq!(open_err.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(open_err.error_code.as_deref(), Some("MCP_CIRCUIT_OPEN"));
+    assert!(
+        open_err.execution_outcome_known,
+        "MCP_CIRCUIT_OPEN must NOT be OutcomeUnknown"
+    );
+    assert!(open_err.execution_retry_safe);
+    assert!(open_err.retry_after_ms.is_some_and(|ms| ms >= 1));
+
+    // Verify health/observability/readyz diagnostic surfaces expose the Open circuit state!
+    let mut state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    state.mcp_gateway_config = None;
+    let app = build_router(state.clone());
+    let team = create_test_team(app.clone(), None, "A3 Breaker Team", "a3-breaker-team").await;
+    let mcp_srv: McpServerRecord = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/teams/{}/mcp-servers", team.id),
+            json!({
+                "name": "a3-foundry",
+                "transport": "streamable_http",
+                "config": {
+                    "endpoint": endpoint_url,
+                    "health_url": format!("http://{addr}/health"),
+                    "timeout_seconds": 1,
+                    "pinned_ontology": "OperationForge",
+                    "circuit_breaker": {
+                        "failure_threshold": 3,
+                        "open_cooldown_ms": 120,
+                        "half_open_max_probes": 1
+                    }
+                },
+                "tool_allowlist": ["query_ontology", "ontology_follow_links", "apply_ontology_action"]
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    let srv_health: McpServerHealth = request_json(
+        app.clone(),
+        Request::builder()
+            .method("GET")
+            .uri(format!(
+                "/api/teams/{}/mcp-servers/{}/health",
+                team.id, mcp_srv.id
+            ))
+            .header("x-mdn-agents-roles", "admin")
+            .body(Body::empty())
+            .expect("health req"),
+    )
+    .await;
+    assert_eq!(srv_health.checks["circuit_breaker"]["state"], json!("open"));
+    assert!(
+        srv_health.checks["circuit_breaker"]["total_rejected_open"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1
+    );
+
+    let obs: ObservabilitySummary = request_json(
+        app.clone(),
+        Request::builder()
+            .method("GET")
+            .uri("/api/observability")
+            .header("x-mdn-agents-roles", "admin")
+            .body(Body::empty())
+            .expect("obs req"),
+    )
+    .await;
+    assert!(
+        obs.warm_mcp_circuit_breakers["open_count"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1
+    );
+
+    let (readyz_status, readyz_body) = request_value(
+        app.clone(),
+        Request::builder()
+            .method("GET")
+            .uri("/readyz")
+            .body(Body::empty())
+            .expect("readyz req"),
+    )
+    .await;
+    assert_eq!(readyz_status, StatusCode::OK);
+    let readyz_cb = &readyz_body["checks"]["warm_mcp_circuit_breakers"];
+    assert!(
+        readyz_cb["total_endpoints"].as_u64().unwrap_or(0) >= 1,
+        "readyz must expose aggregate total_endpoints: {readyz_body}"
+    );
+    assert!(
+        readyz_cb["open_count"].as_u64().unwrap_or(0) >= 1,
+        "readyz must expose aggregate open_count: {readyz_body}"
+    );
+    assert!(
+        readyz_cb.get("endpoints").is_none(),
+        "unauthenticated /readyz must NOT expose per-endpoint circuit records: {readyz_body}"
+    );
+    assert!(
+        !readyz_body.to_string().contains(&endpoint_url)
+            && !readyz_body.to_string().contains(&addr.to_string()),
+        "unauthenticated /readyz must NOT leak MCP endpoint URLs or host/port: {readyz_body}"
+    );
+    assert!(
+        obs.warm_mcp_circuit_breakers["endpoints"]
+            .as_array()
+            .is_some_and(|eps| eps.iter().any(|e| e["endpoint"] == json!(endpoint_url))),
+        "authenticated /api/observability must still expose full endpoint diagnostics"
+    );
+
+    // Wait past open_cooldown_ms (120ms) -> HalfOpen probe fails on 503 -> re-opens cleanly!
+    tokio::time::sleep(Duration::from_millis(140)).await;
+    let _probe_fail = crate::mcp_gateway::call_streamable_http_mcp_tool(
+        cfg.clone(),
+        "query_ontology",
+        &json!({ "query": { "type": "Account" } }),
+        None,
+        &trace,
+    )
+    .await
+    .expect_err("HalfOpen probe failure must re-open breaker");
+    let snap_reopened = crate::mcp_circuit_breaker::global_warm_mcp_circuit_breaker()
+        .snapshot_for_endpoint(&endpoint_url);
+    assert_eq!(snap_reopened.state, "open");
+    assert_eq!(snap_reopened.open_transitions, 2);
+
+    // Recover server, wait past cooldown -> HalfOpen probe succeeds -> transitions back to Closed!
+    *mode.lock().await = "normal".to_string();
+    tokio::time::sleep(Duration::from_millis(140)).await;
+    let recovered = crate::mcp_gateway::call_streamable_http_mcp_tool(
+        cfg.clone(),
+        "query_ontology",
+        &json!({ "query": { "type": "Account" } }),
+        None,
+        &trace,
+    )
+    .await
+    .expect("HalfOpen probe success must close circuit");
+    assert_eq!(recovered.result["ok"], json!(true));
+    let snap_closed = crate::mcp_circuit_breaker::global_warm_mcp_circuit_breaker()
+        .snapshot_for_endpoint(&endpoint_url);
+    assert_eq!(snap_closed.state, "closed");
+    assert_eq!(snap_closed.consecutive_failures, 0);
+
+    // 5. True post-send timeout -> STILL classified as OutcomeUnknown (execution_outcome_known == false)!
+    *mode.lock().await = "slow_timeout".to_string();
+    let timeout_err = crate::mcp_gateway::call_streamable_http_mcp_tool(
+        cfg.clone(),
+        "apply_ontology_action",
+        &json!({ "action": "AdvanceStage" }),
+        None,
+        &trace,
+    )
+    .await
+    .expect_err("post-send read timeout must fail");
+    assert!(
+        !timeout_err.execution_outcome_known,
+        "post-send timeout must remain OutcomeUnknown"
+    );
+
+    crate::mcp_circuit_breaker::global_warm_mcp_circuit_breaker().reset_endpoint(&endpoint_url);
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn wave1_a3_approved_execution_job_409_429_vs_transport_drop_outcome_unknown() {
+    let _env_guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _g_hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
+
+    let mode = Arc::new(tokio::sync::Mutex::new("conflict_409".to_string()));
+    let mode_clone = Arc::clone(&mode);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind a3 exec mock");
+    let addr = listener.local_addr().expect("a3 exec addr");
+    let endpoint_url = format!("http://{addr}/mcp");
+
+    let router = Router::new().route(
+        "/mcp",
+        post(move |Json(payload): Json<Value>| {
+            let mode_clone = Arc::clone(&mode_clone);
+            async move {
+                let method = payload
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let id = payload.get("id").cloned().unwrap_or(json!(1));
+                let current_mode = mode_clone.lock().await.clone();
+                if method == "notifications/initialized" {
+                    return StatusCode::ACCEPTED.into_response();
+                }
+                if method == "initialize" {
+                    if current_mode == "init_429" {
+                        return (
+                            StatusCode::TOO_MANY_REQUESTS,
+                            Json(json!({
+                                "error": {
+                                    "code": "RATE_LIMITED",
+                                    "message": "init throttled",
+                                    "retryable": true,
+                                    "retryAfterMs": 400
+                                }
+                            })),
+                        )
+                            .into_response();
+                    }
+                    return (
+                        StatusCode::OK,
+                        [("mcp-session-id", "a3-exec-sess-1")],
+                        Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "protocolVersion": "2025-06-18",
+                                "capabilities": { "tools": {} },
+                                "serverInfo": { "name": "a3-exec-mock", "version": "1.0.0" }
+                            }
+                        })),
+                    )
+                        .into_response();
+                }
+                if method == "tools/call" {
+                    match current_mode.as_str() {
+                        "conflict_409" => (
+                            StatusCode::CONFLICT,
+                            Json(json!({
+                                "error": {
+                                    "code": "CONFLICT",
+                                    "message": "concurrent edit conflict"
+                                }
+                            })),
+                        )
+                            .into_response(),
+                        "rate_limited_429" => (
+                            StatusCode::TOO_MANY_REQUESTS,
+                            Json(json!({
+                                "error": {
+                                    "code": "RATE_LIMITED",
+                                    "message": "upstream rate limit",
+                                    "retryable": true,
+                                    "retryAfter": 30
+                                }
+                            })),
+                        )
+                            .into_response(),
+                        "transport_503" => (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "gateway dropped connection",
+                        )
+                            .into_response(),
+                        _ => Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "structuredContent": { "applied": true },
+                                "isError": false
+                            }
+                        }))
+                        .into_response(),
+                    }
+                } else {
+                    StatusCode::BAD_REQUEST.into_response()
+                }
+            }
+        }),
+    );
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    crate::mcp_circuit_breaker::global_warm_mcp_circuit_breaker().reset_endpoint(&endpoint_url);
+
+    let mut state = test_state_with_worker(Arc::new(QueueBackedExecutionWorker));
+    state.mcp_gateway_config = None;
+    let app = build_router(state.clone());
+
+    let team = create_test_team(app.clone(), None, "A3 Exec Team", "a3-exec-team").await;
+    state
+        .create_provider_access(
+            team.id,
+            CreateProviderAccess {
+                provider_name: "mock".to_string(),
+                model_allowlist: vec!["mock-1".to_string()],
+            },
+        )
+        .await
+        .expect("grant mock provider access");
+    let agent: Agent = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/agents",
+            json!({
+                "team_id": team.id,
+                "name": "A3 Exec Agent",
+                "kind": "worker",
+                "provider": "mock",
+                "model": "mock-1",
+                "system_prompt": "Execute governed Foundry actions",
+                "tools": ["mcp.call"]
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    let _: McpServerRecord = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/teams/{}/mcp-servers", team.id),
+            json!({
+                "name": "a3-exec-foundry",
+                "transport": "streamable_http",
+                "config": {
+                    "endpoint": endpoint_url,
+                    "timeout_seconds": 5,
+                    "pinned_ontology": "OperationForge",
+                    "circuit_breaker": {
+                        "failure_threshold": 5,
+                        "open_cooldown_ms": 200,
+                        "half_open_max_probes": 1
+                    }
+                },
+                "tool_allowlist": ["apply_ontology_action"]
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    let wf_def: Value = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/workflow-definitions",
+            json!({
+                "name": "A3 Commit Write Workflow",
+                "entrypoint": format!("a3-commit-{}", Uuid::new_v4()),
+                "trigger_type": "manual",
+                "default_agent_id": agent.id,
+                "handoff_rules": {
+                    "root_task_grant": {
+                        "tool_scope": { "read": [], "write": [], "external_write": ["mcp.call"] },
+                        "connector_scope": {
+                            "mode": "commit_write",
+                            "allowed_connector_ids": ["a3-exec-foundry"],
+                            "allowed_tool_names": ["apply_ontology_action"],
+                            "tenant_scope": {},
+                            "side_effect_classes": ["account_mutation"]
+                        },
+                        "approval_policy": {
+                            "ontology_read_before_action_override": {
+                                "enabled": true,
+                                "reason": "a3_execution_job_error_classification_test"
+                            }
+                        },
+                        "external_effects": {
+                            "publish": false,
+                            "payment": false,
+                            "external_message": false,
+                            "account_mutation": true,
+                            "ad_spend_mutation": false
+                        }
+                    }
+                },
+                "release_state": "released"
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    let wf_run: WorkflowRun = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/workflow-runs",
+            json!({ "workflow_definition_id": wf_def["id"] }),
+            &[
+                ("x-mdn-agents-roles", "operator"),
+                ("x-mdn-agents-subject", "requester-alice"),
+            ],
+        ),
+    )
+    .await;
+    let root_grant_id = wf_run.root_task_grant_id.expect("root task grant");
+
+    let enqueue_approved_action = |req_id: String| {
+        let app = app.clone();
+        let state = state.clone();
+        let session_id = wf_run.primary_session_id;
+        async move {
+            let (st, body) = request_value(
+                app.clone(),
+                json_request_with_headers(
+                    "POST",
+                    "/api/tools/mcp.call/execute",
+                    json!({
+                        "session_id": session_id,
+                        "task_grant_id": root_grant_id,
+                        "args": {
+                            "server": "a3-exec-foundry",
+                            "tool": "apply_ontology_action",
+                            "args": {
+                                "action": "AdvanceStage",
+                                "requestId": req_id
+                            }
+                        }
+                    }),
+                    &[
+                        ("x-mdn-agents-roles", "operator"),
+                        ("x-mdn-agents-subject", "requester-alice"),
+                    ],
+                ),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "tool request failed: {body}");
+            let approval_id =
+                Uuid::parse_str(body["approval_id"].as_str().expect("approval_id")).expect("uuid");
+            let (approve_st, approve_body) = request_value(
+                app.clone(),
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/approvals/{approval_id}/approve"))
+                    .header("x-mdn-agents-roles", "admin")
+                    .header("x-mdn-agents-subject", "approver-bob")
+                    .body(Body::empty())
+                    .expect("approve req"),
+            )
+            .await;
+            assert_eq!(approve_st, StatusCode::OK, "approve failed: {approve_body}");
+            state
+                .execution_queue
+                .list_for_session(session_id)
+                .await
+                .expect("jobs")
+                .into_iter()
+                .find(|job| job.approval_id == approval_id)
+                .expect("execution job for approval")
+        }
+    };
+
+    // Case 1: 409 CONFLICT -> ExecutionJobStatus::Failed (NEVER OutcomeUnknown) + structured tool.error!
+    *mode.lock().await = "conflict_409".to_string();
+    let job_409 = enqueue_approved_action("req-409".to_string()).await;
+    let _ = crate::worker_execution_runtime::run_execution_job_with_lease_renewal(
+        &state,
+        job_409.id,
+        "worker-a3-1",
+    )
+    .await;
+    let settled_409 = state
+        .execution_queue
+        .get(job_409.id)
+        .await
+        .expect("job 409");
+    assert_eq!(
+        settled_409.status,
+        ExecutionJobStatus::Failed,
+        "HTTP 409 CONFLICT must settle as Failed, NEVER OutcomeUnknown"
+    );
+    let tc_409 = state
+        .get_tool_call(job_409.tool_call_id)
+        .await
+        .expect("tc 409");
+    assert_eq!(tc_409.status, "failed");
+    assert_eq!(
+        tc_409.error.as_ref().and_then(|e| e["code"].as_str()),
+        Some("CONFLICT")
+    );
+
+    // Case 2: 429 RATE_LIMITED -> ExecutionJobStatus::Failed (NEVER OutcomeUnknown) + structured code=RATE_LIMITED!
+    *mode.lock().await = "rate_limited_429".to_string();
+    let job_429 = enqueue_approved_action("req-429".to_string()).await;
+    let _ = crate::worker_execution_runtime::run_execution_job_with_lease_renewal(
+        &state,
+        job_429.id,
+        "worker-a3-1",
+    )
+    .await;
+    let settled_429 = state
+        .execution_queue
+        .get(job_429.id)
+        .await
+        .expect("job 429");
+    assert_eq!(
+        settled_429.status,
+        ExecutionJobStatus::Failed,
+        "HTTP 429 RATE_LIMITED must NEVER settle as OutcomeUnknown"
+    );
+    let tc_429 = state
+        .get_tool_call(job_429.tool_call_id)
+        .await
+        .expect("tc 429");
+    assert_eq!(
+        tc_429.error.as_ref().and_then(|e| e["code"].as_str()),
+        Some("RATE_LIMITED")
+    );
+    assert!(
+        tc_429
+            .error
+            .as_ref()
+            .and_then(|e| e["retry_after_ms"].as_u64())
+            .is_some_and(|ms| ms > 0)
+    );
+
+    // Case 3: Post-send 503/transport drop -> MUST REMAIN ExecutionJobStatus::OutcomeUnknown!
+    *mode.lock().await = "transport_503".to_string();
+    let job_503 = enqueue_approved_action("req-503".to_string()).await;
+    let _ = crate::worker_execution_runtime::run_execution_job_with_lease_renewal(
+        &state,
+        job_503.id,
+        "worker-a3-1",
+    )
+    .await;
+    let settled_503 = state
+        .execution_queue
+        .get(job_503.id)
+        .await
+        .expect("job 503");
+    assert_eq!(
+        settled_503.status,
+        ExecutionJobStatus::OutcomeUnknown,
+        "true post-send 503 transport uncertainty MUST REMAIN OutcomeUnknown"
+    );
+    let events = state
+        .list_events(wf_run.primary_session_id)
+        .await
+        .expect("events");
+    assert!(events.iter().any(|ev| {
+        ev.event_type == "execution.outcome_unknown"
+            && ev.payload["execution_job_id"] == json!(job_503.id)
+    }));
+
+    crate::mcp_circuit_breaker::global_warm_mcp_circuit_breaker().reset_endpoint(&endpoint_url);
+    server_handle.abort();
+}
+
+#[tokio::test]
+#[ignore = "requires live postgres MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_wave1_a3_execution_job_429_retry_after_backoff() {
+    let _env_guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let database_url = std::env::var("MDN_AGENTS_TEST_POSTGRES_URL")
+        .expect("MDN_AGENTS_TEST_POSTGRES_URL is required");
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(8)
+        .connect(&database_url)
+        .await
+        .expect("connect test postgres");
+    run_migrations(&pool).await.expect("run migrations");
+    let mut state = test_state_with_worker(Arc::new(QueueBackedExecutionWorker));
+    seed_demo_tenant(&pool, state.tenant_id)
+        .await
+        .expect("seed tenant");
+    state.store = StoreBackend::Postgres(pool.clone());
+    state.execution_queue = ExecutionQueue::postgres(pool.clone(), state.tenant_id);
+    state.seed_demo_agent().await.expect("seed demo agent");
+    let agent = state
+        .list_agents()
+        .await
+        .expect("agents")
+        .into_iter()
+        .next()
+        .expect("agent");
+    let session = state
+        .create_session(CreateSession {
+            agent_id: agent.id,
+            environment_id: None,
+            title: "postgres wave1 a3 retry_after".to_string(),
+            message: None,
+        })
+        .await
+        .expect("session");
+
+    let approval_id = Uuid::new_v4();
+    let tool_call_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO tool_calls (id, tenant_id, session_id, tool_name, args, status, risk_level, policy_decision)
+         VALUES ($1, $2, $3, 'mcp.call', '{}'::jsonb, 'waiting_approval', 'high', '{}'::jsonb)",
+    )
+    .bind(tool_call_id)
+    .bind(state.tenant_id)
+    .bind(session.id)
+    .execute(&pool)
+    .await
+    .expect("insert tool_call");
+    sqlx::query(
+        "INSERT INTO approvals (id, tenant_id, session_id, tool_call_id, action, risk_level, reason, status)
+         VALUES ($1, $2, $3, $4, 'mcp.call', 'high', 'test', 'approved')",
+    )
+    .bind(approval_id)
+    .bind(state.tenant_id)
+    .bind(session.id)
+    .bind(tool_call_id)
+    .execute(&pool)
+    .await
+    .expect("insert approval");
+
+    let job = state
+        .execution_queue
+        .enqueue(crate::execution_queue::ExecutionJobRequest {
+            session_id: session.id,
+            environment_id: None,
+            approval_id,
+            tool_call_id,
+            tool_name: "mcp.call".to_string(),
+            max_attempts: Some(3),
+        })
+        .await
+        .expect("enqueue pg job");
+
+    // Simulate pre-commit 429 RATE_LIMITED / MCP_CIRCUIT_OPEN with explicit retry_after_ms=450 in finalization_details!
+    let claimed = state
+        .execution_queue
+        .start(job.id, "worker-a3-pg")
+        .await
+        .expect("start pg job");
+    let finalizing = state
+        .execution_queue
+        .begin_finalizing_started(
+            claimed.id,
+            "worker-a3-pg",
+            claimed.claim_generation,
+            Some("MCP tool query_ontology failed (RATE_LIMITED)"),
+            json!({
+                "stage": "tool_precommit_validation",
+                "error_code": "RATE_LIMITED",
+                "retry_after_ms": 450
+            }),
+        )
+        .await
+        .expect("begin finalizing");
+    let before = Utc::now();
+    let requeued = state
+        .execution_queue
+        .finish_finalizing_started(
+            finalizing.id,
+            "worker-a3-pg",
+            finalizing.claim_generation,
+            true,
+        )
+        .await
+        .expect("finish finalizing retryable with retry_after_ms");
+    assert_eq!(requeued.status, ExecutionJobStatus::Queued);
+    let available_at = requeued
+        .available_at
+        .expect("Postgres retry_after_ms must populate future available_at");
+    let delta_ms = available_at
+        .signed_duration_since(before)
+        .num_milliseconds();
+    assert!(
+        (200..=3000).contains(&delta_ms),
+        "expected bounded retry_after_ms backoff (~450ms), got {delta_ms}ms"
+    );
+
+    // Premature claim before available_at must fail closed in Postgres.
+    assert!(
+        state
+            .execution_queue
+            .start(requeued.id, "worker-a3-pg-2")
+            .await
+            .is_err(),
+        "premature claim before retry_after available_at must be rejected"
+    );
+
+    tokio::time::sleep(Duration::from_millis(550)).await;
+    let reclaimed = state
+        .execution_queue
+        .start(requeued.id, "worker-a3-pg-2")
+        .await
+        .expect("claim must succeed after retry_after_ms elapses");
+    assert_eq!(reclaimed.status, ExecutionJobStatus::Running);
+    assert!(reclaimed.available_at.is_none());
+}
+
+#[tokio::test]
+async fn wave1_a3_semantic_source_sync_rejects_degraded_object_set_limit_without_marking_stale() {
+    let _env_guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _g_hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
+
+    let return_limit_409 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = Arc::clone(&return_limit_409);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind sync degrade mock");
+    let addr = listener.local_addr().expect("addr");
+    let endpoint_url = format!("http://{addr}/mcp");
+
+    let router = Router::new().route(
+        "/mcp",
+        post(move |Json(payload): Json<Value>| {
+            let flag = Arc::clone(&flag);
+            async move {
+                let method = payload
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let id = payload.get("id").cloned().unwrap_or(json!(1));
+                match method {
+                    "initialize" => (
+                        StatusCode::OK,
+                        [("mcp-session-id", "sync-degrade-sess-1")],
+                        Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "protocolVersion": "2025-06-18",
+                                "capabilities": { "tools": {} },
+                                "serverInfo": { "name": "sync-mock", "version": "1.0.0" }
+                            }
+                        })),
+                    )
+                        .into_response(),
+                    "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
+                    "tools/call" => {
+                        if flag.load(std::sync::atomic::Ordering::SeqCst) {
+                            return (
+                                StatusCode::CONFLICT,
+                                Json(json!({
+                                    "error": {
+                                        "code": "OBJECT_SET_LIMIT_EXCEEDED",
+                                        "message": "query_ontology exceeded 10000 object limit",
+                                        "limit": 10000
+                                    }
+                                })),
+                            )
+                                .into_response();
+                        }
+                        Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "structuredContent": {
+                                    "releaseId": "rel-v1",
+                                    "items": [
+                                        {
+                                            "ref": { "type": "Opportunity", "id": "opp-1" },
+                                            "revision": 1,
+                                            "properties": { "name": "Alpha Deal", "stage": "Qualified" }
+                                        },
+                                        {
+                                            "ref": { "type": "Opportunity", "id": "opp-2" },
+                                            "revision": 2,
+                                            "properties": { "name": "Beta Deal", "stage": "Proposal" }
+                                        }
+                                    ]
+                                },
+                                "isError": false
+                            }
+                        }))
+                        .into_response()
+                    }
+                    _ => StatusCode::BAD_REQUEST.into_response(),
+                }
+            }
+        }),
+    );
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    crate::mcp_circuit_breaker::global_warm_mcp_circuit_breaker().reset_endpoint(&endpoint_url);
+
+    let mut state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    state.mcp_gateway_config = None;
+    let app = build_router(state.clone());
+
+    let team = create_test_team(app.clone(), None, "A3 Sync Team", "a3-sync-team").await;
+    let mcp_srv: McpServerRecord = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/teams/{}/mcp-servers", team.id),
+            json!({
+                "name": "a3-sync-foundry",
+                "transport": "streamable_http",
+                "config": {
+                    "endpoint": endpoint_url,
+                    "timeout_seconds": 5,
+                    "pinned_ontology": "OperationForge"
+                },
+                "tool_allowlist": ["query_ontology"]
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    let source: SemanticSource = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/semantic-sources",
+            json!({
+                "source_type": "mcp_source",
+                "source_uri": format!("mcp://a3-sync-foundry/{}", mcp_srv.id),
+                "display_name": "A3 Sync Source",
+                "owner_type": "team",
+                "owner_id": team.id
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+
+    // 1. Initial sync projects 2 active objects cleanly.
+    let (sync1_status, sync1) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/semantic-sources/{}/sync-foundry", source.id),
+            json!({
+                "mcp_server_id": mcp_srv.id,
+                "object_type": "Opportunity",
+                "where": {},
+                "mark_missing_stale": true
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(sync1_status, StatusCode::OK, "initial sync failed: {sync1}");
+    assert_eq!(sync1["created_count"], json!(2));
+    assert!(sync1["source"]["last_ingested_at"].is_string());
+    let before_objects = state.list_semantic_objects().await.expect("objects before");
+    let before_source = state
+        .get_semantic_source(source.id)
+        .await
+        .expect("source before");
+    let before_snapshot: Vec<(Uuid, String, String, Value, chrono::DateTime<Utc>)> = before_objects
+        .iter()
+        .filter(|o| o.source_id == Some(source.id))
+        .map(|o| {
+            (
+                o.id,
+                o.status.clone(),
+                o.freshness.clone(),
+                o.provenance.clone(),
+                o.updated_at,
+            )
+        })
+        .collect();
+    assert_eq!(before_snapshot.len(), 2);
+    assert!(
+        before_snapshot
+            .iter()
+            .all(|(_, st, fr, _, _)| st == "active" && fr == "current")
+    );
+
+    // 2. Flip Foundry to return 409 OBJECT_SET_LIMIT_EXCEEDED -> sync MUST fail closed (409)
+    //    and MUST NOT mark existing objects stale or advance source freshness timestamps!
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    return_limit_409.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (sync2_status, sync2_body) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/semantic-sources/{}/sync-foundry", source.id),
+            json!({
+                "mcp_server_id": mcp_srv.id,
+                "object_type": "Opportunity",
+                "where": {},
+                "mark_missing_stale": true
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(
+        sync2_status,
+        StatusCode::CONFLICT,
+        "degraded OBJECT_SET_LIMIT_EXCEEDED must fail closed in semantic-source sync: {sync2_body}"
+    );
+    assert_eq!(sync2_body["code"], json!("OBJECT_SET_LIMIT_EXCEEDED"));
+
+    let after_source = state
+        .get_semantic_source(source.id)
+        .await
+        .expect("source after");
+    assert_eq!(
+        after_source.last_ingested_at, before_source.last_ingested_at,
+        "failed degraded sync must NOT advance source last_ingested_at"
+    );
+    assert_eq!(
+        after_source.freshness, before_source.freshness,
+        "failed degraded sync must NOT advance source freshness metadata"
+    );
+    let after_objects = state.list_semantic_objects().await.expect("objects after");
+    let after_snapshot: Vec<(Uuid, String, String, Value, chrono::DateTime<Utc>)> = after_objects
+        .iter()
+        .filter(|o| o.source_id == Some(source.id))
+        .map(|o| {
+            (
+                o.id,
+                o.status.clone(),
+                o.freshness.clone(),
+                o.provenance.clone(),
+                o.updated_at,
+            )
+        })
+        .collect();
+    assert_eq!(
+        after_snapshot, before_snapshot,
+        "existing projected objects must remain active and fresh with identical provenance/timestamps"
+    );
+
+    crate::mcp_circuit_breaker::global_warm_mcp_circuit_breaker().reset_endpoint(&endpoint_url);
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn wave1_a3_streamable_http_session_init_does_not_reset_tool_call_failure_streak() {
+    let _env_guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _g_hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
+
+    let init_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let tool_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let fail_tools = Arc::new(std::sync::atomic::AtomicBool::new(true));
+
+    let ic = Arc::clone(&init_calls);
+    let tc = Arc::clone(&tool_calls);
+    let ft = Arc::clone(&fail_tools);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind session breaker mock");
+    let addr = listener.local_addr().expect("addr");
+    let endpoint_url = format!("http://{addr}/mcp");
+
+    let router = Router::new().route(
+        "/mcp",
+        post(move |Json(payload): Json<Value>| {
+            let ic = Arc::clone(&ic);
+            let tc = Arc::clone(&tc);
+            let ft = Arc::clone(&ft);
+            async move {
+                let method = payload
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let id = payload.get("id").cloned().unwrap_or(json!(1));
+                match method {
+                    "initialize" => {
+                        let n = ic.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                        (
+                            StatusCode::OK,
+                            [("mcp-session-id", format!("fresh-sess-{n}"))],
+                            Json(json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "protocolVersion": "2025-06-18",
+                                    "capabilities": { "tools": {} },
+                                    "serverInfo": { "name": "session-mock", "version": "1.0.0" }
+                                }
+                            })),
+                        )
+                            .into_response()
+                    }
+                    "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
+                    "tools/call" => {
+                        tc.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        if ft.load(std::sync::atomic::Ordering::SeqCst) {
+                            return (StatusCode::SERVICE_UNAVAILABLE, "backend query down")
+                                .into_response();
+                        }
+                        Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "structuredContent": { "items": [] },
+                                "isError": false
+                            }
+                        }))
+                        .into_response()
+                    }
+                    _ => StatusCode::BAD_REQUEST.into_response(),
+                }
+            }
+        }),
+    );
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    crate::mcp_circuit_breaker::global_warm_mcp_circuit_breaker().reset_endpoint(&endpoint_url);
+
+    let cfg = crate::mcp_gateway::StreamableHttpMcpServerConfig::from_config(&json!({
+        "endpoint": endpoint_url,
+        "timeout_seconds": 2,
+        "pinned_ontology": "OperationForge",
+        "circuit_breaker": {
+            "failure_threshold": 3,
+            "open_cooldown_ms": 120,
+            "half_open_max_probes": 1
+        }
+    }))
+    .expect("valid cfg");
+    let trace = crate::mcp_gateway::StreamableHttpMcpTraceContext::default();
+
+    // 3 fresh StreamableHttpMcpSession::open (200) -> call_tool (503) cycles MUST trip breaker to Open!
+    for expected_failures in 1..=3u32 {
+        let mut session =
+            crate::mcp_gateway::StreamableHttpMcpSession::open(cfg.clone(), None, &trace)
+                .await
+                .expect("initialize returns 200 before breaker trips");
+        let err = session
+            .call_tool(
+                "query_ontology",
+                &json!({ "query": { "type": "Opportunity" } }),
+                None,
+                &trace,
+            )
+            .await
+            .expect_err("tools/call must fail with 503");
+        assert!(!err.execution_outcome_known);
+        session.teardown(None, &trace).await;
+
+        let snap = crate::mcp_circuit_breaker::global_warm_mcp_circuit_breaker()
+            .snapshot_for_endpoint(&endpoint_url);
+        assert_eq!(snap.consecutive_failures, expected_failures);
+        if expected_failures < 3 {
+            assert_eq!(snap.state, "closed");
+        } else {
+            assert_eq!(snap.state, "open");
+        }
+    }
+
+    // 4th StreamableHttpMcpSession::open MUST fail fast with MCP_CIRCUIT_OPEN and 0 wire calls!
+    let inits_before_open = init_calls.load(std::sync::atomic::Ordering::SeqCst);
+    let tools_before_open = tool_calls.load(std::sync::atomic::Ordering::SeqCst);
+    let open_err = crate::mcp_gateway::StreamableHttpMcpSession::open(cfg.clone(), None, &trace)
+        .await
+        .err()
+        .expect("open breaker must reject new session immediately");
+    assert_eq!(open_err.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(open_err.error_code.as_deref(), Some("MCP_CIRCUIT_OPEN"));
+    assert!(open_err.execution_outcome_known);
+    assert_eq!(
+        init_calls.load(std::sync::atomic::Ordering::SeqCst),
+        inits_before_open,
+        "open breaker must make 0 initialize calls"
+    );
+    assert_eq!(
+        tool_calls.load(std::sync::atomic::Ordering::SeqCst),
+        tools_before_open,
+        "open breaker must make 0 tools/call wire calls"
+    );
+
+    // Wait past cooldown -> HalfOpen probe: initialize=200 alone MUST NOT close breaker;
+    // failing tools/call=503 MUST re-open it!
+    tokio::time::sleep(Duration::from_millis(140)).await;
+    let mut half_open_sess =
+        crate::mcp_gateway::StreamableHttpMcpSession::open(cfg.clone(), None, &trace)
+            .await
+            .expect("HalfOpen probe initialize admitted");
+    let snap_mid_probe = crate::mcp_circuit_breaker::global_warm_mcp_circuit_breaker()
+        .snapshot_for_endpoint(&endpoint_url);
+    assert_eq!(
+        snap_mid_probe.state, "half_open",
+        "initialize=200 alone must NOT close HalfOpen breaker before tools/call succeeds"
+    );
+    let _ = half_open_sess
+        .call_tool(
+            "query_ontology",
+            &json!({ "query": { "type": "Opportunity" } }),
+            None,
+            &trace,
+        )
+        .await
+        .expect_err("HalfOpen probe tools/call 503 fails");
+    half_open_sess.teardown(None, &trace).await;
+    let snap_reopened = crate::mcp_circuit_breaker::global_warm_mcp_circuit_breaker()
+        .snapshot_for_endpoint(&endpoint_url);
+    assert_eq!(snap_reopened.state, "open");
+    assert_eq!(snap_reopened.open_transitions, 2);
+
+    // Recover tools/call -> wait past cooldown -> probe succeeds -> Closed!
+    fail_tools.store(false, std::sync::atomic::Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(140)).await;
+    let mut recover_sess =
+        crate::mcp_gateway::StreamableHttpMcpSession::open(cfg.clone(), None, &trace)
+            .await
+            .expect("recovery probe session opens");
+    let ok = recover_sess
+        .call_tool(
+            "query_ontology",
+            &json!({ "query": { "type": "Opportunity" } }),
+            None,
+            &trace,
+        )
+        .await
+        .expect("recovery tools/call succeeds");
+    assert_eq!(ok.result["items"], json!([]));
+    recover_sess.teardown(None, &trace).await;
+    let snap_closed = crate::mcp_circuit_breaker::global_warm_mcp_circuit_breaker()
+        .snapshot_for_endpoint(&endpoint_url);
+    assert_eq!(snap_closed.state, "closed");
+    assert_eq!(snap_closed.consecutive_failures, 0);
+
+    crate::mcp_circuit_breaker::global_warm_mcp_circuit_breaker().reset_endpoint(&endpoint_url);
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn wave1_a3_stalled_error_response_body_enforces_remaining_deadline() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let _env_guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _g_hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
+
+    async fn spawn_stalled_header_server(
+        raw_response_headers: &'static str,
+    ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stalled server");
+        let addr = listener.local_addr().expect("stalled addr");
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = socket.read(&mut buf).await;
+                    let _ = socket.write_all(raw_response_headers.as_bytes()).await;
+                    let _ = socket.flush().await;
+                    // Hold socket open without sending the declared Content-Length body!
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                });
+            }
+        });
+        (addr, handle)
+    }
+
+    // 1. HttpMcpGatewayClient::call with stalled HTTP 429 body returns promptly within 1s deadline
+    //    and falls back to deterministic HTTP 429 + Retry-After header classification!
+    let (addr_429, handle_429) = spawn_stalled_header_server(
+        "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nRetry-After: 5\r\nContent-Length: 1024\r\n\r\n",
+    )
+    .await;
+    let gw_client = crate::mcp_gateway::HttpMcpGatewayClient::new().expect("gw client");
+    let gw_cfg_429 = crate::mcp_gateway::McpGatewayConfig {
+        endpoint: format!("http://{addr_429}"),
+        timeout_seconds: 1,
+        allowed_servers: vec!["foundry".to_string()],
+    };
+    let t0 = std::time::Instant::now();
+    let err_429 = gw_client
+        .call(
+            &gw_cfg_429,
+            crate::mcp_gateway::McpCallRequest {
+                server: "foundry".to_string(),
+                tool: "query_ontology".to_string(),
+                args: json!({ "query": { "type": "Account" } }),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("stalled 429 body must still return deterministic 429 error");
+    assert!(
+        t0.elapsed() < Duration::from_secs(3),
+        "HttpMcpGatewayClient stalled 429 body must not hang past timeout_seconds (took {:?})",
+        t0.elapsed()
+    );
+    assert_eq!(err_429.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(err_429.error_code.as_deref(), Some("RATE_LIMITED"));
+    assert_eq!(err_429.retry_after_ms, Some(5_000));
+    assert!(err_429.execution_outcome_known);
+
+    // 2. HttpMcpGatewayClient::call with stalled HTTP 503 body returns promptly within 1s deadline
+    //    and stays ambiguous (execution_outcome_known == false)!
+    let (addr_503, handle_503) = spawn_stalled_header_server(
+        "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\nContent-Length: 1024\r\n\r\n",
+    )
+    .await;
+    let gw_cfg_503 = crate::mcp_gateway::McpGatewayConfig {
+        endpoint: format!("http://{addr_503}"),
+        timeout_seconds: 1,
+        allowed_servers: vec!["foundry".to_string()],
+    };
+    let t1 = std::time::Instant::now();
+    let err_503 = gw_client
+        .call(
+            &gw_cfg_503,
+            crate::mcp_gateway::McpCallRequest {
+                server: "foundry".to_string(),
+                tool: "apply_ontology_action".to_string(),
+                args: json!({ "action": "AdvanceStage" }),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("stalled 503 body must return error promptly");
+    assert!(
+        t1.elapsed() < Duration::from_secs(3),
+        "HttpMcpGatewayClient stalled 503 body must not hang past timeout_seconds (took {:?})",
+        t1.elapsed()
+    );
+    assert!(!err_503.execution_outcome_known);
+
+    // 3. Streamable HTTP MCP path with stalled HTTP 429 body ALSO respects remaining deadline!
+    let endpoint_429 = format!("http://{addr_429}/mcp");
+    crate::mcp_circuit_breaker::global_warm_mcp_circuit_breaker().reset_endpoint(&endpoint_429);
+    let stream_cfg = crate::mcp_gateway::StreamableHttpMcpServerConfig::from_config(&json!({
+        "endpoint": endpoint_429,
+        "timeout_seconds": 1
+    }))
+    .expect("valid stream cfg");
+    let t2 = std::time::Instant::now();
+    let stream_err = crate::mcp_gateway::call_streamable_http_mcp_tool(
+        stream_cfg,
+        "query_ontology",
+        &json!({ "query": { "type": "Account" } }),
+        None,
+        &crate::mcp_gateway::StreamableHttpMcpTraceContext::default(),
+    )
+    .await
+    .expect_err("stalled streamable_http 429 body must return deterministic 429 promptly");
+    assert!(
+        t2.elapsed() < Duration::from_secs(3),
+        "streamable_http stalled 429 body must not hang past timeout_seconds (took {:?})",
+        t2.elapsed()
+    );
+    assert_eq!(stream_err.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(stream_err.error_code.as_deref(), Some("RATE_LIMITED"));
+    assert_eq!(stream_err.retry_after_ms, Some(5_000));
+    assert!(stream_err.execution_outcome_known);
+
+    crate::mcp_circuit_breaker::global_warm_mcp_circuit_breaker().reset_endpoint(&endpoint_429);
+    handle_429.abort();
+    handle_503.abort();
+}
+
+#[tokio::test]
+async fn wave1_a3_round2_semantic_sync_follows_next_cursor_and_rejects_truncated_pagination_and_eval_sets()
+ {
+    let _env_guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _g_hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
+
+    let mode = Arc::new(tokio::sync::Mutex::new("two_page_empty_first".to_string()));
+    let mode_clone = Arc::clone(&mode);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind round2 sync/eval mock");
+    let addr = listener.local_addr().expect("addr");
+    let endpoint_url = format!("http://{addr}/mcp");
+
+    let router = Router::new().route(
+        "/mcp",
+        post(move |Json(payload): Json<Value>| {
+            let mode_clone = Arc::clone(&mode_clone);
+            async move {
+                let method = payload
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let id = payload.get("id").cloned().unwrap_or(json!(1));
+                match method {
+                    "initialize" => (
+                        StatusCode::OK,
+                        [("mcp-session-id", "round2-sync-sess-1")],
+                        Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "protocolVersion": "2025-06-18",
+                                "capabilities": { "tools": {} },
+                                "serverInfo": { "name": "round2-mock", "version": "1.0.0" }
+                            }
+                        })),
+                    )
+                        .into_response(),
+                    "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
+                    "tools/call" => {
+                        let current_mode = mode_clone.lock().await.clone();
+                        let cursor = payload["params"]["arguments"]["query"]["cursor"]
+                            .as_str()
+                            .map(ToString::to_string);
+                        let structured = match current_mode.as_str() {
+                            "two_page_empty_first" => {
+                                if cursor.is_none() {
+                                    // Page 1: empty items with hasMore:true + nextCursor:"pg2" (no `cursor` field!)
+                                    json!({
+                                        "releaseId": "rel-r2-v1",
+                                        "items": [],
+                                        "hasMore": true,
+                                        "nextCursor": "pg2"
+                                    })
+                                } else {
+                                    assert_eq!(cursor.as_deref(), Some("pg2"));
+                                    json!({
+                                        "releaseId": "rel-r2-v1",
+                                        "items": [
+                                            {
+                                                "ref": { "type": "Opportunity", "id": "opp-pg2" },
+                                                "revision": 7,
+                                                "properties": { "name": "Page 2 Deal", "stage": "Negotiation" }
+                                            }
+                                        ],
+                                        "hasMore": false
+                                    })
+                                }
+                            }
+                            "truncated_no_cursor" => {
+                                json!({
+                                    "releaseId": "rel-r2-v2",
+                                    "items": [],
+                                    "hasMore": true,
+                                    "truncated": true
+                                })
+                            }
+                            _ => json!({ "items": [], "hasMore": false }),
+                        };
+                        Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "structuredContent": structured,
+                                "isError": false
+                            }
+                        }))
+                        .into_response()
+                    }
+                    _ => StatusCode::BAD_REQUEST.into_response(),
+                }
+            }
+        }),
+    );
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    crate::mcp_circuit_breaker::global_warm_mcp_circuit_breaker().reset_endpoint(&endpoint_url);
+
+    let mut state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    state.mcp_gateway_config = None;
+    let app = build_router(state.clone());
+
+    let team = create_test_team(app.clone(), None, "A3 Round2 Team", "a3-round2-team").await;
+    let mcp_srv: McpServerRecord = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/teams/{}/mcp-servers", team.id),
+            json!({
+                "name": "a3-round2-foundry",
+                "transport": "streamable_http",
+                "config": {
+                    "endpoint": endpoint_url,
+                    "timeout_seconds": 5,
+                    "pinned_ontology": "OperationForge"
+                },
+                "tool_allowlist": ["query_ontology"]
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    let source: SemanticSource = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/semantic-sources",
+            json!({
+                "source_type": "mcp_source",
+                "source_uri": format!("mcp://a3-round2-foundry/{}", mcp_srv.id),
+                "display_name": "A3 Round2 Source",
+                "owner_type": "team",
+                "owner_id": team.id
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+
+    // 1. Page 1 returns `items: [], hasMore: true, nextCursor: "pg2"` -> sync MUST follow `nextCursor`
+    //    to page 2 and project `opp-pg2`!
+    let (sync_ok_status, sync_ok) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/semantic-sources/{}/sync-foundry", source.id),
+            json!({
+                "mcp_server_id": mcp_srv.id,
+                "object_type": "Opportunity",
+                "where": {},
+                "max_pages": 3,
+                "mark_missing_stale": true
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(
+        sync_ok_status,
+        StatusCode::OK,
+        "2-page nextCursor sync failed: {sync_ok}"
+    );
+    assert_eq!(sync_ok["pages_fetched"], json!(2));
+    assert_eq!(sync_ok["created_count"], json!(1));
+    assert_eq!(sync_ok["has_more"], json!(false));
+
+    let before_source = state
+        .get_semantic_source(source.id)
+        .await
+        .expect("source before");
+    let before_objects = state.list_semantic_objects().await.expect("objects before");
+    let before_snapshot: Vec<(Uuid, String, String, chrono::DateTime<Utc>)> = before_objects
+        .iter()
+        .filter(|o| o.source_id == Some(source.id))
+        .map(|o| (o.id, o.status.clone(), o.freshness.clone(), o.updated_at))
+        .collect();
+    assert_eq!(before_snapshot.len(), 1);
+    assert_eq!(before_snapshot[0].1, "active");
+    assert_eq!(before_snapshot[0].2, "current");
+
+    // 2. When max_pages=1 leaves `nextCursor: "pg2"` unconsumed, sync MUST fail closed (409)
+    //    WITHOUT marking existing projections stale or advancing freshness/last_ingested_at!
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let (trunc_cursor_status, trunc_cursor_body) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/semantic-sources/{}/sync-foundry", source.id),
+            json!({
+                "mcp_server_id": mcp_srv.id,
+                "object_type": "Opportunity",
+                "where": {},
+                "max_pages": 1,
+                "mark_missing_stale": true
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(
+        trunc_cursor_status,
+        StatusCode::CONFLICT,
+        "unconsumed nextCursor sync must fail closed: {trunc_cursor_body}"
+    );
+    assert_eq!(trunc_cursor_body["code"], json!("TRUNCATED_SYNC_RESULT"));
+
+    // 3. When upstream returns `hasMore: true, truncated: true` with NO cursor, sync MUST also fail closed!
+    *mode.lock().await = "truncated_no_cursor".to_string();
+    let (trunc_nocursor_status, trunc_nocursor_body) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/semantic-sources/{}/sync-foundry", source.id),
+            json!({
+                "mcp_server_id": mcp_srv.id,
+                "object_type": "Opportunity",
+                "where": {},
+                "mark_missing_stale": true
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(
+        trunc_nocursor_status,
+        StatusCode::CONFLICT,
+        "truncated no-cursor sync must fail closed: {trunc_nocursor_body}"
+    );
+    assert_eq!(trunc_nocursor_body["code"], json!("TRUNCATED_SYNC_RESULT"));
+
+    let after_source = state
+        .get_semantic_source(source.id)
+        .await
+        .expect("source after");
+    assert_eq!(
+        after_source.last_ingested_at, before_source.last_ingested_at,
+        "truncated sync must NOT advance last_ingested_at"
+    );
+    assert_eq!(
+        after_source.freshness, before_source.freshness,
+        "truncated sync must NOT mutate source freshness"
+    );
+    let after_objects = state.list_semantic_objects().await.expect("objects after");
+    let after_snapshot: Vec<(Uuid, String, String, chrono::DateTime<Utc>)> = after_objects
+        .iter()
+        .filter(|o| o.source_id == Some(source.id))
+        .map(|o| (o.id, o.status.clone(), o.freshness.clone(), o.updated_at))
+        .collect();
+    assert_eq!(
+        after_snapshot, before_snapshot,
+        "truncated sync must leave existing projected objects untouched"
+    );
+
+    // 4. `fetch_foundry_evaluation_cases_from_set` MUST reject truncated/hasMore/nextCursor responses
+    //    instead of accepting incomplete items as complete trial evidence!
+    *mode.lock().await = "two_page_empty_first".to_string();
+    let eval_err = crate::eval_foundry_trial::fetch_foundry_evaluation_cases_from_set(
+        &state,
+        mcp_srv.id,
+        Some("Opportunity"),
+        None,
+        None,
+        None,
+        20,
+    )
+    .await
+    .expect_err("eval case fetch must reject hasMore:true / nextCursor:pg2 incomplete page");
+    assert_eq!(eval_err.status, StatusCode::CONFLICT);
+    assert!(eval_err.execution_outcome_known);
+    assert_eq!(
+        eval_err.error_code.as_deref(),
+        Some("TRUNCATED_EVAL_SET_RESULT")
+    );
+
+    crate::mcp_circuit_breaker::global_warm_mcp_circuit_breaker().reset_endpoint(&endpoint_url);
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn wave1_a3_round2_deterministic_428_431_and_non_retryable_429_wire_behavior() {
+    let _env_guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _g_hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
+
+    let mode = Arc::new(tokio::sync::Mutex::new("http_428".to_string()));
+    let tool_wire_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mode_c = Arc::clone(&mode);
+    let calls_c = Arc::clone(&tool_wire_calls);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind round2 error mock");
+    let addr = listener.local_addr().expect("addr");
+    let endpoint_url = format!("http://{addr}/mcp");
+
+    let router = Router::new().route(
+        "/mcp",
+        post(move |Json(payload): Json<Value>| {
+            let mode_c = Arc::clone(&mode_c);
+            let calls_c = Arc::clone(&calls_c);
+            async move {
+                let method = payload
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let id = payload.get("id").cloned().unwrap_or(json!(1));
+                match method {
+                    "initialize" => (
+                        StatusCode::OK,
+                        [("mcp-session-id", "round2-err-sess-1")],
+                        Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "protocolVersion": "2025-06-18",
+                                "capabilities": { "tools": {} },
+                                "serverInfo": { "name": "round2-err-mock", "version": "1.0.0" }
+                            }
+                        })),
+                    )
+                        .into_response(),
+                    "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
+                    "tools/call" => {
+                        calls_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let current = mode_c.lock().await.clone();
+                        match current.as_str() {
+                            "http_428" => StatusCode::PRECONDITION_REQUIRED.into_response(),
+                            "http_431" => {
+                                StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE.into_response()
+                            }
+                            "http_408" => StatusCode::REQUEST_TIMEOUT.into_response(),
+                            "http_429_non_retryable" => (
+                                StatusCode::TOO_MANY_REQUESTS,
+                                Json(json!({
+                                    "error": {
+                                        "code": "RATE_LIMITED",
+                                        "message": "monthly quota exhausted",
+                                        "retryable": false,
+                                        "retryAfterMs": 10
+                                    }
+                                })),
+                            )
+                                .into_response(),
+                            _ => StatusCode::OK.into_response(),
+                        }
+                    }
+                    _ => StatusCode::BAD_REQUEST.into_response(),
+                }
+            }
+        }),
+    );
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    crate::mcp_circuit_breaker::global_warm_mcp_circuit_breaker().reset_endpoint(&endpoint_url);
+
+    let cfg = crate::mcp_gateway::StreamableHttpMcpServerConfig::from_config(&json!({
+        "endpoint": endpoint_url,
+        "timeout_seconds": 3,
+        "pinned_ontology": "OperationForge",
+        "circuit_breaker": {
+            "failure_threshold": 2,
+            "open_cooldown_ms": 200,
+            "half_open_max_probes": 1
+        }
+    }))
+    .expect("valid cfg");
+    let trace = crate::mcp_gateway::StreamableHttpMcpTraceContext::default();
+
+    // 1. Empty-body 428 and 431 MUST be deterministic (execution_outcome_known == true, NOT OutcomeUnknown)
+    //    and MUST NOT trip the Warm MCP circuit breaker!
+    for (m, expected_status) in [
+        ("http_428", StatusCode::PRECONDITION_REQUIRED),
+        ("http_431", StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE),
+    ] {
+        *mode.lock().await = m.to_string();
+        let err = crate::mcp_gateway::call_streamable_http_mcp_tool(
+            cfg.clone(),
+            "apply_ontology_action",
+            &json!({ "action": "AdvanceStage" }),
+            None,
+            &trace,
+        )
+        .await
+        .expect_err("deterministic 4xx must error");
+        assert_eq!(err.status, expected_status);
+        assert!(
+            err.execution_outcome_known,
+            "empty-body {expected_status} must NOT route to OutcomeUnknown"
+        );
+        assert!(!err.execution_retry_safe);
+    }
+    let snap_after_4xx = crate::mcp_circuit_breaker::global_warm_mcp_circuit_breaker()
+        .snapshot_for_endpoint(&endpoint_url);
+    assert_eq!(snap_after_4xx.state, "closed");
+    assert_eq!(snap_after_4xx.consecutive_failures, 0);
+
+    // 2. HTTP 429 RATE_LIMITED with explicit `retryable: false` + `retryAfterMs: 10`:
+    //    MUST make EXACTLY 1 wire call (0 auto-retries!) and preserve top-level `retryable: false`!
+    *mode.lock().await = "http_429_non_retryable".to_string();
+    let calls_before = tool_wire_calls.load(std::sync::atomic::Ordering::SeqCst);
+    let err_429 = crate::mcp_gateway::call_streamable_http_mcp_tool(
+        cfg.clone(),
+        "query_ontology",
+        &json!({ "query": { "type": "Opportunity" } }),
+        None,
+        &trace,
+    )
+    .await
+    .expect_err("429 retryable:false must return error");
+    assert_eq!(
+        tool_wire_calls.load(std::sync::atomic::Ordering::SeqCst),
+        calls_before + 1,
+        "429 with explicit retryable:false must execute 0 auto-retries"
+    );
+    assert_eq!(err_429.status, StatusCode::TOO_MANY_REQUESTS);
+    assert!(err_429.execution_outcome_known);
+    assert!(!err_429.execution_retry_safe);
+    assert_eq!(err_429.error_code.as_deref(), Some("RATE_LIMITED"));
+    assert_eq!(err_429.retry_after_ms, Some(10));
+    let payload_429 = err_429.to_tool_error_payload();
+    assert_eq!(payload_429["retryable"], json!(false));
+    assert_eq!(payload_429["details"]["retryable"], json!(false));
+
+    // Also test via StreamableHttpMcpSession::call_tool path (used by foundry_bridge)!
+    let calls_before_sess = tool_wire_calls.load(std::sync::atomic::Ordering::SeqCst);
+    let mut sess = crate::mcp_gateway::StreamableHttpMcpSession::open(cfg.clone(), None, &trace)
+        .await
+        .expect("open session");
+    let sess_err_429 = sess
+        .call_tool(
+            "query_ontology",
+            &json!({ "query": { "type": "Opportunity" } }),
+            None,
+            &trace,
+        )
+        .await
+        .expect_err("session 429 retryable:false must return error");
+    sess.teardown(None, &trace).await;
+    assert_eq!(
+        tool_wire_calls.load(std::sync::atomic::Ordering::SeqCst),
+        calls_before_sess + 1,
+        "session call_tool on 429 retryable:false must execute 0 auto-retries"
+    );
+    assert!(!sess_err_429.execution_retry_safe);
+    assert_eq!(
+        sess_err_429.to_tool_error_payload()["retryable"],
+        json!(false)
+    );
+
+    // 3. HTTP 408 Request Timeout MUST STILL remain Ambiguous (execution_outcome_known == false)
+    //    and count as an infrastructure failure toward tripping the circuit breaker!
+    *mode.lock().await = "http_408".to_string();
+    let err_408 = crate::mcp_gateway::call_streamable_http_mcp_tool(
+        cfg.clone(),
+        "apply_ontology_action",
+        &json!({ "action": "AdvanceStage" }),
+        None,
+        &trace,
+    )
+    .await
+    .expect_err("408 must fail");
+    assert!(
+        !err_408.execution_outcome_known,
+        "408 Request Timeout must remain OutcomeUnknown"
+    );
+    let snap_after_408 = crate::mcp_circuit_breaker::global_warm_mcp_circuit_breaker()
+        .snapshot_for_endpoint(&endpoint_url);
+    assert_eq!(snap_after_408.consecutive_failures, 1);
+
+    crate::mcp_circuit_breaker::global_warm_mcp_circuit_breaker().reset_endpoint(&endpoint_url);
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn wave1_a3_round3_null_alias_never_masks_has_more_or_next_cursor_in_sync_and_eval() {
+    let _env_guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _g_hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
+
+    let mode = Arc::new(tokio::sync::Mutex::new("initial".to_string()));
+    let mode_clone = Arc::clone(&mode);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind round3 null-alias mock");
+    let addr = listener.local_addr().expect("addr");
+    let endpoint_url = format!("http://{addr}/mcp");
+
+    let router = Router::new().route(
+        "/mcp",
+        post(move |Json(payload): Json<Value>| {
+            let mode_clone = Arc::clone(&mode_clone);
+            async move {
+                let method = payload
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let id = payload.get("id").cloned().unwrap_or(json!(1));
+                match method {
+                    "initialize" => (
+                        StatusCode::OK,
+                        [("mcp-session-id", "round3-null-alias-sess")],
+                        Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "protocolVersion": "2025-06-18",
+                                "capabilities": { "tools": {} },
+                                "serverInfo": { "name": "round3-mock", "version": "1.0.0" }
+                            }
+                        })),
+                    )
+                        .into_response(),
+                    "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
+                    "tools/call" => {
+                        let current_mode = mode_clone.lock().await.clone();
+                        let structured = match current_mode.as_str() {
+                            "initial" => json!({
+                                "releaseId": "rel-r3-v1",
+                                "items": [
+                                    {
+                                        "ref": { "type": "Opportunity", "id": "opp-r3-1" },
+                                        "revision": 1,
+                                        "properties": { "name": "Round 3 Deal", "stage": "Qualified" }
+                                    }
+                                ],
+                                "hasMore": false
+                            }),
+                            "null_has_more_alias" => json!({
+                                "releaseId": "rel-r3-v2",
+                                "items": [],
+                                "hasMore": null,
+                                "has_more": true
+                            }),
+                            "null_next_cursor_alias" => json!({
+                                "releaseId": "rel-r3-v3",
+                                "items": [
+                                    {
+                                        "ref": { "type": "Opportunity", "id": "one" },
+                                        "revision": 2,
+                                        "properties": { "name": "Partial Deal", "stage": "Discovery" }
+                                    }
+                                ],
+                                "nextCursor": null,
+                                "next_cursor": "pg2"
+                            }),
+                            _ => json!({ "items": [], "hasMore": false }),
+                        };
+                        Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "structuredContent": structured,
+                                "isError": false
+                            }
+                        }))
+                        .into_response()
+                    }
+                    _ => StatusCode::BAD_REQUEST.into_response(),
+                }
+            }
+        }),
+    );
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    crate::mcp_circuit_breaker::global_warm_mcp_circuit_breaker().reset_endpoint(&endpoint_url);
+
+    let mut state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    state.mcp_gateway_config = None;
+    let app = build_router(state.clone());
+
+    let team = create_test_team(app.clone(), None, "A3 Round3 Team", "a3-round3-team").await;
+    let mcp_srv: McpServerRecord = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/teams/{}/mcp-servers", team.id),
+            json!({
+                "name": "a3-round3-foundry",
+                "transport": "streamable_http",
+                "config": {
+                    "endpoint": endpoint_url,
+                    "timeout_seconds": 5,
+                    "pinned_ontology": "OperationForge"
+                },
+                "tool_allowlist": ["query_ontology"]
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    let source: SemanticSource = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/semantic-sources",
+            json!({
+                "source_type": "mcp_source",
+                "source_uri": format!("mcp://a3-round3-foundry/{}", mcp_srv.id),
+                "display_name": "A3 Round3 Source",
+                "owner_type": "team",
+                "owner_id": team.id
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+
+    // 1. Seed 1 active projected object.
+    let (sync1_status, sync1) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/semantic-sources/{}/sync-foundry", source.id),
+            json!({
+                "mcp_server_id": mcp_srv.id,
+                "object_type": "Opportunity",
+                "where": {},
+                "mark_missing_stale": true
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(sync1_status, StatusCode::OK, "initial sync failed: {sync1}");
+
+    let before_source = state
+        .get_semantic_source(source.id)
+        .await
+        .expect("before source");
+    let before_objects = state.list_semantic_objects().await.expect("before objects");
+    let before_snapshot: Vec<(Uuid, String, String, chrono::DateTime<Utc>)> = before_objects
+        .iter()
+        .filter(|o| o.source_id == Some(source.id))
+        .map(|o| (o.id, o.status.clone(), o.freshness.clone(), o.updated_at))
+        .collect();
+    assert_eq!(before_snapshot.len(), 1);
+
+    // 2. `{ items: [], hasMore: null, has_more: true }` MUST fail closed in foundry_bridge sync
+    //    WITHOUT marking existing projections stale or advancing freshness/last_ingested_at!
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    *mode.lock().await = "null_has_more_alias".to_string();
+    let (sync2_status, sync2) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/semantic-sources/{}/sync-foundry", source.id),
+            json!({
+                "mcp_server_id": mcp_srv.id,
+                "object_type": "Opportunity",
+                "where": {},
+                "mark_missing_stale": true
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(
+        sync2_status,
+        StatusCode::CONFLICT,
+        "hasMore:null + has_more:true must fail closed in sync-foundry: {sync2}"
+    );
+    assert_eq!(sync2["code"], json!("TRUNCATED_SYNC_RESULT"));
+
+    let after_source = state
+        .get_semantic_source(source.id)
+        .await
+        .expect("after source");
+    assert_eq!(
+        after_source.last_ingested_at,
+        before_source.last_ingested_at
+    );
+    assert_eq!(after_source.freshness, before_source.freshness);
+    let after_objects = state.list_semantic_objects().await.expect("after objects");
+    let after_snapshot: Vec<(Uuid, String, String, chrono::DateTime<Utc>)> = after_objects
+        .iter()
+        .filter(|o| o.source_id == Some(source.id))
+        .map(|o| (o.id, o.status.clone(), o.freshness.clone(), o.updated_at))
+        .collect();
+    assert_eq!(after_snapshot, before_snapshot);
+
+    // 3. `{ items: [{ id: "one" }], nextCursor: null, next_cursor: "pg2" }` MUST be rejected
+    //    by eval_foundry_trial (not accepted as complete)!
+    *mode.lock().await = "null_next_cursor_alias".to_string();
+    let eval_err = crate::eval_foundry_trial::fetch_foundry_evaluation_cases_from_set(
+        &state,
+        mcp_srv.id,
+        Some("Opportunity"),
+        None,
+        None,
+        None,
+        20,
+    )
+    .await
+    .expect_err("nextCursor:null + next_cursor:pg2 must be rejected by eval_foundry_trial");
+    assert_eq!(eval_err.status, StatusCode::CONFLICT);
+    assert!(eval_err.execution_outcome_known);
+    assert_eq!(
+        eval_err.error_code.as_deref(),
+        Some("TRUNCATED_EVAL_SET_RESULT")
+    );
+
+    crate::mcp_circuit_breaker::global_warm_mcp_circuit_breaker().reset_endpoint(&endpoint_url);
+    server_handle.abort();
+}

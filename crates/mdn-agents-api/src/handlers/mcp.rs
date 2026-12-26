@@ -741,6 +741,21 @@ async fn discover_mcp_server_tools(
             .await?;
         (discovered, "gateway_proxy".to_string())
     };
+    let discovered_metadata: Vec<Value> = tools
+        .iter()
+        .filter_map(|tool| {
+            let name = tool.name.trim();
+            if name.is_empty() {
+                return None;
+            }
+            tool.annotations.as_ref().map(|annotations| {
+                json!({
+                    "name": name,
+                    "annotations": annotations,
+                })
+            })
+        })
+        .collect();
     let tool_allowlist = normalize_mcp_tool_allowlist(
         tools
             .into_iter()
@@ -748,9 +763,31 @@ async fn discover_mcp_server_tools(
             .filter(|name| !name.trim().is_empty())
             .collect(),
     )?;
-    let updated = state
-        .update_mcp_server_tool_allowlist(team_id, server_id, tool_allowlist)
-        .await?;
+    let updated =
+        if is_streamable_http_transport(&server.transport) && !discovered_metadata.is_empty() {
+            let mut next_config = server.config.clone();
+            if let Some(map) = next_config.as_object_mut() {
+                map.insert(
+                    "discovered_tools".to_string(),
+                    Value::Array(discovered_metadata),
+                );
+            }
+            state
+                .update_mcp_server(
+                    team_id,
+                    server_id,
+                    UpdateMcpServerRecord {
+                        transport: None,
+                        config: Some(next_config),
+                        tool_allowlist: Some(tool_allowlist),
+                    },
+                )
+                .await?
+        } else {
+            state
+                .update_mcp_server_tool_allowlist(team_id, server_id, tool_allowlist)
+                .await?
+        };
     state
         .append_audit_log(new_audit_log(
             None,

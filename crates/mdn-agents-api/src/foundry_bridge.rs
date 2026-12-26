@@ -1622,6 +1622,24 @@ pub(crate) async fn sync_semantic_source_from_foundry(
                     "MDN Foundry query_ontology returned a non-object response",
                 ));
             };
+            if resp_obj.get("degraded").and_then(Value::as_bool) == Some(true) {
+                let code = resp_obj
+                    .get("error_code")
+                    .or_else(|| resp_obj.get("reason"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("OBJECT_SET_LIMIT_EXCEEDED");
+                let hint = resp_obj
+                    .get("narrowing_hint")
+                    .and_then(Value::as_str)
+                    .unwrap_or(
+                        "narrow the sync query with filter/where predicates or a smaller limit_per_page",
+                    );
+                return Err(AppError::conflict(format!(
+                    "MDN Foundry semantic-source sync rejected degraded query_ontology response ({code}); {hint}"
+                ))
+                .with_known_execution_outcome()
+                .with_error_code(code));
+            }
             if let Some(rel) = extract_foundry_release_hint(resp_obj)? {
                 page_release_id = Some(rel);
             }
@@ -1665,8 +1683,17 @@ pub(crate) async fn sync_semantic_source_from_foundry(
                 collected.push(parsed);
             }
 
-            let page_cursor = match resp_obj.get("cursor") {
-                None | Some(Value::Null) => None,
+            let non_null_cursor_values: Vec<&Value> = ["cursor", "nextCursor", "next_cursor"]
+                .iter()
+                .filter_map(|key| resp_obj.get(*key).filter(|v| !v.is_null()))
+                .collect();
+            let raw_page_cursor = non_null_cursor_values
+                .iter()
+                .copied()
+                .find(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()))
+                .or_else(|| non_null_cursor_values.first().copied());
+            let page_cursor = match raw_page_cursor {
+                None => None,
                 Some(Value::String(raw)) => {
                     if raw.trim().is_empty()
                         || raw.len() > MAX_FOUNDRY_CURSOR_BYTES
@@ -1690,6 +1717,11 @@ pub(crate) async fn sync_semantic_source_from_foundry(
                 }
             };
 
+            let response_truncated = crate::foundry_error::any_true_bool_alias(
+                resp_obj,
+                &["truncated", "hasMore", "has_more"],
+            );
+
             if hit_object_cap {
                 // Mid-page truncation dropped items before page_cursor; do not emit a misleading cursor.
                 has_more = true;
@@ -1703,6 +1735,12 @@ pub(crate) async fn sync_semantic_source_from_foundry(
                     break;
                 }
                 cursor = Some(next);
+            } else if response_truncated {
+                // Upstream reported a truncated/incomplete page without a continuation cursor;
+                // preserve `has_more = true` so `mark_missing_stale` never marks missing projections stale.
+                has_more = true;
+                next_cursor = None;
+                break;
             } else {
                 has_more = false;
                 next_cursor = None;
@@ -1715,6 +1753,14 @@ pub(crate) async fn sync_semantic_source_from_foundry(
 
     mcp_session.teardown(bearer_token, &trace).await;
     fetch_result?;
+
+    if has_more || next_cursor.is_some() {
+        return Err(AppError::conflict(
+            "MDN Foundry semantic-source sync aborted: query_ontology pagination was incomplete or truncated before all pages were consumed; narrow the filter/where predicate or increase max_pages/max_objects before persisting freshness",
+        )
+        .with_known_execution_outcome()
+        .with_error_code("TRUNCATED_SYNC_RESULT"));
+    }
 
     let query_fingerprint_input = json!({
         "mcp_server_id": server.id,
@@ -2160,6 +2206,18 @@ async fn fetch_live_foundry_object_revision(
                 "MDN Foundry query_ontology returned a non-object response",
             ));
         };
+        if resp_obj.get("degraded").and_then(Value::as_bool) == Some(true) {
+            let code = resp_obj
+                .get("error_code")
+                .or_else(|| resp_obj.get("reason"))
+                .and_then(Value::as_str)
+                .unwrap_or("OBJECT_SET_LIMIT_EXCEEDED");
+            return Err(AppError::conflict(format!(
+                "MDN Foundry live object revision check rejected degraded query_ontology response ({code})"
+            ))
+            .with_known_execution_outcome()
+            .with_error_code(code));
+        }
         let page_release = extract_foundry_release_hint(resp_obj)?;
         let Some(items) = resp_obj.get("items").and_then(Value::as_array) else {
             return Err(AppError::bad_gateway(
@@ -2175,14 +2233,31 @@ async fn fetch_live_foundry_object_revision(
                 )));
             }
         }
-        match resp_obj.get("cursor").and_then(Value::as_str) {
-            Some(next) if !next.trim().is_empty() => {
-                cursor = Some(next.to_string());
-            }
-            _ => break,
+        let next_page_cursor = crate::foundry_error::first_non_empty_string_alias(
+            resp_obj,
+            &["cursor", "nextCursor", "next_cursor"],
+        );
+        let page_truncated = crate::foundry_error::any_true_bool_alias(
+            resp_obj,
+            &["truncated", "hasMore", "has_more"],
+        );
+        if let Some(next) = next_page_cursor {
+            cursor = Some(next.to_string());
+        } else if page_truncated {
+            return Err(AppError::conflict(
+                "MDN Foundry live object revision check received truncated query_ontology response without continuation cursor",
+            )
+            .with_known_execution_outcome()
+            .with_error_code("TRUNCATED_SYNC_RESULT"));
+        } else {
+            return Ok(None);
         }
     }
-    Ok(None)
+    Err(AppError::conflict(
+        "MDN Foundry live object revision check exhausted bounded pagination before matching object",
+    )
+    .with_known_execution_outcome()
+    .with_error_code("TRUNCATED_SYNC_RESULT"))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2346,50 +2421,63 @@ pub(crate) async fn evaluate_foundry_pre_action_gate(
         }
     }
 
-    // Expand transitive SemanticLink dependencies (e.g. Order --depends_on--> Quote).
+    // Expand transitive SemanticLink dependencies (e.g. Order --depends_on--> Quote)
+    // in O(V + E) by pre-indexing adjacency edges once.
     let active_links: Vec<_> = state
         .list_semantic_links()
         .await?
         .into_iter()
         .filter(|link| link.status == "active")
         .collect();
-    let mut evaluated_ids: BTreeSet<Uuid> = seed_ids.clone();
-    let mut linked_via: HashMap<Uuid, (Uuid, String)> = HashMap::new();
-    let mut queue: std::collections::VecDeque<Uuid> = seed_ids.iter().copied().collect();
-    while let Some(curr_id) = queue.pop_front() {
-        let curr_str = curr_id.to_string();
-        for link in &active_links {
-            let maybe_dep_str = if link.from_entity_type == "semantic_object"
-                && link.from_entity_id == curr_str
-                && link.to_entity_type == "semantic_object"
-                && is_dependency_semantic_relation(&link.relation_type)
-            {
-                Some(link.to_entity_id.as_str())
-            } else if link.to_entity_type == "semantic_object"
-                && link.to_entity_id == curr_str
-                && link.from_entity_type == "semantic_object"
-                && matches!(
-                    link.relation_type.trim().to_ascii_lowercase().as_str(),
-                    "blocks" | "governs"
+    let mut dep_adjacency: HashMap<Uuid, Vec<(Uuid, &str)>> = HashMap::new();
+    for link in &active_links {
+        if link.from_entity_type == "semantic_object" && link.to_entity_type == "semantic_object" {
+            if is_dependency_semantic_relation(&link.relation_type)
+                && let (Ok(from_id), Ok(to_id)) = (
+                    Uuid::parse_str(&link.from_entity_id),
+                    Uuid::parse_str(&link.to_entity_id),
                 )
             {
-                Some(link.from_entity_id.as_str())
-            } else {
-                None
-            };
-            if let Some(dep_raw) = maybe_dep_str
-                && let Ok(dep_id) = Uuid::parse_str(dep_raw)
-            {
+                dep_adjacency
+                    .entry(from_id)
+                    .or_default()
+                    .push((to_id, link.relation_type.as_str()));
+            }
+            if matches!(
+                link.relation_type.trim().to_ascii_lowercase().as_str(),
+                "blocks" | "governs"
+            ) && let (Ok(to_id), Ok(from_id)) = (
+                Uuid::parse_str(&link.to_entity_id),
+                Uuid::parse_str(&link.from_entity_id),
+            ) {
+                dep_adjacency
+                    .entry(to_id)
+                    .or_default()
+                    .push((from_id, link.relation_type.as_str()));
+            }
+        }
+    }
+    let mut evaluated_ids: BTreeSet<Uuid> = seed_ids.clone();
+    let mut linked_via: HashMap<Uuid, (Uuid, String)> = HashMap::new();
+    let mut blocker_ids: HashSet<Uuid> = blockers
+        .iter()
+        .filter_map(|b| b.get("id").and_then(Value::as_str))
+        .filter_map(|raw| Uuid::parse_str(raw).ok())
+        .collect();
+    let mut queue: std::collections::VecDeque<Uuid> = seed_ids.iter().copied().collect();
+    while let Some(curr_id) = queue.pop_front() {
+        if let Some(neighbors) = dep_adjacency.get(&curr_id) {
+            for &(dep_id, relation_type) in neighbors {
                 if visible_objects.contains_key(&dep_id) {
                     if evaluated_ids.insert(dep_id) {
-                        linked_via.insert(dep_id, (curr_id, link.relation_type.clone()));
+                        linked_via.insert(dep_id, (curr_id, relation_type.to_string()));
                         queue.push_back(dep_id);
                     }
-                } else if !blockers.iter().any(|b| b.get("id") == Some(&json!(dep_id))) {
+                } else if blocker_ids.insert(dep_id) {
                     blockers.push(json!({
                         "id": dep_id,
                         "linked_from": curr_id,
-                        "relation_type": link.relation_type,
+                        "relation_type": relation_type,
                         "reasons": ["dependency_object_not_found"],
                     }));
                 }
@@ -2965,6 +3053,8 @@ pub(crate) struct FoundryImpactQueryInput {
     pub(crate) source_fields: Vec<String>,
     #[serde(default)]
     pub(crate) pipeline_id: Option<Uuid>,
+    #[serde(default, alias = "changedLinkTypes")]
+    pub(crate) changed_link_types: Vec<crate::foundry_impact::FoundryChangedLinkTypeInput>,
     #[serde(default)]
     pub(crate) changed_interfaces: Vec<String>,
     #[serde(default)]
@@ -3114,6 +3204,7 @@ fn extract_foundry_impact_signals(
         .map(ToString::to_string);
 
     let affected_object_types = collect_string_array(obj, "affectedObjectTypes");
+    let affected_link_types = collect_string_array(obj, "affectedLinkTypes");
     let affected_interfaces = collect_string_array(obj, "affectedInterfaces");
     let affected_functions = collect_string_array(obj, "affectedFunctions");
     let affected_actions = collect_string_array(obj, "affectedActions");
@@ -3135,6 +3226,11 @@ fn extract_foundry_impact_signals(
     if let Some(ont) = ontology.as_deref() {
         for ot in &affected_object_types {
             if let Some(rid) = foundry_scoped_rid("object-type", ont, ot) {
+                affected_rids.insert(rid);
+            }
+        }
+        for lt in &affected_link_types {
+            if let Some(rid) = foundry_scoped_rid("link-type", ont, lt) {
                 affected_rids.insert(rid);
             }
         }
@@ -3405,6 +3501,9 @@ fn foundry_dependency_resource_rid(
             foundry_property_rid(kind, ontology?, object_type, property)
         }
         "object_type" => foundry_scoped_rid("object-type", ontology?, resource_ref),
+        "link_type" => foundry_scoped_rid("link-type", ontology?, resource_ref),
+        "object_set" => foundry_id_rid("object-set", resource_ref),
+        "query" => foundry_scoped_rid("query", ontology?, resource_ref),
         "interface" => foundry_scoped_rid("interface", ontology?, resource_ref),
         "function" => foundry_scoped_rid("function", ontology?, resource_ref),
         "action" => foundry_scoped_rid("action", ontology?, resource_ref),
@@ -3428,13 +3527,14 @@ pub(crate) async fn plan_foundry_impact_evolve(
     if input.changed_properties.is_empty()
         && input.source_fields.is_empty()
         && input.pipeline_id.is_none()
+        && input.changed_link_types.is_empty()
         && input.changed_interfaces.is_empty()
         && input.changed_functions.is_empty()
         && input.changed_actions.is_empty()
         && input.changed_compute_endpoints.is_empty()
     {
         return Err(AppError::bad_request(
-            "Foundry impact analysis requires at least one of changed_properties, source_fields, pipeline_id, changed_interfaces, changed_functions, changed_actions, or changed_compute_endpoints",
+            "Foundry impact analysis requires at least one of changed_properties, source_fields, pipeline_id, changed_link_types, changed_interfaces, changed_functions, changed_actions, or changed_compute_endpoints",
         ));
     }
 
@@ -3518,6 +3618,14 @@ pub(crate) async fn plan_foundry_impact_evolve(
     if let Some(pid) = input.pipeline_id {
         payload.insert("pipelineId".to_string(), json!(pid.to_string()));
     }
+    if !input.changed_link_types.is_empty() {
+        let items: Vec<Value> = input
+            .changed_link_types
+            .iter()
+            .map(crate::foundry_impact::normalize_changed_link_type_input)
+            .collect::<Result<_, _>>()?;
+        payload.insert("changedLinkTypes".to_string(), Value::Array(items));
+    }
     if !input.changed_interfaces.is_empty() {
         let mut items = Vec::with_capacity(input.changed_interfaces.len());
         for name in &input.changed_interfaces {
@@ -3590,11 +3698,19 @@ pub(crate) async fn plan_foundry_impact_evolve(
     .await?;
 
     let signals = extract_foundry_impact_signals(&response.result, pinned_ontology.as_deref())?;
+    let evidence_expectation = crate::foundry_impact::EvalEvidenceExpectation {
+        ontology_release: input
+            .ontology_release
+            .clone()
+            .or_else(|| signals.ontology_release.clone()),
+        ..Default::default()
+    };
     let resolved_deps = crate::foundry_impact::resolve_foundry_dependency_impact(
         state,
         server.id,
         signals.ontology.as_deref(),
         &response.result,
+        &evidence_expectation,
     )
     .await?;
 
@@ -3615,6 +3731,20 @@ pub(crate) async fn plan_foundry_impact_evolve(
     let datasets_by_id: std::collections::HashMap<Uuid, EvalDataset> =
         datasets.iter().cloned().map(|ds| (ds.id, ds)).collect();
     let all_runs = state.list_eval_runs(None).await?;
+    let all_agents_by_id: HashMap<Uuid, &Agent> =
+        all_agents.iter().map(|agent| (agent.id, agent)).collect();
+    let mut latest_baseline_by_pair: HashMap<(Uuid, Uuid), &EvalRun> =
+        HashMap::with_capacity(all_runs.len());
+    for run in &all_runs {
+        latest_baseline_by_pair
+            .entry((run.agent_id, run.dataset_id))
+            .and_modify(|existing| {
+                if run.created_at > existing.created_at {
+                    *existing = run;
+                }
+            })
+            .or_insert(run);
+    }
 
     let mut resolved_agents_by_id: std::collections::HashMap<Uuid, Agent> = candidate_agents
         .iter()
@@ -3628,7 +3758,7 @@ pub(crate) async fn plan_foundry_impact_evolve(
             if resolved_agents_by_id.contains_key(&wf.default_agent_id) {
                 continue;
             }
-            let Some(agent) = all_agents.iter().find(|a| a.id == wf.default_agent_id) else {
+            let Some(&agent) = all_agents_by_id.get(&wf.default_agent_id) else {
                 continue;
             };
             let team_ok = agent.team_id.is_none() || agent.team_id == Some(server.team_id);
@@ -3705,10 +3835,7 @@ pub(crate) async fn plan_foundry_impact_evolve(
         }
         // Any candidate agent that already has a baseline eval run on this required dataset
         for agent in &candidate_agents {
-            if all_runs
-                .iter()
-                .any(|run| run.dataset_id == req_ds.dataset_id && run.agent_id == agent.id)
-            {
+            if latest_baseline_by_pair.contains_key(&(agent.id, req_ds.dataset_id)) {
                 paired_agent_ids.insert(agent.id);
             }
         }
@@ -3768,9 +3895,7 @@ pub(crate) async fn plan_foundry_impact_evolve(
             })
             .collect();
         for ds in &datasets {
-            let has_baseline = all_runs
-                .iter()
-                .any(|run| run.dataset_id == ds.id && run.agent_id == wf.default_agent_id);
+            let has_baseline = latest_baseline_by_pair.contains_key(&(wf.default_agent_id, ds.id));
             if has_baseline || dataset_filter.is_some() {
                 let acc = merged_targets
                     .entry((wf.default_agent_id, ds.id))
@@ -3815,10 +3940,8 @@ pub(crate) async fn plan_foundry_impact_evolve(
             case_reasons,
         } in &dataset_cases
         {
-            let latest_baseline: Option<&EvalRun> = all_runs
-                .iter()
-                .filter(|run| run.dataset_id == ds.id && run.agent_id == agent.id)
-                .max_by_key(|run| run.created_at);
+            let latest_baseline: Option<&EvalRun> =
+                latest_baseline_by_pair.get(&(agent.id, ds.id)).copied();
 
             let has_case_match = !case_reasons.is_empty();
             // Include (agent, dataset) only when BOTH impact relevance and agent-dataset association hold:
@@ -3850,10 +3973,8 @@ pub(crate) async fn plan_foundry_impact_evolve(
         let Some(ds) = datasets_by_id.get(&dataset_id) else {
             continue;
         };
-        let latest_baseline: Option<&EvalRun> = all_runs
-            .iter()
-            .filter(|run| run.dataset_id == ds.id && run.agent_id == agent.id)
-            .max_by_key(|run| run.created_at);
+        let latest_baseline: Option<&EvalRun> =
+            latest_baseline_by_pair.get(&(agent.id, ds.id)).copied();
         matched_targets.push(FoundryImpactMatchedTarget {
             agent_id: agent.id,
             agent_name: agent.name.clone(),
@@ -5647,6 +5768,7 @@ pub(crate) async fn continue_fde_proposal(
     }
 
     let mut eval_suite_digests: Vec<String> = Vec::new();
+    let mut seen_eval_suite_digests: HashSet<String> = HashSet::new();
     let mut evolve_overall_passed: Option<bool> = None;
     if let Some(ref evolve_val) = proposal.evolve_result {
         let passed = evolve_val.get("overall_passed").and_then(Value::as_bool);
@@ -5656,7 +5778,9 @@ pub(crate) async fn continue_fde_proposal(
             ));
         }
         evolve_overall_passed = passed;
-        if let Some(digest) = evolve_val.get("eval_suite_digest").and_then(Value::as_str) {
+        if let Some(digest) = evolve_val.get("eval_suite_digest").and_then(Value::as_str)
+            && seen_eval_suite_digests.insert(digest.to_string())
+        {
             eval_suite_digests.push(digest.to_string());
         }
         if let Some(executions) = evolve_val.get("executions").and_then(Value::as_array) {
@@ -5664,7 +5788,7 @@ pub(crate) async fn continue_fde_proposal(
                 if let Some(digest) = exec
                     .pointer("/bundle_evaluation/eval_suite_digest")
                     .and_then(Value::as_str)
-                    && !eval_suite_digests.iter().any(|d| d == digest)
+                    && seen_eval_suite_digests.insert(digest.to_string())
                 {
                     eval_suite_digests.push(digest.to_string());
                 }

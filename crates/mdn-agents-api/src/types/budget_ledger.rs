@@ -924,12 +924,7 @@ impl BudgetLedgerError {
     }
 
     pub(crate) fn into_app_error(self) -> crate::AppError {
-        crate::AppError {
-            status: self.status,
-            message: format!("{}: {}", self.code, self.message),
-            execution_outcome_known: false,
-            execution_retry_safe: false,
-        }
+        crate::AppError::from_status(self.status, format!("{}: {}", self.code, self.message))
     }
 }
 

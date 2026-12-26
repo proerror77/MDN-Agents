@@ -295,9 +295,66 @@ async fn task_grant_and_standalone_session_inherit_and_enforce_policy_defaults()
 
 #[test]
 fn workflow_pack_projects_observability_budget_into_root_task_grant_clamped_by_platform_caps() {
-    let package_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .join("packs/ecommerce-tmall");
+    let package_dir = std::env::temp_dir().join(format!("mdn-budget-pack-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(package_dir.join("workflows")).expect("create temp pack dir");
+    std::fs::write(
+        package_dir.join("package.yaml"),
+        r#"
+schema_version: workflowpack.mdn-agents.dev/v1
+kind: DomainPack
+id: synthetic-budget-pack
+name: Synthetic Budget Pack
+version: 0.1.0
+description: verifies observability budget clamping into root TaskGrant
+capabilities:
+  - budget-sync
+semantic_scopes:
+  domain_scope: synthetic
+  workflow_scope: budget
+  share_policy: isolated
+workflows:
+  - id: knowledge-sync
+    path: workflows/knowledge-sync.workflow.yaml
+    entry_agent: reader
+agents:
+  - id: reader
+    path: agents/reader.agent.yaml
+    role: reader
+    tool_scope:
+      read: [file.read]
+connectors: []
+evals: []
+release_gates: []
+"#,
+    )
+    .expect("write package.yaml");
+    std::fs::write(
+        package_dir.join("workflows/knowledge-sync.workflow.yaml"),
+        r#"
+id: knowledge-sync
+entry_agent: reader
+semantic_scopes:
+  lane_scope: sync
+observability:
+  owner_team: platform
+  slo:
+    max_latency_seconds: 120
+    success_rate_min: 0.95
+  budget:
+    max_turns: 12
+    max_tool_calls: 24
+    max_runtime_seconds: 900
+    max_cost_usd_micros: 5000000
+steps:
+  - agent: reader
+    observability:
+      step_key: sync-read
+      sla_seconds: 60
+      emit_metrics: [duration_ms]
+"#,
+    )
+    .expect("write workflow yaml");
+
     let manifest_input =
         std::fs::read_to_string(package_dir.join("package.yaml")).expect("fixture manifest");
     let manifest = workflow_pack::WorkflowPackManifest::from_yaml_str(&manifest_input)
@@ -305,8 +362,8 @@ fn workflow_pack_projects_observability_budget_into_root_task_grant_clamped_by_p
     let workflow = manifest
         .workflows
         .iter()
-        .find(|workflow| workflow.id == "product-knowledge-sync")
-        .expect("product-knowledge-sync workflow");
+        .find(|workflow| workflow.id == "knowledge-sync")
+        .expect("knowledge-sync workflow");
     let workflow_file =
         workflow_pack_load_workflow_file(&package_dir, workflow).expect("workflow file");
     let semantic_scopes =
@@ -350,6 +407,7 @@ fn workflow_pack_projects_observability_budget_into_root_task_grant_clamped_by_p
         &strict_defaults,
     )
     .expect("clamped handoff rules");
+    let _ = std::fs::remove_dir_all(&package_dir);
     assert_eq!(clamped_rules["root_task_grant"]["max_turns"], json!(8));
     assert_eq!(
         clamped_rules["root_task_grant"]["max_tokens"],
