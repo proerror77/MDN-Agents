@@ -190,11 +190,30 @@ pub(crate) struct FoundryBridgeTriageState {
     pub(crate) entity_last_payload_digest: BTreeMap<String, String>,
     #[serde(default)]
     pub(crate) entity_last_dispatched_at: BTreeMap<String, DateTime<Utc>>,
+    // One poll uses a single timestamp, so timestamps alone cannot order dispatches.
+    #[serde(default)]
+    entity_dispatch_order: VecDeque<String>,
 }
 
 impl FoundryBridgeTriageState {
     pub(crate) fn from_value(value: &Value) -> Self {
-        serde_json::from_value(value.clone()).unwrap_or_default()
+        let mut state: Self = serde_json::from_value(value.clone()).unwrap_or_default();
+        if state.entity_dispatch_order.is_empty() {
+            // Older cursors evicted the two maps independently. Retain digest-only
+            // entries as the oldest, then restore known dispatches in time order.
+            let mut keys: Vec<_> = state.entity_last_dispatched_at.keys().cloned().collect();
+            keys.extend(
+                state
+                    .entity_last_payload_digest
+                    .keys()
+                    .filter(|key| !state.entity_last_dispatched_at.contains_key(*key))
+                    .cloned(),
+            );
+            keys.sort_by_key(|key| state.entity_last_dispatched_at.get(key).copied());
+            state.entity_dispatch_order = keys.into();
+        }
+        state.trim_entities();
+        state
     }
 
     pub(crate) fn to_value(&self) -> Value {
@@ -215,31 +234,21 @@ impl FoundryBridgeTriageState {
         }
     }
 
-    fn record_entity_digest(&mut self, entity_key: &str, digest: String) {
+    fn record_entity_dispatch(&mut self, entity_key: &str, digest: String, at: DateTime<Utc>) {
+        self.entity_dispatch_order.retain(|key| key != entity_key);
+        self.entity_dispatch_order.push_back(entity_key.to_string());
         self.entity_last_payload_digest
             .insert(entity_key.to_string(), digest);
-        while self.entity_last_payload_digest.len() > MAX_TRIAGE_RECENT_ENTRIES {
-            if let Some(first_key) = self.entity_last_payload_digest.keys().next().cloned() {
-                self.entity_last_payload_digest.remove(&first_key);
-            } else {
-                break;
-            }
-        }
-    }
-
-    fn record_entity_dispatched(&mut self, entity_key: &str, at: DateTime<Utc>) {
         self.entity_last_dispatched_at
             .insert(entity_key.to_string(), at);
-        while self.entity_last_dispatched_at.len() > MAX_TRIAGE_RECENT_ENTRIES {
-            if let Some(oldest_key) = self
-                .entity_last_dispatched_at
-                .iter()
-                .min_by_key(|(_, ts)| *ts)
-                .map(|(k, _)| k.clone())
-            {
-                self.entity_last_dispatched_at.remove(&oldest_key);
-            } else {
-                break;
+        self.trim_entities();
+    }
+
+    fn trim_entities(&mut self) {
+        while self.entity_dispatch_order.len() > MAX_TRIAGE_RECENT_ENTRIES {
+            if let Some(oldest) = self.entity_dispatch_order.pop_front() {
+                self.entity_last_payload_digest.remove(&oldest);
+                self.entity_last_dispatched_at.remove(&oldest);
             }
         }
     }
@@ -257,6 +266,10 @@ pub(crate) struct NormalizedFoundryStreamEvent {
     pub(crate) before: Option<Value>,
     pub(crate) after: Option<Value>,
     pub(crate) payload: Value,
+    // Preserve the original envelope for session readback when the provider
+    // does not supply a separate business payload.
+    #[serde(default)]
+    pub(crate) payload_is_envelope: bool,
 }
 
 impl NormalizedFoundryStreamEvent {
@@ -284,51 +297,44 @@ pub(crate) struct FoundryEventTriageOutcome {
 }
 
 pub(crate) fn canonical_foundry_event_digest(event: &NormalizedFoundryStreamEvent) -> String {
-    let semantic = json!({
+    let mut semantic = json!({
         "event_type": event.event_type,
         "object_type": event.object_type,
         "object_id": event.object_id,
         "changed_fields": event.changed_fields,
         "before": event.before,
         "after": event.after,
-        "payload": strip_volatile_transport_fields(&event.payload),
+        "payload": event.payload,
     });
+    if event.payload_is_envelope {
+        remove_envelope_metadata(&mut semantic["payload"]);
+    }
     let serialized = jcs_string(&semantic);
     let digest = Sha256::digest(serialized.as_bytes());
     hex::encode(digest)
 }
 
-fn strip_volatile_transport_fields(value: &Value) -> Value {
-    match value {
-        Value::Object(map) => {
-            let mut clean = Map::new();
-            for (k, v) in map {
-                if matches!(
-                    k.as_str(),
-                    "event_id"
-                        | "eventId"
-                        | "delivery_id"
-                        | "deliveryId"
-                        | "delivered_at"
-                        | "delivery_timestamp"
-                        | "polled_at"
-                        | "received_at"
-                        | "poll_seq"
-                        | "request_id"
-                        | "cursor"
-                        | "seq"
-                        | "offset"
-                ) {
-                    continue;
-                }
-                clean.insert(k.clone(), strip_volatile_transport_fields(v));
-            }
-            Value::Object(clean)
+// Only the envelope owns these transport keys. Explicit payloads, snapshots
+// and nested business values (including arrays) are opaque.
+fn remove_envelope_metadata(envelope: &mut Value) {
+    if let Some(map) = envelope.as_object_mut() {
+        for key in [
+            "event_id",
+            "eventId",
+            "delivery_id",
+            "deliveryId",
+            "delivered_at",
+            "delivery_timestamp",
+            "polled_at",
+            "received_at",
+            "poll_seq",
+            "request_id",
+            "cursor",
+            "seq",
+            "offset",
+        ] {
+            map.remove(key);
         }
-        Value::Array(items) => {
-            Value::Array(items.iter().map(strip_volatile_transport_fields).collect())
-        }
-        other => other.clone(),
     }
 }
 
@@ -585,8 +591,7 @@ pub(crate) fn evaluate_foundry_event_triage(
 
     // Actionable: record state so future duplicates/unchanged/cooldown checks see it.
     state.record_event_id(&event.event_id);
-    state.record_entity_digest(&entity_key, payload_digest.clone());
-    state.record_entity_dispatched(&entity_key, now);
+    state.record_entity_dispatch(&entity_key, payload_digest.clone(), now);
     make_outcome(
         FoundryBridgeTriageVerdict::Dispatch,
         "event matched pre-LLM deterministic triage policy".to_string(),
@@ -865,14 +870,15 @@ fn normalize_foundry_stream_events(
             &["event_id", "eventId", "delivery_id", "deliveryId", "id"],
         )
         .unwrap_or_else(|| {
-            let fallback_seed = json!({
+            let mut fallback_seed = json!({
                 "idx": idx,
                 "cursor": item_cursor,
                 "event_type": event_type,
                 "object_type": object_type,
                 "object_id": object_id,
-                "item": strip_volatile_transport_fields(item),
+                "item": item,
             });
+            remove_envelope_metadata(&mut fallback_seed["item"]);
             let digest = Sha256::digest(jcs_string(&fallback_seed).as_bytes());
             format!("evt-{}", &hex::encode(digest)[..24])
         });
@@ -912,6 +918,7 @@ fn normalize_foundry_stream_events(
             before,
             after,
             payload,
+            payload_is_envelope: !item_obj.contains_key("payload"),
         });
     }
 
@@ -1226,4 +1233,165 @@ pub(crate) async fn ingest_foundry_bridge_events(
         cursor_record,
         ingested_at: now,
     })
+}
+
+#[cfg(test)]
+mod triage_tests {
+    use super::*;
+
+    fn normalize(item: Value) -> NormalizedFoundryStreamEvent {
+        normalize_foundry_stream_events(
+            FoundryEventStreamKind::SubscribeChanges,
+            &json!({"events":[item]}),
+        )
+        .unwrap()
+        .0
+        .pop()
+        .unwrap()
+    }
+
+    #[test]
+    fn wave2_a4_triage_preserves_business_fields_in_digests_and_generated_ids() {
+        for (first, second) in [
+            (json!({"payload":{"seq":1}}), json!({"payload":{"seq":2}})),
+            (
+                json!({"payload":{"offset":1}}),
+                json!({"payload":{"offset":2}}),
+            ),
+            (
+                json!({"payload":{"request_id":"A"}}),
+                json!({"payload":{"request_id":"B"}}),
+            ),
+            (
+                json!({"payload":{"shipment":{"seq":1}}}),
+                json!({"payload":{"shipment":{"seq":2}}}),
+            ),
+            (
+                json!({"payload":[{"offset":1}]}),
+                json!({"payload":[{"offset":2}]}),
+            ),
+            (
+                json!({"shipments":[{"request_id":"A"}]}),
+                json!({"shipments":[{"request_id":"B"}]}),
+            ),
+            (
+                json!({"shipment":{"delivery_id":"A"}}),
+                json!({"shipment":{"delivery_id":"B"}}),
+            ),
+        ] {
+            let first = normalize(first);
+            let second = normalize(second);
+            assert_ne!(first.event_id, second.event_id, "{first:?}");
+            let mut state = FoundryBridgeTriageState::default();
+            for event in [first, second] {
+                let outcome = evaluate_foundry_event_triage(
+                    &event,
+                    &FoundryEventTriagePolicy::default(),
+                    &mut state,
+                    Utc::now(),
+                );
+                assert_eq!(
+                    outcome.verdict,
+                    FoundryBridgeTriageVerdict::Dispatch,
+                    "{event:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn wave2_a4_triage_ignores_only_transport_metadata_on_the_envelope() {
+        let first = normalize(
+            json!({"event_id":"a","cursor":"1","seq":1,"delivered_at":"first","shipment":{"seq":3}}),
+        );
+        let second = normalize(
+            json!({"event_id":"b","cursor":"2","seq":2,"delivered_at":"second","shipment":{"seq":3}}),
+        );
+        assert_eq!(
+            canonical_foundry_event_digest(&first),
+            canonical_foundry_event_digest(&second)
+        );
+        assert_eq!(first.payload["event_id"], "a");
+        let redelivery = |timestamp| {
+            normalize(json!({"cursor":"1","delivered_at":timestamp,"payload":{"seq":3}}))
+        };
+        assert_eq!(redelivery("first").event_id, redelivery("second").event_id);
+    }
+
+    #[test]
+    fn wave2_a4_triage_evicts_by_dispatch_order_across_ties_and_restart() {
+        let now = Utc::now();
+        let mut state = FoundryBridgeTriageState::default();
+        let dispatch = |state: &mut FoundryBridgeTriageState, order: usize, seq: usize| {
+            let event = normalize(json!({
+                "object_type":"Order", "object_id":order, "event_id":format!("{order}-{seq}"),
+                "payload":{"revision":seq}
+            }));
+            let outcome = evaluate_foundry_event_triage(
+                &event,
+                &FoundryEventTriagePolicy::default(),
+                state,
+                now,
+            );
+            assert_eq!(outcome.verdict, FoundryBridgeTriageVerdict::Dispatch);
+        };
+        for order in 0..MAX_TRIAGE_RECENT_ENTRIES {
+            dispatch(&mut state, order, 0);
+        }
+        dispatch(&mut state, 0, 1);
+        let mut restored = FoundryBridgeTriageState::from_value(&state.to_value());
+        dispatch(&mut restored, MAX_TRIAGE_RECENT_ENTRIES, 0);
+        assert_eq!(
+            restored.entity_last_payload_digest.len(),
+            MAX_TRIAGE_RECENT_ENTRIES
+        );
+        assert!(restored.entity_last_payload_digest.contains_key("Order:0"));
+        assert!(!restored.entity_last_payload_digest.contains_key("Order:1"));
+        assert!(
+            restored
+                .entity_last_payload_digest
+                .keys()
+                .eq(restored.entity_last_dispatched_at.keys())
+        );
+    }
+
+    #[test]
+    fn wave2_a4_triage_restores_legacy_order_from_dispatch_times() {
+        let now = Utc::now();
+        let mut legacy = FoundryBridgeTriageState::default();
+        for index in 0..MAX_TRIAGE_RECENT_ENTRIES {
+            let key = format!("Order:{index}");
+            legacy
+                .entity_last_payload_digest
+                .insert(key.clone(), format!("digest-{index}"));
+            legacy
+                .entity_last_dispatched_at
+                .insert(key, now - chrono::Duration::seconds(index as i64));
+        }
+        let mut restored = FoundryBridgeTriageState::from_value(&json!({
+            "recent_event_ids": ["previous"],
+            "entity_last_payload_digest": legacy.entity_last_payload_digest,
+            "entity_last_dispatched_at": legacy.entity_last_dispatched_at,
+        }));
+        let next = normalize(json!({"object_type":"Order","object_id":"new","event_id":"new"}));
+        evaluate_foundry_event_triage(
+            &next,
+            &FoundryEventTriagePolicy::default(),
+            &mut restored,
+            now,
+        );
+        assert_eq!(restored.recent_event_ids.front().unwrap(), "previous");
+        assert_eq!(restored.entity_last_payload_digest["Order:0"], "digest-0");
+        assert!(
+            !restored
+                .entity_last_payload_digest
+                .contains_key(&format!("Order:{}", MAX_TRIAGE_RECENT_ENTRIES - 1))
+        );
+        assert!(
+            restored
+                .entity_last_payload_digest
+                .keys()
+                .eq(restored.entity_last_dispatched_at.keys())
+        );
+    }
 }

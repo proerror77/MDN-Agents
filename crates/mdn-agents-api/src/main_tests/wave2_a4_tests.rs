@@ -354,6 +354,7 @@ fn wave2_a4_pre_llm_deterministic_triage_drops_noise_with_zero_llm_and_zero_budg
         changed_fields: vec!["status".to_string()],
         before: Some(json!({"status": "pending"})),
         after: Some(json!({"status": "escalated"})),
+        payload_is_envelope: false,
         payload: json!({}),
     };
     let out1 = evaluate_foundry_event_triage(&ev_allowlist, &policy, &mut triage_state, now);
@@ -372,6 +373,7 @@ fn wave2_a4_pre_llm_deterministic_triage_drops_noise_with_zero_llm_and_zero_budg
         changed_fields: vec!["status".to_string()],
         before: Some(json!({"status": "pending"})),
         after: Some(json!({"status": "escalated"})),
+        payload_is_envelope: false,
         payload: json!({}),
     };
     let out2 = evaluate_foundry_event_triage(&ev_priority, &policy, &mut triage_state, now);
@@ -388,6 +390,7 @@ fn wave2_a4_pre_llm_deterministic_triage_drops_noise_with_zero_llm_and_zero_budg
         changed_fields: vec!["status".to_string()],
         before: Some(json!({"status": "pending"})),
         after: Some(json!({"status": "pending"})),
+        payload_is_envelope: false,
         payload: json!({}),
     };
     let out3 = evaluate_foundry_event_triage(&ev_unchanged, &policy, &mut triage_state, now);
@@ -404,6 +407,7 @@ fn wave2_a4_pre_llm_deterministic_triage_drops_noise_with_zero_llm_and_zero_budg
         changed_fields: vec!["status".to_string()],
         before: Some(json!({"status": "pending"})),
         after: Some(json!({"status": "completed"})),
+        payload_is_envelope: false,
         payload: json!({}),
     };
     let out4 = evaluate_foundry_event_triage(&ev_wrong_transition, &policy, &mut triage_state, now);
@@ -420,6 +424,7 @@ fn wave2_a4_pre_llm_deterministic_triage_drops_noise_with_zero_llm_and_zero_budg
         changed_fields: vec!["status".to_string()],
         before: Some(json!({"status": "pending"})),
         after: Some(json!({"status": "escalated"})),
+        payload_is_envelope: false,
         payload: json!({"note": "sla breach"}),
     };
     let out5 = evaluate_foundry_event_triage(&ev_good, &policy, &mut triage_state, now);
@@ -432,6 +437,7 @@ fn wave2_a4_pre_llm_deterministic_triage_drops_noise_with_zero_llm_and_zero_budg
     // 7. New event_id with same canonical payload (only volatile timestamp differs) -> DroppedUnchanged
     let mut ev_same_canonical = ev_good.clone();
     ev_same_canonical.event_id = "e-7".to_string();
+    ev_same_canonical.payload_is_envelope = true;
     ev_same_canonical.payload =
         json!({"note": "sla breach", "delivered_at": "2026-12-25T12:00:00Z"});
     let out7 = evaluate_foundry_event_triage(
@@ -453,6 +459,7 @@ fn wave2_a4_pre_llm_deterministic_triage_drops_noise_with_zero_llm_and_zero_budg
         changed_fields: vec!["status".to_string()],
         before: Some(json!({"status": "pending"})),
         after: Some(json!({"status": "failed"})),
+        payload_is_envelope: false,
         payload: json!({"note": "different failure"}),
     };
     let out8 = evaluate_foundry_event_triage(
@@ -1163,6 +1170,11 @@ async fn postgres_wave2_a4_foundry_bridge_durable_cursor_force_rls_and_pre_llm_t
     assert_eq!(res2.cursor_before, "104");
     assert_eq!(res2.cursor_after, "105");
     assert_eq!(res2.dispatched_count, 1);
+
+    assert_eq!(
+        res2.cursor_record.as_ref().unwrap().triage_state["entity_dispatch_order"],
+        json!(["Order:ord-1", "Order:ord-2"]),
+    );
 
     // Fix 5 PG17 CAS proof: stale revision (1) cannot revert cursor "105" (revision 2)
     let pg_stale = state_a_restarted
