@@ -956,7 +956,7 @@ fn validate_event_page(
             | FoundryEventStreamKind::WatchMachineryProcess => {
                 if payload["subscription"] != key
                     || payload["event"] != event.event_type
-                    || payload["commits"]["after"] != position.to_string()
+                    || payload["commits"]["after"].as_str() != cursor.rsplit(':').next()
                     || payload["request_id"] != format!("subscription:{key}:{position}")
                 {
                     return Err(invalid());
