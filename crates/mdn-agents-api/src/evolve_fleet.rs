@@ -386,6 +386,57 @@ async fn resolve_pack_bound_fleet_agent(
     Ok(None)
 }
 
+/// Return the applicable installation and orchestrator agent together.
+/// Installations alone have no team scope.
+pub(crate) async fn applicable_orchestrator_pack(
+    state: &AppState,
+    team_id: Uuid,
+    mcp_server_id: Uuid,
+) -> Result<Option<(Uuid, Uuid)>, AppError> {
+    Ok(
+        resolve_pack_bound_fleet_agent(state, team_id, mcp_server_id, "orchestrator")
+            .await?
+            .and_then(|resolved| {
+                resolved
+                    .pack_installation_id
+                    .map(|id| (id, resolved.agent.id))
+            }),
+    )
+}
+
+fn matches_fallback_agent(
+    agent: &crate::Agent,
+    team_id: Uuid,
+    mcp_server_id: Uuid,
+    name: &str,
+    scoped_name: &str,
+) -> bool {
+    (agent.name == name || agent.name == scoped_name)
+        && agent.team_id == Some(team_id)
+        && agent.project_id.is_none()
+        && (agent.mcp_server_ids.is_empty() || agent.mcp_server_ids.contains(&mcp_server_id))
+}
+
+pub(crate) async fn is_evolve_orchestrator(
+    state: &AppState,
+    team_id: Uuid,
+    mcp_server_id: Uuid,
+    agent_id: Uuid,
+) -> Result<bool, AppError> {
+    if let Some((_, bound_id)) = applicable_orchestrator_pack(state, team_id, mcp_server_id).await?
+    {
+        return Ok(bound_id == agent_id);
+    }
+    let agent = state.get_agent(agent_id).await?;
+    let name = "aip-evolve-orchestrator";
+    let scoped_name = format!("{name}-{}", &mcp_server_id.to_string()[..8]);
+    Ok(
+        matches_fallback_agent(&agent, team_id, mcp_server_id, name, &scoped_name)
+            && agent.agent_role == "manager"
+            && agent.workflow_pack_ids.iter().any(|id| id == "aip-evolve"),
+    )
+}
+
 async fn resolve_or_create_fleet_agent(
     state: &AppState,
     team_id: Uuid,
@@ -397,12 +448,10 @@ async fn resolve_or_create_fleet_agent(
 ) -> Result<crate::Agent, AppError> {
     let existing = state.list_agents().await?;
     let scoped_name = format!("{name}-{}", &mcp_server_id.to_string()[..8]);
-    if let Some(found) = existing.iter().find(|a| {
-        (a.name == name || a.name == scoped_name)
-            && a.team_id == Some(team_id)
-            && a.project_id.is_none()
-            && (a.mcp_server_ids.is_empty() || a.mcp_server_ids.contains(&mcp_server_id))
-    }) {
+    if let Some(found) = existing
+        .iter()
+        .find(|a| matches_fallback_agent(a, team_id, mcp_server_id, name, &scoped_name))
+    {
         return Ok(found.clone());
     }
     let name_taken_by_other_server = existing
@@ -627,6 +676,17 @@ pub(crate) async fn create_evolve_fleet_run(
             .agent
         }
     };
+
+    // Name matching is sufficient for legacy admin resolution. For delegated
+    // runs require the same orchestrator contract as execute and resume before
+    // persisting a session or an unexecutable run.
+    if !principal.roles.contains(&crate::Role::Admin)
+        && !is_evolve_orchestrator(state, team_id, server.id, orchestrator_agent.id).await?
+    {
+        return Err(AppError::forbidden(
+            "AIP Evolve requires an eligible orchestrator for the configured team and MCP",
+        ));
+    }
 
     let session = state
         .create_session_with_scope(
@@ -6157,10 +6217,17 @@ async fn finish_execution(
     build_evolve_fleet_run_detail(state, principal, run.clone()).await
 }
 
+pub(crate) fn operator_resume_budget_available(run: &EvolveFleetRun) -> bool {
+    run.current_iteration < run.limits.max_iterations
+        && run.total_spend_usd < run.limits.max_spend_usd - FLOAT_EPS
+        && run.status != "budget_exhausted"
+}
+
 pub(crate) async fn resume_evolve_fleet_run(
     state: &AppState,
     principal: &Principal,
     run_id: Uuid,
+    authorized_version: i64,
     input: ResumeEvolveFleetRunRequest,
 ) -> Result<EvolveFleetRunDetail, AppError> {
     let resumer = validate_human_requester_subject(&principal.subject_id)?;
@@ -6182,6 +6249,24 @@ pub(crate) async fn resume_evolve_fleet_run(
             "four-eyes policy violation: only run requester '{}' may resume evolve fleet run {}",
             run.created_by, run.id
         )));
+    }
+    // The last iteration may finish between authorization and dispatch.
+    // Reject the newer snapshot before superseding its proposal or allowing
+    // the admin resume path to implicitly extend an exhausted iteration cap.
+    if !principal.roles.contains(&crate::Role::Admin) {
+        if !operator_resume_budget_available(&run)
+            || input.max_additional_iterations.is_some()
+            || input.additional_spend_usd.is_some()
+        {
+            return Err(AppError::forbidden(
+                "operator resume requires remaining budget within the original limits",
+            ));
+        }
+        if run.version != authorized_version {
+            return Err(AppError::conflict(
+                "evolve fleet run changed after resume authorization",
+            ));
+        }
     }
     if matches!(run.status.as_str(), "running" | "applied" | "cancelled") {
         return Err(AppError::conflict(format!(
