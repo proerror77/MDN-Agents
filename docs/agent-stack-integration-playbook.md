@@ -147,13 +147,42 @@ node scripts/verify-ui-api-truth-gate.mjs
 node scripts/verify-three-repo-live-gate.mjs
 ```
 
-CI runs the release matrix plus a separate Foundry candidate for native event reads.
-For the same local coverage, set `MDN_EVENT_PAGE_FOUNDRY_SHA` to the exact candidate
-commit in `.github/workflows/three-repo-live-gate.yml` and `MDN_EVENT_PAGE_FOUNDRY_DIR`
-to its checkout after `npm ci && npm run build`. Keep `MDN_FOUNDRY_DIR` and
-`MDN_APOLLO_DIR` on the official manifest pins. With both candidate variables unset,
-a non-CI run covers only the original release matrix. The candidate scenario pulls
-change, process and receipt pages through the MCP gateway with a read-only principal.
+CI runs ten scenarios twice with the same Agents binaries. The
+`three-repo-live-gate-report` artifact checks the released Foundry and Apollo
+revisions in `release/three-repo-manifest.json`. The
+`three-repo-candidate-gate-report` artifact checks the Foundry and Apollo
+candidate revisions pinned in `.github/workflows/three-repo-live-gate.yml`.
+Both runs use the candidate Foundry for native event pages. The runs have
+separate disposable databases, workspaces and Vault paths. The temporary
+candidate manifest contains contracts, entrypoints and source revisions
+only. Neither report establishes a production rollout.
+
+For a local comparison, build the Agents API and worker with `cargo build
+-p mdn-agents-api --bin mdn-agents-api --bin mdn-agents-worker --locked`.
+Set `MDN_FOUNDRY_DIR` and `MDN_APOLLO_DIR` to the released checkouts.
+Export `MDN_EVENT_PAGE_FOUNDRY_SHA` and `MDN_CANDIDATE_APOLLO_SHA` from the
+workflow pins, and point `MDN_EVENT_PAGE_FOUNDRY_DIR` and
+`MDN_CANDIDATE_APOLLO_DIR` to those checkouts. Run `npm ci` in each sibling
+checkout and `npm run build` in both Foundry checkouts. The gate starts its
+own disposable PostgreSQL and Vault containers when run without CI services.
+
+```bash
+set -e
+qa="$(mktemp -d)"
+matrix=scripts/lib/three-repo-live-gate-matrix.mjs
+node "$matrix" candidate-manifest > "$qa/candidate.json"
+node scripts/verify-three-repo-live-gate.mjs --report-path "$qa/release-report.json"
+node "$matrix" verify release "$qa/release-report.json"
+node scripts/verify-three-repo-live-gate.mjs --manifest "$qa/candidate.json" \
+  --foundry-dir "$MDN_EVENT_PAGE_FOUNDRY_DIR" --apollo-dir "$MDN_CANDIDATE_APOLLO_DIR" \
+  --report-path "$qa/candidate-report.json"
+node "$matrix" verify candidate "$qa/candidate-report.json"
+```
+
+With both event-page variables unset, a direct non-CI invocation of
+`verify-three-repo-live-gate.mjs` runs only the original release scenarios.
+The native scenario pulls change, process and receipt pages through the MCP
+gateway with a read-only principal.
 The fixture selects the `/mcp/admin` tool profile because the default `agent-core`
 profile exposes neither event reader and `ingest` exposes only inbound receipts.
 The synthetic principal has only `ontology:read` and `tasks:read` scopes. Agents

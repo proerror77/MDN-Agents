@@ -8,6 +8,7 @@ on:
       - ".github/workflows/three-repo-live-gate.yml"
       - "release/three-repo-manifest.json"
       - "scripts/verify-three-repo-live-gate.mjs"
+      - "scripts/lib/three-repo-live-gate-matrix.mjs"
       - "scripts/lib/three-repo-live-gate-foundry-runtime.mjs"
       - "scripts/lib/three-repo-live-gate-foundry-pages.mjs"
       - "scripts/pack-apollo-release.mjs"
@@ -31,7 +32,8 @@ permissions:
   contents: read
 
 env:
-  # Additional candidate for native event reads. Keep the official release manifest pinned separately.
+  # QA candidate pins are independent from the released siblings.
+  MDN_CANDIDATE_APOLLO_SHA: "cf2f47a923007b28f522ec0f375e94a5723df622"
   MDN_EVENT_PAGE_FOUNDRY_SHA: "f09218cbb1778a3db3427bfea28ba45163cd163b"
   CARGO_INCREMENTAL: "0"
   CARGO_TERM_COLOR: always
@@ -114,6 +116,14 @@ jobs:
           ref: ${{ steps.manifest.outputs.apollo_sha }}
           path: _siblings/MDN-Apollo
 
+      - name: Checkout candidate MDN-Apollo
+        uses: actions/checkout@v6
+        with:
+          repository: proerror77/MDN-Apollo
+          ref: ${{ env.MDN_CANDIDATE_APOLLO_SHA }}
+          path: _siblings/MDN-Apollo-candidate
+          persist-credentials: false
+
       - name: Install and build MDN-Foundry
         working-directory: _siblings/MDN-Foundry
         run: |
@@ -130,6 +140,12 @@ jobs:
       - name: Install MDN-Apollo dependencies
         working-directory: _siblings/MDN-Apollo
         run: npm ci
+
+      - name: Install candidate MDN-Apollo dependencies
+        working-directory: _siblings/MDN-Apollo-candidate
+        run: |
+          test "$(git rev-parse HEAD)" = "$MDN_CANDIDATE_APOLLO_SHA"
+          npm ci
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@1.97.0
@@ -150,7 +166,7 @@ jobs:
       - name: Build Rust mdn-agents-api and mdn-agents-worker
         run: cargo build -p mdn-agents-api --bin mdn-agents-api --bin mdn-agents-worker --locked
 
-      - name: Run zero-skip 3-repo live integration gate
+      - name: Run release and candidate zero-skip integration gates
         env:
           MDN_FOUNDRY_DIR: ${{ github.workspace }}/_siblings/MDN-Foundry
           MDN_EVENT_PAGE_FOUNDRY_DIR: ${{ github.workspace }}/_siblings/MDN-Foundry-events
@@ -158,39 +174,24 @@ jobs:
           THREE_REPO_GATE_POSTGRES_URL: postgres://postgres:synthetic-only@127.0.0.1:5432/postgres
           THREE_REPO_GATE_VAULT_ADDR: http://127.0.0.1:8200
           THREE_REPO_GATE_VAULT_TOKEN: ci-three-repo-gate-vault-token-0123456789
-          THREE_REPO_GATE_REPORT_PATH: ${{ github.workspace }}/three-repo-live-gate-report.json
-        run: node scripts/verify-three-repo-live-gate.mjs
-
-      - name: Verify acceptance report has zero failures and zero skips
-        if: always()
         run: |
-          test -f three-repo-live-gate-report.json
-          node -e '
-            const r = JSON.parse(require("fs").readFileSync("three-repo-live-gate-report.json", "utf8"));
-            console.log(JSON.stringify({
-              status: r.status,
-              repos: r.repos,
-              totalScenarios: r.totalScenarios,
-              passedScenarios: r.passedScenarios,
-              failedScenarios: r.failedScenarios,
-              skippedScenarios: r.skippedScenarios,
-              durationMs: r.durationMs,
-              scenarios: r.scenarios.map(s => ({ name: s.name, status: s.status, durationMs: s.durationMs })),
-            }, null, 2));
-            const native = r.scenarios.find(s => s.name === "1.6_native_foundry_event_pages");
-            if (r.status !== "passed" || r.failedScenarios !== 0 || r.skippedScenarios !== 0 ||
-                r.passedScenarios !== r.scenarios.length || new Set(r.scenarios.map(s => s.name)).size < 10 ||
-                r.scenarios.some(s => s.status !== "passed") ||
-                r.repos.mdnFoundryEventPages?.sha !== process.env.MDN_EVENT_PAGE_FOUNDRY_SHA ||
-                native?.details?.sessionEvents !== 6 || native.details.replayedWakes !== 4 ||
-                native.details.pushFirstDuplicates !== 2 || native.details.dispatchedAfterReplay !== 2 ||
-                native.details.unsupportedPolicyStatus !== 400 ||
-                Object.keys(native.details.cursors).length !== 3 ||
-                ["subscribe_changes", "watch_machinery_process", "inbound_listeners"].some(
-                  k => !native.details.cursors[k]?.startsWith("v1:" + k + ":"))) {
-              process.exit(1);
-            }
-          '
+          node scripts/lib/three-repo-live-gate-matrix.mjs candidate-manifest > "$RUNNER_TEMP/candidate.json"
+          status=0
+          node scripts/verify-three-repo-live-gate.mjs --report-path three-repo-live-gate-report.json || status=1
+          node scripts/verify-three-repo-live-gate.mjs \
+            --manifest "$RUNNER_TEMP/candidate.json" \
+            --foundry-dir "$MDN_EVENT_PAGE_FOUNDRY_DIR" \
+            --apollo-dir "$GITHUB_WORKSPACE/_siblings/MDN-Apollo-candidate" \
+            --report-path three-repo-candidate-gate-report.json || status=1
+          exit "$status"
+
+      - name: Verify acceptance for the released siblings
+        if: always()
+        run: node scripts/lib/three-repo-live-gate-matrix.mjs verify release three-repo-live-gate-report.json
+
+      - name: Verify acceptance for the candidate siblings
+        if: always()
+        run: node scripts/lib/three-repo-live-gate-matrix.mjs verify candidate three-repo-candidate-gate-report.json
 
       - name: Upload 3-repo live gate acceptance report
         if: always()
@@ -198,4 +199,14 @@ jobs:
         with:
           name: three-repo-live-gate-report
           path: three-repo-live-gate-report.json
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload candidate acceptance report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: three-repo-candidate-gate-report
+          path: three-repo-candidate-gate-report.json
+          if-no-files-found: error
           retention-days: 14
