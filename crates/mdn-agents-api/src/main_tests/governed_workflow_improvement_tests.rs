@@ -390,11 +390,18 @@ async fn mock_intake_foundry_mcp_handler(
                                 .iter()
                                 .map(|_| json!({"passed": true}))
                                 .collect();
-                            results.push(json!({
+                            let llm_obj = wf_body["proposal"]["llm"].clone();
+                            let include_tokens =
+                                mock.trial_behavior.lock().await.as_str() != "omit_mixed_tokens";
+                            let mut cell_json = json!({
                                 "variantName": v_name,
                                 "caseName": c["name"],
                                 "status": "completed",
                                 "targetObject": c["object"],
+                                "effectiveModel": {
+                                    "provider": llm_obj["provider"],
+                                    "name": llm_obj["model"],
+                                },
                                 "prefix": {
                                     "stepsDigest": crate::eval_foundry_trial::compute_jcs_sha256_hex(&steps_val),
                                     "actionCount": act_cnt,
@@ -407,7 +414,16 @@ async fn mock_intake_foundry_mcp_handler(
                                 "assertions": assertions_out,
                                 "costUsd": 0.001,
                                 "latencyMs": 12.0,
-                            }));
+                            });
+                            if include_tokens {
+                                cell_json["tokens"] = json!({
+                                    "input": 120,
+                                    "output": 45,
+                                    "total": 165,
+                                    "source": "driver"
+                                });
+                            }
+                            results.push(cell_json);
                         }
                     }
 
@@ -532,7 +548,7 @@ async fn mock_intake_foundry_mcp_handler(
                         "release": release,
                         "proposer": "alice-proposer",
                         "approvedBy": "carol-approver",
-                        "publisher": "dave-publisher",
+                        "publisher": "foundry-service-publisher",
                         "adoptedAt": "2026-05-02T12:00:00Z",
                         "bodyDigest": variant["candidateBodyDigest"],
                     });
@@ -1070,6 +1086,24 @@ async fn governed_workflow_improvement_stops_on_unsafe_changes_stale_evidence_an
                 ]
             }),
         ),
+        (
+            "predicate_weakening_via_renamed_step",
+            json!({
+                "name": "renamed_unguarded_action",
+                "steps": [
+                    {
+                        "name": "NormalizeIntakeRenamed",
+                        "action": "NormalizeIntake",
+                        "input": {"intake": {"object": true}}
+                    },
+                    {
+                        "name": "AssignTriageQueue",
+                        "action": "AssignTriageQueue",
+                        "input": {"intake": {"object": true}}
+                    }
+                ]
+            }),
+        ),
     ] {
         let imp_id = create_diagnosed().await;
         foundry_state.calls.lock().await.clear();
@@ -1366,10 +1400,112 @@ async fn governed_workflow_improvement_mixed_cognitive_workflow_integrates_budge
     assert_eq!(mix_st, StatusCode::OK, "{mix_detail}");
     assert_eq!(mix_detail["trials"][0]["trial_mode"], "mixed_full_workflow");
     assert_eq!(mix_detail["trials"][0]["status"], "completed");
-    assert!(!mix_detail["trials"][0]["budget_reservation_id"].is_null());
+    let settled_res_id = Uuid::parse_str(
+        mix_detail["trials"][0]["budget_reservation_id"]
+            .as_str()
+            .expect("reservation_id"),
+    )
+    .unwrap();
     assert_eq!(mix_detail["trials"][0]["settled_cost_micros"], 8000);
     // Mixed cognitive replay never auto-creates an Action-only graph promotion authority!
     assert_eq!(mix_detail["improvement"]["status"], "trial_completed");
+
+    // Verify exact measured token totals (8 cells * 120 input = 960, 8 cells * 45 output = 360) were settled in the budget ledger!
+    {
+        let StoreBackend::Memory(inner) = &state.store else {
+            panic!("expected memory store");
+        };
+        let guard = inner.read().await;
+        let res_rec = guard
+            .budget_ledger
+            .reservations
+            .get(&settled_res_id)
+            .expect("settled reservation in memory ledger");
+        assert_eq!(res_rec.status, "settled");
+        assert_eq!(res_rec.actual_input_tokens, Some(960));
+        assert_eq!(res_rec.actual_output_tokens, Some(360));
+        assert_eq!(res_rec.actual_total_tokens, Some(1320));
+        assert_eq!(res_rec.actual_cost_microusd, Some(8000));
+    }
+
+    // Mismatched cognitive_budget.model vs pinned workflow proposal LLM is rejected fail-closed (400)!
+    let (_, diag_mismatch) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/evolve/workflow-improvements/diagnose",
+            json!({
+                "mcp_server_id": server.id,
+                "ontology": "MDNCompany",
+                "workflow_id": Uuid::new_v4()
+            }),
+            &proposer_headers,
+        ),
+    )
+    .await;
+    let imp_mismatch = diag_mismatch["improvement"]["id"].as_str().unwrap();
+    let (mismatch_st, mismatch_err) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/evolve/workflow-improvements/{imp_mismatch}/trials"),
+            json!({
+                "cases": paired_intake_trial_cases(),
+                "cognitive_budget": {
+                    "max_calls": 8,
+                    "max_cost_usd": 0.05,
+                    "provider": "openai",
+                    "model": "gpt-4o-different"
+                },
+                "competing_variants": [{
+                    "name": "lean_prefix_cognitive",
+                    "steps": guarded_intake_whole_workflow_steps()
+                }]
+            }),
+            &evaluator_headers,
+        ),
+    )
+    .await;
+    assert_eq!(mismatch_st, StatusCode::BAD_REQUEST, "{mismatch_err}");
+
+    // Missing receipt token telemetry fails closed (502) and retains conservative 'held_unknown' hold rather than fabricating actuals!
+    *foundry_state.trial_behavior.lock().await = "omit_mixed_tokens".to_string();
+    let (no_tok_st, no_tok_err) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/evolve/workflow-improvements/{imp_mismatch}/trials"),
+            json!({
+                "cases": paired_intake_trial_cases(),
+                "cognitive_budget": {
+                    "max_calls": 8,
+                    "max_cost_usd": 0.05
+                },
+                "competing_variants": [{
+                    "name": "lean_prefix_cognitive",
+                    "steps": guarded_intake_whole_workflow_steps()
+                }]
+            }),
+            &evaluator_headers,
+        ),
+    )
+    .await;
+    assert_eq!(no_tok_st, StatusCode::BAD_GATEWAY, "{no_tok_err}");
+    {
+        let StoreBackend::Memory(inner) = &state.store else {
+            panic!("expected memory store");
+        };
+        let guard = inner.read().await;
+        assert!(
+            guard
+                .budget_ledger
+                .reservations
+                .values()
+                .any(|r| r.id != settled_res_id && r.status == "held_unknown"),
+            "missing receipt token telemetry must retain held_unknown reservation instead of settling fabricated tokens"
+        );
+    }
+    *foundry_state.trial_behavior.lock().await = "normal".to_string();
 
     // Flip Foundry model clearance off -> next mixed run stops fail-closed at blocked_unsafe!
     foundry_state
@@ -1422,6 +1558,270 @@ async fn governed_workflow_improvement_mixed_cognitive_workflow_integrates_budge
     )
     .await;
     assert_eq!(rb2["improvement"]["status"], "blocked_unsafe");
+
+    foundry_handle.abort();
+}
+
+#[tokio::test]
+async fn governed_workflow_improvement_fences_cancelled_proposal_dispatched_claim_and_managed_publisher_review()
+ {
+    let _env_guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _g_hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
+
+    let (foundry_addr, foundry_state, foundry_handle) = spawn_mock_intake_foundry().await;
+    let mut state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    state.mcp_gateway_config = None;
+    let app = build_router(state.clone());
+    let (_org, _team, server) = setup_intake_team_and_mcp(app.clone(), foundry_addr).await;
+
+    let proposer_hdrs = [
+        ("x-mdn-agents-roles", "admin"),
+        ("x-mdn-agents-subject", "alice-proposer"),
+    ];
+    let evaluator_hdrs = [
+        ("x-mdn-agents-roles", "admin"),
+        ("x-mdn-agents-subject", "bob-evaluator"),
+    ];
+    let approver_hdrs = [
+        ("x-mdn-agents-roles", "admin"),
+        ("x-mdn-agents-subject", "carol-approver"),
+    ];
+    let publisher_hdrs = [
+        ("x-mdn-agents-roles", "admin"),
+        ("x-mdn-agents-subject", "dave-publisher"),
+    ];
+    let verifier_hdrs = [
+        ("x-mdn-agents-roles", "admin"),
+        ("x-mdn-agents-subject", "erin-verifier"),
+    ];
+
+    let prepare_approved = |wf_id: Uuid| {
+        let app = app.clone();
+        let server_id = server.id;
+        async move {
+            let (d_st, d) = request_value(
+                app.clone(),
+                json_request_with_headers(
+                    "POST",
+                    "/api/evolve/workflow-improvements/diagnose",
+                    json!({
+                        "mcp_server_id": server_id,
+                        "ontology": "MDNCompany",
+                        "workflow_id": wf_id,
+                        "catalog": [{
+                            "name": "guarded_intake_normalize_and_route",
+                            "issue": "business_rejected",
+                            "kind": "deterministic_workflow",
+                            "requires_training": false,
+                            "steps": guarded_intake_whole_workflow_steps()
+                        }]
+                    }),
+                    &proposer_hdrs,
+                ),
+            )
+            .await;
+            assert_eq!(d_st, StatusCode::OK, "{d}");
+            let id = d["improvement"]["id"].as_str().unwrap().to_string();
+            let (t_st, t) = request_value(
+                app.clone(),
+                json_request_with_headers(
+                    "POST",
+                    &format!("/api/evolve/workflow-improvements/{id}/trials"),
+                    json!({"cases": paired_intake_trial_cases()}),
+                    &evaluator_hdrs,
+                ),
+            )
+            .await;
+            assert_eq!(t_st, StatusCode::OK, "{t}");
+            let (a_st, a) = request_value(
+                app.clone(),
+                json_request_with_headers(
+                    "POST",
+                    &format!("/api/evolve/workflow-improvements/{id}/approve-promotion"),
+                    json!({
+                        "trial_id": t["improvement"]["active_trial_id"],
+                        "winning_variant": "guarded_intake_normalize_and_route",
+                        "winning_candidate_digest": t["improvement"]["winning_candidate_digest"],
+                        "foundry_receipt_digest": t["trials"][0]["foundry_receipt_digest"]
+                    }),
+                    &approver_hdrs,
+                ),
+            )
+            .await;
+            assert_eq!(a_st, StatusCode::OK, "{a}");
+            (
+                id,
+                a["improvement"]["fde_proposal_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_string(),
+            )
+        }
+    };
+
+    // 1. Cancelled linked FDE proposal blocks /promote (409) and transitions improvement to 'cancelled' without calling Foundry
+    let (imp1_id, prop1_id) = prepare_approved(Uuid::new_v4()).await;
+    let (c_prop_st, c_prop_body) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/fde/proposals/{prop1_id}/cancel"),
+            json!({"cancel_reason": "operator revoked approval before promotion"}),
+            &approver_hdrs,
+        ),
+    )
+    .await;
+    assert_eq!(c_prop_st, StatusCode::OK, "{c_prop_body}");
+    foundry_state.calls.lock().await.clear();
+    let (p_cancelled_st, p_cancelled_err) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/evolve/workflow-improvements/{imp1_id}/promote"),
+            json!({}),
+            &publisher_hdrs,
+        ),
+    )
+    .await;
+    assert_eq!(p_cancelled_st, StatusCode::CONFLICT, "{p_cancelled_err}");
+    assert!(
+        foundry_state
+            .calls
+            .lock()
+            .await
+            .iter()
+            .all(|(t, _)| t != "ontology_promote_workflow_graph"),
+        "cancelled linked FDE proposal must stop promotion before Foundry dispatch"
+    );
+    let (_, imp1_rb) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "GET",
+            &format!("/api/evolve/workflow-improvements/{imp1_id}"),
+            json!({}),
+            &publisher_hdrs,
+        ),
+    )
+    .await;
+    assert_eq!(imp1_rb["improvement"]["status"], "cancelled");
+
+    // 2. Durable 'promotion_dispatched' claim fences cancellation AND reconciles an interrupted Foundry promotion cleanly
+    let wf2_id = Uuid::new_v4();
+    let (imp2_id, _prop2_id) = prepare_approved(wf2_id).await;
+    let imp2_uuid = Uuid::parse_str(&imp2_id).unwrap();
+    let (p2_st, p2_detail) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/evolve/workflow-improvements/{imp2_id}/promote"),
+            json!({}),
+            &publisher_hdrs,
+        ),
+    )
+    .await;
+    assert_eq!(p2_st, StatusCode::OK, "{p2_detail}");
+
+    // Simulate an interrupted caller where Foundry already published generation "2", while local improvement stayed in 'promotion_dispatched'
+    {
+        let mut current = state
+            .get_evolve_workflow_improvement(imp2_uuid)
+            .await
+            .unwrap();
+        let ver = current.version;
+        current.status = "promotion_dispatched".to_string();
+        current.promoted_generation = None;
+        current.promoted_revision = None;
+        current.promotion_receipt = Some(json!({
+            "pending_dispatch": true,
+            "request_id": Uuid::new_v4(),
+            "publisher": "dave-publisher"
+        }));
+        let _ = state
+            .update_evolve_workflow_improvement_cas(ver, current)
+            .await
+            .unwrap();
+    }
+    // Cancellation while 'promotion_dispatched' MUST be fenced (409 Conflict)!
+    let (fence_st, _) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/evolve/workflow-improvements/{imp2_id}/cancel"),
+            json!({"reason": "late cancel"}),
+            &approver_hdrs,
+        ),
+    )
+    .await;
+    assert_eq!(fence_st, StatusCode::CONFLICT);
+
+    // Retrying /promote reconciles from live Foundry publication WITHOUT issuing a second ontology_promote_workflow_graph call!
+    foundry_state.calls.lock().await.clear();
+    let (rec_st, rec_detail) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/evolve/workflow-improvements/{imp2_id}/promote"),
+            json!({}),
+            &publisher_hdrs,
+        ),
+    )
+    .await;
+    assert_eq!(rec_st, StatusCode::OK, "{rec_detail}");
+    assert_eq!(rec_detail["improvement"]["status"], "promoted");
+    assert_eq!(rec_detail["improvement"]["promoted_generation"], "2");
+    assert!(
+        foundry_state
+            .calls
+            .lock()
+            .await
+            .iter()
+            .all(|(t, _)| t != "ontology_promote_workflow_graph"),
+        "reconciling already-published dispatched claim must not re-dispatch promotion"
+    );
+
+    // 3. Managed publisher ('dave-publisher', distinct from Foundry service publisher 'foundry-service-publisher')
+    // is excluded from post-adoption outcome reviewers (403 Forbidden)!
+    *foundry_state.previous_runs.lock().await = vec![json!({
+        "runId": Uuid::new_v4(),
+        "actor": "intake-worker",
+        "reviewer": "independent-judge",
+        "accepted": false,
+        "admittedAt": "2026-05-01T08:00:00Z",
+        "observedAt": "2026-05-01T08:00:10Z",
+        "adjudicatedAt": "2026-05-01T09:00:00Z",
+        "state": "completed",
+        "attempts": 1,
+        "latencyMs": 20.0,
+        "object": {"type": "IntakeRequest", "id": "live-pub-check-1"},
+        "publicationGeneration": "1",
+        "workflowRevision": 1
+    })];
+    *foundry_state.current_runs.lock().await = vec![json!({
+        "runId": Uuid::new_v4(),
+        "actor": "intake-worker",
+        "reviewer": "dave-publisher",
+        "accepted": true,
+        "admittedAt": "2026-05-03T09:00:00Z",
+        "observedAt": "2026-05-03T09:00:10Z",
+        "adjudicatedAt": "2026-05-03T09:10:00Z",
+        "state": "completed",
+        "attempts": 1,
+        "latencyMs": 10.0,
+        "object": {"type": "IntakeRequest", "id": "live-pub-check-1"},
+        "publicationGeneration": "2",
+        "workflowRevision": 2
+    })];
+    let (pub_rev_st, pub_rev_err) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/evolve/workflow-improvements/{imp2_id}/verify-outcomes"),
+            json!({}),
+            &verifier_hdrs,
+        ),
+    )
+    .await;
+    assert_eq!(pub_rev_st, StatusCode::FORBIDDEN, "{pub_rev_err}");
 
     foundry_handle.abort();
 }

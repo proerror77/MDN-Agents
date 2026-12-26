@@ -16,6 +16,7 @@ pub(crate) const EVOLVE_WORKFLOW_IMPROVEMENT_STATUSES: &[&str] = &[
     "blocked_stale",
     "awaiting_promotion_approval",
     "promotion_approved",
+    "promotion_dispatched",
     "promoted",
     "outcome_pending",
     "outcome_verified_benefit",

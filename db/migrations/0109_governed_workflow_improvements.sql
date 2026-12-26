@@ -34,6 +34,7 @@ CREATE TABLE IF NOT EXISTS evolve_workflow_improvements (
             'blocked_stale',
             'awaiting_promotion_approval',
             'promotion_approved',
+            'promotion_dispatched',
             'promoted',
             'outcome_pending',
             'outcome_verified_benefit',

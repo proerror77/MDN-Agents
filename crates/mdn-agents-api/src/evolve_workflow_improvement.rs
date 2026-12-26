@@ -190,6 +190,10 @@ pub(crate) struct CognitiveWorkflowBudgetInput {
     pub(crate) max_calls: usize,
     pub(crate) max_cost_usd: f64,
     #[serde(default)]
+    pub(crate) max_input_tokens: Option<i64>,
+    #[serde(default)]
+    pub(crate) max_output_tokens: Option<i64>,
+    #[serde(default)]
     pub(crate) provider: Option<String>,
     #[serde(default)]
     pub(crate) model: Option<String>,
@@ -1445,14 +1449,38 @@ fn evaluate_candidate_safety_gate(
         return Err(violations);
     }
 
-    let baseline_guards: BTreeMap<String, Value> = baseline_steps
+    let baseline_guards: BTreeMap<String, (String, String, Value)> = baseline_steps
         .iter()
         .filter_map(|s| {
             let name = s.get("name").and_then(Value::as_str)?;
+            let action = s.get("action").and_then(Value::as_str)?;
             let when = s.get("when")?;
-            Some((name.to_string(), when.clone()))
+            let input_dig = compute_jcs_sha256_hex(&s["input"]);
+            Some((
+                name.to_string(),
+                (action.to_string(), input_dig, when.clone()),
+            ))
         })
         .collect();
+    let guarded_actions: BTreeSet<String> = baseline_steps
+        .iter()
+        .filter(|s| s.get("when").is_some())
+        .filter_map(|s| s.get("action").and_then(Value::as_str).map(str::to_string))
+        .collect();
+    let mut baseline_guarded_action_slots: BTreeMap<String, Vec<(String, Option<Value>, u64)>> =
+        BTreeMap::new();
+    for s in baseline_steps {
+        if let Some(action) = s.get("action").and_then(Value::as_str)
+            && guarded_actions.contains(action)
+        {
+            let input_dig = compute_jcs_sha256_hex(&s["input"]);
+            let repeat = s.get("repeat").and_then(Value::as_u64).unwrap_or(1);
+            baseline_guarded_action_slots
+                .entry(action.to_string())
+                .or_default()
+                .push((input_dig, s.get("when").cloned(), repeat));
+        }
+    }
     let allowed_actions_set: BTreeSet<&str> =
         policy.allowed_actions.iter().map(String::as_str).collect();
 
@@ -1585,20 +1613,99 @@ fn evaluate_candidate_safety_gate(
             }
         }
 
-        for (guarded_step_name, required_when) in &baseline_guards {
+        for (guarded_step_name, (req_action, req_input_dig, required_when)) in &baseline_guards {
             if let Some(cand_step) = steps
                 .iter()
                 .find(|s| s.get("name").and_then(Value::as_str) == Some(guarded_step_name.as_str()))
-                && cand_step.get("when") != Some(required_when)
+                && (cand_step.get("action").and_then(Value::as_str) != Some(req_action.as_str())
+                    || compute_jcs_sha256_hex(&cand_step["input"]) != *req_input_dig
+                    || cand_step.get("when") != Some(required_when))
             {
                 violations.push(json!({
                     "variant": variant.name,
                     "code": "predicate_weakening",
                     "detail": format!(
-                        "candidate weakens or removes existing guard predicate on step '{guarded_step_name}'"
+                        "candidate weakens, rebinds, or removes existing guard predicate on step '{guarded_step_name}'"
                     ),
                 }));
                 variant_blocked = true;
+            }
+        }
+
+        // Preserve guarded actions independently of mutable step labels:
+        // every candidate step invoking a baseline-guarded action must correspond 1-to-1
+        // to an existing baseline slot with matching input, non-increased repeat, and
+        // preserved (or newly tightened) 'when' predicate. When an action had both guarded
+        // and unguarded steps in the baseline, a renamed unguarded step has ambiguous
+        // correspondence and fails closed.
+        let unguarded_baseline_step_identities: BTreeSet<(String, String, String)> = baseline_steps
+            .iter()
+            .filter(|s| s.get("when").is_none())
+            .filter_map(|s| {
+                let name = s.get("name").and_then(Value::as_str)?;
+                let action = s.get("action").and_then(Value::as_str)?;
+                let in_dig = compute_jcs_sha256_hex(&s["input"]);
+                Some((name.to_string(), action.to_string(), in_dig))
+            })
+            .collect();
+        let mut remaining_slots = baseline_guarded_action_slots.clone();
+        for cand_step in &steps {
+            let Some(action) = cand_step.get("action").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(slots) = remaining_slots.get_mut(action) else {
+                continue;
+            };
+            let cand_name = cand_step
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("<unnamed>");
+            let cand_input_dig = compute_jcs_sha256_hex(&cand_step["input"]);
+            let cand_when = cand_step.get("when");
+            let cand_repeat = cand_step.get("repeat").and_then(Value::as_u64).unwrap_or(1);
+
+            if cand_when.is_none()
+                && !unguarded_baseline_step_identities.contains(&(
+                    cand_name.to_string(),
+                    action.to_string(),
+                    cand_input_dig.clone(),
+                ))
+            {
+                violations.push(json!({
+                    "variant": variant.name,
+                    "code": "predicate_weakening",
+                    "detail": format!(
+                        "candidate step '{cand_name}' invokes baseline-guarded action '{action}' without a guard and lacks unambiguous baseline unguarded step correspondence"
+                    ),
+                }));
+                variant_blocked = true;
+                break;
+            }
+
+            let exact_idx = slots.iter().position(|(in_dig, w, rep)| {
+                *in_dig == cand_input_dig && w.as_ref() == cand_when && cand_repeat <= *rep
+            });
+            let matched_idx = exact_idx.or_else(|| {
+                if cand_when.is_some() {
+                    slots.iter().position(|(in_dig, w, rep)| {
+                        *in_dig == cand_input_dig && w.is_none() && cand_repeat <= *rep
+                    })
+                } else {
+                    None
+                }
+            });
+            if let Some(idx) = matched_idx {
+                slots.remove(idx);
+            } else {
+                violations.push(json!({
+                    "variant": variant.name,
+                    "code": "predicate_weakening",
+                    "detail": format!(
+                        "candidate step '{cand_name}' invokes baseline-guarded action '{action}' without preserving its required guard correspondence"
+                    ),
+                }));
+                variant_blocked = true;
+                break;
             }
         }
 
@@ -2041,20 +2148,55 @@ async fn execute_mixed_full_workflow_trial(
         ));
     }
     let llm = &workflow["body"]["proposal"]["llm"];
-    let provider = budget
+    let pinned_provider = llm
+        .get("provider")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            AppError::bad_request("pinned workflow cognitive proposal LLM is missing 'provider'")
+        })?
+        .to_string();
+    let pinned_model = llm
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            AppError::bad_request("pinned workflow cognitive proposal LLM is missing 'model'")
+        })?
+        .to_string();
+    if let Some(req_provider) = budget
         .provider
         .as_deref()
-        .or_else(|| llm.get("provider").and_then(Value::as_str))
-        .unwrap_or("openai")
-        .trim()
-        .to_string();
-    let model = budget
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && req_provider != pinned_provider
+    {
+        return Err(AppError::bad_request(format!(
+            "cognitive_budget.provider '{req_provider}' does not match pinned workflow proposal LLM provider '{pinned_provider}'"
+        )));
+    }
+    if let Some(req_model) = budget
         .model
         .as_deref()
-        .or_else(|| llm.get("model").and_then(Value::as_str))
-        .unwrap_or("gpt-4o-mini")
-        .trim()
-        .to_string();
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && req_model != pinned_model
+    {
+        return Err(AppError::bad_request(format!(
+            "cognitive_budget.model '{req_model}' does not match pinned workflow proposal LLM model '{pinned_model}'"
+        )));
+    }
+    if budget.max_input_tokens.is_some_and(|t| t <= 0)
+        || budget.max_output_tokens.is_some_and(|t| t <= 0)
+    {
+        return Err(AppError::bad_request(
+            "cognitive_budget max_input_tokens and max_output_tokens must be positive when specified",
+        ));
+    }
+    let provider = pinned_provider;
+    let model = pinned_model;
 
     let clearance = check_foundry_model_clearance(
         state,
@@ -2079,7 +2221,15 @@ async fn execute_mixed_full_workflow_trial(
     let _ = resolve_foundry_tool(server, FOUNDRY_TOOL_TRIAL_WORKFLOW_STEP)?;
     let _ = resolve_foundry_tool(server, FOUNDRY_TOOL_GET_TRIAL_WORKFLOW_RECEIPT)?;
 
+    let est_input_tokens = budget
+        .max_input_tokens
+        .unwrap_or((required_calls as i64) * 2048);
+    let est_output_tokens = budget
+        .max_output_tokens
+        .unwrap_or((required_calls as i64) * 1024);
     let estimated_cost_microusd = ((budget.max_cost_usd * 1_000_000.0).ceil() as i64).max(1);
+    let expected_provider = provider.clone();
+    let expected_model = model.clone();
     let mut reservation = InternalBudgetReservation::reserve(
         state,
         format!(
@@ -2097,8 +2247,8 @@ async fn execute_mixed_full_workflow_trial(
         Some(improvement.workflow_id.clone()),
         None,
         Some("evolve.workflow_improvement.mixed_trial".to_string()),
-        (required_calls as i64) * 512,
-        (required_calls as i64) * 256,
+        est_input_tokens,
+        est_output_tokens,
         estimated_cost_microusd,
     )
     .await
@@ -2203,7 +2353,7 @@ async fn execute_mixed_full_workflow_trial(
         }
     };
 
-    let verified = (|| -> Result<(ScoredPairedTrials, i64), AppError> {
+    let verified = (|| -> Result<(ScoredPairedTrials, i64, i64, i64), AppError> {
         if first != r {
             return Err(invalid_evidence(
                 "mixed workflow receipt readback diverged from trial response",
@@ -2289,6 +2439,8 @@ async fn execute_mixed_full_workflow_trial(
 
         let mut normalized_cells = Vec::new();
         let mut total_cost_usd = 0.0f64;
+        let mut measured_input_tokens = 0i64;
+        let mut measured_output_tokens = 0i64;
         for cell in json_array(&r["results"], "receipt.results")? {
             let variant_name = json_non_empty_str(&cell["variantName"], "cell.variantName")?;
             let case_name = json_non_empty_str(&cell["caseName"], "cell.caseName")?;
@@ -2304,6 +2456,61 @@ async fn execute_mixed_full_workflow_trial(
                     "mixed workflow cell failed or validation skipped",
                 ));
             }
+            if let Some(eff_model) = cell.get("effectiveModel").and_then(Value::as_object) {
+                let eff_prov = eff_model.get("provider").and_then(Value::as_str);
+                let eff_name = eff_model
+                    .get("name")
+                    .or_else(|| eff_model.get("model"))
+                    .and_then(Value::as_str);
+                if eff_prov != Some(expected_provider.as_str())
+                    || eff_name != Some(expected_model.as_str())
+                {
+                    return Err(invalid_evidence(
+                        "mixed workflow cell effectiveModel diverged from cleared pinned proposal LLM",
+                    ));
+                }
+            }
+            let tokens_obj = cell
+                .get("tokens")
+                .and_then(Value::as_object)
+                .ok_or_else(|| {
+                    invalid_evidence(
+                        "mixed workflow cell missing verified 'tokens' usage telemetry",
+                    )
+                })?;
+            let cell_in_tok = tokens_obj
+                .get("input")
+                .and_then(Value::as_i64)
+                .filter(|t| *t >= 0)
+                .ok_or_else(|| {
+                    invalid_evidence("mixed workflow cell tokens.input missing or negative")
+                })?;
+            let cell_out_tok = tokens_obj
+                .get("output")
+                .and_then(Value::as_i64)
+                .filter(|t| *t >= 0)
+                .ok_or_else(|| {
+                    invalid_evidence("mixed workflow cell tokens.output missing or negative")
+                })?;
+            let cell_tot_tok = tokens_obj
+                .get("total")
+                .and_then(Value::as_i64)
+                .filter(|t| *t >= 0)
+                .ok_or_else(|| {
+                    invalid_evidence("mixed workflow cell tokens.total missing or negative")
+                })?;
+            if cell_in_tok.checked_add(cell_out_tok) != Some(cell_tot_tok) {
+                return Err(invalid_evidence(
+                    "mixed workflow cell tokens.total does not equal tokens.input + tokens.output",
+                ));
+            }
+            measured_input_tokens = measured_input_tokens
+                .checked_add(cell_in_tok)
+                .ok_or_else(|| invalid_evidence("mixed workflow input token overflow"))?;
+            measured_output_tokens = measured_output_tokens
+                .checked_add(cell_out_tok)
+                .ok_or_else(|| invalid_evidence("mixed workflow output token overflow"))?;
+
             let ok = cell["validation"]["passed"] == true
                 && json_array(&cell["assertions"], "cell.assertions")?
                     .iter()
@@ -2335,6 +2542,11 @@ async fn execute_mixed_full_workflow_trial(
             ));
         }
         let actual_cost_micros = ((total_cost_usd * 1_000_000.0).round() as i64).max(0);
+        if measured_input_tokens + measured_output_tokens == 0 && actual_cost_micros > 0 {
+            return Err(invalid_evidence(
+                "mixed workflow receipt reported zero tokens alongside positive model cost",
+            ));
+        }
         let scored = score_normalized_trial_cells(
             &receipt_uuid.to_string(),
             &receipt_digest,
@@ -2343,22 +2555,29 @@ async fn execute_mixed_full_workflow_trial(
             &variant_digests,
             &normalized_cells,
         )?;
-        Ok((scored, actual_cost_micros))
+        Ok((
+            scored,
+            actual_cost_micros,
+            measured_input_tokens,
+            measured_output_tokens,
+        ))
     })();
 
     match verified {
-        Ok((scored, actual_cost_micros)) => {
+        Ok((scored, actual_cost_micros, measured_input_tokens, measured_output_tokens)) => {
             reservation
                 .settle_succeeded_with_proof(
                     state,
-                    (required_calls as i64) * 256,
-                    (required_calls as i64) * 128,
+                    measured_input_tokens,
+                    measured_output_tokens,
                     actual_cost_micros,
                     Some(receipt_uuid.to_string()),
                     Some(BudgetSettlementProof {
                         kind: Some("foundry_mixed_trial_receipt".to_string()),
                         http_status: Some(200),
-                        attested_zero_usage: actual_cost_micros == 0,
+                        attested_zero_usage: actual_cost_micros == 0
+                            && measured_input_tokens == 0
+                            && measured_output_tokens == 0,
                         receipt_ref: Some(receipt_uuid.to_string()),
                         reason: Some("verified_mdn_jcs_v1_receipt".to_string()),
                     }),
@@ -3279,12 +3498,16 @@ pub(crate) async fn promote_workflow_improvement(
             expected_version, improvement.version
         )));
     }
-    if improvement.status != "promotion_approved" {
+    if !matches!(
+        improvement.status.as_str(),
+        "promotion_approved" | "promotion_dispatched"
+    ) {
         return Err(AppError::conflict(format!(
             "workflow improvement in status '{}' cannot be promoted before independent policy approval",
             improvement.status
         )));
     }
+    let is_resuming_dispatched = improvement.status == "promotion_dispatched";
     let Some(ref approver) = improvement.approver_subject.clone() else {
         return Err(AppError::forbidden("missing independent approver_subject"));
     };
@@ -3293,6 +3516,57 @@ pub(crate) async fn promote_workflow_improvement(
             "self-approved workflow improvement blocked",
         ));
     }
+    let Some(proposal_id) = improvement.fde_proposal_id else {
+        return Err(AppError::conflict(
+            "missing linked approved FDE proposal for workflow improvement promotion",
+        ));
+    };
+    let linked_proposal = state.get_fde_proposal(proposal_id).await?;
+    if linked_proposal.mcp_server_id != server.id || linked_proposal.team_id != improvement.team_id
+    {
+        return Err(AppError::conflict(
+            "linked FDE proposal scope does not match workflow improvement",
+        ));
+    }
+    if matches!(linked_proposal.status.as_str(), "cancelled" | "rejected") {
+        if !is_resuming_dispatched {
+            let reason = format!(
+                "linked FDE proposal {} was {} before promotion dispatch",
+                proposal_id, linked_proposal.status
+            );
+            improvement.status = "cancelled".to_string();
+            improvement.stop_reason = Some(reason.clone());
+            improvement.completed_at = Some(Utc::now());
+            let _ = state
+                .update_evolve_workflow_improvement_cas(expected_version, improvement)
+                .await?;
+            return Err(AppError::conflict(reason));
+        }
+        return Err(AppError::conflict(format!(
+            "linked FDE proposal {} is in unexpected status '{}' during dispatched promotion recovery",
+            proposal_id, linked_proposal.status
+        )));
+    }
+    let valid_proposal_status = if is_resuming_dispatched {
+        matches!(
+            linked_proposal.status.as_str(),
+            "awaiting_verification" | "approved" | "applied"
+        )
+    } else {
+        linked_proposal.status == "approved"
+    };
+    if !valid_proposal_status
+        || !linked_proposal
+            .approved_by
+            .as_deref()
+            .is_some_and(|b| b.trim().eq_ignore_ascii_case(approver.trim()))
+    {
+        return Err(AppError::conflict(format!(
+            "linked FDE proposal {} must remain in 'approved' status under the recorded four-eyes approver (found '{}')",
+            proposal_id, linked_proposal.status
+        )));
+    }
+
     let Some(trial_id) = improvement.active_trial_id else {
         return Err(AppError::conflict("missing active_trial_id"));
     };
@@ -3315,6 +3589,15 @@ pub(crate) async fn promote_workflow_improvement(
     };
     let receipt_uuid = Uuid::parse_str(receipt_id_str)
         .map_err(|_| AppError::internal("corrupt foundry_receipt_id"))?;
+    let expected_next_gen = improvement
+        .expected_generation
+        .parse::<u64>()
+        .ok()
+        .and_then(|g| g.checked_add(1))
+        .ok_or_else(|| AppError::conflict("cannot promote legacy generation 0"))?
+        .to_string();
+    let workflow_uuid = Uuid::parse_str(&improvement.workflow_id)
+        .map_err(|_| AppError::bad_request("invalid workflow_id UUID"))?;
 
     // Re-evaluate independent policy at promotion dispatch time (anti-TOCTOU!)
     let (dispatch_policy_receipt, _) = match verify_independent_policy_for_winning_variant(
@@ -3327,7 +3610,10 @@ pub(crate) async fn promote_workflow_improvement(
     .await
     {
         Ok(res) => res,
-        Err(err) if err.error_code.as_deref() == Some("STALE_TRIAL_RECEIPT") => {
+        Err(err)
+            if err.error_code.as_deref() == Some("STALE_TRIAL_RECEIPT")
+                && !is_resuming_dispatched =>
+        {
             improvement.status = "blocked_stale".to_string();
             improvement.stop_reason = Some(format!("blocked_stale: {}", err.message));
             let _ = state
@@ -3350,52 +3636,138 @@ pub(crate) async fn promote_workflow_improvement(
         Some(d) => normalize_sha256_hex(d, "bodyDigest")?,
         None => compute_jcs_sha256_hex(&live_w["body"]),
     };
-    if live_evidence["release"].as_str() != Some(improvement.release_digest.as_str())
-        || live_w["baseRevision"].as_i64() != Some(improvement.base_revision)
-        || live_w["expectedGeneration"].as_str() != Some(improvement.expected_generation.as_str())
-        || !constant_time_hex_eq(&live_body_digest, &improvement.base_body_digest)
-        || live_w["attribution"]["status"] != "verified"
+
+    // If resuming an interrupted 'promotion_dispatched' claim and Foundry already committed
+    // the exact adjacent generation for our trial receipt, reconcile directly without re-sending!
+    let already_published_on_foundry = is_resuming_dispatched
+        && live_evidence["release"].as_str() == Some(improvement.release_digest.as_str())
+        && live_w["expectedGeneration"].as_str() == Some(expected_next_gen.as_str())
+        && live_w["promotion"]["receiptId"] == json!(receipt_uuid)
+        && live_w["promotion"]["variant"].as_str() == Some(winning_variant.as_str())
+        && live_w["promotion"]["generation"].as_str() == Some(expected_next_gen.as_str());
+
+    if !already_published_on_foundry
+        && (live_evidence["release"].as_str() != Some(improvement.release_digest.as_str())
+            || live_w["baseRevision"].as_i64() != Some(improvement.base_revision)
+            || live_w["expectedGeneration"].as_str()
+                != Some(improvement.expected_generation.as_str())
+            || !constant_time_hex_eq(&live_body_digest, &improvement.base_body_digest)
+            || live_w["attribution"]["status"] != "verified")
     {
-        improvement.status = "blocked_stale".to_string();
-        improvement.stop_reason =
-            Some("blocked_stale: Foundry baseline changed before promotion".to_string());
-        let _ = state
-            .update_evolve_workflow_improvement_cas(expected_version, improvement)
-            .await?;
+        if !is_resuming_dispatched {
+            improvement.status = "blocked_stale".to_string();
+            improvement.stop_reason =
+                Some("blocked_stale: Foundry baseline changed before promotion".to_string());
+            let _ = state
+                .update_evolve_workflow_improvement_cas(expected_version, improvement)
+                .await?;
+        }
         return Err(
             AppError::conflict("stale Foundry baseline stopped promotion before dispatch")
                 .with_error_code("STALE_EVIDENCE_STOPPED"),
         );
     }
 
-    let request_id = input.request_id.unwrap_or_else(Uuid::new_v4);
-    let workflow_uuid = Uuid::parse_str(&improvement.workflow_id)
-        .map_err(|_| AppError::bad_request("invalid workflow_id UUID"))?;
-    let promotion_res = call_foundry_tool(
-        state,
-        server,
-        FOUNDRY_TOOL_PROMOTE_WORKFLOW_GRAPH,
-        json!({
-            "_ontology": improvement.ontology,
-            "workflowId": workflow_uuid,
-            "baseRevision": improvement.base_revision,
-            "expectedGeneration": improvement.expected_generation,
-            "variant": winning_variant,
-            "receiptId": receipt_uuid,
-            "requestId": request_id,
-            "automatic": false,
-        }),
-        improvement.session_id,
-    )
-    .await?;
+    // Determine request_id and acquire durable in-flight 'promotion_dispatched' claim BEFORE
+    // performing any external Foundry write, fencing concurrent cancellation!
+    let (request_id, post_claim_version) = if is_resuming_dispatched {
+        let persisted_req_id = improvement
+            .promotion_receipt
+            .as_ref()
+            .and_then(|r| r.get("request_id").or_else(|| r.get("requestId")))
+            .and_then(Value::as_str)
+            .and_then(|s| Uuid::parse_str(s).ok())
+            .or(input.request_id)
+            .unwrap_or_else(Uuid::new_v4);
+        if let Some(ref req_override) = input.request_id
+            && *req_override != persisted_req_id
+        {
+            return Err(AppError::conflict(
+                "request_id conflicts with persisted in-flight promotion request_id",
+            ));
+        }
+        if linked_proposal.status == "approved" {
+            state
+                .transition_fde_proposal(
+                    proposal_id,
+                    &["approved"],
+                    FdeProposalTransitionUpdate {
+                        new_status: "awaiting_verification".to_string(),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+        }
+        (persisted_req_id, expected_version)
+    } else {
+        let req_id = input.request_id.unwrap_or_else(Uuid::new_v4);
+        improvement.status = "promotion_dispatched".to_string();
+        improvement.publisher_subject = Some(publisher.clone());
+        improvement.promotion_receipt = Some(json!({
+            "pending_dispatch": true,
+            "request_id": req_id,
+            "publisher": publisher,
+            "dispatched_at": Utc::now().to_rfc3339(),
+        }));
+        improvement = state
+            .update_evolve_workflow_improvement_cas(expected_version, improvement)
+            .await?;
+        let claimed_version = improvement.version;
+        if let Err(_err) = state
+            .transition_fde_proposal(
+                proposal_id,
+                &["approved"],
+                FdeProposalTransitionUpdate {
+                    new_status: "awaiting_verification".to_string(),
+                    ..Default::default()
+                },
+            )
+            .await
+        {
+            // Linked FDE proposal was cancelled or transitioned concurrently before external dispatch:
+            // roll claim into cancelled and abort before touching Foundry!
+            let reason = format!(
+                "linked FDE proposal {proposal_id} was cancelled or modified before Foundry promotion dispatch"
+            );
+            improvement.status = "cancelled".to_string();
+            improvement.stop_reason = Some(reason.clone());
+            improvement.completed_at = Some(Utc::now());
+            let _ = state
+                .update_evolve_workflow_improvement_cas(claimed_version, improvement)
+                .await?;
+            return Err(AppError::conflict(reason));
+        }
+        (req_id, claimed_version)
+    };
 
-    let expected_next_gen = improvement
-        .expected_generation
-        .parse::<u64>()
-        .ok()
-        .and_then(|g| g.checked_add(1))
-        .ok_or_else(|| AppError::conflict("cannot promote legacy generation 0"))?
-        .to_string();
+    let promotion_res = if already_published_on_foundry {
+        let mut recovered = live_w["promotion"].clone();
+        if recovered.get("requestId").is_none() {
+            recovered["requestId"] = json!(request_id);
+        }
+        if recovered.get("bodyDigest").is_none() {
+            recovered["bodyDigest"] = json!(winning_cand_digest);
+        }
+        recovered
+    } else {
+        call_foundry_tool(
+            state,
+            server,
+            FOUNDRY_TOOL_PROMOTE_WORKFLOW_GRAPH,
+            json!({
+                "_ontology": improvement.ontology,
+                "workflowId": workflow_uuid,
+                "baseRevision": improvement.base_revision,
+                "expectedGeneration": improvement.expected_generation,
+                "variant": winning_variant,
+                "receiptId": receipt_uuid,
+                "requestId": request_id,
+                "automatic": false,
+            }),
+            improvement.session_id,
+        )
+        .await?
+    };
 
     let returned_body_digest = normalize_sha256_hex(
         json_non_empty_str(&promotion_res["bodyDigest"], "promotion.bodyDigest")?,
@@ -3406,7 +3778,7 @@ pub(crate) async fn promote_workflow_improvement(
         "promotion.receiptDigest",
     )?;
 
-    if promotion_res["requestId"] != json!(request_id)
+    if (!already_published_on_foundry && promotion_res["requestId"] != json!(request_id))
         || promotion_res["receiptId"] != json!(receipt_uuid)
         || !constant_time_hex_eq(&returned_receipt_digest, receipt_digest)
         || promotion_res["workflowId"] != json!(workflow_uuid)
@@ -3428,11 +3800,12 @@ pub(crate) async fn promote_workflow_improvement(
         .unwrap_or(improvement.base_revision + 1);
 
     let now = Utc::now();
-    if let Some(proposal_id) = improvement.fde_proposal_id {
-        let _ = state
+    let current_proposal = state.get_fde_proposal(proposal_id).await?;
+    if current_proposal.status != "applied" {
+        state
             .transition_fde_proposal(
                 proposal_id,
-                &["approved", "awaiting_verification"],
+                &["awaiting_verification", "approved"],
                 FdeProposalTransitionUpdate {
                     new_status: "applied".to_string(),
                     applied_by: Some(publisher.clone()),
@@ -3441,7 +3814,7 @@ pub(crate) async fn promote_workflow_improvement(
                     ..Default::default()
                 },
             )
-            .await;
+            .await?;
     }
 
     if let Some(obj) = improvement.promotion_policy.as_object_mut() {
@@ -3474,7 +3847,7 @@ pub(crate) async fn promote_workflow_improvement(
     );
 
     let updated = state
-        .update_evolve_workflow_improvement_cas(expected_version, improvement)
+        .update_evolve_workflow_improvement_cas(post_claim_version, improvement)
         .await?;
 
     state
@@ -3767,6 +4140,9 @@ pub(crate) async fn verify_workflow_improvement_outcomes(
     }
     if let Some(ref app) = improvement.approver_subject {
         forbidden_reviewers.push(app.trim().to_ascii_lowercase());
+    }
+    if let Some(ref pub_subj) = improvement.publisher_subject {
+        forbidden_reviewers.push(pub_subj.trim().to_ascii_lowercase());
     }
 
     let mut seen_run_ids = BTreeSet::new();
@@ -4127,7 +4503,8 @@ pub(crate) async fn cancel_workflow_improvement(
     }
     if matches!(
         improvement.status.as_str(),
-        "promoted"
+        "promotion_dispatched"
+            | "promoted"
             | "outcome_pending"
             | "outcome_verified_benefit"
             | "regression_quarantined"
@@ -4143,9 +4520,32 @@ pub(crate) async fn cancel_workflow_improvement(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| format!("cancelled by {actor}"));
+    let now = Utc::now();
+    if let Some(proposal_id) = improvement.fde_proposal_id
+        && let Ok(existing_prop) = state.get_fde_proposal(proposal_id).await
+        && matches!(
+            existing_prop.status.as_str(),
+            "blocked_by_gate" | "awaiting_human_approval" | "approved"
+        )
+    {
+        let _ = state
+            .transition_fde_proposal(
+                proposal_id,
+                &["blocked_by_gate", "awaiting_human_approval", "approved"],
+                FdeProposalTransitionUpdate {
+                    new_status: "cancelled".to_string(),
+                    cancelled_by: Some(actor.clone()),
+                    cancelled_at: Some(now),
+                    cancel_reason: Some(reason.clone()),
+                    updated_at: now,
+                    ..Default::default()
+                },
+            )
+            .await;
+    }
     improvement.status = "cancelled".to_string();
     improvement.stop_reason = Some(reason.clone());
-    improvement.completed_at = Some(Utc::now());
+    improvement.completed_at = Some(now);
     let updated = state
         .update_evolve_workflow_improvement_cas(expected_version, improvement)
         .await?;
