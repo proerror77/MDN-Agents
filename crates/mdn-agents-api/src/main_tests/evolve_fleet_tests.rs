@@ -3990,3 +3990,379 @@ fn evolve_fleet_normalizes_case_identity_and_rejects_ambiguous_fixtures() {
     assert_eq!(ids.len(), 1);
     assert_eq!(ids["A"], id);
 }
+
+#[tokio::test]
+async fn evolve_fleet_operator_grant_is_bound_to_verified_owner_team_and_resource() {
+    const GRANT: &str = "MDN_AGENTS_EVOLVE_OPERATOR_GRANT";
+    const PREVIEW: &str = "/api/evolve/runs/preview-brief";
+    const RUNS: &str = "/api/evolve/runs";
+    const OWNER: &str = "workbench-owner";
+    let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
+    let _dev = EnvVarGuard::set("MDN_AGENTS_INSECURE_DEV_AUTH", "1");
+    let _admin = EnvVarGuard::remove("MDN_AGENTS_DEV_ADMIN_TOKEN");
+    let _ingress = EnvVarGuard::remove("MDN_AGENTS_TRUSTED_INGRESS_TOKEN");
+    let _config = EnvVarGuard::remove(GRANT);
+    let (addr, foundry, handle) = spawn_mock_evolve_foundry(3, true, "normal").await;
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    let app = build_router(state.clone());
+    let (team, server) = create_evolve_test_team_and_mcp(app.clone(), addr).await;
+    let (other_team, other_server) = create_evolve_test_team_and_mcp(app.clone(), addr).await;
+    for (subject, scope) in [
+        (OWNER, &team),
+        ("other-operator", &team),
+        ("viewer-1", &other_team),
+    ] {
+        state
+            .create_membership(
+                scope.organization_id,
+                CreateMembership {
+                    user_id: subject.into(),
+                    team_id: Some(scope.id),
+                    project_id: None,
+                    role: "operator".into(),
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let approved = state
+        .create_eval_dataset(CreateEvalDataset {
+            name: "approved".into(),
+            description: Some("private details".into()),
+        })
+        .await
+        .unwrap();
+    let other = state
+        .create_eval_dataset(CreateEvalDataset {
+            name: "other".into(),
+            description: None,
+        })
+        .await
+        .unwrap();
+    let input = json!({
+        "team_id":team.id,
+        "target":{"mcp_server_id":server.id, "target_ontology":"MDNCompany",
+                  "workflow_id":"OutreachFollowUpProposalWorkflow", "base_revision":3},
+        "goal":{"kind":"reduce_cost","text":"Reduce workflow cost"},
+        "validation":{"kind":"representative_cases","object_set":Uuid::new_v4(),"count":3},
+        "limits":{"allowed_models":[{"provider":"deepseek","name":"deepseek-flash"}],
+            "allowed_prompt_fields":["systemPrompt","goal"],"max_iterations":2,"max_cases":10,"max_spend_usd":5.0}
+    });
+    let grant = json!({
+        "subject":OWNER,"tenant_id":state.tenant_id,"team_id":team.id,"mcp_server_id":server.id,
+        "ontology":"MDNCompany","actions":["catalog","preview","create","execute","resume","cancel"],
+        "dataset_ids":[approved.id]
+    });
+    {
+        let _cfg = EnvVarGuard::set(GRANT, &grant.to_string());
+        let (st, _) = request_value(
+            app.clone(),
+            json_request_with_headers(
+                "POST",
+                PREVIEW,
+                input.clone(),
+                &[
+                    ("x-mdn-agents-roles", "operator"),
+                    ("x-mdn-agents-subject", OWNER),
+                ],
+            ),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::FORBIDDEN,
+            "dev headers must not activate a grant"
+        );
+    }
+    // Administrative privileges do not depend on this optional configuration.
+    let admin_run: EvolveFleetRun = {
+        let _cfg = EnvVarGuard::set(GRANT, "invalid");
+        request_json(
+            app.clone(),
+            json_request_with_headers(
+                "POST",
+                RUNS,
+                input.clone(),
+                &[
+                    ("x-mdn-agents-roles", "admin"),
+                    ("x-mdn-agents-subject", "admin-requester"),
+                ],
+            ),
+        )
+        .await
+    };
+    let _secure = EnvVarGuard::set("MDN_AGENTS_INSECURE_DEV_AUTH", "0");
+    let _trust = EnvVarGuard::set("MDN_AGENTS_TRUST_X_MDN_AGENTS_SUBJECT", "true");
+    let key = "synthetic-loopback-ingress-token-for-evolve-tests";
+    let _token = EnvVarGuard::set("MDN_AGENTS_TRUSTED_INGRESS_TOKEN", key);
+    let bearer = format!("Bearer {key}");
+    let call = |method: &str, uri: &str, body: Value, subject: &str| {
+        request_value(
+            app.clone(),
+            json_request_with_headers(
+                method,
+                uri,
+                body,
+                &[
+                    ("authorization", bearer.as_str()),
+                    ("x-mdn-agents-subject", subject),
+                ],
+            ),
+        )
+    };
+    let preview = || call("POST", PREVIEW, input.clone(), OWNER);
+    assert_eq!(preview().await.0, StatusCode::FORBIDDEN);
+    {
+        let _bad = EnvVarGuard::set(GRANT, "invalid");
+        assert_eq!(preview().await.0, StatusCode::FORBIDDEN);
+    }
+    for (field, value) in [
+        ("actions", json!(["create"])),
+        ("actions", json!(["preview", "approve"])),
+        ("subject", json!("other-operator")),
+        ("tenant_id", json!(Uuid::new_v4())),
+        ("team_id", json!(other_team.id)),
+        ("mcp_server_id", json!(other_server.id)),
+        ("ontology", json!("OtherOntology")),
+        ("unknown", json!(true)),
+    ] {
+        let mut invalid = grant.clone();
+        invalid[field] = value;
+        let _bad = EnvVarGuard::set(GRANT, &invalid.to_string());
+        assert_eq!(preview().await.0, StatusCode::FORBIDDEN, "{field}");
+    }
+    let _allowed = EnvVarGuard::set(GRANT, &grant.to_string());
+    let (st, body) = preview().await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert!(
+        foundry.calls.lock().await.is_empty(),
+        "preview must be local"
+    );
+    assert_eq!(
+        call("POST", PREVIEW, input.clone(), "other-operator")
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    {
+        let mut viewer = grant.clone();
+        viewer["subject"] = json!("viewer-1");
+        let _viewer = EnvVarGuard::set(GRANT, &viewer.to_string());
+        assert_eq!(
+            call("POST", PREVIEW, input.clone(), "viewer-1").await.0,
+            StatusCode::FORBIDDEN
+        );
+    }
+    let (st, catalog) = call("GET", "/api/evolve/catalog", json!(null), OWNER).await;
+    assert_eq!(st, StatusCode::OK, "{catalog}");
+    assert_eq!(
+        catalog,
+        json!({"datasets":[{"id":approved.id,"name":"approved"}],"packs":[]})
+    );
+    let approval = format!("/api/approvals/{}/approve", Uuid::new_v4());
+    assert_eq!(
+        call("POST", &approval, json!({}), OWNER).await.0,
+        StatusCode::FORBIDDEN
+    );
+    // A matching caller-supplied ontology cannot replace the connector's actual pin.
+    {
+        let mut different_pin = grant.clone();
+        different_pin["ontology"] = json!("OtherOntology");
+        let _mismatch = EnvVarGuard::set(GRANT, &different_pin.to_string());
+        let mut altered = input.clone();
+        altered["target"]["target_ontology"] = json!("OtherOntology");
+        assert_eq!(
+            call("POST", PREVIEW, altered, OWNER).await.0,
+            StatusCode::FORBIDDEN
+        );
+    }
+    for uri in ["/api/eval/datasets", "/api/workflow-packs/installations"] {
+        assert_eq!(
+            call("GET", uri, json!(null), OWNER).await.0,
+            StatusCode::FORBIDDEN
+        );
+    }
+    for (path, value) in [
+        ("/team_id", json!(other_team.id)),
+        ("/target/mcp_server_id", json!(other_server.id)),
+        ("/target/target_ontology", json!("OtherOntology")),
+        ("/target/target_ontology", Value::Null),
+        (
+            "/validation",
+            json!({"kind":"eval_dataset","dataset_id":other.id}),
+        ),
+    ] {
+        let mut altered = input.clone();
+        *altered.pointer_mut(path).unwrap() = value;
+        assert_eq!(
+            call("POST", RUNS, altered, OWNER).await.0,
+            StatusCode::FORBIDDEN,
+            "{path}"
+        );
+    }
+    for field in ["agent_id", "environment_id"] {
+        let mut altered = input.clone();
+        altered[field] = json!(Uuid::new_v4());
+        assert_eq!(
+            call("POST", RUNS, altered, OWNER).await.0,
+            StatusCode::FORBIDDEN
+        );
+    }
+    let (st, created) = call("POST", RUNS, input.clone(), OWNER).await;
+    assert_eq!(st, StatusCode::OK, "{created}");
+    assert_eq!(created["created_by"], OWNER);
+    let run = format!("{RUNS}/{}", created["id"].as_str().unwrap());
+    for action in ["execute", "resume", "cancel"] {
+        let uri = format!("{RUNS}/{}/{action}", admin_run.id);
+        assert_eq!(
+            call("POST", &uri, json!({"instructions":"review"}), OWNER)
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+    }
+    let resume = |body| call("POST", &format!("{run}/resume"), body, OWNER);
+    {
+        let mut limited = grant.clone();
+        limited["actions"] = json!(["resume"]);
+        let _limited = EnvVarGuard::set(GRANT, &limited.to_string());
+        assert_eq!(
+            resume(json!({"instructions":"review"})).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call("POST", &format!("{run}/execute"), json!({}), OWNER)
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call("POST", &format!("{run}/cancel"), json!({}), OWNER)
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call("GET", "/api/evolve/catalog", json!(null), OWNER)
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+    }
+    for field in [
+        "additional_spend_usd",
+        "max_additional_iterations",
+        "rebase_base_revision",
+    ] {
+        let mut body = json!({"instructions":"review","auto_execute":false});
+        body[field] = json!(1);
+        assert_eq!(resume(body).await.0, StatusCode::FORBIDDEN, "{field}");
+    }
+    let (st, result) = resume(json!({"instructions":"review","auto_execute":false})).await;
+    assert_eq!(st, StatusCode::OK, "{result}");
+    assert_eq!(result["run"]["limits"], created["limits"]);
+    assert_eq!(
+        call(
+            "POST",
+            &format!("{run}/recommendations/apply"),
+            json!({}),
+            OWNER
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    // Exercise execute authorization and local validation without starting a trial.
+    let (st, body) = call(
+        "POST",
+        &format!("{run}/execute"),
+        json!({"additional_instructions": "x".repeat(4001)}),
+        OWNER,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body.to_string().contains("additional_instructions"),
+        "{body}"
+    );
+    assert!(foundry.calls.lock().await.is_empty());
+    state
+        .update_mcp_server_status(team.id, server.id, "disabled")
+        .await
+        .unwrap();
+    assert_eq!(preview().await.0, StatusCode::FORBIDDEN);
+    assert_eq!(
+        call("POST", &format!("{run}/cancel"), json!({}), OWNER)
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    state
+        .update_mcp_server_status(team.id, server.id, "active")
+        .await
+        .unwrap();
+    let (st, cancelled) = call("POST", &format!("{run}/cancel"), json!({}), OWNER).await;
+    assert_eq!(st, StatusCode::OK, "{cancelled}");
+    assert_eq!(cancelled["status"], "cancelled");
+    // Installation visibility depends on the runtime binding. A staged
+    // installation alone must not disclose even the manifest or gate data.
+    let now = Utc::now();
+    let installation_id = Uuid::new_v4();
+    state
+        .create_workflow_pack_installation_with_profile_assets(
+            WorkflowPackInstallation {
+                id: installation_id,
+                pack_id: "aip-evolve".into(),
+                kind: "WorkflowPack".into(),
+                version: "0.1.0".into(),
+                manifest_path: "private.yaml".into(),
+                manifest: json!({"private":true}),
+                validation_report: json!({}),
+                status: "staged".into(),
+                eval_gate_status: "pending".into(),
+                release_gate_status: "pending".into(),
+                gate_evidence: json!({"private":true}),
+                staged_at: Some(now),
+                released_at: None,
+                archived_at: None,
+                created_at: now,
+                updated_at: now,
+            },
+            &[],
+        )
+        .await
+        .unwrap();
+    let catalog = || call("GET", "/api/evolve/catalog", json!(null), OWNER);
+    assert_eq!(catalog().await.1["packs"], json!([]));
+    let agent_id = state
+        .get_session(admin_run.session_id)
+        .await
+        .unwrap()
+        .agent_id;
+    state
+        .create_workflow_pack_bindings(vec![WorkflowPackBinding {
+            id: Uuid::new_v4(),
+            installation_id,
+            pack_id: "aip-evolve".into(),
+            pack_version: "0.1.0".into(),
+            binding_type: "agent".into(),
+            binding_key: "orchestrator".into(),
+            source_path: None,
+            target_kind: "agent_version".into(),
+            target_id: None,
+            status: "staged".into(),
+            materialized_payload: json!({"agent_id":agent_id}),
+            created_at: now,
+            updated_at: now,
+        }])
+        .await
+        .unwrap();
+    assert_eq!(
+        catalog().await.1["packs"],
+        json!([{"pack_id":"aip-evolve","status":"staged"}])
+    );
+    drop(_allowed);
+    assert_eq!(preview().await.0, StatusCode::FORBIDDEN);
+    handle.abort();
+}

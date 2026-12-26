@@ -1,9 +1,12 @@
+mod operator;
+
 use axum::{
     Json, Router,
     extract::{Path, Query, State},
     http::HeaderMap,
     routing::{get, post},
 };
+use operator::{Access, Action};
 use uuid::Uuid;
 
 use crate::{
@@ -25,15 +28,25 @@ async fn authorize_evolve_fleet_permission(
     resource_id: Option<Uuid>,
 ) -> Result<Principal, AppError> {
     let principal = principal_from_request(state, headers).await?;
+    authorize_resource(state, &principal, permission, resource_type, resource_id).await?;
+    Ok(principal)
+}
+
+async fn authorize_resource(
+    state: &AppState,
+    principal: &Principal,
+    permission: Permission,
+    resource_type: &str,
+    resource_id: Option<Uuid>,
+) -> Result<(), AppError> {
     let request = AuthorizationRequest {
         tenant_id: state.current_tenant_id(),
         permission,
         resource_type: resource_type.to_string(),
         resource_id,
     };
-    state.authorizer.authorize(&principal, &request).await?;
-    enforce_resource_scope(state, &principal, &request).await?;
-    Ok(principal)
+    state.authorizer.authorize(principal, &request).await?;
+    enforce_resource_scope(state, principal, &request).await
 }
 
 async fn ensure_run_visible_to_principal(
@@ -61,6 +74,7 @@ async fn ensure_run_visible_to_principal(
 
 pub(crate) fn router() -> Router<AppState> {
     Router::new()
+        .route("/api/evolve/catalog", get(operator::catalog))
         .route("/api/evolve/process/{action}", post(process_handler))
         .route(
             "/api/evolve/runs/preview-brief",
@@ -98,24 +112,9 @@ async fn preview_evolve_fleet_brief_handler(
     headers: HeaderMap,
     Json(input): Json<PreviewEvolveFleetBriefRequest>,
 ) -> Result<Json<PreviewEvolveFleetBriefResponse>, AppError> {
-    authorize_evolve_fleet_permission(
-        &state,
-        &headers,
-        Permission::Admin,
-        "evolve_fleet_runs",
-        None,
-    )
-    .await?;
-    authorize_evolve_fleet_permission(
-        &state,
-        &headers,
-        Permission::Admin,
-        "mcp_server",
-        Some(input.target.mcp_server_id),
-    )
-    .await?;
-    let _server = state
-        .get_mcp_server_by_id(input.target.mcp_server_id)
+    let access = Access::authorize(&state, &headers, Action::Preview, None).await?;
+    access
+        .target(&state, &input.target, input.validation.dataset_id)
         .await?;
     Ok(Json(preview_evolve_fleet_brief(input)?))
 }
@@ -125,56 +124,9 @@ async fn create_evolve_fleet_run_handler(
     headers: HeaderMap,
     Json(input): Json<CreateEvolveFleetRunRequest>,
 ) -> Result<Json<EvolveFleetRun>, AppError> {
-    let principal = authorize_evolve_fleet_permission(
-        &state,
-        &headers,
-        Permission::Admin,
-        "evolve_fleet_runs",
-        None,
-    )
-    .await?;
-    authorize_evolve_fleet_permission(
-        &state,
-        &headers,
-        Permission::Admin,
-        "mcp_server",
-        Some(input.target.mcp_server_id),
-    )
-    .await?;
-    if let Some(team_id) = input.team_id {
-        authorize_evolve_fleet_permission(
-            &state,
-            &headers,
-            Permission::Admin,
-            "team",
-            Some(team_id),
-        )
-        .await?;
-    }
-    if let Some(agent_id) = input.agent_id {
-        authorize_evolve_fleet_permission(
-            &state,
-            &headers,
-            Permission::AgentsRead,
-            "agent",
-            Some(agent_id),
-        )
-        .await?;
-    }
-    if let Some(environment_id) = input.environment_id {
-        authorize_evolve_fleet_permission(
-            &state,
-            &headers,
-            Permission::Admin,
-            "environment",
-            Some(environment_id),
-        )
-        .await?;
-    }
-    let server = state
-        .get_mcp_server_by_id(input.target.mcp_server_id)
-        .await?;
-    let run = create_evolve_fleet_run(&state, &principal, &server, input).await?;
+    let access = Access::authorize(&state, &headers, Action::Create, None).await?;
+    let server = access.create_target(&state, &input).await?;
+    let run = create_evolve_fleet_run(&state, &access.principal, &server, input).await?;
     Ok(Json(run))
 }
 
@@ -271,26 +223,10 @@ async fn execute_evolve_fleet_run_handler(
     headers: HeaderMap,
     body: Option<Json<ExecuteEvolveFleetRunRequest>>,
 ) -> Result<Json<EvolveFleetRunDetail>, AppError> {
-    let principal = authorize_evolve_fleet_permission(
-        &state,
-        &headers,
-        Permission::Admin,
-        "evolve_fleet_run",
-        Some(id),
-    )
-    .await?;
-    let run = state.get_evolve_fleet_run(id).await?;
-    ensure_run_visible_to_principal(&state, &principal, &run).await?;
-    authorize_evolve_fleet_permission(
-        &state,
-        &headers,
-        Permission::Admin,
-        "mcp_server",
-        Some(run.target.mcp_server_id),
-    )
-    .await?;
+    let access = Access::for_run(&state, &headers, id, Action::Execute).await?;
     let input = body.map(|Json(v)| v).unwrap_or_default();
-    let detail = execute_evolve_fleet_run(&state, &principal, id, input).await?;
+    access.require_execute(!input.candidate_overrides.is_empty())?;
+    let detail = execute_evolve_fleet_run(&state, &access.principal, id, input).await?;
     Ok(Json(detail))
 }
 
@@ -327,25 +263,9 @@ async fn resume_evolve_fleet_run_handler(
     headers: HeaderMap,
     Json(input): Json<ResumeEvolveFleetRunRequest>,
 ) -> Result<Json<EvolveFleetRunDetail>, AppError> {
-    let principal = authorize_evolve_fleet_permission(
-        &state,
-        &headers,
-        Permission::Admin,
-        "evolve_fleet_run",
-        Some(id),
-    )
-    .await?;
-    let run = state.get_evolve_fleet_run(id).await?;
-    ensure_run_visible_to_principal(&state, &principal, &run).await?;
-    authorize_evolve_fleet_permission(
-        &state,
-        &headers,
-        Permission::Admin,
-        "mcp_server",
-        Some(run.target.mcp_server_id),
-    )
-    .await?;
-    let detail = resume_evolve_fleet_run(&state, &principal, id, input).await?;
+    let access = Access::for_run(&state, &headers, id, Action::Resume).await?;
+    access.require_resume(&input)?;
+    let detail = resume_evolve_fleet_run(&state, &access.principal, id, input).await?;
     Ok(Json(detail))
 }
 
@@ -355,18 +275,9 @@ async fn cancel_evolve_fleet_run_handler(
     headers: HeaderMap,
     body: Option<Json<CancelEvolveFleetRunRequest>>,
 ) -> Result<Json<EvolveFleetRun>, AppError> {
-    let principal = authorize_evolve_fleet_permission(
-        &state,
-        &headers,
-        Permission::Admin,
-        "evolve_fleet_run",
-        Some(id),
-    )
-    .await?;
-    let run = state.get_evolve_fleet_run(id).await?;
-    ensure_run_visible_to_principal(&state, &principal, &run).await?;
+    let access = Access::for_run(&state, &headers, id, Action::Cancel).await?;
     let reason = body.and_then(|Json(v)| v.reason);
-    let updated = cancel_evolve_fleet_run(&state, &principal, id, reason.as_deref()).await?;
+    let updated = cancel_evolve_fleet_run(&state, &access.principal, id, reason.as_deref()).await?;
     Ok(Json(updated))
 }
 
