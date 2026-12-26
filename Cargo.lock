@@ -2915,6 +2915,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "mdn-private-inference"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+]
+
+[[package]]
 name = "memchr"
 version = "2.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
