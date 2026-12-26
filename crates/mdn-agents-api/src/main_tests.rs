@@ -82,6 +82,8 @@ mod execution_queue_tests;
 mod finance_controller_tests;
 #[path = "main_tests/github_security_tests.rs"]
 mod github_security_tests;
+#[path = "main_tests/governed_workflow_improvement_tests.rs"]
+mod governed_workflow_improvement_tests;
 #[path = "main_tests/migration_tests.rs"]
 mod migration_tests;
 #[path = "main_tests/oag_enforcement_tests.rs"]

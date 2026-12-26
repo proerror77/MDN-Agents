@@ -63,6 +63,38 @@ pub(crate) fn router() -> Router<AppState> {
     Router::new()
         .route("/api/evolve/process/{action}", post(process_handler))
         .route(
+            "/api/evolve/workflow-improvements/diagnose",
+            post(diagnose_workflow_improvement_handler),
+        )
+        .route(
+            "/api/evolve/workflow-improvements",
+            get(list_workflow_improvements_handler),
+        )
+        .route(
+            "/api/evolve/workflow-improvements/{id}",
+            get(get_workflow_improvement_handler),
+        )
+        .route(
+            "/api/evolve/workflow-improvements/{id}/trials",
+            post(run_workflow_improvement_trials_handler),
+        )
+        .route(
+            "/api/evolve/workflow-improvements/{id}/approve-promotion",
+            post(approve_workflow_improvement_promotion_handler),
+        )
+        .route(
+            "/api/evolve/workflow-improvements/{id}/promote",
+            post(promote_workflow_improvement_handler),
+        )
+        .route(
+            "/api/evolve/workflow-improvements/{id}/verify-outcomes",
+            post(verify_workflow_improvement_outcomes_handler),
+        )
+        .route(
+            "/api/evolve/workflow-improvements/{id}/cancel",
+            post(cancel_workflow_improvement_handler),
+        )
+        .route(
             "/api/evolve/runs/preview-brief",
             post(preview_evolve_fleet_brief_handler),
         )
@@ -464,4 +496,366 @@ async fn process_handler(
     crate::evolve_fleet::process::dispatch(&state, &principal, &action, input, run.as_ref())
         .await
         .map(Json)
+}
+
+async fn ensure_workflow_improvement_visible(
+    state: &AppState,
+    principal: &Principal,
+    improvement: &crate::store_workflow_improvements::EvolveWorkflowImprovementRecord,
+) -> Result<(), AppError> {
+    let visible = scope_visible_to_principal(
+        state,
+        principal,
+        ResourceScope::TeamProject {
+            team_id: Some(improvement.team_id),
+            project_id: None,
+        },
+    )
+    .await?;
+    if !visible {
+        return Err(AppError::forbidden(format!(
+            "principal {} has no membership for workflow improvement team {}",
+            principal.subject_id, improvement.team_id
+        )));
+    }
+    Ok(())
+}
+
+async fn diagnose_workflow_improvement_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<crate::evolve_workflow_improvement::DiagnoseWorkflowImprovementRequest>,
+) -> Result<Json<crate::evolve_workflow_improvement::EvolveWorkflowImprovementDetail>, AppError> {
+    let principal = authorize_evolve_fleet_permission(
+        &state,
+        &headers,
+        Permission::Admin,
+        "evolve_workflow_improvements",
+        None,
+    )
+    .await?;
+    authorize_evolve_fleet_permission(
+        &state,
+        &headers,
+        Permission::Admin,
+        "mcp_server",
+        Some(input.mcp_server_id),
+    )
+    .await?;
+    if let Some(team_id) = input.team_id {
+        authorize_evolve_fleet_permission(
+            &state,
+            &headers,
+            Permission::Admin,
+            "team",
+            Some(team_id),
+        )
+        .await?;
+    }
+    if let Some(session_id) = input.session_id {
+        crate::authorize_request(
+            &state,
+            &headers,
+            Permission::SessionsRead,
+            "session",
+            Some(session_id),
+        )
+        .await?;
+    }
+    let server = state.get_mcp_server_by_id(input.mcp_server_id).await?;
+    let visible = scope_visible_to_principal(
+        &state,
+        &principal,
+        ResourceScope::TeamProject {
+            team_id: Some(server.team_id),
+            project_id: None,
+        },
+    )
+    .await?;
+    if !visible {
+        return Err(AppError::forbidden(format!(
+            "principal {} has no membership for MCP server team {}",
+            principal.subject_id, server.team_id
+        )));
+    }
+    let detail = crate::evolve_workflow_improvement::diagnose_workflow_improvement(
+        &state, &principal, &server, input,
+    )
+    .await?;
+    Ok(Json(detail))
+}
+
+async fn list_workflow_improvements_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(filter): Query<crate::store_workflow_improvements::EvolveWorkflowImprovementFilter>,
+) -> Result<Json<Vec<crate::store_workflow_improvements::EvolveWorkflowImprovementRecord>>, AppError>
+{
+    let principal = authorize_evolve_fleet_permission(
+        &state,
+        &headers,
+        Permission::AgentsRead,
+        "evolve_workflow_improvements",
+        None,
+    )
+    .await?;
+    authorize_evolve_fleet_permission(
+        &state,
+        &headers,
+        Permission::SessionsRead,
+        "evolve_workflow_improvements",
+        None,
+    )
+    .await?;
+    if let Some(team_id) = filter.team_id {
+        authorize_evolve_fleet_permission(
+            &state,
+            &headers,
+            Permission::AgentsRead,
+            "team",
+            Some(team_id),
+        )
+        .await?;
+    }
+    if let Some(mcp_server_id) = filter.mcp_server_id {
+        authorize_evolve_fleet_permission(
+            &state,
+            &headers,
+            Permission::AgentsRead,
+            "mcp_server",
+            Some(mcp_server_id),
+        )
+        .await?;
+    }
+    let items = state.list_evolve_workflow_improvements(&filter).await?;
+    let mut visible = Vec::with_capacity(items.len());
+    for item in items {
+        if scope_visible_to_principal(
+            &state,
+            &principal,
+            ResourceScope::TeamProject {
+                team_id: Some(item.team_id),
+                project_id: None,
+            },
+        )
+        .await?
+        {
+            visible.push(item);
+        }
+    }
+    Ok(Json(visible))
+}
+
+async fn get_workflow_improvement_handler(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+) -> Result<Json<crate::evolve_workflow_improvement::EvolveWorkflowImprovementDetail>, AppError> {
+    let principal = authorize_evolve_fleet_permission(
+        &state,
+        &headers,
+        Permission::AgentsRead,
+        "evolve_workflow_improvement",
+        Some(id),
+    )
+    .await?;
+    authorize_evolve_fleet_permission(
+        &state,
+        &headers,
+        Permission::SessionsRead,
+        "evolve_workflow_improvement",
+        Some(id),
+    )
+    .await?;
+    let improvement = state.get_evolve_workflow_improvement(id).await?;
+    ensure_workflow_improvement_visible(&state, &principal, &improvement).await?;
+    let detail =
+        crate::evolve_workflow_improvement::build_workflow_improvement_detail(&state, improvement)
+            .await?;
+    Ok(Json(detail))
+}
+
+async fn run_workflow_improvement_trials_handler(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+    Json(input): Json<crate::evolve_workflow_improvement::RunWorkflowImprovementTrialsRequest>,
+) -> Result<Json<crate::evolve_workflow_improvement::EvolveWorkflowImprovementDetail>, AppError> {
+    let principal = authorize_evolve_fleet_permission(
+        &state,
+        &headers,
+        Permission::Admin,
+        "evolve_workflow_improvement",
+        Some(id),
+    )
+    .await?;
+    let improvement = state.get_evolve_workflow_improvement(id).await?;
+    ensure_workflow_improvement_visible(&state, &principal, &improvement).await?;
+    authorize_evolve_fleet_permission(
+        &state,
+        &headers,
+        Permission::Admin,
+        "mcp_server",
+        Some(improvement.mcp_server_id),
+    )
+    .await?;
+    let server = state
+        .get_mcp_server_by_id(improvement.mcp_server_id)
+        .await?;
+    let detail = crate::evolve_workflow_improvement::run_workflow_improvement_trials(
+        &state,
+        &principal,
+        &server,
+        improvement,
+        input,
+    )
+    .await?;
+    Ok(Json(detail))
+}
+
+async fn approve_workflow_improvement_promotion_handler(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+    Json(input): Json<
+        crate::evolve_workflow_improvement::ApproveWorkflowImprovementPromotionRequest,
+    >,
+) -> Result<Json<crate::evolve_workflow_improvement::EvolveWorkflowImprovementDetail>, AppError> {
+    let principal = authorize_evolve_fleet_permission(
+        &state,
+        &headers,
+        Permission::Admin,
+        "evolve_workflow_improvement",
+        Some(id),
+    )
+    .await?;
+    let improvement = state.get_evolve_workflow_improvement(id).await?;
+    ensure_workflow_improvement_visible(&state, &principal, &improvement).await?;
+    authorize_evolve_fleet_permission(
+        &state,
+        &headers,
+        Permission::Admin,
+        "mcp_server",
+        Some(improvement.mcp_server_id),
+    )
+    .await?;
+    let server = state
+        .get_mcp_server_by_id(improvement.mcp_server_id)
+        .await?;
+    let detail = crate::evolve_workflow_improvement::approve_workflow_improvement_promotion(
+        &state,
+        &principal,
+        &server,
+        improvement,
+        input,
+    )
+    .await?;
+    Ok(Json(detail))
+}
+
+async fn promote_workflow_improvement_handler(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+    body: Option<Json<crate::evolve_workflow_improvement::PromoteWorkflowImprovementRequest>>,
+) -> Result<Json<crate::evolve_workflow_improvement::EvolveWorkflowImprovementDetail>, AppError> {
+    let principal = authorize_evolve_fleet_permission(
+        &state,
+        &headers,
+        Permission::Admin,
+        "evolve_workflow_improvement",
+        Some(id),
+    )
+    .await?;
+    let improvement = state.get_evolve_workflow_improvement(id).await?;
+    ensure_workflow_improvement_visible(&state, &principal, &improvement).await?;
+    authorize_evolve_fleet_permission(
+        &state,
+        &headers,
+        Permission::Admin,
+        "mcp_server",
+        Some(improvement.mcp_server_id),
+    )
+    .await?;
+    let server = state
+        .get_mcp_server_by_id(improvement.mcp_server_id)
+        .await?;
+    let input = body.map(|Json(v)| v).unwrap_or_default();
+    let detail = crate::evolve_workflow_improvement::promote_workflow_improvement(
+        &state,
+        &principal,
+        &server,
+        improvement,
+        input,
+    )
+    .await?;
+    Ok(Json(detail))
+}
+
+async fn verify_workflow_improvement_outcomes_handler(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+    body: Option<
+        Json<crate::evolve_workflow_improvement::VerifyWorkflowImprovementOutcomesRequest>,
+    >,
+) -> Result<Json<crate::evolve_workflow_improvement::EvolveWorkflowImprovementDetail>, AppError> {
+    let principal = authorize_evolve_fleet_permission(
+        &state,
+        &headers,
+        Permission::Admin,
+        "evolve_workflow_improvement",
+        Some(id),
+    )
+    .await?;
+    let improvement = state.get_evolve_workflow_improvement(id).await?;
+    ensure_workflow_improvement_visible(&state, &principal, &improvement).await?;
+    authorize_evolve_fleet_permission(
+        &state,
+        &headers,
+        Permission::Admin,
+        "mcp_server",
+        Some(improvement.mcp_server_id),
+    )
+    .await?;
+    let server = state
+        .get_mcp_server_by_id(improvement.mcp_server_id)
+        .await?;
+    let input = body.map(|Json(v)| v).unwrap_or_default();
+    let detail = crate::evolve_workflow_improvement::verify_workflow_improvement_outcomes(
+        &state,
+        &principal,
+        &server,
+        improvement,
+        input,
+    )
+    .await?;
+    Ok(Json(detail))
+}
+
+async fn cancel_workflow_improvement_handler(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+    body: Option<Json<crate::evolve_workflow_improvement::CancelWorkflowImprovementRequest>>,
+) -> Result<Json<crate::store_workflow_improvements::EvolveWorkflowImprovementRecord>, AppError> {
+    let principal = authorize_evolve_fleet_permission(
+        &state,
+        &headers,
+        Permission::Admin,
+        "evolve_workflow_improvement",
+        Some(id),
+    )
+    .await?;
+    let improvement = state.get_evolve_workflow_improvement(id).await?;
+    ensure_workflow_improvement_visible(&state, &principal, &improvement).await?;
+    let input = body.map(|Json(v)| v).unwrap_or_default();
+    let updated = crate::evolve_workflow_improvement::cancel_workflow_improvement(
+        &state,
+        &principal,
+        improvement,
+        input,
+    )
+    .await?;
+    Ok(Json(updated))
 }
