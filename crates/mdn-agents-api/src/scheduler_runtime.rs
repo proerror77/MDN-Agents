@@ -9,12 +9,18 @@ pub(crate) async fn build_scheduler_orchestration_summary(
 ) -> Result<SchedulerOrchestrationSummary, AppError> {
     let generated_at = Utc::now();
     let plan = build_scheduler_due_plan(state).await?;
-    let audit_logs = state.list_audit_logs(None).await?;
-    let deployment_readiness =
-        scheduler_deployment_readiness_from_manifests(&audit_logs, generated_at, &|key| {
-            std::env::var(key).ok()
-        });
-    let mut recent_runs: Vec<_> = audit_logs
+    let deployment_audit_logs = state
+        .list_audit_logs_by_actions(&["scheduler.deployment_validation_run"], None, Some(1))
+        .await?;
+    let deployment_readiness = scheduler_deployment_readiness_from_manifests(
+        &deployment_audit_logs,
+        generated_at,
+        &|key| std::env::var(key).ok(),
+    );
+    let recent_run_logs = state
+        .list_audit_logs_by_actions(&["scheduler.run_due"], None, Some(10))
+        .await?;
+    let mut recent_runs: Vec<_> = recent_run_logs
         .into_iter()
         .filter(|log| log.action == "scheduler.run_due")
         .filter_map(scheduler_run_history_item)
@@ -453,7 +459,9 @@ pub(crate) async fn build_scheduler_due_plan(
     ));
 
     let providers = state.list_providers().await?;
-    let audit_logs = state.list_audit_logs(None).await?;
+    let audit_logs = state
+        .list_audit_logs_by_actions(&["provider.policy_gate_run"], None, Some(1))
+        .await?;
     let provider_gate_due = provider_policy_gate_is_due(&providers, &audit_logs, generated_at);
     actions.push(scheduler_due_plan_item(
         "providers",
@@ -881,7 +889,10 @@ pub(crate) async fn execute_scheduler_due_tasks(
             Vec::new()
         }
     };
-    let audit_logs = match state.list_audit_logs(None).await {
+    let audit_logs = match state
+        .list_audit_logs_by_actions(&["provider.policy_gate_run"], None, Some(1))
+        .await
+    {
         Ok(audit_logs) => audit_logs,
         Err(error) => {
             scheduler_task_failed(&mut task_errors, "provider_policy_gate.audit_logs", error);
@@ -1486,11 +1497,13 @@ pub(crate) async fn scheduler_replay_due_run(
     let Some(idempotency_key) = idempotency_key else {
         return Ok(None);
     };
-    let audit_logs = state.list_audit_logs(None).await?;
-    let Some(log) = audit_logs
-        .into_iter()
-        .filter(|log| log.action == "scheduler.run_due")
-        .find(|log| log.details["idempotency_key"].as_str() == Some(idempotency_key))
+    let Some(log) = state
+        .find_latest_audit_log_by_action_and_detail(
+            "scheduler.run_due",
+            "idempotency_key",
+            idempotency_key,
+        )
+        .await?
     else {
         return Ok(None);
     };

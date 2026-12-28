@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 
 use anyhow::Result;
+use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 use crate::store_backend::StoreBackend;
@@ -184,6 +185,142 @@ impl AppState {
                     }
                 };
                 rows.into_iter().map(audit_log_from_row).collect()
+            }
+        }
+    }
+
+    pub(crate) async fn list_audit_logs_by_actions(
+        &self,
+        actions: &[&str],
+        since: Option<DateTime<Utc>>,
+        limit: Option<i64>,
+    ) -> Result<Vec<AuditLog>, AppError> {
+        if actions.is_empty() {
+            return Ok(Vec::new());
+        }
+        match &self.store {
+            StoreBackend::Memory(inner) => {
+                let mut logs: Vec<_> = inner
+                    .read()
+                    .await
+                    .audit_logs
+                    .values()
+                    .filter(|log| {
+                        actions.iter().any(|action| log.action == *action)
+                            && since.is_none_or(|cutoff| log.created_at >= cutoff)
+                    })
+                    .cloned()
+                    .collect();
+                logs.sort_by_key(|log| log.created_at);
+                logs.reverse();
+                if let Some(limit) = limit {
+                    logs.truncate(limit.max(0) as usize);
+                }
+                Ok(logs)
+            }
+            StoreBackend::Postgres(pool) => {
+                let action_values: Vec<String> =
+                    actions.iter().map(|action| (*action).to_string()).collect();
+                let rows = match (since, limit) {
+                    (Some(cutoff), Some(max_rows)) => {
+                        sqlx::query(
+                            "SELECT id, session_id, actor_type, actor_id, action, resource_type, resource_id, details, created_at
+                             FROM audit_logs
+                             WHERE tenant_id = $1 AND action = ANY($2) AND created_at >= $3
+                             ORDER BY created_at DESC
+                             LIMIT $4",
+                        )
+                        .bind(self.current_tenant_id())
+                        .bind(&action_values)
+                        .bind(cutoff)
+                        .bind(max_rows.max(0))
+                        .fetch_all(pool)
+                        .await?
+                    }
+                    (Some(cutoff), None) => {
+                        sqlx::query(
+                            "SELECT id, session_id, actor_type, actor_id, action, resource_type, resource_id, details, created_at
+                             FROM audit_logs
+                             WHERE tenant_id = $1 AND action = ANY($2) AND created_at >= $3
+                             ORDER BY created_at DESC",
+                        )
+                        .bind(self.current_tenant_id())
+                        .bind(&action_values)
+                        .bind(cutoff)
+                        .fetch_all(pool)
+                        .await?
+                    }
+                    (None, Some(max_rows)) => {
+                        sqlx::query(
+                            "SELECT id, session_id, actor_type, actor_id, action, resource_type, resource_id, details, created_at
+                             FROM audit_logs
+                             WHERE tenant_id = $1 AND action = ANY($2)
+                             ORDER BY created_at DESC
+                             LIMIT $3",
+                        )
+                        .bind(self.current_tenant_id())
+                        .bind(&action_values)
+                        .bind(max_rows.max(0))
+                        .fetch_all(pool)
+                        .await?
+                    }
+                    (None, None) => {
+                        sqlx::query(
+                            "SELECT id, session_id, actor_type, actor_id, action, resource_type, resource_id, details, created_at
+                             FROM audit_logs
+                             WHERE tenant_id = $1 AND action = ANY($2)
+                             ORDER BY created_at DESC",
+                        )
+                        .bind(self.current_tenant_id())
+                        .bind(&action_values)
+                        .fetch_all(pool)
+                        .await?
+                    }
+                };
+                rows.into_iter().map(audit_log_from_row).collect()
+            }
+        }
+    }
+
+    pub(crate) async fn find_latest_audit_log_by_action_and_detail(
+        &self,
+        action: &str,
+        detail_key: &str,
+        detail_value: &str,
+    ) -> Result<Option<AuditLog>, AppError> {
+        match &self.store {
+            StoreBackend::Memory(inner) => {
+                let mut logs: Vec<_> = inner
+                    .read()
+                    .await
+                    .audit_logs
+                    .values()
+                    .filter(|log| {
+                        log.action == action
+                            && log.details.get(detail_key).and_then(|v| v.as_str())
+                                == Some(detail_value)
+                    })
+                    .cloned()
+                    .collect();
+                logs.sort_by_key(|log| log.created_at);
+                logs.reverse();
+                Ok(logs.into_iter().next())
+            }
+            StoreBackend::Postgres(pool) => {
+                let row = sqlx::query(
+                    "SELECT id, session_id, actor_type, actor_id, action, resource_type, resource_id, details, created_at
+                     FROM audit_logs
+                     WHERE tenant_id = $1 AND action = $2 AND details->>$3 = $4
+                     ORDER BY created_at DESC
+                     LIMIT 1",
+                )
+                .bind(self.current_tenant_id())
+                .bind(action)
+                .bind(detail_key)
+                .bind(detail_value)
+                .fetch_optional(pool)
+                .await?;
+                row.map(audit_log_from_row).transpose()
             }
         }
     }

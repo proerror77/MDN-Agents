@@ -12,7 +12,9 @@ pub(crate) async fn execute_provider_policy_gate(
     actor_type: &str,
 ) -> Result<ProviderPolicyGateRunResponse, AppError> {
     let providers = state.list_providers().await?;
-    let audit_logs = state.list_audit_logs(None).await?;
+    let audit_logs = state
+        .list_audit_logs_by_actions(&["provider.status_updated"], None, None)
+        .await?;
     let report = build_provider_policy_gate_report(&providers, &audit_logs);
     let failed_provider_names = report
         .checks
@@ -95,7 +97,9 @@ where
         input.provider_ids
     };
     let generated_at = Utc::now();
-    let audit_logs = state.list_audit_logs(None).await?;
+    let audit_logs = state
+        .list_audit_logs_by_actions(&["provider.policy_gate_run"], None, None)
+        .await?;
     let gate_summary = build_provider_policy_gate_run_summary(&audit_logs, generated_at);
     let latest_run = gate_summary.latest_run.as_ref();
     let mut status = "applied".to_string();
@@ -224,7 +228,9 @@ where
 {
     let reason = optional_trimmed(input.reason.as_deref());
     let generated_at = Utc::now();
-    let audit_logs = state.list_audit_logs(None).await?;
+    let audit_logs = state
+        .list_audit_logs_by_actions(&["provider.production_rollout_applied"], None, None)
+        .await?;
     let latest_rollout = audit_logs
         .iter()
         .filter(|log| {

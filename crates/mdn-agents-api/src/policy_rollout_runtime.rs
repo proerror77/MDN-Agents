@@ -12,8 +12,15 @@ pub(crate) async fn execute_due_policy_rollouts(
 ) -> Result<PolicyScheduledRolloutRun, AppError> {
     let now = Utc::now();
     let revisions = state.list_policy_revisions().await?;
-    let controller_binding =
-        latest_policy_rollout_controller_binding(&state.list_audit_logs(None).await?);
+    let controller_binding = latest_policy_rollout_controller_binding(
+        &state
+            .list_audit_logs_by_actions(
+                &["policy.rollout_orchestration_validation_run"],
+                None,
+                None,
+            )
+            .await?,
+    );
     let mut due_revisions = Vec::new();
     let mut skipped_count = 0usize;
     for revision in &revisions {
