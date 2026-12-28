@@ -371,6 +371,7 @@ async fn managed_worker_and_indexed_loop_discovery_wake_under_150ms_and_skip_his
         headers,
         "fast-wake-worker".to_string(),
         30,
+        false,
     );
     let wake_session = state
         .create_session(CreateSession {
@@ -403,12 +404,76 @@ async fn managed_worker_and_indexed_loop_discovery_wake_under_150ms_and_skip_his
     );
 }
 
+// Seed explicitly bound work on migrated tables. The step is otherwise claimable,
+// including a real grant, and both loops are below their attempt limits.
+async fn enqueue_bound_discovery_fixture(
+    state: &AppState,
+    pool: &PgPool,
+    agent_id: Uuid,
+) -> (Uuid, Uuid) {
+    let tenant = state.current_tenant_id();
+    let environment = Uuid::new_v4();
+    sqlx::query(
+        r#"INSERT INTO environments (id, tenant_id, name, worker_queue_binding)
+           VALUES ($1, $2, 'probe environment', '{"pool":"probe-pool"}')"#,
+    )
+    .bind(environment)
+    .bind(tenant)
+    .execute(pool)
+    .await
+    .unwrap();
+    let mut sessions = Vec::new();
+    for index in 0..2 {
+        let session = state
+            .create_session(CreateSession {
+                agent_id,
+                environment_id: Some(environment),
+                title: format!("bound queue {index}"),
+                message: None,
+            })
+            .await
+            .unwrap();
+        let job = state
+            .enqueue_session_loop_job(session.id, None, "bound")
+            .await
+            .unwrap();
+        assert_eq!(job.environment_id, Some(environment));
+        sessions.push(session.id);
+    }
+    let step = Uuid::new_v4();
+    sqlx::query(
+        "WITH definition AS (
+           INSERT INTO workflow_definitions (id, tenant_id, name, entrypoint, default_agent_id)
+           VALUES (gen_random_uuid(), $1, 'probe', 'probe', $2) RETURNING id
+         ), run AS (
+           INSERT INTO workflow_runs (id, tenant_id, workflow_definition_id, primary_session_id, input_digest)
+           SELECT gen_random_uuid(), $1, id, $3, 'probe' FROM definition RETURNING id
+         ), issued AS (
+           INSERT INTO task_grants (id, tenant_id, workflow_run_id, issuer_subject, objective, grantee_agent_id)
+           SELECT gen_random_uuid(), $1, id, 'probe', 'probe', $2 FROM run RETURNING id, workflow_run_id
+         )
+         INSERT INTO workflow_step_runs
+            (id, tenant_id, workflow_run_id, step_key, step_type, agent_id, session_id, task_grant_id, environment_id)
+         SELECT $4, $1, workflow_run_id, 'probe', 'agent', $2, $3, id, $5 FROM issued",
+    )
+    .bind(tenant)
+    .bind(agent_id)
+    .bind(sessions[0])
+    .bind(step)
+    .bind(environment)
+    .execute(pool)
+    .await
+    .unwrap();
+    (environment, step)
+}
+
 #[tokio::test]
 #[ignore = "requires live postgres MDN_AGENTS_TEST_POSTGRES_URL"]
 async fn postgres_work_notify_hub_wakes_worker_and_notify_wait_under_150ms_with_indexed_discovery()
 {
     use crate::worker_scheduler::WorkerBackend;
     use sqlx::Executor;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     let _env_guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
     let _insecure_auth = EnvVarGuard::set("MDN_AGENTS_INSECURE_DEV_AUTH", "1");
@@ -436,9 +501,13 @@ async fn postgres_work_notify_hub_wakes_worker_and_notify_wait_under_150ms_with_
     drop(bootstrap_pool);
 
     let tenant_setting = format!("SET mandoforge.tenant_id = '{tenant_id}'");
+    let checkouts = Arc::new(AtomicUsize::new(0));
+    let connected = checkouts.clone();
+    let reused = checkouts.clone();
     let pool = PgPoolOptions::new()
         .max_connections(8)
         .after_connect(move |connection, _| {
+            connected.fetch_add(1, Ordering::Relaxed);
             let tenant_setting = tenant_setting.clone();
             Box::pin(async move {
                 connection.execute(tenant_setting.as_str()).await?;
@@ -446,6 +515,7 @@ async fn postgres_work_notify_hub_wakes_worker_and_notify_wait_under_150ms_with_
             })
         })
         .before_acquire(move |connection, _| {
+            reused.fetch_add(1, Ordering::Relaxed);
             Box::pin(async move {
                 let active_tenant = current_request_tenant_id(tenant_id);
                 connection
@@ -506,6 +576,140 @@ async fn postgres_work_notify_hub_wakes_worker_and_notify_wait_under_150ms_with_
             .await
             .expect("complete pg hist");
     }
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "authorization",
+        "Bearer pg-notify-worker-token".parse().unwrap(),
+    );
+    headers.insert("x-mdn-agents-worker-id", "pg-fast-worker".parse().unwrap());
+    headers.insert(
+        "x-mdn-agents-tenant-id",
+        tenant_id.to_string().parse().unwrap(),
+    );
+    let make_worker = |state, headers, run_once| {
+        crate::worker_daemon::ManagedWorker::new(
+            state,
+            headers,
+            "pg-fast-worker".to_string(),
+            30,
+            run_once,
+        )
+    };
+    let worker = make_worker(state.clone(), headers.clone(), false);
+    // Empty polls use exactly one checkout of the tenant pool. The separate
+    // LISTEN connection subscribes before the first empty result is returned.
+    for _ in 0..3 {
+        checkouts.store(0, Ordering::Relaxed);
+        assert!(worker.discover().await.unwrap().is_empty());
+        assert_eq!(checkouts.load(Ordering::Relaxed), 1);
+    }
+    for (name, value) in [
+        ("authorization", "Bearer invalid"),
+        ("x-mdn-agents-tenant-id", "invalid"),
+        ("x-mdn-agents-environment-id", "invalid"),
+    ] {
+        let mut invalid = headers.clone();
+        invalid.insert(name, value.parse().unwrap());
+        assert!(
+            make_worker(state.clone(), invalid, false)
+                .discover()
+                .await
+                .is_err()
+        );
+    }
+    let mut mixed = state.clone();
+    mixed.execution_queue = ExecutionQueue::default();
+    for original in [
+        make_worker(state.clone(), headers.clone(), true),
+        make_worker(mixed, headers.clone(), false),
+    ] {
+        checkouts.store(0, Ordering::Relaxed);
+        assert!(original.discover().await.unwrap().is_empty());
+        assert!(checkouts.load(Ordering::Relaxed) > 1);
+    }
+
+    let (environment, step) = enqueue_bound_discovery_fixture(&state, &pool, agents[0].id).await;
+    let _scope = EnvVarGuard::set("MDN_AGENTS_REQUIRE_WORKER_ENVIRONMENT_SCOPE", "1");
+    for _ in 0..3 {
+        checkouts.store(0, Ordering::Relaxed);
+        assert!(worker.discover().await.unwrap().is_empty());
+        assert_eq!(
+            checkouts.load(Ordering::Relaxed),
+            1,
+            "bound queues are idle for this worker"
+        );
+    }
+    {
+        let _optional = EnvVarGuard::set("MDN_AGENTS_REQUIRE_WORKER_ENVIRONMENT_SCOPE", "0");
+        assert_eq!(worker.discover().await.unwrap().len(), 3);
+    }
+    for (name, value) in [
+        ("x-mdn-agents-environment-id", environment.to_string()),
+        ("x-mdn-agents-worker-pool", "probe-pool".to_string()),
+    ] {
+        let mut scoped = headers.clone();
+        scoped.insert(name, value.parse().unwrap());
+        assert_eq!(
+            make_worker(state.clone(), scoped, false)
+                .discover()
+                .await
+                .unwrap()
+                .len(),
+            3
+        );
+    }
+    // 2. Verify ManagedWorker::wait_for_work wakes via PgListener ('mf_work_available') in <150ms!
+    let notify_session = state
+        .create_session(CreateSession {
+            agent_id: agents[0].id,
+            environment_id: None,
+            title: "PG Live Wakeup".to_string(),
+            message: None,
+        })
+        .await
+        .expect("create notify session");
+    assert!(
+        worker
+            .discover()
+            .await
+            .expect("idle before enqueue")
+            .is_empty()
+    );
+    let enqueue_state = state.clone();
+    let queued = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        enqueue_state
+            .enqueue_session_loop_job(notify_session.id, None, "pg-live-wakeup")
+            .await
+            .expect("enqueue notified loop")
+    });
+
+    let t0 = tokio::time::Instant::now();
+    worker
+        .wait_for_work(std::time::Duration::from_millis(2_000))
+        .await;
+    let worker_wake_elapsed = t0.elapsed();
+    assert!(
+        worker_wake_elapsed < std::time::Duration::from_millis(150),
+        "PostgresWorkNotifyHub must wake ManagedWorker in <150ms (actual: {worker_wake_elapsed:?})"
+    );
+    let notified_id = queued.await.unwrap().id.to_string();
+    assert!(
+        worker
+            .discover()
+            .await
+            .unwrap()
+            .iter()
+            .any(|job| job.id == notified_id)
+    );
+
+    sqlx::query("UPDATE workflow_step_runs SET status='completed' WHERE tenant_id=$1 AND id=$2")
+        .bind(tenant_id)
+        .bind(step)
+        .execute(&pool)
+        .await
+        .unwrap();
+
     for i in 0..3 {
         let s = state
             .create_session(CreateSession {
@@ -537,53 +741,19 @@ async fn postgres_work_notify_hub_wakes_worker_and_notify_wait_under_150ms_with_
             .all(|j| j.status == SessionLoopJobStatus::Queued)
     );
 
-    // 2. Verify ManagedWorker::wait_for_work wakes via PgListener ('mf_work_available') in <150ms!
-    let mut headers = axum::http::HeaderMap::new();
-    headers.insert(
-        "authorization",
-        axum::http::HeaderValue::from_static("Bearer pg-notify-worker-token"),
+    assert_eq!(worker.discover().await.expect("queued discovery").len(), 4);
+    let mut other_environment = headers.clone();
+    other_environment.insert(
+        "x-mdn-agents-environment-id",
+        Uuid::new_v4().to_string().parse().unwrap(),
     );
-    headers.insert(
-        "x-mdn-agents-worker-id",
-        axum::http::HeaderValue::from_static("pg-fast-worker"),
-    );
-    headers.insert(
-        "x-mdn-agents-tenant-id",
-        axum::http::HeaderValue::from_str(&tenant_id.to_string()).expect("tenant header"),
-    );
-    let worker = crate::worker_daemon::ManagedWorker::new(
-        state.clone(),
-        headers,
-        "pg-fast-worker".to_string(),
-        30,
-    );
-    let _ = worker.discover().await.expect("initial discover");
-
-    let notify_session = state
-        .create_session(CreateSession {
-            agent_id: agents[0].id,
-            environment_id: None,
-            title: "PG Live Wakeup".to_string(),
-            message: None,
-        })
-        .await
-        .expect("create notify session");
-    let enqueue_state = state.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-        let _ = enqueue_state
-            .enqueue_session_loop_job(notify_session.id, None, "pg-live-wakeup")
-            .await;
-    });
-
-    let t0 = tokio::time::Instant::now();
-    worker
-        .wait_for_work(std::time::Duration::from_millis(2_000))
-        .await;
-    let worker_wake_elapsed = t0.elapsed();
     assert!(
-        worker_wake_elapsed < std::time::Duration::from_millis(150),
-        "PostgresWorkNotifyHub must wake ManagedWorker in <150ms (actual: {worker_wake_elapsed:?})"
+        make_worker(state.clone(), other_environment, false)
+            .discover()
+            .await
+            .unwrap()
+            .is_empty(),
+        "a positive probe must still apply the worker's environment binding"
     );
 
     // 3. Verify HTTP GET /api/queue/notify-wait wakes via singleton PostgresWorkNotifyHub in <150ms!

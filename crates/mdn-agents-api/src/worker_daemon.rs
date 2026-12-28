@@ -207,6 +207,7 @@ pub(crate) async fn run_worker_daemon(state: AppState) -> Result<()> {
         headers,
         config.worker_id.clone(),
         config.lease_seconds,
+        config.run_once,
     );
     let run_result = run_worker(
         &worker,
@@ -232,6 +233,7 @@ pub(crate) struct ManagedWorker {
     headers: HeaderMap,
     worker_id: String,
     lease_seconds: i64,
+    run_once: bool,
     work_subscription:
         tokio::sync::Mutex<Option<crate::store_session_loop_jobs::WorkNotificationSubscription>>,
 }
@@ -242,12 +244,14 @@ impl ManagedWorker {
         headers: HeaderMap,
         worker_id: String,
         lease_seconds: i64,
+        run_once: bool,
     ) -> Self {
         Self {
             state,
             headers,
             worker_id,
             lease_seconds,
+            run_once,
             work_subscription: tokio::sync::Mutex::new(None),
         }
     }
@@ -268,6 +272,92 @@ impl ManagedWorker {
             *guard = Some(sub);
         }
     }
+
+    async fn idle_postgres_queues(&self) -> Result<bool, crate::AppError> {
+        let StoreBackend::Postgres(pool) = &self.state.store else {
+            return Ok(false);
+        };
+        // The daemon's Postgres queue shares its tenant pool with the store.
+        // One-shot drains and other backends retain the full discovery path.
+        if self.run_once || self.state.execution_queue.backend_kind() != "postgres" {
+            return Ok(false);
+        }
+
+        // An empty queue must not turn an authentication or scope error into
+        // successful discovery. These checks do not enumerate visible sessions.
+        crate::ensure_worker_process_role(&self.state)?;
+        for collection in ["session_loop_jobs", "execution_jobs", "task_board"] {
+            let principal = crate::authorize_collection_request(
+                &self.state,
+                &self.headers,
+                crate::Permission::SessionsRead,
+                collection,
+            )
+            .await?;
+            if !principal.roles.contains(&crate::Role::Worker) {
+                return Err(crate::AppError::forbidden(
+                    "worker daemon requires a worker principal",
+                ));
+            }
+        }
+        if crate::worker_scope_headers_present(&self.headers)? {
+            // Exact bindings and worker pools need the original scope resolution.
+            return Ok(false);
+        }
+        Ok(!postgres_discovery_needed(
+            pool,
+            self.state.current_tenant_id(),
+            crate::worker_environment_scope_required(),
+        )
+        .await?)
+    }
+}
+
+// A single snapshot can rule out work, never authorize it. Deliberately include
+// expired running loops even at max_attempts: discovery also retires those leases.
+// Use the later of the worker and database clocks for lease and retry checks.
+// Only exclude explicitly environment-bound *queued* rows for workers required
+// to stay unscoped. A missing binding can fall back to the session at execution.
+// Workflow steps enforce that same binding before claim in run_workflow_step_run_inner.
+async fn postgres_discovery_needed(
+    pool: &sqlx::PgPool,
+    tenant: Uuid,
+    unscoped_only: bool,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1 FROM session_loop_jobs
+             WHERE tenant_id = $1 AND (
+                 (status = 'queued' AND attempt_count < max_attempts
+                     AND (NOT $3 OR environment_id IS NULL))
+                 OR (status = 'running' AND (lease_expires_at IS NULL
+                     OR lease_expires_at <= GREATEST($2, statement_timestamp())))
+             )
+         ) OR EXISTS (
+             SELECT 1 FROM execution_jobs
+             WHERE tenant_id = $1 AND CASE
+                 WHEN status = 'queued' THEN (NOT $3 OR environment_id IS NULL)
+                     AND (available_at IS NULL OR available_at <= GREATEST($2, statement_timestamp()))
+                 WHEN status IN ('running', 'executing', 'finalizing', 'cancel_requested')
+                     THEN lease_expires_at IS NULL
+                     OR lease_expires_at <= GREATEST($2, statement_timestamp())
+                 WHEN status = 'completed' THEN finalization_details ->> 'stage' = 'completion_pending'
+                 WHEN status = 'failed' THEN finalization_details ->> 'stage' = 'failure_pending'
+                 WHEN status IN ('outcome_unknown', 'canceled', 'cancelled') THEN false
+                 ELSE true
+             END
+         ) OR EXISTS (
+             SELECT 1 FROM workflow_step_runs
+             WHERE tenant_id = $1 AND agent_id IS NOT NULL AND task_grant_id IS NOT NULL
+               AND ((status = 'queued' AND (NOT $3 OR environment_id IS NULL)) OR (status = 'running'
+                    AND lease_expires_at <= GREATEST($2, statement_timestamp())))
+         )",
+    )
+    .bind(tenant)
+    .bind(Utc::now())
+    .bind(unscoped_only)
+    .fetch_one(pool)
+    .await
 }
 
 #[async_trait::async_trait]
@@ -288,6 +378,13 @@ impl WorkerBackend for ManagedWorker {
 
     async fn discover(&self) -> Result<VecDeque<Work>> {
         self.prepare_work_subscription_before_discovery().await;
+        if self
+            .idle_postgres_queues()
+            .await
+            .map_err(|error| anyhow::anyhow!("worker discovery: {}", error.message))?
+        {
+            return Ok(VecDeque::new());
+        }
         let (loops, executions, board) = tokio::try_join!(
             execution_jobs::worker_list_session_loop_jobs(&self.state, &self.headers),
             execution_jobs::worker_list_execution_jobs(&self.state, &self.headers),
@@ -520,6 +617,165 @@ fn worker_claim_rejected(error: &crate::AppError) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires live postgres MDN_AGENTS_TEST_POSTGRES_URL"]
+    async fn postgres_idle_probe_classifies_leases_and_finalization_per_tenant() -> Result<()> {
+        // Keep the queue snapshots on one connection. No business tables are
+        // visible here, even if the test database has already been migrated.
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&std::env::var("MDN_AGENTS_TEST_POSTGRES_URL")?)
+            .await?;
+        sqlx::raw_sql(
+            "SET search_path = pg_temp;
+             CREATE TEMP TABLE session_loop_jobs (
+                 tenant_id uuid, status text, attempt_count int, max_attempts int, lease_expires_at timestamptz,
+                 environment_id uuid
+             );
+             CREATE TEMP TABLE execution_jobs (
+                 tenant_id uuid, status text, available_at timestamptz,
+                 lease_expires_at timestamptz, finalization_details jsonb, environment_id uuid
+             );
+             CREATE TEMP TABLE workflow_step_runs (
+                 tenant_id uuid, status text, lease_expires_at timestamptz,
+                 agent_id uuid, task_grant_id uuid, environment_id uuid
+             );",
+        )
+        .execute(&pool)
+        .await?;
+        let idle_tenant = Uuid::new_v4();
+        let past = Utc::now() - chrono::Duration::hours(1);
+        let future = Utc::now() + chrono::Duration::hours(1);
+        for (status, attempts, lease, expected) in [
+            ("queued", 0, None, true),
+            ("queued", 3, None, false),
+            ("running", 1, None, true),
+            ("running", 3, Some(past), true),
+            ("running", 1, Some(future), false),
+            ("completed", 1, None, false),
+        ] {
+            let tenant = Uuid::new_v4();
+            sqlx::query("INSERT INTO pg_temp.session_loop_jobs VALUES ($1, $2, $3, 3, $4, NULL)")
+                .bind(tenant)
+                .bind(status)
+                .bind(attempts)
+                .bind(lease)
+                .execute(&pool)
+                .await?;
+            for unscoped_only in [false, true] {
+                assert_eq!(
+                    postgres_discovery_needed(&pool, tenant, unscoped_only).await?,
+                    expected,
+                    "loop {status}"
+                );
+            }
+            sqlx::query(
+                "UPDATE pg_temp.session_loop_jobs SET environment_id = $1 WHERE tenant_id = $1",
+            )
+            .bind(tenant)
+            .execute(&pool)
+            .await?;
+            assert_eq!(
+                postgres_discovery_needed(&pool, tenant, true).await?,
+                expected && status != "queued",
+                "bound session_loop_jobs {status:?}"
+            );
+        }
+        use crate::ExecutionJobStatus::*;
+        for (status, available, lease, stage) in [
+            (Queued, None, None, ""),
+            (Queued, Some(future), None, ""),
+            (Running, None, Some(future), ""),
+            (Running, None, Some(past), ""),
+            (Executing, None, None, ""),
+            (Finalizing, None, Some(past), ""),
+            (CancelRequested, None, None, ""),
+            (Completed, None, None, "completion_pending"),
+            (Completed, None, None, ""),
+            (Failed, None, None, "failure_pending"),
+            (Failed, None, None, ""),
+            (Canceled, None, None, ""),
+            (OutcomeUnknown, None, None, ""),
+        ] {
+            let tenant = Uuid::new_v4();
+            let mut job = execution_job(status, lease);
+            job.available_at = available;
+            job.finalization_details = serde_json::json!({"stage":stage});
+            sqlx::query("INSERT INTO pg_temp.execution_jobs VALUES ($1, $2, $3, $4, $5, NULL)")
+                .bind(tenant)
+                .bind(job.status.as_str())
+                .bind(available)
+                .bind(lease)
+                .bind(&job.finalization_details)
+                .execute(&pool)
+                .await?;
+            for unscoped_only in [false, true] {
+                assert_eq!(
+                    postgres_discovery_needed(&pool, tenant, unscoped_only).await?,
+                    execution_job_ready_for_worker(&job, Utc::now()),
+                    "execution {:?} {stage}",
+                    job.status
+                );
+            }
+            sqlx::query(
+                "UPDATE pg_temp.execution_jobs SET environment_id = $1 WHERE tenant_id = $1",
+            )
+            .bind(tenant)
+            .execute(&pool)
+            .await?;
+            assert_eq!(
+                postgres_discovery_needed(&pool, tenant, true).await?,
+                execution_job_ready_for_worker(&job, Utc::now()) && job.status != Queued,
+                "bound execution_jobs {:?}",
+                job.status
+            );
+        }
+        for (status, lease, expected) in [
+            ("queued", None, true),
+            ("scheduled", None, false),
+            ("running", None, false),
+            ("running", Some(past), true),
+            ("running", Some(future), false),
+            ("completed", Some(past), false),
+        ] {
+            let tenant = Uuid::new_v4();
+            sqlx::query("INSERT INTO pg_temp.workflow_step_runs VALUES ($1, $2, $3, $1, $1, NULL)")
+                .bind(tenant)
+                .bind(status)
+                .bind(lease)
+                .execute(&pool)
+                .await?;
+            for unscoped_only in [false, true] {
+                assert_eq!(
+                    postgres_discovery_needed(&pool, tenant, unscoped_only).await?,
+                    expected,
+                    "step {status}"
+                );
+            }
+            sqlx::query(
+                "UPDATE pg_temp.workflow_step_runs SET environment_id = $1 WHERE tenant_id = $1",
+            )
+            .bind(tenant)
+            .execute(&pool)
+            .await?;
+            assert_eq!(
+                postgres_discovery_needed(&pool, tenant, true).await?,
+                expected && status != "queued",
+                "bound workflow_step_runs {status:?}"
+            );
+        }
+        assert!(!postgres_discovery_needed(&pool, idle_tenant, true).await?);
+        sqlx::query("ALTER TABLE pg_temp.execution_jobs RENAME COLUMN status TO invalid")
+            .execute(&pool)
+            .await?;
+        assert!(
+            postgres_discovery_needed(&pool, idle_tenant, true)
+                .await
+                .is_err()
+        );
+        Ok(())
+    }
 
     fn execution_job(
         status: crate::ExecutionJobStatus,
