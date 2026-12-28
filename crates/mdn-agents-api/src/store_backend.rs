@@ -111,6 +111,8 @@ pub(crate) struct MemoryStore {
         HashMap<Uuid, crate::store_foundry_bridge_cursors::FoundryBridgeCursorRecord>,
     pub(crate) fde_proposals: HashMap<Uuid, FdeProposalRecord>,
     pub(crate) budget_ledger: Box<crate::store_budget_ledger::MemoryBudgetLedger>,
+    pub(crate) workflow_improvements:
+        Box<crate::store_workflow_improvements::MemoryWorkflowImprovementsStore>,
 }
 
 #[derive(Clone)]

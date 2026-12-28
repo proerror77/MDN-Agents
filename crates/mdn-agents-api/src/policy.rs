@@ -452,6 +452,15 @@ impl PolicyConfig {
         self.evaluate_tool_with_args(name, args)
     }
 
+    pub(crate) fn is_tool_or_action_blocked(&self, name: &str) -> bool {
+        let trimmed = name.trim();
+        !trimmed.is_empty()
+            && self
+                .blocked_tools
+                .iter()
+                .any(|tool| tool.trim().eq_ignore_ascii_case(trimmed))
+    }
+
     /// Returns a strictly tighter copy of `self`:
     /// - `forbidden_tools` are added to `blocked_tools` and stripped from `approval_required` and
     ///   `allowed_tools`.

@@ -106,6 +106,7 @@ async fn migration_paths_include_stage2_migrations_in_order() {
     assert!(names.contains(&"0106_evolve_fleet_closed_loop.sql"));
     assert!(names.contains(&"0107_foundry_dependency_link_type_object_set_query.sql"));
     assert!(names.contains(&"0108_foundry_bridge_cursors_and_worker_fairshare.sql"));
+    assert!(names.contains(&"0109_governed_workflow_improvements.sql"));
     assert!(
         names.windows(2).all(|window| window[0] <= window[1]),
         "migrations should run lexicographically: {names:?}"
@@ -130,6 +131,50 @@ fn foundry_bridge_cursors_and_worker_fairshare_migration_enforces_rls_and_indexe
     assert!(migration.contains("CREATE TABLE IF NOT EXISTS worker_global_inflight_slots"));
     assert!(migration.contains("mandoforge_global_inflight_count"));
     assert!(migration.contains("active_runner_token UUID NULL"));
+}
+
+#[test]
+fn governed_workflow_improvements_migration_enforces_rls_four_eyes_and_zero_training() {
+    let migration =
+        include_str!("../../../../db/migrations/0109_governed_workflow_improvements.sql");
+    assert!(migration.contains("CREATE TABLE IF NOT EXISTS evolve_workflow_improvements"));
+    assert!(migration.contains("CREATE TABLE IF NOT EXISTS evolve_workflow_improvement_trials"));
+    assert!(migration.contains("CREATE TABLE IF NOT EXISTS evolve_workflow_improvement_outcomes"));
+    assert!(
+        migration.contains(
+            "allow_training BOOLEAN NOT NULL DEFAULT FALSE CHECK (allow_training = FALSE)"
+        )
+    );
+    assert!(migration.contains("chk_evolve_workflow_improvements_four_eyes"));
+    assert!(
+        migration.contains("ALTER TABLE evolve_workflow_improvements ENABLE ROW LEVEL SECURITY")
+    );
+    assert!(
+        migration.contains("ALTER TABLE evolve_workflow_improvements FORCE ROW LEVEL SECURITY")
+    );
+    assert!(migration.contains("CREATE POLICY tenant_isolation_evolve_workflow_improvements"));
+    assert!(
+        migration
+            .contains("ALTER TABLE evolve_workflow_improvement_trials ENABLE ROW LEVEL SECURITY")
+    );
+    assert!(
+        migration
+            .contains("ALTER TABLE evolve_workflow_improvement_trials FORCE ROW LEVEL SECURITY")
+    );
+    assert!(
+        migration.contains("CREATE POLICY tenant_isolation_evolve_workflow_improvement_trials")
+    );
+    assert!(
+        migration
+            .contains("ALTER TABLE evolve_workflow_improvement_outcomes ENABLE ROW LEVEL SECURITY")
+    );
+    assert!(
+        migration
+            .contains("ALTER TABLE evolve_workflow_improvement_outcomes FORCE ROW LEVEL SECURITY")
+    );
+    assert!(
+        migration.contains("CREATE POLICY tenant_isolation_evolve_workflow_improvement_outcomes")
+    );
 }
 
 #[test]
@@ -1449,6 +1494,7 @@ fn tenant_rls_migration_covers_tracked_tables() {
         include_str!(
             "../../../../db/migrations/0108_foundry_bridge_cursors_and_worker_fairshare.sql"
         ),
+        include_str!("../../../../db/migrations/0109_governed_workflow_improvements.sql"),
     ]
     .join("\n");
     assert!(migration.contains("mandoforge_current_tenant_id"));
