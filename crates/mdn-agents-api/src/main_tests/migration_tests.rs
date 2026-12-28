@@ -106,6 +106,7 @@ async fn migration_paths_include_stage2_migrations_in_order() {
     assert!(names.contains(&"0106_evolve_fleet_closed_loop.sql"));
     assert!(names.contains(&"0107_foundry_dependency_link_type_object_set_query.sql"));
     assert!(names.contains(&"0108_foundry_bridge_cursors_and_worker_fairshare.sql"));
+    assert!(names.contains(&"0109_audit_logs_and_tool_calls_hot_indexes.sql"));
     assert!(
         names.windows(2).all(|window| window[0] <= window[1]),
         "migrations should run lexicographically: {names:?}"

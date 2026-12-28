@@ -656,7 +656,13 @@ pub(crate) async fn execute_approval_notification_delivery_run(
     max_deliveries: usize,
 ) -> Result<ApprovalNotificationDeliveryRun, AppError> {
     let approvals = state.list_approvals().await?;
-    let audit_logs = state.list_audit_logs(None).await?;
+    let audit_logs = state
+        .list_audit_logs_by_actions(
+            &["approval.notification_delivered"],
+            Some(ran_at - chrono::Duration::hours(24)),
+            None,
+        )
+        .await?;
     let recently_notified = recently_notified_approval_ids(&audit_logs, ran_at);
     let candidates = approvals
         .into_iter()
