@@ -495,6 +495,7 @@ pub(crate) fn tenant_isolation_tracked_tables() -> Vec<&'static str> {
         "fde_proposals",
         "budget_policies",
         "budget_buckets",
+        "budget_bucket_stripes",
         "budget_kill_switches",
         "budget_reservations",
         "budget_ledger_entries",

@@ -107,6 +107,7 @@ async fn migration_paths_include_stage2_migrations_in_order() {
     assert!(names.contains(&"0107_foundry_dependency_link_type_object_set_query.sql"));
     assert!(names.contains(&"0108_foundry_bridge_cursors_and_worker_fairshare.sql"));
     assert!(names.contains(&"0109_audit_logs_and_tool_calls_hot_indexes.sql"));
+    assert!(names.contains(&"0110_budget_bucket_stripes.sql"));
     assert!(
         names.windows(2).all(|window| window[0] <= window[1]),
         "migrations should run lexicographically: {names:?}"
@@ -292,6 +293,61 @@ fn unified_budget_ledger_migration_enforces_five_levels_conservative_hold_immuta
     assert!(migration.contains("provider_request_id_bound BOOLEAN NOT NULL DEFAULT FALSE"));
     assert!(migration.contains("chk_budget_reservations_provider_request_id_bound"));
     assert!(migration.contains("mandoforge_is_platform_admin"));
+}
+
+#[test]
+fn budget_bucket_stripes_migration_0110_enforces_signed_stripes_fk_and_forced_rls() {
+    let migration = include_str!("../../../../db/migrations/0110_budget_bucket_stripes.sql");
+    assert!(migration.contains("CREATE TABLE IF NOT EXISTS budget_bucket_stripes"));
+    assert!(migration.contains(
+        "bucket_key TEXT NOT NULL REFERENCES budget_buckets(bucket_key) ON DELETE CASCADE"
+    ));
+    assert!(migration.contains("stripe_idx SMALLINT NOT NULL CHECK (stripe_idx BETWEEN 0 AND 15)"));
+    assert!(migration.contains("tenant_id UUID NULL REFERENCES tenants(id) ON DELETE CASCADE"));
+    assert!(
+        migration.contains("ALTER COLUMN rate_window_started_at SET DEFAULT TIMESTAMPTZ 'epoch'")
+    );
+    assert!(migration.contains("reserved_tokens BIGINT NOT NULL DEFAULT 0,"));
+    assert!(migration.contains("settled_tokens BIGINT NOT NULL DEFAULT 0,"));
+    assert!(migration.contains("reserved_cost_microusd BIGINT NOT NULL DEFAULT 0,"));
+    assert!(migration.contains("settled_cost_microusd BIGINT NOT NULL DEFAULT 0,"));
+    assert!(
+        migration.contains("window_started_at TIMESTAMPTZ NOT NULL DEFAULT TIMESTAMPTZ 'epoch',")
+    );
+    assert!(migration.contains("window_requests BIGINT NOT NULL DEFAULT 0,"));
+    assert!(migration.contains("window_tokens BIGINT NOT NULL DEFAULT 0,"));
+    assert!(
+        !migration.contains("JSONB"),
+        "stripe table must remain strictly fixed-size O(1) scalar columns without JSONB"
+    );
+    // Individual stripe rows intentionally omit `>= 0` checks so `Policy ON -> Reserve -> Policy OFF -> Settle`
+    // can write negative reserved/window deltas to a stripe while `bucket + SUM(stripes) >= 0` holds.
+    for line in migration.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("reserved_tokens ")
+            || trimmed.starts_with("settled_tokens ")
+            || trimmed.starts_with("reserved_cost_microusd ")
+            || trimmed.starts_with("settled_cost_microusd ")
+            || trimmed.starts_with("window_requests ")
+            || trimmed.starts_with("window_tokens ")
+        {
+            assert!(
+                !trimmed.contains(">= 0"),
+                "stripe delta column must remain signed BIGINT without >= 0 check: {trimmed}"
+            );
+        }
+    }
+    assert!(migration.contains("PRIMARY KEY (bucket_key, stripe_idx)"));
+    assert!(migration.contains("idx_budget_bucket_stripes_tenant"));
+    assert!(migration.contains("ON budget_bucket_stripes (tenant_id, bucket_key)"));
+    assert!(migration.contains("ALTER TABLE budget_bucket_stripes ENABLE ROW LEVEL SECURITY"));
+    assert!(migration.contains("ALTER TABLE budget_bucket_stripes FORCE ROW LEVEL SECURITY"));
+    assert!(migration.contains("CREATE POLICY tenant_isolation_budget_bucket_stripes_select"));
+    assert!(migration.contains("CREATE POLICY tenant_isolation_budget_bucket_stripes_insert"));
+    assert!(migration.contains("CREATE POLICY tenant_isolation_budget_bucket_stripes_update"));
+    assert!(migration.contains("CREATE POLICY tenant_isolation_budget_bucket_stripes_delete"));
+    assert!(migration.contains("mandoforge_current_tenant_id()"));
+    assert!(migration.contains("mandoforge_is_platform_admin()"));
 }
 
 #[test]
@@ -1450,6 +1506,7 @@ fn tenant_rls_migration_covers_tracked_tables() {
         include_str!(
             "../../../../db/migrations/0108_foundry_bridge_cursors_and_worker_fairshare.sql"
         ),
+        include_str!("../../../../db/migrations/0110_budget_bucket_stripes.sql"),
     ]
     .join("\n");
     assert!(migration.contains("mandoforge_current_tenant_id"));
