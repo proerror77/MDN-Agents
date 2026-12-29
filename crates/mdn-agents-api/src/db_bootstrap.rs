@@ -21,6 +21,7 @@ pub(crate) async fn run_startup_migrations(
     )?;
     let migration_pool = PgPoolOptions::new()
         .max_connections(1)
+        .acquire_timeout(std::time::Duration::from_secs(10))
         .connect(&migration_database_url)
         .await
         .context("failed to connect to Postgres with the migration role")?;

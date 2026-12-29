@@ -22,7 +22,9 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use sqlx::{Executor, PgPool, postgres::PgPoolOptions};
+#[cfg(test)]
+use sqlx::Executor;
+use sqlx::{PgPool, postgres::PgPoolOptions};
 #[cfg(test)]
 use tokio::io::{AsyncBufReadExt, BufReader};
 #[cfg(test)]
@@ -659,6 +661,17 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn db_acquire_timeout_from_lookup<F>(lookup: F) -> Duration
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let secs = lookup("MDN_AGENTS_DB_ACQUIRE_TIMEOUT_SECONDS")
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&secs| secs > 0)
+        .unwrap_or(10);
+    Duration::from_secs(secs)
+}
+
 async fn build_state(process_role: ProcessRole) -> Result<AppState> {
     let require_postgres = process_role == ProcessRole::Worker;
 
@@ -680,23 +693,34 @@ async fn build_state(process_role: ProcessRole) -> Result<AppState> {
                         .and_then(|v| v.parse().ok())
                         .unwrap_or(20),
                 )
+                .acquire_timeout(db_acquire_timeout_from_lookup(|key| {
+                    std::env::var(key).ok()
+                }))
+                .idle_timeout(Some(Duration::from_secs(300)))
+                .max_lifetime(Some(Duration::from_secs(1800)))
                 .after_connect(move |conn, _meta| {
                     Box::pin(async move {
                         let tenant_id = current_request_tenant_id(default_tenant_id);
-                        let tenant_setting = format!("SET mandoforge.tenant_id = '{}'", tenant_id);
-                        conn.execute(tenant_setting.as_str()).await?;
-                        conn.execute("SET mandoforge.platform_admin = 'false'")
-                            .await?;
+                        sqlx::query(
+                            "SELECT set_config('mandoforge.tenant_id', $1, false),
+                                    set_config('mandoforge.platform_admin', 'false', false)",
+                        )
+                        .bind(tenant_id.to_string())
+                        .execute(&mut *conn)
+                        .await?;
                         Ok(())
                     })
                 })
                 .before_acquire(move |conn, _meta| {
                     Box::pin(async move {
                         let tenant_id = current_request_tenant_id(default_tenant_id);
-                        let tenant_setting = format!("SET mandoforge.tenant_id = '{}'", tenant_id);
-                        conn.execute(tenant_setting.as_str()).await?;
-                        conn.execute("SET mandoforge.platform_admin = 'false'")
-                            .await?;
+                        sqlx::query(
+                            "SELECT set_config('mandoforge.tenant_id', $1, false),
+                                    set_config('mandoforge.platform_admin', 'false', false)",
+                        )
+                        .bind(tenant_id.to_string())
+                        .execute(&mut *conn)
+                        .await?;
                         Ok(true)
                     })
                 })

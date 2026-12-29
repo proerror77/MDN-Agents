@@ -221,6 +221,9 @@ async fn reset_global_budget_state(admin_pool: &PgPool) -> Result<()> {
     sqlx::query("DELETE FROM budget_kill_switches WHERE scope_level = 'global'")
         .execute(admin_pool)
         .await?;
+    sqlx::query("DELETE FROM budget_bucket_stripes WHERE bucket_key = 'global'")
+        .execute(admin_pool)
+        .await?;
     sqlx::query(
         "UPDATE budget_buckets
          SET reserved_tokens = 0,
@@ -229,7 +232,7 @@ async fn reset_global_budget_state(admin_pool: &PgPool) -> Result<()> {
              settled_cost_microusd = 0,
              window_requests = 0,
              window_tokens = 0,
-             rate_window_started_at = NOW(),
+             rate_window_started_at = TIMESTAMPTZ 'epoch',
              updated_at = NOW()
          WHERE bucket_key = 'global'",
     )
@@ -2290,10 +2293,11 @@ async fn postgres_budget_ledger_tenant_isolation_rls_and_auth_fail_closed() -> R
     run_migrations(&admin_pool).await?;
     reset_global_budget_state(&admin_pool).await?;
 
-    // Verify pg_class ENABLE + FORCE ROW LEVEL SECURITY on all 5 budget tables
+    // Verify pg_class ENABLE + FORCE ROW LEVEL SECURITY on all 6 budget tables
     for table in [
         "budget_policies",
         "budget_buckets",
+        "budget_bucket_stripes",
         "budget_kill_switches",
         "budget_reservations",
         "budget_ledger_entries",
@@ -5484,11 +5488,12 @@ async fn postgres_budget_ledger_codex_app_server_runtime_usage_dedup_and_plain_u
         anyhow::ensure!(usage_events[0]["usage"]["total_tokens"] == 40);
         anyhow::ensure!(usage_events[0]["usage"]["cost_microusd"] == 88);
 
-        // Verify bucket settled totals were incremented only once (40/88).
+        // Verify bucket + stripe settled totals were incremented only once (40/88).
         let (bucket_tokens, bucket_cost): (i64, i64) = sqlx::query_as(
-            "SELECT settled_tokens, settled_cost_microusd
-             FROM budget_buckets
-             WHERE bucket_key = $1",
+            "SELECT (b.settled_tokens::numeric + COALESCE((SELECT SUM(s.settled_tokens) FROM budget_bucket_stripes s WHERE s.bucket_key = b.bucket_key), 0))::bigint,
+                    (b.settled_cost_microusd::numeric + COALESCE((SELECT SUM(s.settled_cost_microusd) FROM budget_bucket_stripes s WHERE s.bucket_key = b.bucket_key), 0))::bigint
+             FROM budget_buckets b
+             WHERE b.bucket_key = $1",
         )
         .bind(format!("tenant:{tenant_id}"))
         .fetch_one(&admin_pool)
@@ -6743,4 +6748,1508 @@ async fn budget_ledger_p0_p1_security_overflow_redaction_and_case_switch_regress
     )
     .await;
     assert_eq!(st, StatusCode::CREATED, "{res_after_off}");
+}
+
+#[test]
+fn striped_budget_ledger_stripe_index_determinism_and_uniform_bounds() {
+    use crate::store_budget_ledger::{
+        BUDGET_STRIPE_COUNT, deterministic_stripe_index, reservation_stripe_index,
+    };
+
+    assert_eq!(BUDGET_STRIPE_COUNT, 16);
+    let mut seen = [0usize; 16];
+    let tenant_id = Uuid::new_v4();
+    for i in 0..512 {
+        let key = format!("agent-turn-idemp-{i}");
+        let idx_a = deterministic_stripe_index(&key);
+        let idx_b = deterministic_stripe_index(&key);
+        assert_eq!(idx_a, idx_b, "stripe index must be deterministic");
+        assert!(
+            (0..BUDGET_STRIPE_COUNT).contains(&idx_a),
+            "stripe index {idx_a} out of 0..16 bounds"
+        );
+        seen[idx_a as usize] += 1;
+
+        let res_id = deterministic_record_id(tenant_id, "res", &[&key]);
+        assert_eq!(
+            reservation_stripe_index(tenant_id, res_id),
+            reservation_stripe_index(tenant_id, res_id),
+            "reserve and reconcile must deterministically target the same stripe_idx"
+        );
+    }
+    for (stripe, hits) in seen.iter().enumerate() {
+        assert!(
+            *hits >= 10,
+            "expected all 16 stripes to receive uniform traffic across 512 keys, stripe {stripe} got {hits}"
+        );
+    }
+}
+
+#[test]
+fn striped_budget_ledger_policy_off_reserve_policy_on_fold_settle_conservation() {
+    use crate::store_budget_ledger::{
+        BucketCounterDelta, fold_stripes_into_bucket_counters, reservation_stripe_index,
+    };
+
+    let tenant_id = Uuid::new_v4();
+    let res1 = Uuid::new_v4();
+    let res2 = Uuid::new_v4();
+    let anchor = DateTime::parse_from_rfc3339("2026-06-01T12:00:59Z")
+        .unwrap()
+        .with_timezone(&Utc);
+
+    // 1. Policy OFF: parent `budget_buckets.rate_window_started_at` rotated once to `anchor` (`12:00:59Z`);
+    //    two reservations write to stripes (`+120/+600` and `+80/+400`) under that shared `anchor`.
+    let mut base = BucketCounterDelta {
+        window_started_at: anchor,
+        ..BucketCounterDelta::default()
+    };
+    let mut stripes = [BucketCounterDelta::default(); 16];
+    let s1 = reservation_stripe_index(tenant_id, res1) as usize;
+    let s2 = reservation_stripe_index(tenant_id, res2) as usize;
+    stripes[s1].reserved_tokens += 120;
+    stripes[s1].reserved_cost_microusd += 600;
+    stripes[s1].window_started_at = anchor;
+    stripes[s1].window_requests += 1;
+    stripes[s1].window_tokens += 120;
+
+    stripes[s2].reserved_tokens += 80;
+    stripes[s2].reserved_cost_microusd += 400;
+    stripes[s2].window_started_at = anchor;
+    stripes[s2].window_requests += 1;
+    stripes[s2].window_tokens += 80;
+
+    // 2. Policy ON (`upsert_policy`): atomically folds all 16 stripes into `budget_buckets` and drains stripes.
+    base = fold_stripes_into_bucket_counters(base, &stripes).expect("fold succeeds");
+    stripes = [BucketCounterDelta::default(); 16];
+    assert_eq!(
+        base,
+        BucketCounterDelta {
+            reserved_tokens: 200,
+            settled_tokens: 0,
+            reserved_cost_microusd: 1_000,
+            settled_cost_microusd: 0,
+            window_started_at: anchor,
+            window_requests: 2,
+            window_tokens: 200,
+        }
+    );
+
+    // 3. Settle both reservations while Policy is ON (`res1` settles at 90/450; `res2` settles unsent 0/0).
+    base.reserved_tokens = (base.reserved_tokens - 120).max(0);
+    base.reserved_cost_microusd = (base.reserved_cost_microusd - 600).max(0);
+    base.settled_tokens += 90;
+    base.settled_cost_microusd += 450;
+    base.window_tokens = (base.window_tokens - 120 + 90).max(0);
+
+    base.reserved_tokens = (base.reserved_tokens - 80).max(0);
+    base.reserved_cost_microusd = (base.reserved_cost_microusd - 400).max(0);
+    base.window_requests = (base.window_requests - 1).max(0);
+    base.window_tokens = (base.window_tokens - 80).max(0);
+
+    let final_totals =
+        fold_stripes_into_bucket_counters(base, &stripes).expect("post-settle fold succeeds");
+    assert_eq!(
+        final_totals,
+        BucketCounterDelta {
+            reserved_tokens: 0,
+            settled_tokens: 90,
+            reserved_cost_microusd: 0,
+            settled_cost_microusd: 450,
+            window_started_at: anchor,
+            window_requests: 1,
+            window_tokens: 90,
+        }
+    );
+}
+
+#[test]
+fn striped_budget_ledger_policy_on_reserve_policy_off_negative_stripe_settle_policy_on_fold_conservation()
+ {
+    use crate::store_budget_ledger::{
+        BucketCounterDelta, fold_stripes_into_bucket_counters, reservation_stripe_index,
+    };
+
+    let tenant_id = Uuid::new_v4();
+    let res_id = Uuid::new_v4();
+    let anchor = DateTime::parse_from_rfc3339("2026-06-01T12:00:55Z")
+        .unwrap()
+        .with_timezone(&Utc);
+
+    // 1. Policy ON at `12:00:55Z`: reservation (+150 tokens, +750 microusd) lands directly on parent `budget_buckets`.
+    let base = BucketCounterDelta {
+        reserved_tokens: 150,
+        settled_tokens: 25,
+        reserved_cost_microusd: 750,
+        settled_cost_microusd: 125,
+        window_started_at: anchor,
+        window_requests: 1,
+        window_tokens: 150,
+    };
+    let mut stripes = [BucketCounterDelta::default(); 16];
+
+    // 2. Policy OFF (`upsert_policy(enabled=false)`): fold is a no-op since stripes are empty.
+    let base_after_off =
+        fold_stripes_into_bucket_counters(base, &stripes).expect("disable fold succeeds");
+    assert_eq!(base_after_off, base);
+
+    // 3. Settle across minute boundary at `12:01:03Z` (`< 12:00:55Z + 60s`) while Policy is OFF:
+    //    writes signed negative reserved & window deltas under the shared `anchor = 12:00:55Z`!
+    let s = reservation_stripe_index(tenant_id, res_id) as usize;
+    stripes[s].reserved_tokens -= 150;
+    stripes[s].settled_tokens += 110;
+    stripes[s].reserved_cost_microusd -= 750;
+    stripes[s].settled_cost_microusd += 550;
+    stripes[s].window_started_at = anchor;
+    stripes[s].window_requests = 0;
+    stripes[s].window_tokens = 110 - 150; // -40
+    assert!(
+        stripes[s].reserved_tokens < 0
+            && stripes[s].reserved_cost_microusd < 0
+            && stripes[s].window_tokens < 0,
+        "individual stripe must hold signed negative reserved and window deltas"
+    );
+
+    // Also place a stale stripe from an expired earlier window (`anchor - 70s`) to prove it is ignored!
+    let stale_idx = (s + 1) % 16;
+    stripes[stale_idx].window_started_at = anchor - ChronoDuration::seconds(70);
+    stripes[stale_idx].window_requests = 99;
+    stripes[stale_idx].window_tokens = 99_999;
+
+    // 4. Policy ON again: `base + SUM(stripes matching anchor)` conserves exact totals!
+    let folded = fold_stripes_into_bucket_counters(base_after_off, &stripes)
+        .expect("re-enable fold conserves exact totals");
+    assert_eq!(
+        folded,
+        BucketCounterDelta {
+            reserved_tokens: 0,
+            settled_tokens: 135,
+            reserved_cost_microusd: 0,
+            settled_cost_microusd: 675,
+            window_started_at: anchor,
+            window_requests: 1,
+            window_tokens: 110,
+        }
+    );
+}
+
+#[test]
+fn striped_budget_ledger_shared_window_anchor_handles_codex_counterexamples_1_and_2() {
+    use crate::store_budget_ledger::{BucketCounterDelta, fold_stripes_into_bucket_counters};
+
+    let t0 = DateTime::parse_from_rfc3339("2026-06-01T12:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let ts = |secs: i64| t0 + ChronoDuration::seconds(secs);
+
+    // Counterexample 1: Unpolicied reserves at `0s, 40s, 70s, 105s, 125s`, where `0s` and `125s`
+    // hit the EXACT SAME stripe (`stripe 3`), followed by enabling `RPM = 3` at `126s`.
+    let mut parent = BucketCounterDelta::default();
+    let mut stripes = [BucketCounterDelta::default(); 16];
+    let apply_unpolicied_reserve = |parent: &mut BucketCounterDelta,
+                                    stripes: &mut [BucketCounterDelta; 16],
+                                    stripe_idx: usize,
+                                    now: DateTime<Utc>,
+                                    tokens: i64| {
+        if (now - parent.window_started_at).num_seconds() >= 60 {
+            parent.window_started_at = now;
+            parent.window_requests = 0;
+            parent.window_tokens = 0;
+        }
+        let s = &mut stripes[stripe_idx];
+        s.reserved_tokens += tokens;
+        if s.window_started_at == parent.window_started_at {
+            s.window_requests += 1;
+            s.window_tokens += tokens;
+        } else if s.window_started_at < parent.window_started_at {
+            s.window_started_at = parent.window_started_at;
+            s.window_requests = 1;
+            s.window_tokens = tokens;
+        }
+    };
+
+    apply_unpolicied_reserve(&mut parent, &mut stripes, 3, ts(0), 100);
+    apply_unpolicied_reserve(&mut parent, &mut stripes, 5, ts(40), 100);
+    apply_unpolicied_reserve(&mut parent, &mut stripes, 7, ts(70), 100);
+    apply_unpolicied_reserve(&mut parent, &mut stripes, 9, ts(105), 100);
+    // `125s` hits the EXACT SAME stripe 3 as `0s`, overwriting stripe 3's stale `0s` window with `70s`!
+    apply_unpolicied_reserve(&mut parent, &mut stripes, 3, ts(125), 100);
+
+    let folded_126s =
+        fold_stripes_into_bucket_counters(parent, &stripes).expect("fold at 126s succeeds");
+    assert_eq!(folded_126s.window_started_at, ts(70));
+    assert_eq!(
+        folded_126s.window_requests, 3,
+        "at 126s active window [70s, 130s) must contain all 3 requests (70s, 105s, 125s)"
+    );
+    assert_eq!(folded_126s.reserved_tokens, 500);
+
+    // Counterexample 2: `0s` reserve (stripe 2), `5s` `unsent` full refund (stripe 2), `50s` new reserve (stripe 11),
+    // `61s` enable `RPM = 1` -> parent anchor stayed `0s`, so at `55s` count is `1` and at `61s` `[0s, 60s)` is expired!
+    let mut parent2 = BucketCounterDelta::default();
+    let mut stripes2 = [BucketCounterDelta::default(); 16];
+    apply_unpolicied_reserve(&mut parent2, &mut stripes2, 2, ts(0), 200);
+    // `5s` unsent refund on stripe 2:
+    stripes2[2].reserved_tokens -= 200;
+    assert_eq!(stripes2[2].window_started_at, parent2.window_started_at);
+    stripes2[2].window_requests -= 1;
+    stripes2[2].window_tokens -= 200;
+    // `50s` new reserve on stripe 11 (within `[0s, 60s)` — parent anchor stays `ts(0)`!):
+    apply_unpolicied_reserve(&mut parent2, &mut stripes2, 11, ts(50), 300);
+
+    let folded2 = fold_stripes_into_bucket_counters(parent2, &stripes2).expect("fold2 succeeds");
+    assert_eq!(folded2.window_started_at, ts(0));
+    assert_eq!(folded2.window_requests, 1);
+    assert_eq!(folded2.window_tokens, 300);
+    assert!(
+        (ts(55) - folded2.window_started_at).num_seconds() < 60,
+        "at 55s window [0s, 60s) is still active with 1 request"
+    );
+    assert!(
+        (ts(61) - folded2.window_started_at).num_seconds() >= 60,
+        "at 61s window [0s, 60s) expires identically to single-row refresh_rate_window"
+    );
+}
+
+#[test]
+fn striped_budget_ledger_partition_specs_by_policy_preserves_canonical_rank_order() {
+    use crate::{
+        store_budget_ledger::{ordered_bucket_specs, partition_specs_by_policy},
+        types::budget_ledger::{BudgetPolicyRecord, BudgetReservationScope},
+    };
+
+    let tenant_id = Uuid::new_v4();
+    let scope = BudgetReservationScope {
+        agent_id: Some("agent-1".to_string()),
+        session_id: Some("sess-1".to_string()),
+        run_id: Some("run-1".to_string()),
+    };
+    let specs = ordered_bucket_specs(tenant_id, &scope);
+    assert_eq!(specs.len(), 5);
+
+    // Enable policy ONLY on `tenant` (rank 1) and `run` (rank 4); leave `global` (rank 0) disabled
+    // and `agent`/`session` (ranks 2, 3) absent.
+    let now = Utc::now();
+    let mut policies = HashMap::new();
+    policies.insert(
+        "global".to_string(),
+        BudgetPolicyRecord {
+            bucket_key: "global".to_string(),
+            tenant_id: None,
+            scope_rank: 0,
+            scope_level: "global".to_string(),
+            scope_key: "global".to_string(),
+            max_tokens: Some(10_000),
+            max_cost_microusd: None,
+            max_rpm: None,
+            max_tpm: None,
+            enabled: false,
+            updated_by: "admin".to_string(),
+            created_at: now,
+            updated_at: now,
+        },
+    );
+    for idx in [1usize, 4usize] {
+        let s = &specs[idx];
+        policies.insert(
+            s.bucket_key.clone(),
+            BudgetPolicyRecord {
+                bucket_key: s.bucket_key.clone(),
+                tenant_id: s.tenant_id,
+                scope_rank: s.rank,
+                scope_level: s.level.as_str().to_string(),
+                scope_key: s.scope_key.clone(),
+                max_tokens: Some(5_000),
+                max_cost_microusd: None,
+                max_rpm: None,
+                max_tpm: None,
+                enabled: true,
+                updated_by: "admin".to_string(),
+                created_at: now,
+                updated_at: now,
+            },
+        );
+    }
+
+    let (policied, unpolicied) = partition_specs_by_policy(&specs, &policies);
+    let policied_ranks: Vec<i16> = policied.iter().map(|s| s.rank).collect();
+    let unpolicied_ranks: Vec<i16> = unpolicied.iter().map(|s| s.rank).collect();
+    assert_eq!(policied_ranks, vec![1, 4]);
+    assert_eq!(unpolicied_ranks, vec![0, 2, 3]);
+}
+
+#[test]
+fn striped_budget_ledger_fold_overflow_and_pool_acquire_timeout_config() {
+    use crate::store_budget_ledger::{BucketCounterDelta, fold_stripes_into_bucket_counters};
+
+    let base = BucketCounterDelta {
+        settled_tokens: i64::MAX - 5,
+        ..BucketCounterDelta::default()
+    };
+    let stripes = [BucketCounterDelta {
+        reserved_tokens: 10,
+        ..BucketCounterDelta::default()
+    }];
+    let err = fold_stripes_into_bucket_counters(base, &stripes)
+        .expect_err("reserved + settled exceeding i64::MAX must fail closed");
+    assert_eq!(err.reason, "bucket_counter_overflow");
+
+    assert_eq!(
+        db_acquire_timeout_from_lookup(|_| None),
+        Duration::from_secs(10)
+    );
+    assert_eq!(
+        db_acquire_timeout_from_lookup(|_| Some("0".to_string())),
+        Duration::from_secs(10)
+    );
+    assert_eq!(
+        db_acquire_timeout_from_lookup(|_| Some("25".to_string())),
+        Duration::from_secs(25)
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_budget_ledger_cross_minute_60s_window_policy_off_to_on_and_cross_policy_settle()
+-> Result<()> {
+    use crate::store_budget_ledger::ScopedTestBudgetClock;
+
+    let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _dev_auth = EnvVarGuard::set("MDN_AGENTS_INSECURE_DEV_AUTH", "1");
+
+    let database_url = std::env::var("MDN_AGENTS_TEST_POSTGRES_URL")?;
+    let admin_pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&database_url)
+        .await?;
+    run_migrations(&admin_pool).await?;
+    reset_global_budget_state(&admin_pool).await?;
+
+    let tenant_id = Uuid::new_v4();
+    create_pg_tenant(&admin_pool, tenant_id, "Cross Minute 60s Window Tenant").await?;
+    let pool = setup_pg_budget_pool(&database_url, tenant_id, 4).await?;
+    let state = pg_test_state(
+        pool.clone(),
+        tenant_id,
+        TenantRuntimeMode::SingleRuntimeTenant,
+    );
+    let app = build_router(state);
+    let headers = [
+        ("x-mdn-agents-subject", "admin-cross-min-60s"),
+        ("x-mdn-agents-roles", "admin"),
+    ];
+    let parse_ts = |s: &str| DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc);
+
+    let outcome: Result<()> = async {
+        // --- Part 1: Fixed cross-minute timestamps `12:00:59 -> 12:01:01 -> 12:01:02 -> 12:01:59` ---
+        let t_12_00_59 = parse_ts("2026-06-01T12:00:59Z");
+        let t_12_01_01 = parse_ts("2026-06-01T12:01:01Z");
+        let t_12_01_02 = parse_ts("2026-06-01T12:01:02Z");
+        let t_12_01_59 = parse_ts("2026-06-01T12:01:59Z");
+
+        let clock = ScopedTestBudgetClock::set(t_12_00_59);
+        let agent_a = "agent-cross-min-rpm-tpm";
+        let bucket_a = format!("tenant:{tenant_id}:agent:{agent_a}");
+
+        // 1a. At 12:00:59 (Policy OFF): 1 reservation of 1200 tokens (800 in + 400 out).
+        let (st, _, res1) = send_json_request(
+            &app,
+            Method::POST,
+            "/v1/budgets/reservations",
+            &headers,
+            Some(sample_reserve_payload(
+                "cross-min-12-00-59",
+                Some(tenant_id),
+                "mdn-foundry",
+                Some(agent_a),
+                None,
+                None,
+                "openai",
+                "gpt-5",
+                800,
+                400,
+                500,
+                Some(300),
+            )),
+        )
+        .await;
+        anyhow::ensure!(st == StatusCode::CREATED, "{res1}");
+
+        // 1b. Two seconds later across the minute boundary at 12:01:01: summary must STILL show active window (1 req, 1200 tokens)!
+        clock.set_to(t_12_01_01);
+        let (st, _, sum_12_01_01) = send_json_request(
+            &app,
+            Method::GET,
+            &format!("/v1/budgets/summary?agent_id={agent_a}"),
+            &headers,
+            None,
+        )
+        .await;
+        anyhow::ensure!(st == StatusCode::OK, "{sum_12_01_01}");
+        let agent_a_sum = sum_12_01_01["buckets"]
+            .as_array()
+            .context("buckets array")?
+            .iter()
+            .find(|b| b["bucket_key"].as_str() == Some(bucket_a.as_str()))
+            .context("agent_a bucket summary")?;
+        anyhow::ensure!(
+            agent_a_sum["window_requests"] == 1 && agent_a_sum["window_tokens"] == 1200,
+            "at 12:01:01 (2s after 12:00:59) unpolicied summary must preserve 1/1200, got {agent_a_sum}"
+        );
+
+        // 1c. At 12:01:01: enable policy with `max_rpm = 2, max_tpm = 1500` -> stripes drain, folded window_started_at == 12:00:59!
+        let (st, _, pol_on) = send_json_request(
+            &app,
+            Method::PUT,
+            "/v1/budgets/policies",
+            &headers,
+            Some(json!({
+                "scope_level": "agent",
+                "scope_key": agent_a,
+                "max_rpm": 2,
+                "max_tpm": 1500,
+                "enabled": true
+            })),
+        )
+        .await;
+        anyhow::ensure!(st == StatusCode::OK, "{pol_on}");
+
+        let stripe_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM budget_bucket_stripes WHERE bucket_key = $1",
+        )
+        .bind(&bucket_a)
+        .fetch_one(&admin_pool)
+        .await?;
+        anyhow::ensure!(stripe_count == 0, "expected 0 stripes after fold");
+        let (folded_start, folded_reqs, folded_toks): (DateTime<Utc>, i64, i64) = sqlx::query_as(
+            "SELECT rate_window_started_at, window_requests, window_tokens
+             FROM budget_buckets
+             WHERE bucket_key = $1",
+        )
+        .bind(&bucket_a)
+        .fetch_one(&admin_pool)
+        .await?;
+        anyhow::ensure!(
+            folded_start == t_12_00_59 && folded_reqs == 1 && folded_toks == 1200,
+            "expected folded (12:00:59Z, 1, 1200), got ({folded_start}, {folded_reqs}, {folded_toks})"
+        );
+
+        // 1d. At 12:01:02 (3s after 12:00:59): 400-token request (1200 + 400 = 1600 > 1500) MUST be rejected by TPM!
+        clock.set_to(t_12_01_02);
+        let (st, _, tpm_rej) = send_json_request(
+            &app,
+            Method::POST,
+            "/v1/budgets/reservations",
+            &headers,
+            Some(sample_reserve_payload(
+                "cross-min-12-01-02-tpm",
+                Some(tenant_id),
+                "mdn-foundry",
+                Some(agent_a),
+                None,
+                None,
+                "openai",
+                "gpt-5",
+                200,
+                200,
+                100,
+                Some(300),
+            )),
+        )
+        .await;
+        anyhow::ensure!(
+            st == StatusCode::TOO_MANY_REQUESTS && tpm_rej["error"]["reason"] == "tpm_limit_exceeded",
+            "expected 429 tpm_limit_exceeded at 12:01:02, got {st}: {tpm_rej}"
+        );
+
+        // Tighten `max_rpm = 1` at 12:01:02 -> 10-token request MUST be rejected by RPM!
+        let (st, _, _) = send_json_request(
+            &app,
+            Method::PUT,
+            "/v1/budgets/policies",
+            &headers,
+            Some(json!({
+                "scope_level": "agent",
+                "scope_key": agent_a,
+                "max_rpm": 1,
+                "max_tpm": 1500,
+                "enabled": true
+            })),
+        )
+        .await;
+        anyhow::ensure!(st == StatusCode::OK);
+
+        let (st, _, rpm_rej) = send_json_request(
+            &app,
+            Method::POST,
+            "/v1/budgets/reservations",
+            &headers,
+            Some(sample_reserve_payload(
+                "cross-min-12-01-02-rpm",
+                Some(tenant_id),
+                "mdn-foundry",
+                Some(agent_a),
+                None,
+                None,
+                "openai",
+                "gpt-5",
+                5,
+                5,
+                10,
+                Some(300),
+            )),
+        )
+        .await;
+        anyhow::ensure!(
+            st == StatusCode::TOO_MANY_REQUESTS && rpm_rej["error"]["reason"] == "rpm_limit_exceeded",
+            "expected 429 rpm_limit_exceeded at 12:01:02, got {st}: {rpm_rej}"
+        );
+
+        // 1e. At 12:01:59 (exactly 60s after 12:00:59): window tumbles naturally and request SUCCEEDS!
+        clock.set_to(t_12_01_59);
+        let (st, _, ok_after_60s) = send_json_request(
+            &app,
+            Method::POST,
+            "/v1/budgets/reservations",
+            &headers,
+            Some(sample_reserve_payload(
+                "cross-min-12-01-59-ok",
+                Some(tenant_id),
+                "mdn-foundry",
+                Some(agent_a),
+                None,
+                None,
+                "openai",
+                "gpt-5",
+                50,
+                50,
+                50,
+                Some(300),
+            )),
+        )
+        .await;
+        anyhow::ensure!(
+            st == StatusCode::CREATED,
+            "expected 201 CREATED once 60s elapsed at 12:01:59, got {st}: {ok_after_60s}"
+        );
+
+        // --- Part 2: Cross-minute Policy ON (12:00:55) -> Reserve 1000 -> Policy OFF (12:00:58) -> Settle 650 (12:01:03) -> Policy ON (12:01:05) ---
+        let t_12_00_55 = parse_ts("2026-06-01T12:00:55Z");
+        let t_12_00_58 = parse_ts("2026-06-01T12:00:58Z");
+        let t_12_01_03 = parse_ts("2026-06-01T12:01:03Z");
+        let t_12_01_05 = parse_ts("2026-06-01T12:01:05Z");
+        let t_12_01_06 = parse_ts("2026-06-01T12:01:06Z");
+
+        clock.set_to(t_12_00_55);
+        let agent_b = "agent-cross-min-settle";
+        let bucket_b = format!("tenant:{tenant_id}:agent:{agent_b}");
+        let (st, _, _) = send_json_request(
+            &app,
+            Method::PUT,
+            "/v1/budgets/policies",
+            &headers,
+            Some(json!({
+                "scope_level": "agent",
+                "scope_key": agent_b,
+                "max_tokens": 5000,
+                "max_tpm": 1500,
+                "enabled": true
+            })),
+        )
+        .await;
+        anyhow::ensure!(st == StatusCode::OK);
+
+        let (st, _, res_b) = send_json_request(
+            &app,
+            Method::POST,
+            "/v1/budgets/reservations",
+            &headers,
+            Some(sample_reserve_payload(
+                "cross-min-on-res-1000",
+                Some(tenant_id),
+                "mdn-foundry",
+                Some(agent_b),
+                None,
+                None,
+                "openai",
+                "gpt-5",
+                600,
+                400,
+                500,
+                Some(300),
+            )),
+        )
+        .await;
+        anyhow::ensure!(st == StatusCode::CREATED, "{res_b}");
+        let res_b_id = res_b["reservation_id"]
+            .as_str()
+            .context("res_b_id")?
+            .to_string();
+
+        // Disable policy at 12:00:58.
+        clock.set_to(t_12_00_58);
+        let (st, _, _) = send_json_request(
+            &app,
+            Method::PUT,
+            "/v1/budgets/policies",
+            &headers,
+            Some(json!({
+                "scope_level": "agent",
+                "scope_key": agent_b,
+                "max_tokens": 5000,
+                "max_tpm": 1500,
+                "enabled": false
+            })),
+        )
+        .await;
+        anyhow::ensure!(st == StatusCode::OK);
+
+        // Settle 650 actual tokens across the minute boundary at 12:01:03 (8s after 12:00:55)!
+        clock.set_to(t_12_01_03);
+        let (st, _, rec_b) = send_json_request(
+            &app,
+            Method::POST,
+            &format!("/v1/budgets/reservations/{res_b_id}/reconcile"),
+            &headers,
+            Some(json!({
+                "outcome": "succeeded",
+                "actual": {
+                    "input_tokens": 400,
+                    "output_tokens": 250,
+                    "actual_cost_microusd": 325
+                },
+                "provider_request_id": "req-cross-min-650"
+            })),
+        )
+        .await;
+        anyhow::ensure!(st == StatusCode::OK, "{rec_b}");
+
+        // Re-enable policy at 12:01:05 and verify exact conservation:
+        // reserved=0, settled=650, rate_window_started_at=12:00:55Z, window_requests=1, window_tokens=650!
+        clock.set_to(t_12_01_05);
+        let (st, _, _) = send_json_request(
+            &app,
+            Method::PUT,
+            "/v1/budgets/policies",
+            &headers,
+            Some(json!({
+                "scope_level": "agent",
+                "scope_key": agent_b,
+                "max_tokens": 5000,
+                "max_tpm": 1500,
+                "enabled": true
+            })),
+        )
+        .await;
+        anyhow::ensure!(st == StatusCode::OK);
+
+        let (b_res, b_set, b_res_cost, b_set_cost, b_win_start, b_win_reqs, b_win_toks): (
+            i64,
+            i64,
+            i64,
+            i64,
+            DateTime<Utc>,
+            i64,
+            i64,
+        ) = sqlx::query_as(
+            "SELECT reserved_tokens, settled_tokens, reserved_cost_microusd, settled_cost_microusd,
+                    rate_window_started_at, window_requests, window_tokens
+             FROM budget_buckets
+             WHERE bucket_key = $1",
+        )
+        .bind(&bucket_b)
+        .fetch_one(&admin_pool)
+        .await?;
+        anyhow::ensure!(
+            b_res == 0
+                && b_set == 650
+                && b_res_cost == 0
+                && b_set_cost == 325
+                && b_win_start == t_12_00_55
+                && b_win_reqs == 1
+                && b_win_toks == 650,
+            "expected folded cross-minute counters (0, 650, 0, 325, 12:00:55Z, 1, 650), got ({b_res}, {b_set}, {b_res_cost}, {b_set_cost}, {b_win_start}, {b_win_reqs}, {b_win_toks})"
+        );
+
+        // At 12:01:06 (still inside [12:00:55, 12:01:55)): 900 tokens (650 + 900 = 1550 > 1500) is blocked by TPM,
+        // while 850 tokens (650 + 850 = 1500 <= 1500) succeeds!
+        clock.set_to(t_12_01_06);
+        let (st, _, over_tpm) = send_json_request(
+            &app,
+            Method::POST,
+            "/v1/budgets/reservations",
+            &headers,
+            Some(sample_reserve_payload(
+                "cross-min-settle-over-tpm",
+                Some(tenant_id),
+                "mdn-foundry",
+                Some(agent_b),
+                None,
+                None,
+                "openai",
+                "gpt-5",
+                500,
+                400,
+                450,
+                Some(300),
+            )),
+        )
+        .await;
+        anyhow::ensure!(
+            st == StatusCode::TOO_MANY_REQUESTS && over_tpm["error"]["reason"] == "tpm_limit_exceeded",
+            "expected 429 tpm_limit_exceeded for 650+900>1500, got {st}: {over_tpm}"
+        );
+
+        let (st, _, exact_tpm) = send_json_request(
+            &app,
+            Method::POST,
+            "/v1/budgets/reservations",
+            &headers,
+            Some(sample_reserve_payload(
+                "cross-min-settle-exact-tpm",
+                Some(tenant_id),
+                "mdn-foundry",
+                Some(agent_b),
+                None,
+                None,
+                "openai",
+                "gpt-5",
+                500,
+                350,
+                425,
+                Some(300),
+            )),
+        )
+        .await;
+        anyhow::ensure!(
+            st == StatusCode::CREATED,
+            "expected 201 CREATED for 650+850==1500, got {st}: {exact_tpm}"
+        );
+
+        // --- Part 3: Codex Counterexample 1 (`0s, 40s, 70s, 105s, 125s` unpolicied reserves -> `126s` enable `RPM = 3`) ---
+        let t0 = parse_ts("2026-06-01T13:00:00Z");
+        let ts = |secs: i64| t0 + ChronoDuration::seconds(secs);
+        let agent_c = "agent-codex-counterexample-1";
+        let bucket_c = format!("tenant:{tenant_id}:agent:{agent_c}");
+
+        for (idx, offset_s) in [0_i64, 40, 70, 105, 125].into_iter().enumerate() {
+            clock.set_to(ts(offset_s));
+            if offset_s == 40 {
+                // Also pre-seed `ts(0)` on ALL 16 stripes of `bucket_c` so whichever `stripe_idx`
+                // `125s` lands on is 100% guaranteed to overwrite a stripe that previously held `0s`!
+                sqlx::query(
+                    "INSERT INTO budget_bucket_stripes (
+                         bucket_key, stripe_idx, tenant_id,
+                         reserved_tokens, settled_tokens, reserved_cost_microusd, settled_cost_microusd,
+                         window_started_at, window_requests, window_tokens, updated_at
+                     )
+                     SELECT $1, g::smallint, $2, 0, 0, 0, 0, $3, 1, 10, $3
+                     FROM generate_series(0, 15) AS g
+                     ON CONFLICT (bucket_key, stripe_idx) DO NOTHING",
+                )
+                .bind(&bucket_c)
+                .bind(tenant_id)
+                .bind(ts(0))
+                .execute(&admin_pool)
+                .await?;
+            }
+            let (st, _, body) = send_json_request(
+                &app,
+                Method::POST,
+                "/v1/budgets/reservations",
+                &headers,
+                Some(sample_reserve_payload(
+                    &format!("ce1-res-{idx}-{offset_s}s"),
+                    Some(tenant_id),
+                    "mdn-foundry",
+                    Some(agent_c),
+                    None,
+                    None,
+                    "openai",
+                    "gpt-5",
+                    50,
+                    50,
+                    50,
+                    Some(600),
+                )),
+            )
+            .await;
+            anyhow::ensure!(st == StatusCode::CREATED, "ce1 {offset_s}s: {body}");
+        }
+
+        clock.set_to(ts(126));
+        let (st, _, _) = send_json_request(
+            &app,
+            Method::PUT,
+            "/v1/budgets/policies",
+            &headers,
+            Some(json!({
+                "scope_level": "agent",
+                "scope_key": agent_c,
+                "max_rpm": 3,
+                "enabled": true
+            })),
+        )
+        .await;
+        anyhow::ensure!(st == StatusCode::OK);
+
+        let (c_win_start, c_win_reqs): (DateTime<Utc>, i64) = sqlx::query_as(
+            "SELECT rate_window_started_at, window_requests
+             FROM budget_buckets
+             WHERE bucket_key = $1",
+        )
+        .bind(&bucket_c)
+        .fetch_one(&admin_pool)
+        .await?;
+        anyhow::ensure!(
+            c_win_start == ts(70) && c_win_reqs == 3,
+            "Counterexample 1: expected folded window (t0+70s, 3), got ({c_win_start}, {c_win_reqs})"
+        );
+
+        let (st, _, ce1_rej) = send_json_request(
+            &app,
+            Method::POST,
+            "/v1/budgets/reservations",
+            &headers,
+            Some(sample_reserve_payload(
+                "ce1-126s-blocked",
+                Some(tenant_id),
+                "mdn-foundry",
+                Some(agent_c),
+                None,
+                None,
+                "openai",
+                "gpt-5",
+                10,
+                10,
+                10,
+                Some(600),
+            )),
+        )
+        .await;
+        anyhow::ensure!(
+            st == StatusCode::TOO_MANY_REQUESTS && ce1_rej["error"]["reason"] == "rpm_limit_exceeded",
+            "Counterexample 1: expected 429 rpm_limit_exceeded at 126s, got {st}: {ce1_rej}"
+        );
+
+        clock.set_to(ts(130));
+        let (st, _, ce1_ok) = send_json_request(
+            &app,
+            Method::POST,
+            "/v1/budgets/reservations",
+            &headers,
+            Some(sample_reserve_payload(
+                "ce1-130s-allowed",
+                Some(tenant_id),
+                "mdn-foundry",
+                Some(agent_c),
+                None,
+                None,
+                "openai",
+                "gpt-5",
+                10,
+                10,
+                10,
+                Some(600),
+            )),
+        )
+        .await;
+        anyhow::ensure!(
+            st == StatusCode::CREATED,
+            "Counterexample 1: expected 201 CREATED at 130s, got {st}: {ce1_ok}"
+        );
+
+        // --- Part 4: Codex Counterexample 2 (`0s` reserve -> `5s` unsent refund -> `50s` reserve -> `61s` enable `RPM = 1`) ---
+        let t2_0 = parse_ts("2026-06-01T14:00:00Z");
+        let ts2 = |secs: i64| t2_0 + ChronoDuration::seconds(secs);
+        let agent_d = "agent-codex-counterexample-2";
+        let bucket_d = format!("tenant:{tenant_id}:agent:{agent_d}");
+
+        clock.set_to(ts2(0));
+        let (st, _, ce2_r0) = send_json_request(
+            &app,
+            Method::POST,
+            "/v1/budgets/reservations",
+            &headers,
+            Some(sample_reserve_payload(
+                "ce2-0s-res",
+                Some(tenant_id),
+                "mdn-foundry",
+                Some(agent_d),
+                None,
+                None,
+                "openai",
+                "gpt-5",
+                100,
+                100,
+                100,
+                Some(600),
+            )),
+        )
+        .await;
+        anyhow::ensure!(st == StatusCode::CREATED, "{ce2_r0}");
+        let ce2_r0_id = ce2_r0["reservation_id"].as_str().context("ce2_r0_id")?;
+
+        clock.set_to(ts2(5));
+        let (st, _, ce2_unsent) = send_json_request(
+            &app,
+            Method::POST,
+            &format!("/v1/budgets/reservations/{ce2_r0_id}/reconcile"),
+            &headers,
+            Some(json!({ "outcome": "unsent" })),
+        )
+        .await;
+        anyhow::ensure!(st == StatusCode::OK, "{ce2_unsent}");
+
+        clock.set_to(ts2(50));
+        let (st, _, ce2_r50) = send_json_request(
+            &app,
+            Method::POST,
+            "/v1/budgets/reservations",
+            &headers,
+            Some(sample_reserve_payload(
+                "ce2-50s-res",
+                Some(tenant_id),
+                "mdn-foundry",
+                Some(agent_d),
+                None,
+                None,
+                "openai",
+                "gpt-5",
+                150,
+                150,
+                150,
+                Some(600),
+            )),
+        )
+        .await;
+        anyhow::ensure!(st == StatusCode::CREATED, "{ce2_r50}");
+
+        // At `55s` (still inside `[0s, 60s)`): summary must report `window_requests == 1, window_tokens == 300`!
+        clock.set_to(ts2(55));
+        let (st, _, sum_55s) = send_json_request(
+            &app,
+            Method::GET,
+            &format!("/v1/budgets/summary?agent_id={agent_d}"),
+            &headers,
+            None,
+        )
+        .await;
+        anyhow::ensure!(st == StatusCode::OK, "{sum_55s}");
+        let d_sum = sum_55s["buckets"]
+            .as_array()
+            .context("buckets")?
+            .iter()
+            .find(|b| b["bucket_key"].as_str() == Some(bucket_d.as_str()))
+            .context("bucket_d")?;
+        anyhow::ensure!(
+            d_sum["window_requests"] == 1 && d_sum["window_tokens"] == 300,
+            "Counterexample 2 at 55s: expected 1/300 in [0s, 60s), got {d_sum}"
+        );
+
+        // At `61s` (`>= 0s + 60s`): enable `RPM = 1`; `[0s, 60s)` is expired so request at `61s` starts `[61s, 121s)` and `62s` is rejected!
+        clock.set_to(ts2(61));
+        let (st, _, _) = send_json_request(
+            &app,
+            Method::PUT,
+            "/v1/budgets/policies",
+            &headers,
+            Some(json!({
+                "scope_level": "agent",
+                "scope_key": agent_d,
+                "max_rpm": 1,
+                "enabled": true
+            })),
+        )
+        .await;
+        anyhow::ensure!(st == StatusCode::OK);
+
+        let (st, _, ce2_61_ok) = send_json_request(
+            &app,
+            Method::POST,
+            "/v1/budgets/reservations",
+            &headers,
+            Some(sample_reserve_payload(
+                "ce2-61s-new-win",
+                Some(tenant_id),
+                "mdn-foundry",
+                Some(agent_d),
+                None,
+                None,
+                "openai",
+                "gpt-5",
+                20,
+                20,
+                20,
+                Some(600),
+            )),
+        )
+        .await;
+        anyhow::ensure!(
+            st == StatusCode::CREATED,
+            "Counterexample 2 at 61s: expected 201 CREATED on expired [0s, 60s), got {st}: {ce2_61_ok}"
+        );
+
+        clock.set_to(ts2(62));
+        let (st, _, ce2_62_rej) = send_json_request(
+            &app,
+            Method::POST,
+            "/v1/budgets/reservations",
+            &headers,
+            Some(sample_reserve_payload(
+                "ce2-62s-blocked",
+                Some(tenant_id),
+                "mdn-foundry",
+                Some(agent_d),
+                None,
+                None,
+                "openai",
+                "gpt-5",
+                20,
+                20,
+                20,
+                Some(600),
+            )),
+        )
+        .await;
+        anyhow::ensure!(
+            st == StatusCode::TOO_MANY_REQUESTS && ce2_62_rej["error"]["reason"] == "rpm_limit_exceeded",
+            "Counterexample 2 at 62s: expected 429 rpm_limit_exceeded, got {st}: {ce2_62_rej}"
+        );
+
+        // --- Part 5: Bounded Constant O(1) Row-Size Verification Across 100 Multi-Window Unpolicied Reservations ---
+        let t3_0 = parse_ts("2026-06-01T15:00:00Z");
+        let agent_e = "agent-constant-row-size";
+        let bucket_e = format!("tenant:{tenant_id}:agent:{agent_e}");
+        for i in 0..100_i64 {
+            // Advance 5s per reservation across 500s (>8 full 60s window rotations across all 16 stripes!).
+            clock.set_to(t3_0 + ChronoDuration::seconds(i * 5));
+            let (st, _, body) = send_json_request(
+                &app,
+                Method::POST,
+                "/v1/budgets/reservations",
+                &headers,
+                Some(sample_reserve_payload(
+                    &format!("o1-size-res-{i}"),
+                    Some(tenant_id),
+                    "mdn-foundry",
+                    Some(agent_e),
+                    None,
+                    None,
+                    "openai",
+                    "gpt-5",
+                    10,
+                    10,
+                    10,
+                    Some(3600),
+                )),
+            )
+            .await;
+            anyhow::ensure!(st == StatusCode::CREATED, "o1 res {i}: {body}");
+        }
+        let max_row_bytes: i32 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(pg_column_size(s.*)), 0)
+             FROM budget_bucket_stripes s
+             WHERE s.bucket_key = $1",
+        )
+        .bind(&bucket_e)
+        .fetch_one(&admin_pool)
+        .await?;
+        anyhow::ensure!(
+            max_row_bytes > 0 && max_row_bytes <= 256,
+            "expected strictly constant O(1) stripe row size <= 256 bytes after 100 multi-window reservations, got {max_row_bytes} bytes"
+        );
+
+        drop(clock);
+        Ok(())
+    }
+    .await;
+
+    pool.close().await;
+    cleanup_pg_tenant(&admin_pool, tenant_id).await?;
+    reset_global_budget_state(&admin_pool).await?;
+    admin_pool.close().await;
+    outcome
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_budget_ledger_lock_wait_crossing_60s_rotates_skipped_global_and_for_no_key_update_avoids_fk_deadlock()
+-> Result<()> {
+    use crate::store_budget_ledger::ScopedTestBudgetClock;
+
+    let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _dev_auth = EnvVarGuard::set("MDN_AGENTS_INSECURE_DEV_AUTH", "1");
+    let _plat_tok = EnvVarGuard::set(
+        "MDN_AGENTS_PLATFORM_ADMIN_TOKEN",
+        "plat-round4-concur-token-0123456789",
+    );
+
+    let database_url = std::env::var("MDN_AGENTS_TEST_POSTGRES_URL")?;
+    let admin_pool = PgPoolOptions::new()
+        .max_connections(4)
+        .connect(&database_url)
+        .await?;
+    run_migrations(&admin_pool).await?;
+    reset_global_budget_state(&admin_pool).await?;
+
+    let tenant_id = Uuid::new_v4();
+    create_pg_tenant(
+        &admin_pool,
+        tenant_id,
+        "Round 4 Concurrency Interleaving Tenant",
+    )
+    .await?;
+    let pool = setup_pg_budget_pool(&database_url, tenant_id, 8).await?;
+    let state = pg_test_state(
+        pool.clone(),
+        tenant_id,
+        TenantRuntimeMode::SingleRuntimeTenant,
+    );
+    let app = build_router(state);
+    let tenant_str = tenant_id.to_string();
+    let parse_ts = |s: &str| DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc);
+
+    let outcome: Result<()> = async {
+        // =========================================================================
+        // Controlled Interleaving 1:
+        //   - `global` has NO policy and `rate_window_started_at = 12:00:00Z` with 0 existing
+        //     stripe rows in `budget_bucket_stripes` (all 16 `global` stripes uncreated!).
+        //   - `tenant` HAS an enabled policy (`max_tokens = 100_000`).
+        //   - `holder_tx` holds `FOR NO KEY UPDATE` on `budget_buckets` (`tenant:{tenant_id}`).
+        //   - Task A starts at `12:00:59Z` (`global` not expired yet -> initially skips `global`),
+        //     and blocks waiting on `holder_tx`'s `tenant` row lock!
+        //   - While Task A is blocked in PG, clock advances to `12:01:01Z` (`>= 12:00:00Z + 60s`)
+        //     and `holder_tx` releases `tenant`.
+        //   - Task A wakes up, detects `global` crossed 60s during lock wait, rolls back to
+        //     `SAVEPOINT sp_prepare_policy_buckets`, re-locks `[global, tenant]` in canonical
+        //     order, rotates `global` to `12:01:01Z`, and records its new `global` stripe under
+        //     `12:01:01Z`!
+        //   - At `12:01:02Z`, enabling `global` `max_rpm = 1` folds `window_requests == 1` at
+        //     `12:01:01Z` and rejects a new request at `12:01:02Z` with `429 rpm_limit_exceeded`!
+        // =========================================================================
+        let t_12_00_00 = parse_ts("2026-06-02T12:00:00Z");
+        let t_12_00_59 = parse_ts("2026-06-02T12:00:59Z");
+        let t_12_01_01 = parse_ts("2026-06-02T12:01:01Z");
+        let t_12_01_02 = parse_ts("2026-06-02T12:01:02Z");
+
+        let clock = ScopedTestBudgetClock::set(t_12_00_00);
+        let headers = [
+            ("x-mdn-agents-subject", "admin-round4"),
+            ("x-mdn-agents-roles", "admin"),
+        ];
+        let plat_headers = [
+            ("x-mdn-agents-tenant-id", tenant_str.as_str()),
+            ("authorization", "Bearer plat-round4-concur-token-0123456789"),
+        ];
+
+        // Enable tenant policy (`max_tokens = 100_000`) at 12:00:00Z (ensures `tenant:{tenant_id}` row exists).
+        let (st, _, pol_resp) = send_json_request(
+            &app,
+            Method::PUT,
+            "/v1/budgets/policies",
+            &headers,
+            Some(json!({
+                "scope_level": "tenant",
+                "max_tokens": 100_000,
+                "enabled": true
+            })),
+        )
+        .await;
+        anyhow::ensure!(st == StatusCode::OK, "{pol_resp}");
+
+        // Set `global` anchor to `12:00:00Z` with 0 stripe rows in `budget_bucket_stripes`!
+        sqlx::query("DELETE FROM budget_bucket_stripes WHERE bucket_key = 'global'")
+            .execute(&admin_pool)
+            .await?;
+        sqlx::query(
+            "UPDATE budget_buckets
+             SET rate_window_started_at = $1,
+                 window_requests = 0,
+                 window_tokens = 0,
+                 updated_at = $1
+             WHERE bucket_key = 'global'",
+        )
+        .bind(t_12_00_00)
+        .execute(&admin_pool)
+        .await?;
+
+        let tenant_bucket_key = format!("tenant:{tenant_id}");
+        let mut holder_tx = admin_pool.begin().await?;
+        let _: String = sqlx::query_scalar(
+            "SELECT bucket_key FROM budget_buckets WHERE bucket_key = $1 FOR NO KEY UPDATE",
+        )
+        .bind(&tenant_bucket_key)
+        .fetch_one(&mut *holder_tx)
+        .await?;
+
+        // Set clock to 12:00:59Z (`59s < 60s` -> `global` NOT expired yet!) and spawn Task A.
+        clock.set_to(t_12_00_59);
+        let app_clone = app.clone();
+        let task_a = tokio::spawn(async move {
+            let h = [
+                ("x-mdn-agents-subject", "admin-round4"),
+                ("x-mdn-agents-roles", "admin"),
+            ];
+            send_json_request(
+                &app_clone,
+                Method::POST,
+                "/v1/budgets/reservations",
+                &h,
+                Some(sample_reserve_payload(
+                    "idemp-cross-wait-a",
+                    Some(tenant_id),
+                    "mdn-foundry",
+                    None,
+                    None,
+                    None,
+                    "openai",
+                    "gpt-5",
+                    60,
+                    40,
+                    100,
+                    Some(300),
+                )),
+            )
+            .await
+        });
+
+        // Wait until PostgreSQL confirms Task A is actively blocked on `budget_buckets` (`Lock` wait)!
+        let mut observed_wait = false;
+        for _ in 0..400 {
+            let waiting_count: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*)
+                 FROM pg_stat_activity
+                 WHERE datname = current_database()
+                   AND state = 'active'
+                   AND wait_event_type = 'Lock'
+                   AND query LIKE '%FROM budget_buckets%'",
+            )
+            .fetch_one(&admin_pool)
+            .await?;
+            if waiting_count >= 1 {
+                observed_wait = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        anyhow::ensure!(
+            observed_wait,
+            "expected Task A to block in PostgreSQL waiting on holder_tx's tenant bucket lock"
+        );
+
+        // Advance clock across the 60s boundary to `12:01:01Z` BEFORE releasing `holder_tx`!
+        clock.set_to(t_12_01_01);
+        holder_tx.rollback().await?;
+
+        let (st_a, _, body_a) = task_a.await?;
+        anyhow::ensure!(st_a == StatusCode::CREATED, "Task A failed: {body_a}");
+
+        // Verify `global` rotated to `12:01:01Z` and the newly created `global` stripe has `12:01:01Z, 1, 100`!
+        let g_parent_start: DateTime<Utc> = sqlx::query_scalar(
+            "SELECT rate_window_started_at FROM budget_buckets WHERE bucket_key = 'global'",
+        )
+        .fetch_one(&admin_pool)
+        .await?;
+        anyhow::ensure!(
+            g_parent_start == t_12_01_01,
+            "expected global parent window rotated to 12:01:01Z after savepoint retry, got {g_parent_start}"
+        );
+        let (g_stripe_start, g_stripe_reqs, g_stripe_toks): (DateTime<Utc>, i64, i64) =
+            sqlx::query_as(
+                "SELECT window_started_at, window_requests, window_tokens
+                 FROM budget_bucket_stripes
+                 WHERE bucket_key = 'global'",
+            )
+            .fetch_one(&admin_pool)
+            .await?;
+        anyhow::ensure!(
+            g_stripe_start == t_12_01_01 && g_stripe_reqs == 1 && g_stripe_toks == 100,
+            "expected global stripe (12:01:01Z, 1, 100), got ({g_stripe_start}, {g_stripe_reqs}, {g_stripe_toks})"
+        );
+
+        // At `12:01:02Z`, enable `global` policy `max_rpm = 1` -> must fold `window_requests == 1` and block!
+        clock.set_to(t_12_01_02);
+        let (st, _, g_pol) = send_json_request(
+            &app,
+            Method::PUT,
+            "/v1/budgets/policies",
+            &plat_headers,
+            Some(json!({
+                "scope_level": "global",
+                "max_rpm": 1,
+                "enabled": true
+            })),
+        )
+        .await;
+        anyhow::ensure!(st == StatusCode::OK, "{g_pol}");
+
+        let (st_rej, _, rej_body) = send_json_request(
+            &app,
+            Method::POST,
+            "/v1/budgets/reservations",
+            &headers,
+            Some(sample_reserve_payload(
+                "idemp-global-rpm-blocked-12-01-02",
+                Some(tenant_id),
+                "mdn-foundry",
+                None,
+                None,
+                None,
+                "openai",
+                "gpt-5",
+                5,
+                5,
+                10,
+                Some(300),
+            )),
+        )
+        .await;
+        anyhow::ensure!(
+            st_rej == StatusCode::TOO_MANY_REQUESTS
+                && rej_body["error"]["reason"] == "rpm_limit_exceeded"
+                && rej_body["error"]["scope_level"] == "global",
+            "expected 429 global rpm_limit_exceeded at 12:01:02Z, got {st_rej}: {rej_body}"
+        );
+
+        // =========================================================================
+        // Controlled Interleaving 2:
+        //   Drives REAL `POST /v1/budgets/reservations` (`prepare_policy_aware_buckets_pg`) as Task B!
+        //   - `global` has NO policy (`rate_window_started_at = 12:00:00Z`) and 0 stripe rows
+        //     in `budget_bucket_stripes` (all 16 `global` stripes uncreated!).
+        //   - `tenant` HAS an enabled policy (`max_tokens = 100_000`).
+        //   - `tx_a` (representing pre-expiry caller A already holding `tenant`) holds
+        //     `FOR NO KEY UPDATE` on `tenant:{tenant_id}`.
+        //   - Clock is set to `12:01:01Z` (`global` expired!) and REAL HTTP Task B
+        //     (`POST /v1/budgets/reservations`, distinct key `idemp-real-http-fk-b`) starts:
+        //     `prepare_policy_aware_buckets_pg` locks row 0 (`'global'`) FIRST and then blocks
+        //     in PostgreSQL waiting on row 1 (`tenant:{tenant_id}`, held by `tx_a`)!
+        //   - While real Task B holds its production lock on `'global'` and waits on `tenant`,
+        //     `tx_a` inserts a brand-new `('global', 15)` row into `budget_bucket_stripes`
+        //     (triggering PG17's FK `FOR KEY SHARE` check on `'global'`).
+        //   - If `prepare_policy_aware_buckets_pg` used `FOR UPDATE`, PG17 would raise `40P01`
+        //     deadlock! With `FOR NO KEY UPDATE`, `tx_a` succeeds immediately and commits, and
+        //     real HTTP Task B completes with `201 CREATED` and zero deadlock!
+        // =========================================================================
+        reset_global_budget_state(&admin_pool).await?;
+        sqlx::query("DELETE FROM budget_bucket_stripes WHERE bucket_key = 'global'")
+            .execute(&admin_pool)
+            .await?;
+        sqlx::query(
+            "UPDATE budget_buckets
+             SET rate_window_started_at = $1,
+                 window_requests = 0,
+                 window_tokens = 0,
+                 updated_at = $1
+             WHERE bucket_key = 'global'",
+        )
+        .bind(t_12_00_00)
+        .execute(&admin_pool)
+        .await?;
+
+        let mut tx_a = admin_pool.begin().await?;
+        let _: String = sqlx::query_scalar(
+            "SELECT bucket_key FROM budget_buckets WHERE bucket_key = $1 FOR NO KEY UPDATE",
+        )
+        .bind(&tenant_bucket_key)
+        .fetch_one(&mut *tx_a)
+        .await?;
+
+        clock.set_to(t_12_01_01);
+        let app_clone_b = app.clone();
+        let task_b = tokio::spawn(async move {
+            let h = [
+                ("x-mdn-agents-subject", "admin-round4"),
+                ("x-mdn-agents-roles", "admin"),
+            ];
+            send_json_request(
+                &app_clone_b,
+                Method::POST,
+                "/v1/budgets/reservations",
+                &h,
+                Some(sample_reserve_payload(
+                    "idemp-real-http-fk-b",
+                    Some(tenant_id),
+                    "mdn-foundry",
+                    None,
+                    None,
+                    None,
+                    "openai",
+                    "gpt-5",
+                    50,
+                    50,
+                    80,
+                    Some(300),
+                )),
+            )
+            .await
+        });
+
+        // Wait until real HTTP Task B has locked `'global'` (row 0) and is blocked waiting on `tenant` (row 1)!
+        let mut b_waiting_on_tenant = false;
+        for _ in 0..400 {
+            let waiting: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*)
+                 FROM pg_stat_activity
+                 WHERE datname = current_database()
+                   AND state = 'active'
+                   AND wait_event_type = 'Lock'
+                   AND query LIKE '%FROM budget_buckets%'",
+            )
+            .fetch_one(&admin_pool)
+            .await?;
+            if waiting >= 1 {
+                b_waiting_on_tenant = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        anyhow::ensure!(
+            b_waiting_on_tenant,
+            "expected real HTTP Task B (holding FOR NO KEY UPDATE on global) to block waiting on tx_a's tenant lock"
+        );
+
+        // Pick a stripe_idx (`15`) distinct from or colliding with Task B — either way `'global'` currently
+        // has 0 stripe rows so `tx_a` inserts a BRAND-NEW `'global'` child row into `budget_bucket_stripes`,
+        // acquiring `FOR KEY SHARE` on `'global'` while real HTTP Task B holds `'global'`!
+        sqlx::query(
+            "INSERT INTO budget_bucket_stripes (
+                 bucket_key, stripe_idx, tenant_id,
+                 reserved_tokens, settled_tokens, reserved_cost_microusd, settled_cost_microusd,
+                 window_started_at, window_requests, window_tokens, updated_at
+             ) VALUES ('global', 15, NULL, 40, 0, 40, 0, $1, 1, 40, $1)",
+        )
+        .bind(t_12_00_59)
+        .execute(&mut *tx_a)
+        .await?;
+        tx_a.commit().await?;
+
+        let (st_b, _, body_b) = task_b.await?;
+        anyhow::ensure!(
+            st_b == StatusCode::CREATED,
+            "expected real HTTP Task B to succeed with 201 CREATED and zero FK deadlock, got {st_b}: {body_b}"
+        );
+
+        let global_reserved_sum: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(SUM(reserved_tokens), 0)::bigint
+             FROM budget_bucket_stripes
+             WHERE bucket_key = 'global'",
+        )
+        .fetch_one(&admin_pool)
+        .await?;
+        anyhow::ensure!(
+            global_reserved_sum == 140,
+            "expected both tx_a (40) and real HTTP Task B (100) global stripe writes to commit (total 140), got {global_reserved_sum}"
+        );
+
+        drop(clock);
+        Ok(())
+    }
+    .await;
+
+    pool.close().await;
+    cleanup_pg_tenant(&admin_pool, tenant_id).await?;
+    reset_global_budget_state(&admin_pool).await?;
+    admin_pool.close().await;
+    outcome
 }

@@ -27,13 +27,192 @@ use crate::{
 };
 
 /// Advisory lock namespace (`"MDNK"`) used to serialize kill-switch updates against
-/// concurrent `/reserve` and `/dispatch` transactions in a strict deadlock-free DAG:
-/// Level 0: `(NS, 0)` global kill switches
-/// Level 1: `(NS, tenant_hash >= 1)` tenant kill switches
-/// Level 2: `budget_buckets` (`global -> tenant -> agent -> session -> run`)
-/// Level 3: `budget_reservations`
-/// Level 4: `budget_ledger_entries`
+/// concurrent `/reserve` and `/dispatch` transactions, paired with policy-fold advisory
+/// lock namespace (`"MDNP"`) in a strict deadlock-free DAG:
+/// Layer 0: `(MDNK, 0)` global kill switches -> `(MDNK, tenant_hash >= 1)` tenant kill switches
+/// Layer 1: `(MDNP, 0)` global policy fold -> `(MDNP, tenant_hash >= 1)` tenant policy fold
+/// Layer 2: `hashtextextended(tenant_id || ':idemp:' || idempotency_key, 0)` per-key serialization
+/// Layer 2.5: `(MDNP ^ 1, 0 -> tenant_hash)` cold `budget_buckets` lazy-insert anchor (only if missing)
+/// Layer 3: `budget_buckets` (policied scopes only) & `budget_bucket_stripes` (unpolicied scopes) in `(scope_rank ASC, bucket_key ASC)` order
+/// Layer 4: `budget_reservations`
+/// Layer 5: `budget_ledger_entries`
 const BUDGET_KS_ADVISORY_LOCK_NS: i32 = 0x4D44_4E4B;
+pub(crate) const BUDGET_POLICY_ADVISORY_LOCK_NS: i32 = 0x4D44_4E50;
+const BUDGET_COLD_BUCKET_ADVISORY_LOCK_NS: i32 = BUDGET_POLICY_ADVISORY_LOCK_NS ^ 1;
+pub(crate) const BUDGET_STRIPE_COUNT: i16 = 16;
+
+#[cfg(test)]
+static TEST_BUDGET_CLOCK_OVERRIDE_US: std::sync::atomic::AtomicI64 =
+    std::sync::atomic::AtomicI64::new(i64::MIN);
+
+#[cfg(test)]
+pub(crate) struct ScopedTestBudgetClock;
+
+#[cfg(test)]
+impl ScopedTestBudgetClock {
+    pub(crate) fn set(ts: DateTime<Utc>) -> Self {
+        TEST_BUDGET_CLOCK_OVERRIDE_US
+            .store(ts.timestamp_micros(), std::sync::atomic::Ordering::SeqCst);
+        Self
+    }
+
+    pub(crate) fn set_to(&self, ts: DateTime<Utc>) {
+        TEST_BUDGET_CLOCK_OVERRIDE_US
+            .store(ts.timestamp_micros(), std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+impl Drop for ScopedTestBudgetClock {
+    fn drop(&mut self) {
+        TEST_BUDGET_CLOCK_OVERRIDE_US.store(i64::MIN, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+async fn pg_budget_clock_now(
+    tx: &mut Transaction<'_, Postgres>,
+) -> Result<DateTime<Utc>, BudgetLedgerError> {
+    #[cfg(test)]
+    {
+        let override_us = TEST_BUDGET_CLOCK_OVERRIDE_US.load(std::sync::atomic::Ordering::SeqCst);
+        if override_us != i64::MIN
+            && let Some(ts) = DateTime::from_timestamp_micros(override_us)
+        {
+            return Ok(ts);
+        }
+    }
+    Ok(sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(&mut **tx)
+        .await?)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BucketCounterDelta {
+    pub(crate) reserved_tokens: i64,
+    pub(crate) settled_tokens: i64,
+    pub(crate) reserved_cost_microusd: i64,
+    pub(crate) settled_cost_microusd: i64,
+    pub(crate) window_started_at: DateTime<Utc>,
+    pub(crate) window_requests: i64,
+    pub(crate) window_tokens: i64,
+}
+
+impl Default for BucketCounterDelta {
+    fn default() -> Self {
+        Self {
+            reserved_tokens: 0,
+            settled_tokens: 0,
+            reserved_cost_microusd: 0,
+            settled_cost_microusd: 0,
+            window_started_at: DateTime::UNIX_EPOCH,
+            window_requests: 0,
+            window_tokens: 0,
+        }
+    }
+}
+
+/// Deterministically maps an arbitrary seed onto `0..BUDGET_STRIPE_COUNT` (`0..=15`) using SHA-256.
+pub(crate) fn deterministic_stripe_index(seed: &str) -> i16 {
+    let digest = Sha256::digest(seed.as_bytes());
+    let raw = u16::from_be_bytes([digest[0], digest[1]]);
+    (raw % (BUDGET_STRIPE_COUNT as u16)) as i16
+}
+
+/// Canonical stripe index for a reservation used identically by BOTH `reserve_budget_pg`
+/// and `reconcile_budget_reservation_pg` so a reservation and its settlement/release always
+/// target the exact same stripe while distinct tenants/reservations spread uniformly across `0..16`.
+pub(crate) fn reservation_stripe_index(tenant_id: Uuid, reservation_id: Uuid) -> i16 {
+    deterministic_stripe_index(&format!("{tenant_id}:{reservation_id}"))
+}
+
+/// Partitions canonical `(scope_rank ASC, bucket_key ASC)` bucket specs into
+/// `(policied_specs, unpolicied_specs)`, preserving canonical rank order in both vectors.
+pub(crate) fn partition_specs_by_policy<'a>(
+    specs: &'a [BucketSpec],
+    policies: &HashMap<String, BudgetPolicyRecord>,
+) -> (Vec<&'a BucketSpec>, Vec<&'a BucketSpec>) {
+    let mut policied = Vec::new();
+    let mut unpolicied = Vec::new();
+    for spec in specs {
+        if policies.get(&spec.bucket_key).is_some_and(|p| p.enabled) {
+            policied.push(spec);
+        } else {
+            unpolicied.push(spec);
+        }
+    }
+    (policied, unpolicied)
+}
+
+/// Pure exact-conservation fold of `budget_bucket_stripes` fixed-size scalar delta rows into a
+/// parent `budget_buckets` counter + rate-window snapshot.
+/// Parent `base.window_started_at` is the single authoritative 60-second window anchor; only
+/// stripe rows matching `stripe.window_started_at == base.window_started_at` contribute to the
+/// active window's `window_requests` and `window_tokens`, while all stripes contribute to the
+/// 4 cumulative token/cost counters.
+pub(crate) fn fold_stripes_into_bucket_counters(
+    base: BucketCounterDelta,
+    stripes: &[BucketCounterDelta],
+) -> Result<BucketCounterDelta, BudgetLedgerError> {
+    let mut res_tok = i128::from(base.reserved_tokens);
+    let mut set_tok = i128::from(base.settled_tokens);
+    let mut res_cost = i128::from(base.reserved_cost_microusd);
+    let mut set_cost = i128::from(base.settled_cost_microusd);
+    let mut win_reqs = i128::from(base.window_requests);
+    let mut win_toks = i128::from(base.window_tokens);
+
+    for stripe in stripes {
+        res_tok += i128::from(stripe.reserved_tokens);
+        set_tok += i128::from(stripe.settled_tokens);
+        res_cost += i128::from(stripe.reserved_cost_microusd);
+        set_cost += i128::from(stripe.settled_cost_microusd);
+        if stripe.window_started_at == base.window_started_at {
+            win_reqs += i128::from(stripe.window_requests);
+            win_toks += i128::from(stripe.window_tokens);
+        }
+    }
+
+    let to_i64 = |val: i128, label: &str| -> Result<i64, BudgetLedgerError> {
+        i64::try_from(val.max(0)).map_err(|_| {
+            BudgetLedgerError::bad_request(
+                "INVALID_REQUEST",
+                "bucket_counter_overflow",
+                format!("folded {label} counter would overflow i64"),
+            )
+        })
+    };
+    let reserved_tokens = to_i64(res_tok, "reserved token")?;
+    let settled_tokens = to_i64(set_tok, "settled token")?;
+    let reserved_cost_microusd = to_i64(res_cost, "reserved cost")?;
+    let settled_cost_microusd = to_i64(set_cost, "settled cost")?;
+    let window_requests = to_i64(win_reqs, "window request")?;
+    let window_tokens = to_i64(win_toks, "window token")?;
+    if reserved_tokens.checked_add(settled_tokens).is_none() {
+        return Err(BudgetLedgerError::bad_request(
+            "INVALID_REQUEST",
+            "bucket_counter_overflow",
+            "folded total token counter would overflow i64",
+        ));
+    }
+    if reserved_cost_microusd
+        .checked_add(settled_cost_microusd)
+        .is_none()
+    {
+        return Err(BudgetLedgerError::bad_request(
+            "INVALID_REQUEST",
+            "bucket_counter_overflow",
+            "folded total cost counter would overflow i64",
+        ));
+    }
+    Ok(BucketCounterDelta {
+        reserved_tokens,
+        settled_tokens,
+        reserved_cost_microusd,
+        settled_cost_microusd,
+        window_started_at: base.window_started_at,
+        window_requests,
+        window_tokens,
+    })
+}
 
 fn tenant_ks_advisory_key(tenant_id: Uuid) -> i32 {
     let digest = Sha256::digest(tenant_id.as_bytes());
@@ -80,6 +259,80 @@ async fn acquire_kill_switch_write_lock_pg(
     let key = tenant_id.map(tenant_ks_advisory_key).unwrap_or(0);
     sqlx::query("SELECT pg_advisory_xact_lock($1, $2)")
         .bind(BUDGET_KS_ADVISORY_LOCK_NS)
+        .bind(key)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+/// Acquires Layer 0 (shared kill-switch), Layer 1 (shared policy-fold), and Layer 2
+/// (per-`(tenant_id, idempotency_key)` serialization) transaction advisory locks in a single RTT.
+async fn acquire_reserve_advisory_locks_pg(
+    tx: &mut Transaction<'_, Postgres>,
+    tenant_id: Uuid,
+    idempotency_key: &str,
+) -> Result<(), BudgetLedgerError> {
+    let tenant_key = tenant_ks_advisory_key(tenant_id);
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock_shared($1, 0),
+                pg_advisory_xact_lock_shared($1, $2),
+                pg_advisory_xact_lock_shared($3, 0),
+                pg_advisory_xact_lock_shared($3, $2),
+                pg_advisory_xact_lock(hashtextextended($4::text || ':idemp:' || $5, 0))",
+    )
+    .bind(BUDGET_KS_ADVISORY_LOCK_NS)
+    .bind(tenant_key)
+    .bind(BUDGET_POLICY_ADVISORY_LOCK_NS)
+    .bind(tenant_id.to_string())
+    .bind(idempotency_key)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+async fn acquire_policy_read_locks_pg(
+    tx: &mut Transaction<'_, Postgres>,
+    tenant_id: Uuid,
+) -> Result<(), BudgetLedgerError> {
+    let tenant_key = tenant_ks_advisory_key(tenant_id);
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock_shared($1, 0),
+                pg_advisory_xact_lock_shared($1, $2)",
+    )
+    .bind(BUDGET_POLICY_ADVISORY_LOCK_NS)
+    .bind(tenant_key)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+async fn acquire_direct_usage_advisory_locks_pg(
+    tx: &mut Transaction<'_, Postgres>,
+    tenant_id: Uuid,
+    idempotency_key: &str,
+) -> Result<(), BudgetLedgerError> {
+    let tenant_key = tenant_ks_advisory_key(tenant_id);
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock_shared($1, 0),
+                pg_advisory_xact_lock_shared($1, $2),
+                pg_advisory_xact_lock(hashtextextended($3::text || ':idemp:' || $4, 0))",
+    )
+    .bind(BUDGET_POLICY_ADVISORY_LOCK_NS)
+    .bind(tenant_key)
+    .bind(tenant_id.to_string())
+    .bind(idempotency_key)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+async fn acquire_policy_write_lock_pg(
+    tx: &mut Transaction<'_, Postgres>,
+    tenant_id: Option<Uuid>,
+) -> Result<(), BudgetLedgerError> {
+    let key = tenant_id.map(tenant_ks_advisory_key).unwrap_or(0);
+    sqlx::query("SELECT pg_advisory_xact_lock($1, $2)")
+        .bind(BUDGET_POLICY_ADVISORY_LOCK_NS)
         .bind(key)
         .execute(&mut **tx)
         .await?;
@@ -1481,70 +1734,647 @@ fn ledger_row_to_record(row: &sqlx::postgres::PgRow) -> BudgetLedgerEntryRecord 
     }
 }
 
-/// Strictly locks all applicable budget buckets in canonical `global -> tenant -> agent -> session -> run`
-/// rank order inside an active PG transaction.
-/// Pre-locks `global` (rank 0) BEFORE inserting missing lower-rank buckets so even concurrent
-/// first-time insertions for the same tenant/agent/session/run serialize without AB-BA deadlocks.
-async fn lock_buckets_in_order_pg(
+async fn load_enabled_policies_pg(
     tx: &mut Transaction<'_, Postgres>,
     specs: &[BucketSpec],
-) -> Result<HashMap<String, BudgetBucketRecord>, BudgetLedgerError> {
-    sqlx::query(
-        "INSERT INTO budget_buckets (bucket_key, tenant_id, scope_rank, scope_level, scope_key)
-         VALUES ('global', NULL, 0, 'global', 'global')
-         ON CONFLICT (bucket_key) DO NOTHING",
+) -> Result<HashMap<String, BudgetPolicyRecord>, BudgetLedgerError> {
+    let bucket_keys: Vec<String> = specs.iter().map(|s| s.bucket_key.clone()).collect();
+    let policy_rows = sqlx::query(
+        "SELECT bucket_key, tenant_id, scope_rank, scope_level, scope_key,
+                max_tokens, max_cost_microusd, max_rpm, max_tpm, enabled,
+                updated_by, created_at, updated_at
+         FROM budget_policies
+         WHERE bucket_key = ANY($1) AND enabled = TRUE",
     )
-    .execute(&mut **tx)
+    .bind(&bucket_keys)
+    .fetch_all(&mut **tx)
+    .await?;
+    let mut policies = HashMap::with_capacity(policy_rows.len());
+    for row in policy_rows {
+        let record = policy_row_to_record(&row);
+        policies.insert(record.bucket_key.clone(), record);
+    }
+    Ok(policies)
+}
+
+/// Policy-aware bucket preparation under a shared `BUDGET_POLICY_ADVISORY_LOCK_NS` lock:
+/// - **Unpolicied specs** take ZERO `FOR UPDATE` locks on `budget_buckets` during active 60-second
+///   windows (59.99s out of every 60s!). Only when an unpolicied bucket's 60-second window has
+///   expired (`elapsed >= 60s`, or newly seeded at `UNIX_EPOCH`) AND `rotate_unpolicied_windows`
+///   is `true` (`reserve` / `record_direct_external_runtime_usage`) is it included in the single
+///   canonical `(scope_rank ASC, bucket_key ASC)` `FOR UPDATE` pass to rotate
+///   `rate_window_started_at = now` and zero stale parent `window_requests` / `window_tokens`.
+/// - **Policied specs** are always locked `FOR UPDATE` in strict canonical
+///   `(scope_rank ASC, bucket_key ASC)` order so active `max_tokens / max_cost_microusd / max_rpm / max_tpm`
+///   caps maintain strict zero-overdraft serialization.
+async fn prepare_policy_aware_buckets_pg<'a>(
+    tx: &mut Transaction<'_, Postgres>,
+    tenant_id: Uuid,
+    specs: &'a [BucketSpec],
+    policies: &HashMap<String, BudgetPolicyRecord>,
+    rotate_unpolicied_windows: bool,
+) -> Result<
+    (
+        Vec<&'a BucketSpec>,
+        Vec<&'a BucketSpec>,
+        HashMap<String, BudgetBucketRecord>,
+        DateTime<Utc>,
+    ),
+    BudgetLedgerError,
+> {
+    let (policied_specs, unpolicied_specs) = partition_specs_by_policy(specs, policies);
+    let all_keys: Vec<String> = specs.iter().map(|spec| spec.bucket_key.clone()).collect();
+
+    // Layer 2.5: Single unlocked MVCC read of `budget_buckets` + active-window stripes.
+    let unlocked_rows = sqlx::query(
+        "SELECT b.bucket_key, b.tenant_id, b.scope_rank, b.scope_level, b.scope_key,
+                LEAST(GREATEST(b.reserved_tokens::numeric + COALESCE(s.reserved_tokens, 0), 0::numeric), 9223372036854775807::numeric)::bigint AS reserved_tokens,
+                LEAST(GREATEST(b.settled_tokens::numeric + COALESCE(s.settled_tokens, 0), 0::numeric), 9223372036854775807::numeric)::bigint AS settled_tokens,
+                LEAST(GREATEST(b.reserved_cost_microusd::numeric + COALESCE(s.reserved_cost_microusd, 0), 0::numeric), 9223372036854775807::numeric)::bigint AS reserved_cost_microusd,
+                LEAST(GREATEST(b.settled_cost_microusd::numeric + COALESCE(s.settled_cost_microusd, 0), 0::numeric), 9223372036854775807::numeric)::bigint AS settled_cost_microusd,
+                b.rate_window_started_at,
+                LEAST(GREATEST(b.window_requests::numeric + COALESCE(s.active_window_requests, 0), 0::numeric), 9223372036854775807::numeric)::bigint AS window_requests,
+                LEAST(GREATEST(b.window_tokens::numeric + COALESCE(s.active_window_tokens, 0), 0::numeric), 9223372036854775807::numeric)::bigint AS window_tokens,
+                b.created_at,
+                GREATEST(b.updated_at, COALESCE(s.updated_at, b.updated_at)) AS updated_at
+         FROM budget_buckets b
+         LEFT JOIN LATERAL (
+             SELECT SUM(s.reserved_tokens) AS reserved_tokens,
+                    SUM(s.settled_tokens) AS settled_tokens,
+                    SUM(s.reserved_cost_microusd) AS reserved_cost_microusd,
+                    SUM(s.settled_cost_microusd) AS settled_cost_microusd,
+                    SUM(s.window_requests) FILTER (WHERE s.window_started_at = b.rate_window_started_at) AS active_window_requests,
+                    SUM(s.window_tokens) FILTER (WHERE s.window_started_at = b.rate_window_started_at) AS active_window_tokens,
+                    MAX(s.updated_at) AS updated_at
+             FROM budget_bucket_stripes s
+             WHERE s.bucket_key = b.bucket_key
+         ) s ON TRUE
+         WHERE b.bucket_key = ANY($1)",
+    )
+    .bind(&all_keys)
+    .fetch_all(&mut **tx)
     .await?;
 
-    let _global_lock: String = sqlx::query_scalar(
-        "SELECT bucket_key FROM budget_buckets WHERE bucket_key = 'global' FOR UPDATE",
-    )
-    .fetch_one(&mut **tx)
-    .await?;
+    let mut map = HashMap::with_capacity(specs.len());
+    for row in unlocked_rows {
+        let record = bucket_row_to_record(&row);
+        map.insert(record.bucket_key.clone(), record);
+    }
 
-    for spec in specs.iter().skip(1) {
+    let mut now = pg_budget_clock_now(tx).await?;
+
+    if map.len() < specs.len() {
+        let missing: Vec<&BucketSpec> = specs
+            .iter()
+            .filter(|spec| !map.contains_key(&spec.bucket_key))
+            .collect();
+        let global_missing = missing
+            .iter()
+            .any(|spec| spec.level == BudgetScopeLevel::Global);
+        let tenant_missing = missing
+            .iter()
+            .any(|spec| spec.level != BudgetScopeLevel::Global);
+        if global_missing {
+            sqlx::query("SELECT pg_advisory_xact_lock($1, 0)")
+                .bind(BUDGET_COLD_BUCKET_ADVISORY_LOCK_NS)
+                .execute(&mut **tx)
+                .await?;
+        }
+        if tenant_missing {
+            sqlx::query("SELECT pg_advisory_xact_lock($1, $2)")
+                .bind(BUDGET_COLD_BUCKET_ADVISORY_LOCK_NS)
+                .bind(tenant_ks_advisory_key(tenant_id))
+                .execute(&mut **tx)
+                .await?;
+        }
+
+        let mut m_keys = Vec::with_capacity(missing.len());
+        let mut m_tenants = Vec::with_capacity(missing.len());
+        let mut m_ranks = Vec::with_capacity(missing.len());
+        let mut m_levels = Vec::with_capacity(missing.len());
+        let mut m_scope_keys = Vec::with_capacity(missing.len());
+        for spec in missing {
+            m_keys.push(spec.bucket_key.clone());
+            m_tenants.push(spec.tenant_id);
+            m_ranks.push(spec.rank);
+            m_levels.push(spec.level.as_str().to_string());
+            m_scope_keys.push(spec.scope_key.clone());
+            map.insert(
+                spec.bucket_key.clone(),
+                BudgetBucketRecord {
+                    bucket_key: spec.bucket_key.clone(),
+                    tenant_id: spec.tenant_id,
+                    scope_rank: spec.rank,
+                    scope_level: spec.level.as_str().to_string(),
+                    scope_key: spec.scope_key.clone(),
+                    reserved_tokens: 0,
+                    settled_tokens: 0,
+                    reserved_cost_microusd: 0,
+                    settled_cost_microusd: 0,
+                    rate_window_started_at: DateTime::UNIX_EPOCH,
+                    window_requests: 0,
+                    window_tokens: 0,
+                    created_at: now,
+                    updated_at: now,
+                },
+            );
+        }
+
         sqlx::query(
-            "INSERT INTO budget_buckets (bucket_key, tenant_id, scope_rank, scope_level, scope_key)
-             VALUES ($1, $2, $3, $4, $5)
+            "INSERT INTO budget_buckets (
+                 bucket_key, tenant_id, scope_rank, scope_level, scope_key,
+                 rate_window_started_at, created_at, updated_at
+             )
+             SELECT u.bucket_key, u.tenant_id, u.scope_rank, u.scope_level, u.scope_key,
+                    TIMESTAMPTZ 'epoch', $6, $6
+             FROM UNNEST($1::text[], $2::uuid[], $3::smallint[], $4::text[], $5::text[])
+                  AS u(bucket_key, tenant_id, scope_rank, scope_level, scope_key)
+             ORDER BY u.scope_rank ASC, u.bucket_key ASC
              ON CONFLICT (bucket_key) DO NOTHING",
         )
-        .bind(&spec.bucket_key)
-        .bind(spec.tenant_id)
-        .bind(spec.rank)
-        .bind(spec.level.as_str())
-        .bind(&spec.scope_key)
+        .bind(&m_keys)
+        .bind(&m_tenants)
+        .bind(&m_ranks)
+        .bind(&m_levels)
+        .bind(&m_scope_keys)
+        .bind(now)
         .execute(&mut **tx)
         .await?;
     }
 
-    let keys: Vec<String> = specs.iter().map(|spec| spec.bucket_key.clone()).collect();
-    let rows = sqlx::query(
-        "SELECT bucket_key, tenant_id, scope_rank, scope_level, scope_key,
-                reserved_tokens, settled_tokens, reserved_cost_microusd, settled_cost_microusd,
-                rate_window_started_at, window_requests, window_tokens, created_at, updated_at
-         FROM budget_buckets
-         WHERE bucket_key = ANY($1)
-         ORDER BY scope_rank ASC, bucket_key ASC
-         FOR UPDATE",
+    // Layer 3: Canonical `(scope_rank ASC, bucket_key ASC)` `FOR NO KEY UPDATE` pass covering:
+    //   1) all policied specs, AND
+    //   2) any unpolicied specs whose 60s window anchor needs rotation (`elapsed >= 60s`).
+    // Why `FOR NO KEY UPDATE` instead of `FOR UPDATE`:
+    //   `budget_bucket_stripes.bucket_key` has an FK `REFERENCES budget_buckets(bucket_key)`.
+    //   First-time stripe inserts acquire `FOR KEY SHARE` on parent `budget_buckets`, which
+    //   is 100% compatible with `FOR NO KEY UPDATE` (preventing FK deadlocks when one tx
+    //   rotates `global` while another tx holds `tenant` and inserts a new `global` stripe),
+    //   while `FOR NO KEY UPDATE` still mutually serializes all bucket writers!
+    // Why `SAVEPOINT` re-check of skipped unpolicied buckets:
+    //   If waiting on a lower-rank policied lock (e.g. `tenant`) crosses an earlier-rank
+    //   unpolicied bucket's 60s window boundary (e.g. `global` from `12:00:59` to `12:01:01`),
+    //   we roll back to `sp_prepare_policy_buckets` (releasing `tenant`) and re-acquire
+    //   `[global, tenant]` in strict canonical `(scope_rank ASC, bucket_key ASC)` order.
+    loop {
+        let mut keys_to_lock = Vec::new();
+        let mut skipped_unpolicied_keys = Vec::new();
+        for spec in specs {
+            let is_policied = policies
+                .get(&spec.bucket_key)
+                .is_some_and(|policy| policy.enabled);
+            if is_policied {
+                keys_to_lock.push(spec.bucket_key.clone());
+            } else if rotate_unpolicied_windows {
+                let needs_rot = map.get(&spec.bucket_key).is_none_or(|b| {
+                    now < b.rate_window_started_at
+                        || (now - b.rate_window_started_at).num_seconds()
+                            >= BUDGET_RATE_WINDOW_SECONDS
+                });
+                if needs_rot {
+                    keys_to_lock.push(spec.bucket_key.clone());
+                } else {
+                    skipped_unpolicied_keys.push(spec.bucket_key.clone());
+                }
+            }
+        }
+
+        if keys_to_lock.is_empty() {
+            break;
+        }
+
+        sqlx::query("SAVEPOINT sp_prepare_policy_buckets")
+            .execute(&mut **tx)
+            .await?;
+
+        let locked_rows = sqlx::query(
+            "SELECT bucket_key, tenant_id, scope_rank, scope_level, scope_key,
+                    reserved_tokens, settled_tokens, reserved_cost_microusd, settled_cost_microusd,
+                    rate_window_started_at, window_requests, window_tokens, created_at, updated_at
+             FROM budget_buckets
+             WHERE bucket_key = ANY($1)
+             ORDER BY scope_rank ASC, bucket_key ASC
+             FOR NO KEY UPDATE",
+        )
+        .bind(&keys_to_lock)
+        .fetch_all(&mut **tx)
+        .await?;
+        if locked_rows.len() != keys_to_lock.len() {
+            sqlx::query("RELEASE SAVEPOINT sp_prepare_policy_buckets")
+                .execute(&mut **tx)
+                .await?;
+            return Err(BudgetLedgerError::internal(format!(
+                "failed to lock required budget buckets (expected {}, locked {})",
+                keys_to_lock.len(),
+                locked_rows.len()
+            )));
+        }
+
+        // Re-evaluate wall clock AFTER waiting for `FOR NO KEY UPDATE` locks.
+        now = pg_budget_clock_now(tx).await?;
+
+        if !skipped_unpolicied_keys.is_empty() {
+            let refreshed_skipped = sqlx::query(
+                "SELECT b.bucket_key, b.tenant_id, b.scope_rank, b.scope_level, b.scope_key,
+                        LEAST(GREATEST(b.reserved_tokens::numeric + COALESCE(s.reserved_tokens, 0), 0::numeric), 9223372036854775807::numeric)::bigint AS reserved_tokens,
+                        LEAST(GREATEST(b.settled_tokens::numeric + COALESCE(s.settled_tokens, 0), 0::numeric), 9223372036854775807::numeric)::bigint AS settled_tokens,
+                        LEAST(GREATEST(b.reserved_cost_microusd::numeric + COALESCE(s.reserved_cost_microusd, 0), 0::numeric), 9223372036854775807::numeric)::bigint AS reserved_cost_microusd,
+                        LEAST(GREATEST(b.settled_cost_microusd::numeric + COALESCE(s.settled_cost_microusd, 0), 0::numeric), 9223372036854775807::numeric)::bigint AS settled_cost_microusd,
+                        b.rate_window_started_at,
+                        LEAST(GREATEST(b.window_requests::numeric + COALESCE(s.active_window_requests, 0), 0::numeric), 9223372036854775807::numeric)::bigint AS window_requests,
+                        LEAST(GREATEST(b.window_tokens::numeric + COALESCE(s.active_window_tokens, 0), 0::numeric), 9223372036854775807::numeric)::bigint AS window_tokens,
+                        b.created_at,
+                        GREATEST(b.updated_at, COALESCE(s.updated_at, b.updated_at)) AS updated_at
+                 FROM budget_buckets b
+                 LEFT JOIN LATERAL (
+                     SELECT SUM(s.reserved_tokens) AS reserved_tokens,
+                            SUM(s.settled_tokens) AS settled_tokens,
+                            SUM(s.reserved_cost_microusd) AS reserved_cost_microusd,
+                            SUM(s.settled_cost_microusd) AS settled_cost_microusd,
+                            SUM(s.window_requests) FILTER (WHERE s.window_started_at = b.rate_window_started_at) AS active_window_requests,
+                            SUM(s.window_tokens) FILTER (WHERE s.window_started_at = b.rate_window_started_at) AS active_window_tokens,
+                            MAX(s.updated_at) AS updated_at
+                     FROM budget_bucket_stripes s
+                     WHERE s.bucket_key = b.bucket_key
+                 ) s ON TRUE
+                 WHERE b.bucket_key = ANY($1)",
+            )
+            .bind(&skipped_unpolicied_keys)
+            .fetch_all(&mut **tx)
+            .await?;
+
+            let mut any_skipped_now_expired = false;
+            for srow in refreshed_skipped {
+                let srec = bucket_row_to_record(&srow);
+                let expired = now < srec.rate_window_started_at
+                    || (now - srec.rate_window_started_at).num_seconds()
+                        >= BUDGET_RATE_WINDOW_SECONDS;
+                if expired {
+                    any_skipped_now_expired = true;
+                }
+                map.insert(srec.bucket_key.clone(), srec);
+            }
+
+            if any_skipped_now_expired {
+                sqlx::query("ROLLBACK TO SAVEPOINT sp_prepare_policy_buckets")
+                    .execute(&mut **tx)
+                    .await?;
+                sqlx::query("RELEASE SAVEPOINT sp_prepare_policy_buckets")
+                    .execute(&mut **tx)
+                    .await?;
+                continue;
+            }
+        }
+
+        sqlx::query("RELEASE SAVEPOINT sp_prepare_policy_buckets")
+            .execute(&mut **tx)
+            .await?;
+
+        let mut to_rotate_keys = Vec::new();
+        for row in locked_rows {
+            let locked_record = bucket_row_to_record(&row);
+            let is_policied = policies
+                .get(&locked_record.bucket_key)
+                .is_some_and(|policy| policy.enabled);
+            if is_policied {
+                map.insert(locked_record.bucket_key.clone(), locked_record);
+            } else {
+                let expired = now < locked_record.rate_window_started_at
+                    || (now - locked_record.rate_window_started_at).num_seconds()
+                        >= BUDGET_RATE_WINDOW_SECONDS;
+                let active_start = if expired {
+                    to_rotate_keys.push(locked_record.bucket_key.clone());
+                    now
+                } else {
+                    locked_record.rate_window_started_at
+                };
+                if let Some(entry) = map.get_mut(&locked_record.bucket_key) {
+                    entry.rate_window_started_at = active_start;
+                    if expired {
+                        entry.window_requests = 0;
+                        entry.window_tokens = 0;
+                    }
+                }
+            }
+        }
+
+        if !to_rotate_keys.is_empty() {
+            sqlx::query(
+                "UPDATE budget_buckets
+                 SET rate_window_started_at = $2,
+                     window_requests = 0,
+                     window_tokens = 0,
+                     updated_at = $2
+                 WHERE bucket_key = ANY($1)",
+            )
+            .bind(&to_rotate_keys)
+            .bind(now)
+            .execute(&mut **tx)
+            .await?;
+        }
+        break;
+    }
+
+    Ok((policied_specs, unpolicied_specs, map, now))
+}
+
+struct PoliciedBucketUpdate {
+    bucket_key: String,
+    reserved_tokens: i64,
+    settled_tokens: i64,
+    reserved_cost_microusd: i64,
+    settled_cost_microusd: i64,
+    rate_window_started_at: DateTime<Utc>,
+    window_requests: i64,
+    window_tokens: i64,
+}
+
+async fn batch_update_policied_buckets_pg(
+    tx: &mut Transaction<'_, Postgres>,
+    updates: &[PoliciedBucketUpdate],
+    now: DateTime<Utc>,
+) -> Result<(), BudgetLedgerError> {
+    if updates.is_empty() {
+        return Ok(());
+    }
+    let mut keys = Vec::with_capacity(updates.len());
+    let mut res_toks = Vec::with_capacity(updates.len());
+    let mut set_toks = Vec::with_capacity(updates.len());
+    let mut res_costs = Vec::with_capacity(updates.len());
+    let mut set_costs = Vec::with_capacity(updates.len());
+    let mut win_starts = Vec::with_capacity(updates.len());
+    let mut win_reqs = Vec::with_capacity(updates.len());
+    let mut win_toks = Vec::with_capacity(updates.len());
+    for u in updates {
+        keys.push(u.bucket_key.clone());
+        res_toks.push(u.reserved_tokens);
+        set_toks.push(u.settled_tokens);
+        res_costs.push(u.reserved_cost_microusd);
+        set_costs.push(u.settled_cost_microusd);
+        win_starts.push(u.rate_window_started_at);
+        win_reqs.push(u.window_requests);
+        win_toks.push(u.window_tokens);
+    }
+    sqlx::query(
+        "UPDATE budget_buckets AS b
+         SET reserved_tokens = u.reserved_tokens,
+             settled_tokens = u.settled_tokens,
+             reserved_cost_microusd = u.reserved_cost_microusd,
+             settled_cost_microusd = u.settled_cost_microusd,
+             rate_window_started_at = u.rate_window_started_at,
+             window_requests = u.window_requests,
+             window_tokens = u.window_tokens,
+             updated_at = $9
+         FROM UNNEST(
+             $1::text[],
+             $2::bigint[],
+             $3::bigint[],
+             $4::bigint[],
+             $5::bigint[],
+             $6::timestamptz[],
+             $7::bigint[],
+             $8::bigint[]
+         ) AS u(
+             bucket_key,
+             reserved_tokens,
+             settled_tokens,
+             reserved_cost_microusd,
+             settled_cost_microusd,
+             rate_window_started_at,
+             window_requests,
+             window_tokens
+         )
+         WHERE b.bucket_key = u.bucket_key",
     )
     .bind(&keys)
+    .bind(&res_toks)
+    .bind(&set_toks)
+    .bind(&res_costs)
+    .bind(&set_costs)
+    .bind(&win_starts)
+    .bind(&win_reqs)
+    .bind(&win_toks)
+    .bind(now)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+struct UnpoliciedStripeWindowDelta {
+    window_started_at: DateTime<Utc>,
+    window_requests: i64,
+    window_tokens: i64,
+}
+
+async fn batch_upsert_unpolicied_stripes_pg(
+    tx: &mut Transaction<'_, Postgres>,
+    unpolicied_specs: &[&BucketSpec],
+    stripe_idx: i16,
+    reserved_tokens_delta: i64,
+    settled_tokens_delta: i64,
+    reserved_cost_delta: i64,
+    settled_cost_delta: i64,
+    per_bucket_windows: &[UnpoliciedStripeWindowDelta],
+    now: DateTime<Utc>,
+) -> Result<(), BudgetLedgerError> {
+    let any_win_delta = per_bucket_windows
+        .iter()
+        .any(|w| w.window_requests != 0 || w.window_tokens != 0);
+    if unpolicied_specs.is_empty()
+        || (reserved_tokens_delta == 0
+            && settled_tokens_delta == 0
+            && reserved_cost_delta == 0
+            && settled_cost_delta == 0
+            && !any_win_delta)
+    {
+        return Ok(());
+    }
+    debug_assert_eq!(unpolicied_specs.len(), per_bucket_windows.len());
+    let mut keys = Vec::with_capacity(unpolicied_specs.len());
+    let mut tenants = Vec::with_capacity(unpolicied_specs.len());
+    let mut ranks = Vec::with_capacity(unpolicied_specs.len());
+    let mut win_starts = Vec::with_capacity(unpolicied_specs.len());
+    let mut win_reqs = Vec::with_capacity(unpolicied_specs.len());
+    let mut win_toks = Vec::with_capacity(unpolicied_specs.len());
+    for (spec, win) in unpolicied_specs.iter().zip(per_bucket_windows.iter()) {
+        keys.push(spec.bucket_key.clone());
+        tenants.push(spec.tenant_id);
+        ranks.push(spec.rank);
+        win_starts.push(if win.window_requests == 0 && win.window_tokens == 0 {
+            DateTime::UNIX_EPOCH
+        } else {
+            win.window_started_at
+        });
+        win_reqs.push(win.window_requests);
+        win_toks.push(win.window_tokens);
+    }
+    let res = sqlx::query(
+        "INSERT INTO budget_bucket_stripes (
+             bucket_key, stripe_idx, tenant_id,
+             reserved_tokens, settled_tokens,
+             reserved_cost_microusd, settled_cost_microusd,
+             window_started_at, window_requests, window_tokens,
+             updated_at
+         )
+         SELECT u.bucket_key, $7, u.tenant_id, $8, $9, $10, $11,
+                u.window_started_at, u.window_requests, u.window_tokens, $12
+         FROM UNNEST($1::text[], $2::uuid[], $3::smallint[], $4::timestamptz[], $5::bigint[], $6::bigint[])
+              AS u(bucket_key, tenant_id, scope_rank, window_started_at, window_requests, window_tokens)
+         ORDER BY u.scope_rank ASC, u.bucket_key ASC
+         ON CONFLICT (bucket_key, stripe_idx) DO UPDATE SET
+             reserved_tokens = budget_bucket_stripes.reserved_tokens + EXCLUDED.reserved_tokens,
+             settled_tokens = budget_bucket_stripes.settled_tokens + EXCLUDED.settled_tokens,
+             reserved_cost_microusd = budget_bucket_stripes.reserved_cost_microusd + EXCLUDED.reserved_cost_microusd,
+             settled_cost_microusd = budget_bucket_stripes.settled_cost_microusd + EXCLUDED.settled_cost_microusd,
+             window_requests = CASE
+                 WHEN EXCLUDED.window_requests = 0 AND EXCLUDED.window_tokens = 0
+                     THEN budget_bucket_stripes.window_requests
+                 WHEN budget_bucket_stripes.window_started_at = EXCLUDED.window_started_at
+                     THEN budget_bucket_stripes.window_requests + EXCLUDED.window_requests
+                 WHEN budget_bucket_stripes.window_started_at < EXCLUDED.window_started_at
+                     THEN EXCLUDED.window_requests
+                 ELSE budget_bucket_stripes.window_requests
+             END,
+             window_tokens = CASE
+                 WHEN EXCLUDED.window_requests = 0 AND EXCLUDED.window_tokens = 0
+                     THEN budget_bucket_stripes.window_tokens
+                 WHEN budget_bucket_stripes.window_started_at = EXCLUDED.window_started_at
+                     THEN budget_bucket_stripes.window_tokens + EXCLUDED.window_tokens
+                 WHEN budget_bucket_stripes.window_started_at < EXCLUDED.window_started_at
+                     THEN EXCLUDED.window_tokens
+                 ELSE budget_bucket_stripes.window_tokens
+             END,
+             window_started_at = CASE
+                 WHEN EXCLUDED.window_requests = 0 AND EXCLUDED.window_tokens = 0
+                     THEN budget_bucket_stripes.window_started_at
+                 ELSE GREATEST(budget_bucket_stripes.window_started_at, EXCLUDED.window_started_at)
+             END,
+             updated_at = EXCLUDED.updated_at",
+    )
+    .bind(&keys)
+    .bind(&tenants)
+    .bind(&ranks)
+    .bind(&win_starts)
+    .bind(&win_reqs)
+    .bind(&win_toks)
+    .bind(stripe_idx)
+    .bind(reserved_tokens_delta)
+    .bind(settled_tokens_delta)
+    .bind(reserved_cost_delta)
+    .bind(settled_cost_delta)
+    .bind(now)
+    .execute(&mut **tx)
+    .await;
+
+    match res {
+        Ok(_) => Ok(()),
+        Err(sqlx::Error::Database(db_err)) if db_err.code().as_deref() == Some("22003") => {
+            Err(BudgetLedgerError::bad_request(
+                "INVALID_REQUEST",
+                "bucket_counter_overflow",
+                "striped budget counter would overflow i64",
+            ))
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// Atomically drains and folds all 16 stripes for `spec.bucket_key` into `budget_buckets`
+/// (including cumulative counters AND active-window `window_requests` / `window_tokens`
+/// matching parent `budget_buckets.rate_window_started_at`).
+/// Must be called while holding exclusive `pg_advisory_xact_lock(BUDGET_POLICY_ADVISORY_LOCK_NS, key)`
+/// BEFORE inserting/updating `budget_policies`.
+async fn fold_bucket_stripes_into_parent_pg(
+    tx: &mut Transaction<'_, Postgres>,
+    spec: &BucketSpec,
+    now: DateTime<Utc>,
+) -> Result<(), BudgetLedgerError> {
+    sqlx::query(
+        "INSERT INTO budget_buckets (
+             bucket_key, tenant_id, scope_rank, scope_level, scope_key,
+             rate_window_started_at, created_at, updated_at
+         )
+         VALUES ($1, $2, $3, $4, $5, TIMESTAMPTZ 'epoch', $6, $6)
+         ON CONFLICT (bucket_key) DO NOTHING",
+    )
+    .bind(&spec.bucket_key)
+    .bind(spec.tenant_id)
+    .bind(spec.rank)
+    .bind(spec.level.as_str())
+    .bind(&spec.scope_key)
+    .bind(now)
+    .execute(&mut **tx)
+    .await?;
+
+    let base_row = sqlx::query(
+        "SELECT reserved_tokens, settled_tokens, reserved_cost_microusd, settled_cost_microusd,
+                rate_window_started_at, window_requests, window_tokens
+         FROM budget_buckets
+         WHERE bucket_key = $1
+         FOR NO KEY UPDATE",
+    )
+    .bind(&spec.bucket_key)
+    .fetch_one(&mut **tx)
+    .await?;
+    let base = BucketCounterDelta {
+        reserved_tokens: base_row.get("reserved_tokens"),
+        settled_tokens: base_row.get("settled_tokens"),
+        reserved_cost_microusd: base_row.get("reserved_cost_microusd"),
+        settled_cost_microusd: base_row.get("settled_cost_microusd"),
+        window_started_at: base_row.get("rate_window_started_at"),
+        window_requests: base_row.get("window_requests"),
+        window_tokens: base_row.get("window_tokens"),
+    };
+
+    let stripe_rows = sqlx::query(
+        "DELETE FROM budget_bucket_stripes
+         WHERE bucket_key = $1
+         RETURNING reserved_tokens, settled_tokens, reserved_cost_microusd, settled_cost_microusd,
+                   window_started_at, window_requests, window_tokens",
+    )
+    .bind(&spec.bucket_key)
     .fetch_all(&mut **tx)
     .await?;
 
-    let mut map = HashMap::with_capacity(rows.len());
-    for row in rows {
-        let record = bucket_row_to_record(&row);
-        map.insert(record.bucket_key.clone(), record);
+    if !stripe_rows.is_empty() {
+        let deltas: Vec<BucketCounterDelta> = stripe_rows
+            .iter()
+            .map(|row| BucketCounterDelta {
+                reserved_tokens: row.get("reserved_tokens"),
+                settled_tokens: row.get("settled_tokens"),
+                reserved_cost_microusd: row.get("reserved_cost_microusd"),
+                settled_cost_microusd: row.get("settled_cost_microusd"),
+                window_started_at: row.get("window_started_at"),
+                window_requests: row.get("window_requests"),
+                window_tokens: row.get("window_tokens"),
+            })
+            .collect();
+        let folded = fold_stripes_into_bucket_counters(base, &deltas)?;
+        sqlx::query(
+            "UPDATE budget_buckets
+             SET reserved_tokens = $2,
+                 settled_tokens = $3,
+                 reserved_cost_microusd = $4,
+                 settled_cost_microusd = $5,
+                 rate_window_started_at = $6,
+                 window_requests = $7,
+                 window_tokens = $8,
+                 updated_at = $9
+             WHERE bucket_key = $1",
+        )
+        .bind(&spec.bucket_key)
+        .bind(folded.reserved_tokens)
+        .bind(folded.settled_tokens)
+        .bind(folded.reserved_cost_microusd)
+        .bind(folded.settled_cost_microusd)
+        .bind(folded.window_started_at)
+        .bind(folded.window_requests)
+        .bind(folded.window_tokens)
+        .bind(now)
+        .execute(&mut **tx)
+        .await?;
     }
-    if map.len() != specs.len() {
-        return Err(BudgetLedgerError::internal(format!(
-            "failed to lock all required budget buckets (expected {}, locked {})",
-            specs.len(),
-            map.len()
-        )));
-    }
-    Ok(map)
+    Ok(())
 }
 
 /// Conservative lease reaper: transitions expired `reserved`/`dispatched` leases to
@@ -1586,9 +2416,7 @@ async fn reap_expired_reservations_standalone_pg(
 ) -> Result<(), BudgetLedgerError> {
     let mut reap_tx = pool.begin().await?;
     bind_tx_tenant_context_pg(&mut reap_tx, tenant_id, false).await?;
-    let now: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
-        .fetch_one(&mut *reap_tx)
-        .await?;
+    let now = pg_budget_clock_now(&mut reap_tx).await?;
     reap_expired_reservations_conservative_pg(&mut reap_tx, tenant_id, now).await?;
     reap_tx.commit().await?;
     Ok(())
@@ -1632,7 +2460,7 @@ fn ensure_memory_buckets(
                 settled_tokens: 0,
                 reserved_cost_microusd: 0,
                 settled_cost_microusd: 0,
-                rate_window_started_at: now,
+                rate_window_started_at: DateTime::UNIX_EPOCH,
                 window_requests: 0,
                 window_tokens: 0,
                 created_at: now,
@@ -1880,20 +2708,14 @@ impl AppState {
 
         let mut tx = pool.begin().await?;
         bind_tx_tenant_context_pg(&mut tx, input.tenant_id, false).await?;
-        acquire_kill_switch_read_locks_pg(&mut tx, input.tenant_id).await?;
-
-        // Acquire bucket locks strictly in global -> tenant -> agent -> session -> run order
-        // before checking idempotency so two simultaneous first-time callers with the same
-        // idempotency_key serialize cleanly with zero unique-violation races or deadlocks.
-        let buckets = lock_buckets_in_order_pg(&mut tx, specs).await?;
-        let now: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
-            .fetch_one(&mut *tx)
-            .await?;
+        // Single-RTT acquisition of shared kill-switch locks, shared policy-fold locks, and
+        // targeted per-`(tenant_id, idempotency_key)` serialization lock so simultaneous
+        // duplicate retries serialize cleanly without locking `'global'` across unrelated callers.
+        acquire_reserve_advisory_locks_pg(&mut tx, input.tenant_id, &input.idempotency_key).await?;
 
         if let Some(existing_row) = sqlx::query(
             "SELECT * FROM budget_reservations
-             WHERE tenant_id = $1 AND idempotency_key = $2
-             FOR UPDATE",
+             WHERE tenant_id = $1 AND idempotency_key = $2",
         )
         .bind(input.tenant_id)
         .bind(&input.idempotency_key)
@@ -1958,22 +2780,10 @@ impl AppState {
             ));
         }
 
-        let bucket_keys: Vec<String> = specs.iter().map(|s| s.bucket_key.clone()).collect();
-        let policy_rows = sqlx::query(
-            "SELECT bucket_key, tenant_id, scope_rank, scope_level, scope_key,
-                    max_tokens, max_cost_microusd, max_rpm, max_tpm, enabled,
-                    updated_by, created_at, updated_at
-             FROM budget_policies
-             WHERE bucket_key = ANY($1) AND enabled = TRUE",
-        )
-        .bind(&bucket_keys)
-        .fetch_all(&mut *tx)
-        .await?;
-        let mut policies = HashMap::with_capacity(policy_rows.len());
-        for row in policy_rows {
-            let record = policy_row_to_record(&row);
-            policies.insert(record.bucket_key.clone(), record);
-        }
+        let policies = load_enabled_policies_pg(&mut tx, specs).await?;
+        let (policied_specs, unpolicied_specs, buckets, now) =
+            prepare_policy_aware_buckets_pg(&mut tx, input.tenant_id, specs, &policies, true)
+                .await?;
 
         let (windows, effective_limits) = check_policies_and_build_limits(
             specs,
@@ -2036,28 +2846,45 @@ impl AppState {
         .execute(&mut *tx)
         .await?;
 
-        for spec in specs {
+        let mut policied_updates = Vec::with_capacity(policied_specs.len());
+        for spec in &policied_specs {
+            let bucket = &buckets[&spec.bucket_key];
             let window = windows[&spec.bucket_key];
-            sqlx::query(
-                "UPDATE budget_buckets
-                 SET reserved_tokens = reserved_tokens + $2,
-                     reserved_cost_microusd = reserved_cost_microusd + $3,
-                     rate_window_started_at = $4,
-                     window_requests = $5,
-                     window_tokens = $6,
-                     updated_at = $7
-                 WHERE bucket_key = $1",
-            )
-            .bind(&spec.bucket_key)
-            .bind(input.reserved_tokens)
-            .bind(input.reserved_cost_microusd)
-            .bind(window.started_at)
-            .bind(window.requests + 1)
-            .bind(window.tokens + input.reserved_tokens)
-            .bind(now)
-            .execute(&mut *tx)
-            .await?;
+            policied_updates.push(PoliciedBucketUpdate {
+                bucket_key: spec.bucket_key.clone(),
+                reserved_tokens: bucket.reserved_tokens + input.reserved_tokens,
+                settled_tokens: bucket.settled_tokens,
+                reserved_cost_microusd: bucket.reserved_cost_microusd
+                    + input.reserved_cost_microusd,
+                settled_cost_microusd: bucket.settled_cost_microusd,
+                rate_window_started_at: window.started_at,
+                window_requests: window.requests + 1,
+                window_tokens: window.tokens + input.reserved_tokens,
+            });
         }
+        batch_update_policied_buckets_pg(&mut tx, &policied_updates, now).await?;
+
+        let stripe_idx = reservation_stripe_index(input.tenant_id, reservation_id);
+        let stripe_windows: Vec<UnpoliciedStripeWindowDelta> = unpolicied_specs
+            .iter()
+            .map(|spec| UnpoliciedStripeWindowDelta {
+                window_started_at: buckets[&spec.bucket_key].rate_window_started_at,
+                window_requests: 1,
+                window_tokens: input.reserved_tokens,
+            })
+            .collect();
+        batch_upsert_unpolicied_stripes_pg(
+            &mut tx,
+            &unpolicied_specs,
+            stripe_idx,
+            input.reserved_tokens,
+            0,
+            input.reserved_cost_microusd,
+            0,
+            &stripe_windows,
+            now,
+        )
+        .await?;
 
         tx.commit().await?;
 
@@ -2823,9 +3650,10 @@ impl AppState {
         let auth_tenant_id = caller.tenant_id;
         let mut tx = pool.begin().await?;
         bind_tx_tenant_context_pg(&mut tx, auth_tenant_id, false).await?;
+        acquire_policy_read_locks_pg(&mut tx, auth_tenant_id).await?;
 
         // Step 1: Read immutable scope keys without locking budget_reservations so we strictly
-        // obey the global -> tenant -> agent -> session -> run -> budget_reservations lock DAG.
+        // obey the policied budget_buckets -> budget_reservations lock DAG.
         let Some(scope_row) = sqlx::query(
             "SELECT agent_id, session_id, run_id
              FROM budget_reservations
@@ -2845,8 +3673,11 @@ impl AppState {
         };
         let specs = ordered_bucket_specs(auth_tenant_id, &scope);
 
-        // Step 2: Lock buckets in strict canonical rank order.
-        let buckets = lock_buckets_in_order_pg(&mut tx, &specs).await?;
+        // Step 2: Lock ONLY policied buckets in strict canonical rank order (unpolicied buckets stay unlocked!).
+        let policies = load_enabled_policies_pg(&mut tx, &specs).await?;
+        let (policied_specs, unpolicied_specs, buckets, _) =
+            prepare_policy_aware_buckets_pg(&mut tx, auth_tenant_id, &specs, &policies, false)
+                .await?;
 
         // Step 3: Lock the reservation row itself.
         let Some(row) = sqlx::query(
@@ -2862,9 +3693,7 @@ impl AppState {
             return Err(BudgetLedgerError::not_found("budget reservation not found"));
         };
         // Evaluate real PG wall clock AFTER acquiring bucket + reservation locks.
-        let now: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
-            .fetch_one(&mut *tx)
-            .await?;
+        let now = pg_budget_clock_now(&mut tx).await?;
         let mut record = reservation_row_to_record(&row);
 
         // Step 4: Conservatively mark expired if past lease TTL without release.
@@ -2988,7 +3817,7 @@ impl AppState {
         let released_tokens = (record.reserved_tokens - actual_total_tokens).max(0);
         let released_cost = (record.reserved_cost_microusd - actual.actual_cost_microusd).max(0);
 
-        let mut pg_bucket_updates = Vec::with_capacity(specs.len());
+        let mut policied_updates = Vec::with_capacity(policied_specs.len());
         for spec in &specs {
             let bucket = &buckets[&spec.bucket_key];
             let new_reserved_tokens = (bucket.reserved_tokens - record.reserved_tokens).max(0);
@@ -3030,79 +3859,101 @@ impl AppState {
                     ));
                 }
             };
-            let (new_window_requests, new_window_tokens) =
-                if record.created_at >= bucket.rate_window_started_at {
-                    if outcome.is_explicit_unbilled_release() {
-                        (
-                            (bucket.window_requests - 1).max(0),
-                            (bucket.window_tokens - record.reserved_tokens).max(0),
-                        )
+            if policies
+                .get(&spec.bucket_key)
+                .is_some_and(|policy| policy.enabled)
+            {
+                let (new_window_requests, new_window_tokens) =
+                    if record.created_at >= bucket.rate_window_started_at {
+                        if outcome.is_explicit_unbilled_release() {
+                            (
+                                (bucket.window_requests - 1).max(0),
+                                (bucket.window_tokens - record.reserved_tokens).max(0),
+                            )
+                        } else {
+                            let adjusted = (i128::from(bucket.window_tokens)
+                                - i128::from(record.reserved_tokens)
+                                + i128::from(actual_total_tokens))
+                            .max(0);
+                            let checked_window_tokens = match i64::try_from(adjusted) {
+                                Ok(v) => v,
+                                Err(_) => {
+                                    tx.commit().await?;
+                                    return Err(BudgetLedgerError::bad_request(
+                                        "INVALID_REQUEST",
+                                        "bucket_counter_overflow",
+                                        format!(
+                                            "{} window token counter would overflow",
+                                            spec.level.as_str()
+                                        ),
+                                    ));
+                                }
+                            };
+                            (bucket.window_requests, checked_window_tokens)
+                        }
                     } else {
-                        let adjusted = (i128::from(bucket.window_tokens)
-                            - i128::from(record.reserved_tokens)
-                            + i128::from(actual_total_tokens))
-                        .max(0);
-                        let checked_window_tokens = match i64::try_from(adjusted) {
-                            Ok(v) => v,
-                            Err(_) => {
-                                tx.commit().await?;
-                                return Err(BudgetLedgerError::bad_request(
-                                    "INVALID_REQUEST",
-                                    "bucket_counter_overflow",
-                                    format!(
-                                        "{} window token counter would overflow",
-                                        spec.level.as_str()
-                                    ),
-                                ));
-                            }
-                        };
-                        (bucket.window_requests, checked_window_tokens)
-                    }
-                } else {
-                    (bucket.window_requests, bucket.window_tokens)
-                };
-            pg_bucket_updates.push((
-                &spec.bucket_key,
-                new_reserved_tokens,
-                new_reserved_cost,
-                new_settled_tokens,
-                new_settled_cost,
-                new_window_requests,
-                new_window_tokens,
-            ));
+                        (bucket.window_requests, bucket.window_tokens)
+                    };
+                policied_updates.push(PoliciedBucketUpdate {
+                    bucket_key: spec.bucket_key.clone(),
+                    reserved_tokens: new_reserved_tokens,
+                    settled_tokens: new_settled_tokens,
+                    reserved_cost_microusd: new_reserved_cost,
+                    settled_cost_microusd: new_settled_cost,
+                    rate_window_started_at: bucket.rate_window_started_at,
+                    window_requests: new_window_requests,
+                    window_tokens: new_window_tokens,
+                });
+            }
         }
 
-        for (
-            bucket_key,
-            new_reserved_tokens,
-            new_reserved_cost,
-            new_settled_tokens,
-            new_settled_cost,
-            new_window_requests,
-            new_window_tokens,
-        ) in pg_bucket_updates
+        batch_update_policied_buckets_pg(&mut tx, &policied_updates, now).await?;
+
+        let stripe_idx = reservation_stripe_index(record.tenant_id, record.id);
+        let (active_req_delta, active_tok_delta) = if outcome.is_explicit_unbilled_release() {
+            (-1, -record.reserved_tokens)
+        } else {
+            (0, actual_total_tokens - record.reserved_tokens)
+        };
+        let stripe_windows: Vec<UnpoliciedStripeWindowDelta> = unpolicied_specs
+            .iter()
+            .map(|spec| {
+                let parent_win_start = buckets[&spec.bucket_key].rate_window_started_at;
+                let in_active_window = now >= parent_win_start
+                    && (now - parent_win_start).num_seconds() < BUDGET_RATE_WINDOW_SECONDS
+                    && record.created_at >= parent_win_start;
+                if in_active_window {
+                    UnpoliciedStripeWindowDelta {
+                        window_started_at: parent_win_start,
+                        window_requests: active_req_delta,
+                        window_tokens: active_tok_delta,
+                    }
+                } else {
+                    UnpoliciedStripeWindowDelta {
+                        window_started_at: DateTime::UNIX_EPOCH,
+                        window_requests: 0,
+                        window_tokens: 0,
+                    }
+                }
+            })
+            .collect();
+        if let Err(err) = batch_upsert_unpolicied_stripes_pg(
+            &mut tx,
+            &unpolicied_specs,
+            stripe_idx,
+            -record.reserved_tokens,
+            actual_total_tokens,
+            -record.reserved_cost_microusd,
+            actual.actual_cost_microusd,
+            &stripe_windows,
+            now,
+        )
+        .await
         {
-            sqlx::query(
-                "UPDATE budget_buckets
-                 SET reserved_tokens = $2,
-                     reserved_cost_microusd = $3,
-                     settled_tokens = $4,
-                     settled_cost_microusd = $5,
-                     window_requests = $6,
-                     window_tokens = $7,
-                     updated_at = $8
-                 WHERE bucket_key = $1",
-            )
-            .bind(bucket_key)
-            .bind(new_reserved_tokens)
-            .bind(new_reserved_cost)
-            .bind(new_settled_tokens)
-            .bind(new_settled_cost)
-            .bind(new_window_requests)
-            .bind(new_window_tokens)
-            .bind(now)
-            .execute(&mut *tx)
-            .await?;
+            if err.reason == "bucket_counter_overflow" {
+                tx.commit().await?;
+            }
+            return Err(err);
         }
 
         let ledger_entry_id = Uuid::new_v4();
@@ -3252,21 +4103,9 @@ impl AppState {
                     spec.level == BudgetScopeLevel::Global && caller.is_platform_admin,
                 )
                 .await?;
-                let now: DateTime<Utc> = sqlx::query_scalar("SELECT NOW()")
-                    .fetch_one(&mut *tx)
-                    .await?;
-                sqlx::query(
-                    "INSERT INTO budget_buckets (bucket_key, tenant_id, scope_rank, scope_level, scope_key)
-                     VALUES ($1, $2, $3, $4, $5)
-                     ON CONFLICT (bucket_key) DO NOTHING",
-                )
-                .bind(&spec.bucket_key)
-                .bind(spec.tenant_id)
-                .bind(spec.rank)
-                .bind(spec.level.as_str())
-                .bind(&spec.scope_key)
-                .execute(&mut *tx)
-                .await?;
+                acquire_policy_write_lock_pg(&mut tx, spec.tenant_id).await?;
+                let now = pg_budget_clock_now(&mut tx).await?;
+                fold_bucket_stripes_into_parent_pg(&mut tx, &spec, now).await?;
 
                 let row = sqlx::query(
                     "INSERT INTO budget_policies (
@@ -3784,18 +4623,34 @@ impl AppState {
                 StoreBackend::Postgres(pool) => {
                     let mut tx = pool.begin().await?;
                     bind_tx_tenant_context_pg(&mut tx, auth_tenant_id, false).await?;
-                    let now: DateTime<Utc> = sqlx::query_scalar("SELECT NOW()")
-                        .fetch_one(&mut *tx)
-                        .await?;
+                    let now = pg_budget_clock_now(&mut tx).await?;
                     reap_expired_reservations_conservative_pg(&mut tx, auth_tenant_id, now).await?;
 
                     let bucket_rows = sqlx::query(
-                        "SELECT bucket_key, tenant_id, scope_rank, scope_level, scope_key,
-                                reserved_tokens, settled_tokens, reserved_cost_microusd, settled_cost_microusd,
-                                rate_window_started_at, window_requests, window_tokens, created_at, updated_at
-                         FROM budget_buckets
-                         WHERE (scope_level = 'global' AND tenant_id IS NULL) OR tenant_id = $1
-                         ORDER BY scope_rank ASC, bucket_key ASC",
+                        "SELECT b.bucket_key, b.tenant_id, b.scope_rank, b.scope_level, b.scope_key,
+                                LEAST(GREATEST(b.reserved_tokens::numeric + COALESCE(s.reserved_tokens, 0), 0::numeric), 9223372036854775807::numeric)::bigint AS reserved_tokens,
+                                LEAST(GREATEST(b.settled_tokens::numeric + COALESCE(s.settled_tokens, 0), 0::numeric), 9223372036854775807::numeric)::bigint AS settled_tokens,
+                                LEAST(GREATEST(b.reserved_cost_microusd::numeric + COALESCE(s.reserved_cost_microusd, 0), 0::numeric), 9223372036854775807::numeric)::bigint AS reserved_cost_microusd,
+                                LEAST(GREATEST(b.settled_cost_microusd::numeric + COALESCE(s.settled_cost_microusd, 0), 0::numeric), 9223372036854775807::numeric)::bigint AS settled_cost_microusd,
+                                b.rate_window_started_at,
+                                LEAST(GREATEST(b.window_requests::numeric + COALESCE(s.active_window_requests, 0), 0::numeric), 9223372036854775807::numeric)::bigint AS window_requests,
+                                LEAST(GREATEST(b.window_tokens::numeric + COALESCE(s.active_window_tokens, 0), 0::numeric), 9223372036854775807::numeric)::bigint AS window_tokens,
+                                b.created_at,
+                                GREATEST(b.updated_at, COALESCE(s.updated_at, b.updated_at)) AS updated_at
+                         FROM budget_buckets b
+                         LEFT JOIN LATERAL (
+                             SELECT SUM(s.reserved_tokens) AS reserved_tokens,
+                                    SUM(s.settled_tokens) AS settled_tokens,
+                                    SUM(s.reserved_cost_microusd) AS reserved_cost_microusd,
+                                    SUM(s.settled_cost_microusd) AS settled_cost_microusd,
+                                    SUM(s.window_requests) FILTER (WHERE s.window_started_at = b.rate_window_started_at) AS active_window_requests,
+                                    SUM(s.window_tokens) FILTER (WHERE s.window_started_at = b.rate_window_started_at) AS active_window_tokens,
+                                    MAX(s.updated_at) AS updated_at
+                             FROM budget_bucket_stripes s
+                             WHERE s.bucket_key = b.bucket_key
+                         ) s ON TRUE
+                         WHERE (b.scope_level = 'global' AND b.tenant_id IS NULL) OR b.tenant_id = $1
+                         ORDER BY b.scope_rank ASC, b.bucket_key ASC",
                     )
                     .bind(auth_tenant_id)
                     .fetch_all(&mut *tx)
@@ -4079,9 +4934,7 @@ impl AppState {
             StoreBackend::Postgres(pool) => {
                 let mut tx = pool.begin().await?;
                 bind_tx_tenant_context_pg(&mut tx, tenant_id, false).await?;
-                let now: DateTime<Utc> = sqlx::query_scalar("SELECT NOW()")
-                    .fetch_one(&mut *tx)
-                    .await?;
+                let now = pg_budget_clock_now(&mut tx).await?;
                 reap_expired_reservations_conservative_pg(&mut tx, tenant_id, now).await?;
 
                 let switch_rows = sqlx::query(
@@ -4096,11 +4949,29 @@ impl AppState {
                 .fetch_all(&mut *tx)
                 .await?;
                 let bucket_rows = sqlx::query(
-                    "SELECT bucket_key, tenant_id, scope_rank, scope_level, scope_key,
-                            reserved_tokens, settled_tokens, reserved_cost_microusd, settled_cost_microusd,
-                            rate_window_started_at, window_requests, window_tokens, created_at, updated_at
-                     FROM budget_buckets
-                     WHERE bucket_key = ANY($1)",
+                    "SELECT b.bucket_key, b.tenant_id, b.scope_rank, b.scope_level, b.scope_key,
+                            LEAST(GREATEST(b.reserved_tokens::numeric + COALESCE(s.reserved_tokens, 0), 0::numeric), 9223372036854775807::numeric)::bigint AS reserved_tokens,
+                            LEAST(GREATEST(b.settled_tokens::numeric + COALESCE(s.settled_tokens, 0), 0::numeric), 9223372036854775807::numeric)::bigint AS settled_tokens,
+                            LEAST(GREATEST(b.reserved_cost_microusd::numeric + COALESCE(s.reserved_cost_microusd, 0), 0::numeric), 9223372036854775807::numeric)::bigint AS reserved_cost_microusd,
+                            LEAST(GREATEST(b.settled_cost_microusd::numeric + COALESCE(s.settled_cost_microusd, 0), 0::numeric), 9223372036854775807::numeric)::bigint AS settled_cost_microusd,
+                            b.rate_window_started_at,
+                            LEAST(GREATEST(b.window_requests::numeric + COALESCE(s.active_window_requests, 0), 0::numeric), 9223372036854775807::numeric)::bigint AS window_requests,
+                            LEAST(GREATEST(b.window_tokens::numeric + COALESCE(s.active_window_tokens, 0), 0::numeric), 9223372036854775807::numeric)::bigint AS window_tokens,
+                            b.created_at,
+                            GREATEST(b.updated_at, COALESCE(s.updated_at, b.updated_at)) AS updated_at
+                     FROM budget_buckets b
+                     LEFT JOIN LATERAL (
+                         SELECT SUM(s.reserved_tokens) AS reserved_tokens,
+                                SUM(s.settled_tokens) AS settled_tokens,
+                                SUM(s.reserved_cost_microusd) AS reserved_cost_microusd,
+                                SUM(s.settled_cost_microusd) AS settled_cost_microusd,
+                                SUM(s.window_requests) FILTER (WHERE s.window_started_at = b.rate_window_started_at) AS active_window_requests,
+                                SUM(s.window_tokens) FILTER (WHERE s.window_started_at = b.rate_window_started_at) AS active_window_tokens,
+                                MAX(s.updated_at) AS updated_at
+                         FROM budget_bucket_stripes s
+                         WHERE s.bucket_key = b.bucket_key
+                     ) s ON TRUE
+                     WHERE b.bucket_key = ANY($1)",
                 )
                 .bind(&keys)
                 .fetch_all(&mut *tx)
@@ -4312,10 +5183,12 @@ impl AppState {
             StoreBackend::Postgres(pool) => {
                 let mut tx = pool.begin().await?;
                 bind_tx_tenant_context_pg(&mut tx, input.tenant_id, false).await?;
-                let buckets = lock_buckets_in_order_pg(&mut tx, &specs).await?;
-                let now: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
-                    .fetch_one(&mut *tx)
-                    .await?;
+                acquire_direct_usage_advisory_locks_pg(
+                    &mut tx,
+                    input.tenant_id,
+                    &input.idempotency_key,
+                )
+                .await?;
 
                 if let Some(existing_id) = sqlx::query_scalar::<_, Uuid>(
                     "SELECT id FROM budget_ledger_entries
@@ -4330,7 +5203,18 @@ impl AppState {
                     return Ok((existing_id, false));
                 }
 
-                let mut pg_updates = Vec::with_capacity(specs.len());
+                let policies = load_enabled_policies_pg(&mut tx, &specs).await?;
+                let (policied_specs, unpolicied_specs, buckets, now) =
+                    prepare_policy_aware_buckets_pg(
+                        &mut tx,
+                        input.tenant_id,
+                        &specs,
+                        &policies,
+                        true,
+                    )
+                    .await?;
+
+                let mut policied_updates = Vec::with_capacity(policied_specs.len());
                 for spec in &specs {
                     let bucket = &buckets[&spec.bucket_key];
                     let window = refresh_rate_window(bucket, now);
@@ -4362,66 +5246,71 @@ impl AppState {
                                 ),
                             )
                         })?;
-                    let new_window_requests = window.requests.checked_add(1).ok_or_else(|| {
-                        BudgetLedgerError::bad_request(
-                            "INVALID_REQUEST",
-                            "bucket_counter_overflow",
-                            format!(
-                                "{} window request counter would overflow",
-                                spec.level.as_str()
-                            ),
-                        )
-                    })?;
-                    let new_window_tokens =
-                        window.tokens.checked_add(total_tokens).ok_or_else(|| {
-                            BudgetLedgerError::bad_request(
-                                "INVALID_REQUEST",
-                                "bucket_counter_overflow",
-                                format!(
-                                    "{} window token counter would overflow",
-                                    spec.level.as_str()
-                                ),
-                            )
-                        })?;
-                    pg_updates.push((
-                        &spec.bucket_key,
-                        new_settled_tokens,
-                        new_settled_cost,
-                        window.started_at,
-                        new_window_requests,
-                        new_window_tokens,
-                    ));
+                    if policies
+                        .get(&spec.bucket_key)
+                        .is_some_and(|policy| policy.enabled)
+                    {
+                        let new_window_requests =
+                            window.requests.checked_add(1).ok_or_else(|| {
+                                BudgetLedgerError::bad_request(
+                                    "INVALID_REQUEST",
+                                    "bucket_counter_overflow",
+                                    format!(
+                                        "{} window request counter would overflow",
+                                        spec.level.as_str()
+                                    ),
+                                )
+                            })?;
+                        let new_window_tokens =
+                            window.tokens.checked_add(total_tokens).ok_or_else(|| {
+                                BudgetLedgerError::bad_request(
+                                    "INVALID_REQUEST",
+                                    "bucket_counter_overflow",
+                                    format!(
+                                        "{} window token counter would overflow",
+                                        spec.level.as_str()
+                                    ),
+                                )
+                            })?;
+                        policied_updates.push(PoliciedBucketUpdate {
+                            bucket_key: spec.bucket_key.clone(),
+                            reserved_tokens: bucket.reserved_tokens,
+                            settled_tokens: new_settled_tokens,
+                            reserved_cost_microusd: bucket.reserved_cost_microusd,
+                            settled_cost_microusd: new_settled_cost,
+                            rate_window_started_at: window.started_at,
+                            window_requests: new_window_requests,
+                            window_tokens: new_window_tokens,
+                        });
+                    }
                 }
 
-                for (
-                    bucket_key,
-                    new_settled_tokens,
-                    new_settled_cost,
-                    window_started_at,
-                    new_window_requests,
-                    new_window_tokens,
-                ) in pg_updates
-                {
-                    sqlx::query(
-                        "UPDATE budget_buckets
-                         SET settled_tokens = $2,
-                             settled_cost_microusd = $3,
-                             rate_window_started_at = $4,
-                             window_requests = $5,
-                             window_tokens = $6,
-                             updated_at = $7
-                         WHERE bucket_key = $1",
-                    )
-                    .bind(bucket_key)
-                    .bind(new_settled_tokens)
-                    .bind(new_settled_cost)
-                    .bind(window_started_at)
-                    .bind(new_window_requests)
-                    .bind(new_window_tokens)
-                    .bind(now)
-                    .execute(&mut *tx)
-                    .await?;
-                }
+                batch_update_policied_buckets_pg(&mut tx, &policied_updates, now).await?;
+
+                let stripe_idx = deterministic_stripe_index(&format!(
+                    "{}:{}",
+                    input.tenant_id, input.idempotency_key
+                ));
+                let stripe_windows: Vec<UnpoliciedStripeWindowDelta> = unpolicied_specs
+                    .iter()
+                    .map(|spec| UnpoliciedStripeWindowDelta {
+                        window_started_at: buckets[&spec.bucket_key].rate_window_started_at,
+                        window_requests: 1,
+                        window_tokens: total_tokens,
+                    })
+                    .collect();
+                batch_upsert_unpolicied_stripes_pg(
+                    &mut tx,
+                    &unpolicied_specs,
+                    stripe_idx,
+                    0,
+                    total_tokens,
+                    0,
+                    actual_cost,
+                    &stripe_windows,
+                    now,
+                )
+                .await?;
 
                 let ledger_entry_id = Uuid::new_v4();
                 sqlx::query(
