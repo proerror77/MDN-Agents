@@ -16,7 +16,7 @@ pub(crate) async fn build_usage_summary(state: &AppState) -> Result<UsageSummary
     let mut provider_cost_micros = HashMap::<String, u128>::new();
     let mut provider_token_cost_micros = HashMap::<String, u128>::new();
 
-    let mut event_count = 0;
+    let event_count = state.count_events_for_existing_sessions().await?;
     let mut provider_request_count = 0;
     let mut provider_response_count = 0;
     let mut prompt_tokens = 0;
@@ -24,11 +24,10 @@ pub(crate) async fn build_usage_summary(state: &AppState) -> Result<UsageSummary
     let mut total_tokens = 0;
     let mut by_provider = HashMap::<String, ProviderUsageSummary>::new();
     let session_ids: HashSet<Uuid> = sessions.iter().map(|session| session.id).collect();
-    for event in state.list_all_events().await? {
+    for event in state.list_all_llm_events().await? {
         if !session_ids.contains(&event.session_id) {
             continue;
         }
-        event_count += 1;
         if event.event_type == "llm.request" || event.event_type == "llm.response" {
             let provider = event
                 .payload

@@ -6045,3 +6045,106 @@ async fn r4_p2_4_add_task_grant_cost_overflow_leaves_in_memory_lineage_unmodifie
     assert_eq!(child_after.updated_at, child_ts);
     assert_eq!(grandchild_after.updated_at, grandchild_ts);
 }
+
+#[tokio::test]
+async fn usage_summary_counts_all_session_events_while_scanning_only_llm_events() {
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    state.seed_demo_agent().await.unwrap();
+    let agent = state.list_agents().await.unwrap().remove(0);
+    let session = state
+        .create_session(CreateSession {
+            agent_id: agent.id,
+            environment_id: None,
+            title: "usage-scan-session".into(),
+            message: None,
+        })
+        .await
+        .unwrap();
+    let provider = state
+        .create_provider(CreateProviderRecord {
+            name: "usage-scan-provider".into(),
+            provider_type: "openai_compatible".into(),
+            base_url: Some("http://example.invalid".into()),
+            default_model: Some("m".into()),
+            config: json!({}),
+        })
+        .await
+        .unwrap();
+
+    let baseline_events = state.count_events_for_existing_sessions().await.unwrap();
+
+    for idx in 0..3 {
+        state
+            .append_event(
+                "system",
+                None,
+                session.id,
+                "thread.status_changed",
+                json!({ "step": idx }),
+            )
+            .await
+            .unwrap();
+    }
+    state
+        .append_event(
+            "agent",
+            None,
+            session.id,
+            "llm.request",
+            json!({ "provider": provider.name, "model": "m" }),
+        )
+        .await
+        .unwrap();
+    state
+        .append_event(
+            "agent",
+            None,
+            session.id,
+            "llm.response",
+            json!({
+                "provider": provider.name,
+                "model": "m",
+                "usage": { "prompt_tokens": 120, "completion_tokens": 30 }
+            }),
+        )
+        .await
+        .unwrap();
+
+    // Insert an orphan event directly into memory storage for a non-existent session to verify join parity.
+    if let crate::store_backend::StoreBackend::Memory(inner) = &state.store {
+        let orphan_session_id = Uuid::new_v4();
+        inner
+            .write()
+            .await
+            .events
+            .entry(orphan_session_id)
+            .or_default()
+            .push(crate::SessionEvent {
+                id: Uuid::new_v4(),
+                session_id: orphan_session_id,
+                seq: 1,
+                parent_event_id: None,
+                actor_type: "system".to_string(),
+                actor_id: None,
+                event_type: "thread.status_changed".to_string(),
+                payload: json!({ "orphan": true }),
+                created_at: chrono::Utc::now(),
+            });
+    }
+
+    assert_eq!(
+        state.count_events_for_existing_sessions().await.unwrap(),
+        baseline_events + 5
+    );
+    assert_eq!(state.list_all_llm_events().await.unwrap().len(), 2);
+
+    let summary = crate::usage_summary_runtime::build_usage_summary(&state)
+        .await
+        .unwrap();
+    assert_eq!(summary.event_count, baseline_events + 5);
+    assert_eq!(summary.provider_request_count, 1);
+    assert_eq!(summary.provider_response_count, 1);
+    assert_eq!(summary.prompt_tokens, 120);
+    assert_eq!(summary.completion_tokens, 30);
+    assert_eq!(summary.total_tokens, 150);
+}

@@ -11,7 +11,12 @@ pub(crate) async fn build_semantic_synthesis_schedule_due_counts(
     let objects = state
         .list_workflow_pack_runtime_objects_by_runtime_kind("semantic_synthesis_schedule")
         .await?;
-    let audit_logs = state.list_audit_logs(None).await?;
+    if objects.is_empty() {
+        return Ok((0, 0, 0));
+    }
+    let audit_logs = state
+        .list_audit_logs_by_actions(&["semantic_synthesis.schedule_run_created"], None, None)
+        .await?;
     let mut scheduled_count = 0usize;
     let mut due_count = 0usize;
     let mut skipped_count = 0usize;
@@ -40,7 +45,12 @@ pub(crate) async fn build_scheduled_runtime_object_due_counts(
     let objects = state
         .list_workflow_pack_runtime_objects_by_runtime_kind(runtime_kind)
         .await?;
-    let audit_logs = state.list_audit_logs(None).await?;
+    if objects.is_empty() {
+        return Ok((0, 0, 0));
+    }
+    let audit_logs = state
+        .list_audit_logs_by_actions(&[success_action], None, None)
+        .await?;
     let mut scheduled_count = 0usize;
     let mut due_count = 0usize;
     let mut skipped_count = 0usize;
@@ -65,7 +75,13 @@ pub(crate) async fn execute_due_semantic_synthesis_schedules(
     let objects = state
         .list_workflow_pack_runtime_objects_by_runtime_kind("semantic_synthesis_schedule")
         .await?;
-    let audit_logs = state.list_audit_logs(None).await?;
+    let audit_logs = if objects.is_empty() {
+        Vec::new()
+    } else {
+        state
+            .list_audit_logs_by_actions(&["semantic_synthesis.schedule_run_created"], None, None)
+            .await?
+    };
     let mut scheduled_count = 0usize;
     let mut due_count = 0usize;
     let mut created_count = 0usize;
@@ -556,7 +572,13 @@ pub(crate) async fn execute_due_semantic_aging_policies(
     let objects = state
         .list_workflow_pack_runtime_objects_by_runtime_kind("semantic_aging_policy")
         .await?;
-    let audit_logs = state.list_audit_logs(None).await?;
+    let audit_logs = if objects.is_empty() {
+        Vec::new()
+    } else {
+        state
+            .list_audit_logs_by_actions(&["semantic_aging.policy_run"], None, None)
+            .await?
+    };
     let mut policy_count = 0usize;
     let mut due_count = 0usize;
     let mut archived_count = 0usize;

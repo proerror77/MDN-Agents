@@ -465,6 +465,65 @@ impl AppState {
         }
     }
 
+    pub(crate) async fn count_events_for_existing_sessions(&self) -> Result<usize, AppError> {
+        match &self.store {
+            StoreBackend::Memory(inner) => {
+                let store = inner.read().await;
+                let count = store
+                    .events
+                    .iter()
+                    .filter(|(session_id, _)| store.sessions.contains_key(session_id))
+                    .map(|(_, events)| events.len())
+                    .sum();
+                Ok(count)
+            }
+            StoreBackend::Postgres(pool) => {
+                let count: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*)::bigint
+                     FROM session_events e
+                     INNER JOIN sessions s
+                       ON s.id = e.session_id
+                      AND s.tenant_id = e.tenant_id
+                     WHERE e.tenant_id = $1",
+                )
+                .bind(self.current_tenant_id())
+                .fetch_one(pool)
+                .await?;
+                Ok(usize::try_from(count.max(0)).unwrap_or(0))
+            }
+        }
+    }
+
+    pub(crate) async fn list_all_llm_events(&self) -> Result<Vec<SessionEvent>, AppError> {
+        match &self.store {
+            StoreBackend::Memory(inner) => {
+                let store = inner.read().await;
+                let mut matching = Vec::new();
+                for events in store.events.values() {
+                    for event in events {
+                        if matches!(event.event_type.as_str(), "llm.request" | "llm.response") {
+                            matching.push(event.clone());
+                        }
+                    }
+                }
+                Ok(matching)
+            }
+            StoreBackend::Postgres(pool) => {
+                let rows = sqlx::query(
+                    "SELECT id, session_id, seq, parent_event_id, actor_type, actor_id, event_type, payload, created_at
+                     FROM session_events
+                     WHERE tenant_id = $1
+                       AND event_type IN ('llm.request', 'llm.response')
+                     ORDER BY session_id ASC, seq ASC",
+                )
+                .bind(self.current_tenant_id())
+                .fetch_all(pool)
+                .await?;
+                rows.into_iter().map(event_from_row).collect()
+            }
+        }
+    }
+
     pub(crate) async fn list_llm_events_since(
         &self,
         since: chrono::DateTime<Utc>,

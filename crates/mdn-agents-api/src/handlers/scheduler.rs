@@ -59,7 +59,9 @@ async fn validate_scheduler_deployment(
     enforce_resource_scope(&state, &principal, &request).await?;
     let checked_at = Utc::now();
     let lookup = |key: &str| std::env::var(key).ok();
-    let audit_logs = state.list_audit_logs(None).await?;
+    let audit_logs = state
+        .list_audit_logs_by_actions(&["scheduler.deployment_validation_run"], None, Some(1))
+        .await?;
     let readiness = scheduler_deployment_readiness_from_manifests(&audit_logs, checked_at, &lookup);
     let controller_required = scheduler_deployment_controller_required(&lookup);
     let controller_configured = scheduler_deployment_controller_configured(&lookup);
