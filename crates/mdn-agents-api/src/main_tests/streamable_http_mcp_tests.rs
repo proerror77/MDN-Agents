@@ -1224,6 +1224,9 @@ async fn streamable_http_mcp_mdn_foundry_discover_health_vault_sse_and_scope_pin
         let mut expected = args;
         expected["ontology"] = json!("OperationForge");
         expected["organization"] = json!("acme-prod");
+        if name == "query_ontology" {
+            expected["query"]["limit"] = json!(50);
+        }
         let calls = foundry_state.calls.lock().await;
         let recorded = calls
             .iter()
