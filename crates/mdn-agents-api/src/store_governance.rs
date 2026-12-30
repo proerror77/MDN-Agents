@@ -3208,6 +3208,21 @@ impl AppState {
             )));
         }
         let agent = self.get_agent(session.agent_id).await?;
+        // An agent version without servers can use every active server of its team.
+        let allowed_server_ids = self
+            .agent_version_for_session(session_id)
+            .await?
+            .mcp_server_ids;
+        let ensure_server_allowed = |server_id: Option<Uuid>| {
+            if allowed_server_ids.is_empty()
+                || server_id.is_some_and(|id| allowed_server_ids.contains(&id))
+            {
+                return Ok(());
+            }
+            Err(AppError::forbidden(format!(
+                "MCP server {server_name} is not in the mcp_server_ids of this agent version"
+            )))
+        };
         if let Some(bound_server_id) = session.mcp_server_id {
             let server = self.get_mcp_server_by_id(bound_server_id).await?;
             if server.status != "active" {
@@ -3227,6 +3242,7 @@ impl AppState {
                     "MCP server {server_name} does not match this session's bound MCP server"
                 )));
             }
+            ensure_server_allowed(Some(server.id))?;
             if server.tool_allowlist.iter().any(|tool| tool == tool_name) {
                 return Ok(Some(server));
             }
@@ -3235,6 +3251,7 @@ impl AppState {
             )));
         }
         let Some(team_id) = agent.team_id else {
+            ensure_server_allowed(None)?;
             return Ok(None);
         };
         let servers = self.list_mcp_servers(team_id).await?;
@@ -3246,6 +3263,7 @@ impl AppState {
                 "MCP server {server_name} is not registered for this session team"
             )));
         };
+        ensure_server_allowed(Some(server.id))?;
         if server.tool_allowlist.iter().any(|tool| tool == tool_name) {
             Ok(Some(server))
         } else {

@@ -4271,6 +4271,132 @@ async fn live_replay_ab_compare_with_openai_compatible_http_server_redacts_secre
 }
 
 #[tokio::test]
+async fn live_replay_denies_an_mcp_tool_that_the_agent_policy_blocks() {
+    let _env_lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let key_env_name = "MDN_AGENTS_TEST_LIVE_EVAL_API_KEY_MCP_RULE";
+    let _g_hosts = EnvVarGuard::set("MDN_AGENTS_EVAL_ALLOWED_HOSTS", "127.0.0.1");
+    let _g_key = EnvVarGuard::set(key_env_name, "test-key-mcp-rule");
+    let router = Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(|| async {
+            Json(json!({
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "content": "Advanced the opportunity.",
+                        "tool_calls": [{
+                            "id": "call-advance",
+                            "type": "function",
+                            "function": {
+                                "name": "mcp.call",
+                                "arguments": json!({
+                                    "server": "crm",
+                                    "tool": "apply_ontology_action",
+                                    "args": { "action": "AdvanceStage" }
+                                })
+                                .to_string()
+                            }
+                        }]
+                    }
+                }],
+                "usage": { "prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15 }
+            }))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock provider");
+    let base_url = format!(
+        "http://{}",
+        listener.local_addr().expect("mock provider addr")
+    );
+    let provider_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    state
+        .create_provider(CreateProviderRecord {
+            provider_type: "openai_compatible".to_string(),
+            name: "mcp-rule-provider".to_string(),
+            base_url: Some(base_url),
+            default_model: Some("mock-live".to_string()),
+            config: json!({ "api_key_env": key_env_name }),
+        })
+        .await
+        .expect("create provider");
+    let app = build_router(state);
+    let admin = [("x-mdn-agents-roles", "admin")];
+
+    let dataset: EvalDataset = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/eval/datasets",
+            json!({ "name": "MCP rule dataset" }),
+            &admin,
+        ),
+    )
+    .await;
+    let _: EvalCase = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/datasets/{}/cases", dataset.id),
+            json!({
+                "input": { "prompt": "Advance opportunity opp-101." },
+                "expected": { "contains": ["Advanced"] },
+                "grading_policy": { "kind": "final_answer" }
+            }),
+            &admin,
+        ),
+    )
+    .await;
+
+    for (tool_policy, denied_tools) in [
+        (json!({}), json!([])),
+        (
+            json!({ "blocked_tools": ["apply_ontology_action"] }),
+            json!(["mcp.call"]),
+        ),
+    ] {
+        let agent: Agent = request_json(
+            app.clone(),
+            json_request_with_headers(
+                "POST",
+                "/api/agents",
+                json!({
+                    "name": "CRM agent",
+                    "provider": "mcp-rule-provider",
+                    "model": "mock-live",
+                    "tools": ["mcp.call"],
+                    "tool_policy": tool_policy.clone()
+                }),
+                &admin,
+            ),
+        )
+        .await;
+        let run: Value = request_json(
+            app.clone(),
+            json_request_with_headers(
+                "POST",
+                &format!("/api/eval/datasets/{}/runs", dataset.id),
+                json!({ "agent_id": agent.id, "execution_mode": "live_replay" }),
+                &admin,
+            ),
+        )
+        .await;
+        let details = &run["details"]["cases"][0]["details"];
+        assert_eq!(
+            details["proposed_denied_tools"], denied_tools,
+            "{tool_policy}: {run}"
+        );
+    }
+
+    provider_handle.abort();
+}
+
+#[tokio::test]
 async fn live_replay_with_real_http_eval_judge_and_fail_closed_when_judge_rejects() {
     let _env_lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
     let raw_api_key = "sk-live-judge-secret-12345";
