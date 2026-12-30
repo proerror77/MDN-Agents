@@ -167,6 +167,7 @@ jobs:
               BASE_URL=http://127.0.0.1:8787 \
                 MDN_AGENTS_WORKSPACE_ROOT=.mdn-agents/ci-agent-os-core-workspaces \
                 ./scripts/agent-os-core-evidence-gate.sh
+              BASE_URL=http://127.0.0.1:8787 ./scripts/work-item-collaboration-evidence-gate.sh
               BASE_URL=http://127.0.0.1:8787 \
                 MDN_AGENTS_WORKSPACE_ROOT=.mdn-agents/ci-agent-os-core-workspaces \
                 ./scripts/managed-workflow-runtime-evidence-gate.sh

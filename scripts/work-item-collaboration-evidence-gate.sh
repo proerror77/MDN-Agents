@@ -182,7 +182,7 @@ api_post /api/agents "$(
     agent_role: "specialist",
     provider: "openai-compatible",
     model: "gpt-5.5-mini",
-    tools: ["agent_cli.exec"],
+    tools: [],
     semantic_scopes: {
       project_scope: "mdn-agents",
       repo_scope: "mdn-agents",
