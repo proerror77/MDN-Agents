@@ -1,134 +1,180 @@
 from __future__ import annotations
 
 import unittest
+from typing import Any
 
 from mdn_agent_sdk import (
     AgentSpec,
     AgentTestHarness,
-    ContextItemSpec,
+    LocalTool,
     MdnBridgePolicyError,
     MdnValidationError,
     SessionInteractionSpec,
-    effect,
-    tool,
     validate_json_schema,
 )
 
+MCP_SERVER_ID = "44444444-4444-4444-8444-444444444444"
 
-class PrimitivesTestCase(unittest.TestCase):
-    def test_tool_effect_context_item_and_agent_spec(self) -> None:
-        @tool(
-            name="crm.account.fetch",
-            description="Fetch a CRM account summary",
-            risk_level="low",
-            input_schema={
-                "type": "object",
-                "required": ["account_id"],
-                "properties": {"account_id": {"type": "string", "minLength": 3}},
-                "additionalProperties": False,
-            },
-        )
-        def fetch_account(account_id: str) -> dict[str, str]:
-            return {"account_id": account_id, "tier": "enterprise"}
 
-        @effect(
-            name="crm.quote.apply_discount",
-            description="Apply a discount via governed Ontology action",
-            target_kind="ontology_action",
-            risk_level="high",
-            input_schema={
-                "type": "object",
-                "required": ["quote_id", "percent"],
-                "properties": {
-                    "quote_id": {"type": "string", "minLength": 1},
-                    "percent": {"type": "number", "exclusiveMinimum": 0, "maximum": 50},
-                },
-                "additionalProperties": False,
+def deal_desk(**overrides: Any) -> AgentSpec:
+    options: dict[str, Any] = {
+        "name": "sales-deal-desk",
+        "provider": "deepseek",
+        "model": "deepseek-flash",
+        "system_prompt": "You assist with governed deal desk reviews.",
+        "tools": ["mcp.call", "semantic_object.fetch"],
+        "mcp_server_ids": [MCP_SERVER_ID],
+        "approval_policy": {
+            "approval_required": ["apply_ontology_action"],
+            "blocked_tools": ["shell.exec"],
+        },
+        "session_interaction": SessionInteractionSpec(
+            states=["waiting", "review"],
+            initial_state="waiting",
+            context_types={
+                "adjustment": {
+                    "type": "object",
+                    "required": ["amount", "reason"],
+                    "properties": {
+                        "amount": {"type": "number", "exclusiveMinimum": 0},
+                        "reason": {"type": "string", "minLength": 1},
+                    },
+                    "additionalProperties": False,
+                }
             },
-        )
-        def apply_discount(quote_id: str, percent: float) -> dict[str, object]:
-            return {"quote_id": quote_id, "percent": percent, "status": "applied"}
+            events={
+                "quote.adjust": {
+                    "from": ["waiting"],
+                    "to": "review",
+                    "context_type": "adjustment",
+                }
+            },
+        ),
+    }
+    return AgentSpec(**{**options, **overrides})
 
-        adjustment = ContextItemSpec(
-            name="adjustment",
-            description="Operator price adjustment",
-            source="session_interaction",
-            required=True,
-            schema={
-                "type": "object",
-                "required": ["amount", "reason"],
-                "properties": {
-                    "amount": {"type": "number", "exclusiveMinimum": 0},
-                    "reason": {"type": "string", "minLength": 1},
-                },
-                "additionalProperties": False,
-            },
-        )
 
-        spec = AgentSpec(
-            name="py-sales-agent",
-            model="deepseek-flash",
-            provider="deepseek",
-            system_prompt="Assist with governed sales reviews.",
-            inputs_schema={
-                "type": "object",
-                "required": ["opportunity_id"],
-                "properties": {"opportunity_id": {"type": "string", "minLength": 2}},
-                "additionalProperties": False,
-            },
-            context_items=[adjustment],
-            tools=[fetch_account],
-            effects=[apply_discount],
-            semantic_scopes={"ontology": "OperationForge"},
-            approval_policy={"blocked_tools": ["shell.exec"]},
-            session_interaction=SessionInteractionSpec(
-                states=["waiting", "review"],
-                initial_state="waiting",
-                context_types={"adjustment": adjustment.schema},
-                events={"quote.adjust": {"from": ["waiting"], "to": "review", "context_type": "adjustment"}},
-            ),
+FOUNDRY = LocalTool(
+    name="mcp.call",
+    input_schema={
+        "type": "object",
+        "required": ["server", "tool"],
+        "properties": {
+            "server": {"type": "string"},
+            "tool": {"type": "string"},
+            "args": {"type": "object"},
+        },
+    },
+    handler=lambda call: {"tool": call["tool"], "args": call.get("args")},
+)
+
+
+class AgentSpecTestCase(unittest.TestCase):
+    def test_publishes_only_settings_that_the_server_uses(self) -> None:
+        spec = deal_desk()
+        created = spec.to_create_agent_payload()
+        self.assertEqual(created["tools"], ["mcp.call", "semantic_object.fetch"])
+        self.assertEqual(created["mcp_server_ids"], [MCP_SERVER_ID])
+        self.assertEqual(list(created["runtime_config"]), ["session_interaction"])
+        self.assertEqual(
+            created["tool_policy"],
+            {"approval_required": ["apply_ontology_action"], "blocked_tools": ["shell.exec"]},
         )
 
-        create_payload = spec.to_create_agent_payload()
-        self.assertEqual(create_payload["name"], "py-sales-agent")
-        self.assertIn("crm.quote.apply_discount", create_payload["tool_policy"]["approval_required"])
-        self.assertNotIn("require_approval_for", create_payload["tool_policy"])
-        self.assertEqual(create_payload["tool_policy"]["blocked_tools"], ["shell.exec"])
-        self.assertIn("session_interaction", create_payload["runtime_config"])
+        version = spec.to_create_version_payload({"model": "deepseek-chat"})
+        self.assertEqual(version["model"], "deepseek-chat")
+        self.assertEqual(version["runtime_config"], created["runtime_config"])
+        self.assertEqual(version["approval_policy"], created["tool_policy"])
 
-        # Schema validator rejects bool-as-int in enum, unknown types, and additionalProperties without properties.
-        self.assertTrue(validate_json_schema({"enum": [1, 2]}, True))
-        self.assertTrue(validate_json_schema({"type": "nonexistent_type"}, "x"))
-        self.assertTrue(validate_json_schema({"type": "object", "additionalProperties": False}, {"x": 1}))
+    def test_refuses_a_local_handler_and_says_where_the_logic_belongs(self) -> None:
+        with self.assertRaises(MdnValidationError) as raised:
+            deal_desk(tools=[FOUNDRY])
+        self.assertIn("mcp.call", str(raised.exception))
+        self.assertIn("Foundry Function", str(raised.exception))
 
-        version_payload = spec.to_create_version_payload({"model": "deepseek-chat"})
-        self.assertEqual(version_payload["model"], "deepseek-chat")
-        self.assertEqual(version_payload["tools"], ["crm.account.fetch"])
+    def test_refuses_declarations_that_the_server_does_not_run(self) -> None:
+        for option in ("inputs_schema", "context_variables", "context_items", "effects"):
+            with self.subTest(option), self.assertRaisesRegex(MdnValidationError, option):
+                deal_desk(**{option: {}})
 
-        harness = AgentTestHarness(spec)
+    def test_keeps_an_explicit_empty_allowlist_and_unknown_policy_keys(self) -> None:
+        def policy(approval_policy: dict[str, Any]) -> dict[str, Any]:
+            return deal_desk(approval_policy=approval_policy).to_create_agent_payload()["tool_policy"]
+
+        rule = {"tool": "file.write", "risk": "high"}
+        self.assertEqual(
+            policy({"approval_required": [rule]}),
+            {"approval_required": [rule], "blocked_tools": []},
+        )
+        # An empty allowlist denies every tool. It must not disappear.
+        self.assertEqual(policy({"allowed_tools": []})["allowed_tools"], [])
+        # The server refuses a key that it does not use, so the SDK must not hide one.
+        self.assertIs(policy({"require_four_eyes": True})["require_four_eyes"], True)
+
+
+class AgentTestHarnessTestCase(unittest.TestCase):
+    def test_runs_stand_ins_under_the_approval_policy_of_the_agent(self) -> None:
+        harness = AgentTestHarness(deal_desk(), [FOUNDRY])
+
+        read = harness.invoke_tool("mcp.call", {"server": "crm", "tool": "query_ontology"})
+        self.assertEqual(read["status"], "completed")
+        self.assertEqual(read["output"], {"tool": "query_ontology", "args": None})
+
+        write = {"server": "crm", "tool": "apply_ontology_action", "args": {"percent": 15}}
+        self.assertEqual(harness.invoke_tool("mcp.call", write)["status"], "approval_required")
+        harness.grant_approval_for("apply_ontology_action")
+        self.assertEqual(harness.invoke_tool("mcp.call", write)["status"], "completed")
+
         with self.assertRaises(MdnValidationError):
-            harness.validate_agent_inputs({"opportunity_id": "opp-1"})
+            harness.invoke_tool("mcp.call", {"server": "crm"})
+        with self.assertRaises(MdnBridgePolicyError):
+            harness.invoke_tool("shell.exec", {})
+        self.assertEqual(
+            [call["status"] for call in harness.invocations],
+            ["completed", "approval_required", "completed", "denied"],
+        )
 
+    def test_refuses_unlisted_tools_and_calls_without_a_stand_in(self) -> None:
+        harness = AgentTestHarness(deal_desk(), [FOUNDRY])
+        with self.assertRaises(MdnBridgePolicyError):
+            harness.invoke_tool("file.write", {})
         with self.assertRaises(MdnValidationError):
-            harness.set_context_item("adjustment", {"amount": -5, "reason": "bad"})
+            harness.invoke_tool("semantic_object.fetch", {})
+        with self.assertRaises(MdnValidationError):
+            AgentTestHarness(deal_desk(tools=["file.read"]), [FOUNDRY])
 
-        harness.set_context_item("adjustment", {"amount": 750, "reason": "Approved tier"})
-        harness.validate_agent_inputs({"opportunity_id": "opp-1"})
-
-        res = harness.invoke_tool("crm.account.fetch", {"account_id": "acc-100"})
-        self.assertEqual(res["status"], "completed")
-        self.assertEqual(res["output"], {"account_id": "acc-100", "tier": "enterprise"})
+    def test_applies_an_allowlist_to_tools_and_to_mcp_tools(self) -> None:
+        def call(allowed_tools: list[str], tool: str) -> dict[str, Any]:
+            harness = AgentTestHarness(
+                deal_desk(approval_policy={"allowed_tools": allowed_tools}), [FOUNDRY]
+            )
+            return harness.invoke_tool("mcp.call", {"server": "crm", "tool": tool})
 
         with self.assertRaises(MdnBridgePolicyError):
-            harness.invoke_tool("shell.exec", {"cmd": "id"})
+            call(["semantic_object.fetch"], "query_ontology")
+        # `mcp.call` alone allows every MCP tool. An MCP tool name narrows the list to such names.
+        self.assertEqual(call(["mcp.call"], "apply_ontology_action")["status"], "completed")
+        narrowed = ["mcp.call", "query_ontology"]
+        self.assertEqual(call(narrowed, "query_ontology")["status"], "completed")
+        with self.assertRaises(MdnBridgePolicyError):
+            call(narrowed, "apply_ontology_action")
 
-        pending = harness.invoke_effect("crm.quote.apply_discount", {"quote_id": "q-1", "percent": 10})
-        self.assertEqual(pending["status"], "approval_required")
+    def test_checks_the_typed_input_of_a_declared_event(self) -> None:
+        harness = AgentTestHarness(deal_desk())
+        harness.validate_interaction("quote.adjust", {"amount": 750, "reason": "Approved tier"})
+        with self.assertRaises(MdnValidationError):
+            harness.validate_interaction("quote.adjust", {"amount": -5, "reason": "bad"})
+        with self.assertRaises(MdnValidationError):
+            harness.validate_interaction("quote.close", {})
 
-        harness.grant_approval_for("crm.quote.apply_discount")
-        done = harness.invoke_effect("crm.quote.apply_discount", {"quote_id": "q-1", "percent": 10})
-        self.assertEqual(done["status"], "completed")
-        self.assertEqual(done["output"]["status"], "applied")
+
+class ValidateJsonSchemaTestCase(unittest.TestCase):
+    def test_refuses_bool_as_int_unknown_types_and_undeclared_properties(self) -> None:
+        self.assertTrue(validate_json_schema({"enum": [1, 2]}, True))
+        self.assertTrue(validate_json_schema({"type": "nonexistent_type"}, "x"))
+        self.assertTrue(
+            validate_json_schema({"type": "object", "additionalProperties": False}, {"x": 1})
+        )
 
 
 if __name__ == "__main__":

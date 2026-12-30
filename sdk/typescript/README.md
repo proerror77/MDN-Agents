@@ -6,7 +6,7 @@ Zero-dependency modern ESM TypeScript SDK for **MDN Agents** (Node 22.18+ native
 
 > **Status & Truthfulness (`customer_grade: false`)**: Local SDK tests run against loopback mocks (`createLocalMockServer` / `AgentTestHarness`), not a customer-grade production cluster. See [docs/palantir-agent-stack-alignment.md](../../docs/palantir-agent-stack-alignment.md) for the exact `origin/main` vs. branch-gated route matrix and production cutover gates.
 
-- **Authoring Primitives**: `defineAgent`, `defineTool`, `defineEffect`, `defineContextItem` with built-in JSON Schema validation and MDN `CreateAgent` / `CreateAgentVersion` / `session_interaction` serialization (emitting server-enforced `approval_required` / `blocked_tools` policy keys).
+- **Agent definitions**: `defineAgent` declares tool names, bound MCP servers, tool rules and the typed interaction contract. It serializes them for `CreateAgent` and `CreateAgentVersion`.
 - **Control Plane Client (`MdnAgentClient`)**:
   - Agent Registry & Versioning (`origin/main`): `registerAgent`, `publishVersion`, `listVersions`, `getVersion`, `requestRelease`
   - Governed Sessions (`origin/main`, plus branch-gated extensions): `createSession`, `listSessions` (filters `origin`/`agent_version_id`/`origin_ref`/`limit` require PR #130), `sendEvent`, `streamSession` SSE with `after_seq`/`Last-Event-ID` reconnect, `submitInteraction`, `replayAtSeq`, `listContextPackets`, `listToolCalls`, `listAuditLogs`, `listRuntimeTurns` (requires PR #137 `feat/agent-stack-core-gaps`)
@@ -19,6 +19,53 @@ Zero-dependency modern ESM TypeScript SDK for **MDN Agents** (Node 22.18+ native
   - `@mdn/agent-sdk/adapters/openai-agents-sdk` (`createOpenAiAgentsSdkAdapter`)
   - `@mdn/agent-sdk/adapters/google-adk` (`createGoogleAdkAdapter`)
 - **Local Testing (`customer_grade: false`)**: `createLocalMockServer` & `AgentTestHarness`.
+
+## Define an agent
+
+```ts
+import { defineAgent } from "@mdn/agent-sdk";
+
+const agent = defineAgent({
+  name: "sales-deal-desk",
+  provider: "deepseek",
+  model: "deepseek-flash",
+  systemPrompt: "Review a quote before you propose a discount.",
+  tools: ["mcp.call"],
+  mcpServerIds: [foundryServerId],
+  approvalPolicy: { approvalRequired: ["apply_ontology_action"] },
+});
+await client.registerAgent(agent);
+```
+
+MDN Agents does not run code from this SDK. `defineAgent` refuses local handlers, `inputsSchema`,
+`contextItems`, `contextVariables` and `effects`.
+
+| You need | Use |
+| --- | --- |
+| Custom logic | A Foundry Function that the agent calls through `mcp.call` |
+| A side effect | A Foundry Action that the agent calls through `mcp.call`. Add an `approvalRequired` rule if a person must approve it. |
+| Typed input from a user or an application | An event in `sessionInteraction` ([contract](../../docs/agent-session-interactions.md)) |
+| Business data | A Foundry query through `mcp.call` |
+
+A tool rule names a built-in tool or an MCP tool. The server refuses a definition with a tool or a
+key that it does not use.
+
+## Test an agent locally
+
+`AgentTestHarness` runs tool calls against local stand-ins, under the tool list and the tool rules
+that the definition publishes. The server also applies tenant policy, TaskGrants and MCP allowlists.
+
+```ts
+import { AgentTestHarness } from "@mdn/agent-sdk";
+
+const harness = new AgentTestHarness(agent, [{
+  name: "mcp.call",
+  inputSchema: { type: "object", required: ["server", "tool"] },
+  handler: ({ tool }) => ({ tool: tool ?? null }),
+}]);
+const call = await harness.invokeTool("mcp.call", { server: "crm", tool: "apply_ontology_action" });
+// call.status === "approval_required"
+```
 
 ## Running Tests & Typecheck
 

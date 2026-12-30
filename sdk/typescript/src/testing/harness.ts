@@ -1,16 +1,25 @@
 import { MdnAgentClient } from "../client.ts";
 import { MdnBridgePolicyError, MdnValidationError } from "../errors.ts";
-import type { AgentDefinition, ToolExecutionContext } from "../primitives.ts";
-import type { JsonObject, JsonValue } from "../types.ts";
+import { validateJsonSchema, type AgentDefinition, type ApprovalRule } from "../primitives.ts";
+import type { JsonObject, JsonSchemaObject, JsonValue } from "../types.ts";
 import {
   createLocalMockServer,
   type LocalMockServer,
   type LocalMockServerOptions,
 } from "./mock-server.ts";
 
+/**
+ * Stands in for a server tool during a local test. The handler never runs on MDN Agents.
+ * A stand-in for `mcp.call` receives `{ server, tool, args }`.
+ */
+export interface LocalTool {
+  name: string;
+  inputSchema: JsonSchemaObject;
+  handler: (input: JsonObject) => Promise<JsonValue> | JsonValue;
+}
+
 export interface HarnessToolInvocation {
   name: string;
-  kind: "tool" | "effect";
   input: JsonObject;
   status: "completed" | "approval_required" | "denied";
   output?: JsonValue;
@@ -18,35 +27,43 @@ export interface HarnessToolInvocation {
 }
 
 /**
- * Deterministic local test harness for Pro-Code `AgentDefinition`s.
- * Validates inputs, Context Items, Tool schemas, and Effect approval gates locally
- * and can also spin up a loopback MDN Agents mock server for full REST/SSE/Bridge tests.
+ * Runs the tool calls of an agent against local stand-ins, under the tool list and the tool rules
+ * that the definition publishes. The server also applies tenant policy, TaskGrants and MCP server
+ * allowlists. Those are outside this harness.
  */
 export class AgentTestHarness {
   readonly agent: AgentDefinition;
   readonly invocations: HarnessToolInvocation[] = [];
-  private readonly contextValues = new Map<string, JsonValue>();
-  private readonly approvedEffects = new Set<string>();
+  private readonly standIns: ReadonlyMap<string, LocalTool>;
+  private readonly approved = new Set<string>();
 
-  constructor(agent: AgentDefinition) {
-    this.agent = agent;
-    for (const item of agent.contextItems) {
-      if (item.defaultValue !== undefined) {
-        this.contextValues.set(item.name, item.defaultValue);
+  constructor(agent: AgentDefinition, standIns: readonly LocalTool[] = []) {
+    for (const tool of standIns) {
+      if (!agent.tools.includes(tool.name)) {
+        throw new MdnValidationError(
+          `Stand-in '${tool.name}' is not a tool of agent '${agent.name}'`,
+        );
       }
     }
+    this.agent = agent;
+    this.standIns = new Map(standIns.map((tool) => [tool.name, tool]));
   }
 
   /** Spins up a loopback mock MDN-Agents server paired with a configured `MdnAgentClient`. */
   static async withLocalServer(
     agent: AgentDefinition,
-    options: LocalMockServerOptions & { subject?: string; roles?: string[] } = {},
+    options: LocalMockServerOptions & {
+      subject?: string;
+      roles?: string[];
+      standIns?: readonly LocalTool[];
+    } = {},
   ): Promise<{
     harness: AgentTestHarness;
     server: LocalMockServer;
     client: MdnAgentClient;
     close: () => Promise<void>;
   }> {
+    const harness = new AgentTestHarness(agent, options.standIns);
     const server = await createLocalMockServer(options);
     const client = new MdnAgentClient({
       baseUrl: server.baseUrl,
@@ -54,7 +71,6 @@ export class AgentTestHarness {
       subject: options.subject ?? "harness-operator",
       roles: options.roles ?? ["admin"],
     });
-    const harness = new AgentTestHarness(agent);
     return {
       harness,
       server,
@@ -63,122 +79,77 @@ export class AgentTestHarness {
     };
   }
 
-  setContextItem(name: string, value: JsonValue): void {
-    const def = this.agent.getContextItem(name);
-    if (!def) {
-      throw new MdnValidationError(`Context item '${name}' is not declared on agent '${this.agent.name}'`);
+  /** Checks the input of a `user.interaction` event against the declared context type. */
+  validateInteraction(eventName: string, input: JsonValue): void {
+    const contract = this.agent.sessionInteraction;
+    const contextType = contract?.events[eventName]?.context_type;
+    const schema = contextType === undefined ? undefined : contract?.context_types[contextType];
+    if (!schema) {
+      throw new MdnValidationError(
+        `Event '${eventName}' is not declared on agent '${this.agent.name}'`,
+      );
     }
-    def.validateValue(value);
-    this.contextValues.set(name, value);
-  }
-
-  getContextSnapshot(): JsonObject {
-    const snapshot: JsonObject = {};
-    for (const [k, v] of this.contextValues.entries()) {
-      snapshot[k] = v;
-    }
-    return snapshot;
-  }
-
-  validateAgentInputs(inputs: unknown): void {
-    this.agent.validateInputs(inputs);
-    for (const item of this.agent.contextItems) {
-      if (item.required && !this.contextValues.has(item.name)) {
-        throw new MdnValidationError(
-          `Required context item '${item.name}' is missing for agent '${this.agent.name}'`,
-        );
-      }
+    const issues = validateJsonSchema(schema, input, eventName);
+    if (issues.length > 0) {
+      throw new MdnValidationError(`Invalid input for event '${eventName}'`, issues);
     }
   }
 
+  /** Approves later calls of a tool, or of an MCP tool that the agent calls through `mcp.call`. */
   grantApprovalFor(name: string): void {
-    this.approvedEffects.add(name);
+    this.approved.add(name);
   }
 
-  async invokeTool(
-    toolName: string,
-    input: JsonObject,
-    ctx: ToolExecutionContext = {},
-  ): Promise<HarnessToolInvocation> {
-    const blocked = (this.agent.approvalPolicy["blocked_tools"] as string[] | undefined) ?? [];
-    if (blocked.includes(toolName)) {
-      const record: HarnessToolInvocation = {
-        name: toolName,
-        kind: "tool",
-        input,
-        status: "denied",
-        reason: "blocked by agent approvalPolicy",
-      };
-      this.invocations.push(record);
-      throw new MdnBridgePolicyError("tool is blocked by agent approvalPolicy", {
-        toolName,
-      });
+  async invokeTool(name: string, input: JsonObject): Promise<HarnessToolInvocation> {
+    const names = name === "mcp.call" && typeof input["tool"] === "string" ? [name, input["tool"]] : [name];
+    const policy = this.agent.approvalPolicy;
+    const blocked = (policy["blocked_tools"] ?? []) as string[];
+    const allowed = policy["allowed_tools"] as string[] | undefined;
+
+    if (names.some((candidate) => blocked.includes(candidate))) {
+      return this.deny(name, input, "tool is blocked by agent approvalPolicy");
+    }
+    if (!this.agent.tools.includes(name)) {
+      return this.deny(name, input, "tool is not listed on agent");
+    }
+    // An allowed name that the agent does not list as a tool is an MCP tool. It narrows `mcp.call`.
+    const narrowed = allowed?.some((candidate) => !this.agent.tools.includes(candidate));
+    if (allowed && (narrowed ? names : [name]).some((candidate) => !allowed.includes(candidate))) {
+      return this.deny(name, input, "tool is not allowed by agent approvalPolicy");
     }
 
-    const tool = this.agent.getTool(toolName);
-    if (!tool) {
-      throw new MdnBridgePolicyError("tool is not registered on agent", { toolName });
+    const standIn = this.standIns.get(name);
+    if (!standIn) {
+      throw new MdnValidationError(`Tool '${name}' has no stand-in in this harness`);
     }
-    tool.validateInput(input);
+    const issues = validateJsonSchema(standIn.inputSchema, input, `tool(${name}).input`);
+    if (issues.length > 0) {
+      throw new MdnValidationError(`Invalid input for tool '${name}'`, issues);
+    }
 
-    if (tool.requiresApproval && !this.approvedEffects.has(toolName)) {
-      const record: HarnessToolInvocation = {
-        name: toolName,
-        kind: "tool",
+    const rules = (policy["approval_required"] ?? []) as ApprovalRule[];
+    const gated = names.filter((candidate) =>
+      rules.some((rule) => (typeof rule === "string" ? rule : rule.tool) === candidate),
+    );
+    const waiting = gated.find((candidate) => !this.approved.has(candidate));
+    if (waiting !== undefined) {
+      return this.record({
+        name,
         input,
         status: "approval_required",
-        reason: `tool '${toolName}' (risk=${tool.riskLevel}) requires explicit human approval`,
-      };
-      this.invocations.push(record);
-      return record;
+        reason: `'${waiting}' requires human approval`,
+      });
     }
-
-    const output = (await tool.execute(input, ctx)) as JsonValue;
-    const record: HarnessToolInvocation = {
-      name: toolName,
-      kind: "tool",
-      input,
-      status: "completed",
-      output,
-    };
-    this.invocations.push(record);
-    return record;
+    return this.record({ name, input, status: "completed", output: await standIn.handler(input) });
   }
 
-  async invokeEffect(
-    effectName: string,
-    input: JsonObject,
-    ctx: ToolExecutionContext = {},
-  ): Promise<HarnessToolInvocation> {
-    const effect = this.agent.getEffect(effectName);
-    if (!effect) {
-      throw new MdnBridgePolicyError("effect is not registered on agent", {
-        toolName: effectName,
-      });
-    }
-    effect.validateInput(input);
+  private deny(name: string, input: JsonObject, reason: string): never {
+    this.record({ name, input, status: "denied", reason });
+    throw new MdnBridgePolicyError(reason, { toolName: name });
+  }
 
-    if (effect.requiresApproval && !this.approvedEffects.has(effectName)) {
-      const record: HarnessToolInvocation = {
-        name: effectName,
-        kind: "effect",
-        input,
-        status: "approval_required",
-        reason: `effect '${effectName}' (${effect.targetKind}) requires explicit human approval`,
-      };
-      this.invocations.push(record);
-      return record;
-    }
-
-    const output = effect.handler ? ((await effect.handler(input, ctx)) as JsonValue) : { executed: true };
-    const record: HarnessToolInvocation = {
-      name: effectName,
-      kind: "effect",
-      input,
-      status: "completed",
-      output,
-    };
-    this.invocations.push(record);
-    return record;
+  private record(invocation: HarnessToolInvocation): HarnessToolInvocation {
+    this.invocations.push(invocation);
+    return invocation;
   }
 }
