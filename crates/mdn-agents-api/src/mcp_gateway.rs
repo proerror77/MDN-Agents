@@ -1321,33 +1321,35 @@ pub(crate) fn apply_streamable_http_scope_pinning(
         ))
         .with_known_execution_outcome());
     }
-    if cfg.pinned_organization_id.is_some() && !is_ontology_service {
+    // Foundry scopes direct reads with plain keys. A task can select a different release.
+    // Keep task and scenario contexts outside this dual-pinned read path.
+    let direct_read = matches!(tool_name, "query_ontology" | "evaluate_ontology")
+        && cfg.pinned_ontology.is_some()
+        && !effective.contains_key("taskId")
+        && !effective.contains_key("scenarioId");
+    if cfg.pinned_organization_id.is_some() && !is_ontology_service && !direct_read {
         return Err(AppError::forbidden(format!(
-            "MCP tool '{tool_name}' does not support wire-level pinned_organization_id enforcement (only ontology_* service tools enforce _organization)"
+            "MCP tool '{tool_name}' does not support wire-level pinned_organization_id enforcement for this request"
         ))
         .with_known_execution_outcome());
     }
 
     validate_nested_scope_pins(
-        &Value::Object(effective.clone()),
+        args,
         cfg.pinned_ontology.as_deref(),
         cfg.pinned_organization_id.as_deref(),
     )?;
 
-    if let Some(pinned_ontology) = cfg.pinned_ontology.as_deref() {
-        if is_ontology_service && !effective.contains_key("_ontology") {
-            effective.insert("_ontology".to_string(), json!(pinned_ontology));
-        }
-        if is_builtin_ontology_tool && !effective.contains_key("ontology") {
-            effective.insert("ontology".to_string(), json!(pinned_ontology));
-        }
+    let (ontology_key, organization_key) = if is_ontology_service {
+        ("_ontology", "_organization")
+    } else {
+        ("ontology", "organization")
+    };
+    if let Some(ontology) = &cfg.pinned_ontology {
+        effective.insert(ontology_key.to_string(), json!(ontology));
     }
-
-    if let Some(pinned_org) = cfg.pinned_organization_id.as_deref()
-        && is_ontology_service
-        && !effective.contains_key("_organization")
-    {
-        effective.insert("_organization".to_string(), json!(pinned_org));
+    if let Some(organization) = &cfg.pinned_organization_id {
+        effective.insert(organization_key.to_string(), json!(organization));
     }
 
     Ok(Value::Object(effective))
@@ -3329,6 +3331,35 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[test]
+    fn organization_pinned_builtin_reads_require_both_pins_and_never_enable_writes() {
+        let mut cfg = super::StreamableHttpMcpServerConfig {
+            endpoint: "http://127.0.0.1:4781/mcp".to_string(),
+            health_url: None,
+            auth_secret_ref: None,
+            timeout_seconds: 15,
+            discovery_mode: super::McpDiscoveryMode::All,
+            pinned_ontology: None,
+            pinned_organization_id: Some("acme".to_string()),
+            circuit_breaker: None,
+        };
+        for tool in ["query_ontology", "evaluate_ontology"] {
+            assert!(super::apply_streamable_http_scope_pinning(&cfg, tool, &json!({})).is_err());
+        }
+        cfg.pinned_ontology = Some("Accounts".to_string());
+        for tool in [
+            "apply_ontology_action",
+            "execute_ontology",
+            "query_ontology_sql",
+            "unknown",
+        ] {
+            assert!(
+                super::apply_streamable_http_scope_pinning(&cfg, tool, &json!({})).is_err(),
+                "{tool}"
+            );
+        }
     }
 
     #[test]
