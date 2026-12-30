@@ -220,7 +220,7 @@ async fn mock_foundry_mcp(
                 protocol_version_header,
             });
 
-            if tool_name == "query_ontology" {
+            if matches!(tool_name.as_str(), "query_ontology" | "evaluate_ontology") {
                 if args.get("echo_secret_400").and_then(Value::as_bool) == Some(true) {
                     let leaked = state.expected_bearer.as_deref().unwrap_or("none");
                     return (
@@ -247,7 +247,7 @@ async fn mock_foundry_mcp(
                 if args.get("return_408").and_then(Value::as_bool) == Some(true) {
                     return (StatusCode::REQUEST_TIMEOUT, "upstream timeout").into_response();
                 }
-                // Mirror MDN Foundry's z.strictObject: reject _ontology or _organization on built-in query_ontology.
+                // Built-in reads use regular scope keys. Only service tools accept underscored keys.
                 if args.get("_ontology").is_some() || args.get("_organization").is_some() {
                     return Json(json!({
                         "jsonrpc": "2.0",
@@ -939,7 +939,7 @@ async fn streamable_http_mcp_mdn_foundry_discover_health_vault_sse_and_scope_pin
                     "pinned_ontology": "OperationForge",
                     "pinned_organization_id": "acme-prod"
                 },
-                "tool_allowlist": ["query_ontology", "ontology_recordTraceCorrelation"]
+                "tool_allowlist": ["query_ontology", "evaluate_ontology", "query_ontology_sql", "ontology_recordTraceCorrelation"]
             }),
             &[("x-mdn-agents-roles", "admin")],
         ),
@@ -1195,24 +1195,78 @@ async fn streamable_http_mcp_mdn_foundry_discover_health_vault_sse_and_scope_pin
         .expect_err("non-object MCP args must be rejected");
     assert_eq!(non_obj_err.status, StatusCode::BAD_REQUEST);
 
-    // Fail-closed: org-pinned server rejects non-ontology_* built-in tool (query_ontology) BEFORE HTTP
-    let built_in_on_org_err = tool
-        .execute(
+    // Check the actual wire arguments for each scoped read, including matching caller input.
+    for (name, args) in [
+        ("query_ontology", json!({ "query": { "type": "Account" } })),
+        (
+            "evaluate_ontology",
+            json!({ "function": "Summary", "input": {} }),
+        ),
+        (
+            "query_ontology",
+            json!({ "ontology": "OperationForge", "organization": "acme-prod", "query": { "type": "Account" } }),
+        ),
+    ] {
+        let call = make_tool_call(
+            json!({"server": "mdn-foundry-org-services", "tool": name, "args": args}),
+        );
+        tool.execute(
             &state,
             &ExecuteTool {
                 session_id: session.id,
                 task_grant_id: None,
-                args: json!({
-                    "server": "mdn-foundry-org-services",
-                    "tool": "query_ontology",
-                    "args": { "query": { "type": "Account" } }
-                }),
+                args: call.args.clone(),
             },
-            &query_tc,
+            &call,
         )
         .await
-        .expect_err("org-pinned server must reject tools that do not enforce _organization");
-    assert_eq!(built_in_on_org_err.status, StatusCode::FORBIDDEN);
+        .expect("scoped read");
+        let mut expected = args;
+        expected["ontology"] = json!("OperationForge");
+        expected["organization"] = json!("acme-prod");
+        let calls = foundry_state.calls.lock().await;
+        let recorded = calls
+            .iter()
+            .rev()
+            .find(|c| c.tool_name.as_deref() == Some(name))
+            .unwrap();
+        assert_eq!(recorded.arguments.as_ref(), Some(&expected));
+    }
+
+    let before_denials = foundry_state.calls.lock().await.len();
+    for (name, args) in [
+        ("query_ontology", json!({"organization": "elsewhere"})),
+        (
+            "query_ontology",
+            json!({"query": {"where": {"_organization": "elsewhere"}}}),
+        ),
+        ("evaluate_ontology", json!({"ontology": "Elsewhere"})),
+        (
+            "evaluate_ontology",
+            json!({"input": [{"orgId": "elsewhere"}]}),
+        ),
+        ("query_ontology", json!({"taskId": Uuid::new_v4()})),
+        ("evaluate_ontology", json!({"scenarioId": Uuid::new_v4()})),
+        ("query_ontology_sql", json!({})),
+    ] {
+        let call = make_tool_call(
+            json!({"server": "mdn-foundry-org-services", "tool": name, "args": args}),
+        );
+        let err = tool
+            .execute(
+                &state,
+                &ExecuteTool {
+                    session_id: session.id,
+                    task_grant_id: None,
+                    args: call.args.clone(),
+                },
+                &call,
+            )
+            .await
+            .expect_err("scope must be enforceable before dispatch");
+        assert_eq!(err.status, StatusCode::FORBIDDEN, "{name}: {args}");
+    }
+    assert_eq!(foundry_state.calls.lock().await.len(), before_denials);
 
     // SSE response on ontology_recordTraceCorrelation (BOM + non-message ping + colliding server request id=2 + progress + result)
     let sse_tc = make_tool_call(json!({
