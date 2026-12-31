@@ -84,6 +84,8 @@ mod finance_controller_tests;
 mod github_security_tests;
 #[path = "main_tests/migration_tests.rs"]
 mod migration_tests;
+#[path = "main_tests/model_clearance_tests.rs"]
+mod model_clearance_tests;
 #[path = "main_tests/oag_enforcement_tests.rs"]
 mod oag_enforcement_tests;
 #[path = "main_tests/policy_runtime_tests.rs"]
