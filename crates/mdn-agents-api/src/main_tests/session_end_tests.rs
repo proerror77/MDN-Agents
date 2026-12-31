@@ -471,7 +471,7 @@ async fn cancel_workflow_closes_its_session_approval() {
     );
 }
 
-async fn check_waiting_child(pg: bool) {
+async fn run_with_child(pg: bool) -> (AppState, Router, WorkflowRun, WorkflowStepRun) {
     let (state, app, primary) = fixture(pg).await;
     let agent: Agent = request_json(app.clone(), post("/api/agents",json!({
         "name":format!("Child {}", Uuid::new_v4()), "kind":"specialist", "agent_role":"specialist",
@@ -481,13 +481,59 @@ async fn check_waiting_child(pg: bool) {
     let run = start_run(&app, &primary, json!({"steps":[{
         "key":"child","type":"agent","agent_id":agent.id,"agent_version_id":version.id,"start":true
     }]})).await;
-    let mut step = state
+    let step = state
         .list_workflow_step_runs(run.id)
         .await
         .unwrap()
         .remove(0);
+    assert_ne!(step.session_id.unwrap(), run.primary_session_id);
+    (state, app, run, step)
+}
+
+async fn check_failed_start_with_child(pg: bool) {
+    let (state, _app, run, step) = run_with_child(pg).await;
     let child = step.session_id.unwrap();
-    assert_ne!(child, run.primary_session_id);
+    assert_eq!(step.status, "queued");
+    // A second start step fails after the first created its own session.
+    let starting = state
+        .update_workflow_run_status(run.id, "initializing".into(), None, None)
+        .await
+        .unwrap();
+    let error = crate::handlers::workflows::finish_workflow_start(
+        &state,
+        &starting,
+        run.root_task_grant_id,
+        Err(AppError::bad_request("second step failed")),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        state.get_workflow_run(run.id).await.unwrap().status,
+        "failed"
+    );
+    for session in [run.primary_session_id, child] {
+        assert_eq!(
+            state.get_session(session).await.unwrap().status,
+            SessionStatus::Failed
+        );
+    }
+}
+
+#[tokio::test]
+async fn failed_start_ends_the_unfinished_child_session() {
+    check_failed_start_with_child(false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_failed_start_ends_the_unfinished_child_session() {
+    check_failed_start_with_child(true).await;
+}
+
+async fn check_waiting_child(pg: bool) {
+    let (state, app, run, mut step) = run_with_child(pg).await;
+    let child = step.session_id.unwrap();
     let approval = manual_approval(&state, child).await;
     step.status = "requires_action".into();
     step.approval_ids = vec![approval.id];
