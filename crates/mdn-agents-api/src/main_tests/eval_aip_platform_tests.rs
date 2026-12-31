@@ -5489,6 +5489,30 @@ async fn a_failed_eval_clearance_check_reports_status_and_code_without_server_te
 
 #[tokio::test]
 async fn proposal_model_only_receives_case_text_with_its_own_clearance() {
+    Box::pin(exercise_proposal_model("normal")).await;
+}
+
+#[tokio::test]
+async fn proposal_model_omits_quoted_provider_errors_when_clearance_changes() {
+    Box::pin(exercise_proposal_model("http_error")).await;
+}
+
+#[tokio::test]
+async fn proposal_model_omits_quoted_provider_errors_after_resume() {
+    Box::pin(exercise_proposal_model("resume")).await;
+}
+
+#[tokio::test]
+async fn proposal_model_uses_fixed_feedback_for_invalid_json_even_when_cleared() {
+    Box::pin(exercise_proposal_model("invalid_json")).await;
+}
+
+#[tokio::test]
+async fn proposal_model_cannot_run_a_foundry_trial_without_a_trial_target() {
+    Box::pin(exercise_proposal_model("foundry_trial")).await;
+}
+
+async fn exercise_proposal_model(mode: &'static str) {
     let _env = env_lock().lock().unwrap_or_else(|e| e.into_inner());
     let _hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
     let _eval_hosts = EnvVarGuard::set("MDN_AGENTS_EVAL_ALLOWED_HOSTS", "127.0.0.1");
@@ -5499,16 +5523,28 @@ async fn proposal_model_only_receives_case_text_with_its_own_clearance() {
     // Capture the actual provider request, including the copy under aggregate_metrics.
     let prompts = Arc::new(tokio::sync::Mutex::new(Vec::<Value>::new()));
     let capture = prompts.clone();
+    let unavailable = Arc::new(AtomicBool::new(false));
+    let fail_next = unavailable.clone();
     let router = Router::new().route("/v1/chat/completions", axum::routing::post(
         move |Json(body): Json<Value>| {
             let capture = capture.clone();
+            let fail_next = fail_next.clone();
             async move {
                 let mut requests = capture.lock().await;
                 requests.push(serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap());
+                if requests.len() == 1 {
+                    if matches!(mode, "http_error" | "resume") {
+                        fail_next.store(true, Ordering::SeqCst);
+                        return (StatusCode::UNPROCESSABLE_ENTITY, "Unexpected value: allowed-answer").into_response();
+                    }
+                    if mode == "invalid_json" {
+                        return (StatusCode::OK, "invalid response").into_response();
+                    }
+                }
                 let proposal = json!({"system_prompt":format!("Try version {}",requests.len()),
                     "model":null, "rationale":"refine", "cited_diagnostics":[]});
                 Json(json!({"choices":[{"message":{"role":"assistant", "content":proposal.to_string()}}],
-                    "usage":{"prompt_tokens":100,"completion_tokens":12,"total_tokens":112}}))
+                    "usage":{"prompt_tokens":100,"completion_tokens":12,"total_tokens":112}})).into_response()
             }
         }
     ));
@@ -5553,7 +5589,10 @@ async fn proposal_model_only_receives_case_text_with_its_own_clearance() {
         if word == "unknown-answer" {
             input["foundry_data"] = json!(true);
         } else if word != "ordinary-answer" {
-            let mock = MockFoundryEvalMcpState::new();
+            let mut mock = MockFoundryEvalMcpState::new();
+            if word == "allowed-answer" {
+                mock.fail_check = unavailable.clone();
+            }
             mock.clearance_allowed
                 .store(word != "denied-answer", Ordering::SeqCst);
             mock.driver_supported.store(false, Ordering::SeqCst);
@@ -5579,22 +5618,99 @@ async fn proposal_model_only_receives_case_text_with_its_own_clearance() {
             let mut typed = input.clone();
             typed["target_type"] = json!("Delivery");
             add(typed, "allowed-type").await;
+            // This set has the same first type as the original. Its reverse is equivalent.
+            let mut pair = input.clone();
+            pair["object"] = json!({"type":"Payroll"});
+            add(pair.clone(), "allowed-pair").await;
+            pair["target_type"] = json!("Payroll");
+            pair["object"]["type"] = json!("Order");
+            add(pair, "allowed-reversed-pair").await;
             input["data_classification"]["compartments"] = json!(["EU"]);
             add(input, "allowed-label").await;
         }
     }
     let job = post("/api/evolve/jobs",json!({
-        "agent_id":agent["id"],"eval_suite_id":dataset["id"],"execution_mode":"trajectory_replay",
+        "agent_id":agent["id"],"eval_suite_id":dataset["id"],"execution_mode":if mode == "foundry_trial" {"foundry_trial"} else {"trajectory_replay"},
         "objective":"maximize_quality","max_rounds":2,"allowed_mutation_fields":["system_prompt"],
         "synthesizer_mode":"provider","synthesizer_model":"proposal-2"
     })).await;
-    let done = post(
-        &format!("/api/evolve/jobs/{}/run", job["id"].as_str().unwrap()),
-        json!({}),
-    )
-    .await;
+    let run_uri = format!("/api/evolve/jobs/{}/run", job["id"].as_str().unwrap());
+    let done = if mode == "resume" {
+        let paused = post(&run_uri, json!({"max_rounds_this_run":1})).await;
+        assert_eq!(paused["current_round"], 1);
+        assert_eq!(paused["status"], "running");
+        let (status, resumed) = request_value(
+            build_router(state.clone()),
+            json_request_with_headers("POST", &run_uri, json!({}), &admin),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{resumed}");
+        assert_eq!(paused["rounds"][0]["id"], resumed["rounds"][0]["id"]);
+        resumed
+    } else {
+        post(&run_uri, json!({})).await
+    };
     let prompts = prompts.lock().await;
+    if mode == "foundry_trial" {
+        assert_eq!(done["status"], "failed", "{done}");
+        assert!(
+            done["stop_reason"]
+                .as_str()
+                .unwrap()
+                .contains("target_ref.mcp_server_id"),
+            "{done}"
+        );
+        assert_eq!(done["rounds"], json!([]));
+        assert!(prompts.is_empty());
+        for (mock, handle) in servers {
+            assert_eq!(mock.trial_calls.load(Ordering::SeqCst), 0);
+            handle.abort();
+        }
+        provider.abort();
+        return;
+    }
     assert_eq!(prompts.len(), 2, "{}", done["stop_reason"]);
+    if matches!(mode, "http_error" | "resume" | "invalid_json") {
+        assert!(prompts[0].to_string().contains("allowed-answer"));
+        assert_eq!(done["rounds"][0]["round_state"], "failed");
+        let stored = &done["rounds"][0];
+        let feedback = &prompts[1]["prior_rounds"][0];
+        let reason = if mode == "invalid_json" {
+            assert!(
+                stored["selection_reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("not valid JSON")
+            );
+            assert!(prompts[1].to_string().contains("allowed-answer"));
+            "candidate synthesis failed"
+        } else {
+            assert!(
+                stored["selection_reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("allowed-answer")
+            );
+            assert!(
+                stored["constraint_violations_json"]
+                    .to_string()
+                    .contains("allowed-answer")
+            );
+            assert!(
+                !prompts[1].to_string().contains("allowed-answer"),
+                "provider error replayed"
+            );
+            assert!(prompts[1].to_string().contains("ordinary-answer"));
+            "candidate synthesis failed (HTTP 422)"
+        };
+        assert_eq!(feedback["selection_reason"], reason);
+        assert_eq!(feedback["constraint_violations"], json!([reason]));
+        for (_, handle) in servers {
+            handle.abort();
+        }
+        provider.abort();
+        return;
+    }
     assert_eq!(prompts[1]["prior_rounds"].as_array().unwrap().len(), 1);
     for prompt in prompts.iter() {
         let sent = prompt.to_string();
@@ -5648,7 +5764,12 @@ async fn proposal_model_only_receives_case_text_with_its_own_clearance() {
             assert_eq!(request["provider"], "proposal-alias");
             assert_eq!(request["model"], "proposal-2");
         }
-        for (target, compartment) in [("Order", "HR"), ("Delivery", "HR"), ("Order", "EU")] {
+        for (target, compartment) in [
+            ("Order", "HR"),
+            ("Delivery", "HR"),
+            ("Order", "EU"),
+            ("Payroll", "HR"),
+        ] {
             let count = checks
                 .iter()
                 .filter(|r| {
@@ -5679,7 +5800,7 @@ async fn proposal_model_only_receives_case_text_with_its_own_clearance() {
     assert_eq!(
         (checks_per_source, reductions),
         (
-            vec![2, 2, 2, 2, 2],
+            vec![4, 2, 2, 2, 2, 2],
             vec![
                 json!({"round_number":1,"reduced_case_count":4}),
                 json!({"round_number":2,"reduced_case_count":4}),

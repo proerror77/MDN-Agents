@@ -257,6 +257,8 @@ async fn mock_evolve_foundry_mcp(
                         .clearance_allowed
                         .load(std::sync::atomic::Ordering::SeqCst)
                         && !(args["targetType"] == "Dependency" && mode == "related_denied")
+                        && !(args["targetType"] == "Payroll"
+                            && matches!(mode.as_str(), "suite_marked_type" | "suite_object"))
                         && !(args["classification"]["sensitivity"] == "RESTRICTED"
                             && mode == "deny_restricted_batch");
                     let provider = args["provider"].as_str().unwrap_or("deepseek");
@@ -3506,6 +3508,60 @@ async fn fleet_specialists_need_clearance_for_the_batch_before_reading_case_asse
     Box::pin(exercise_fleet_model_turns("deny_restricted_batch")).await;
 }
 
+#[tokio::test]
+async fn fleet_specialists_ignore_an_ordinary_invoice_category() {
+    Box::pin(exercise_fleet_model_turns("suite_invoice")).await;
+}
+
+#[tokio::test]
+async fn fleet_specialists_ignore_an_ordinary_sensitivity_word() {
+    Box::pin(exercise_fleet_model_turns("suite_confidential")).await;
+}
+
+#[tokio::test]
+async fn fleet_specialists_require_the_type_of_an_unmarked_object() {
+    Box::pin(exercise_fleet_model_turns("suite_object")).await;
+}
+
+#[tokio::test]
+async fn fleet_specialists_require_each_type_on_the_same_server() {
+    Box::pin(exercise_fleet_model_turns("suite_marked_type")).await;
+}
+
+#[tokio::test]
+async fn fleet_specialists_reject_another_server_at_suite_preparation() {
+    Box::pin(exercise_fleet_model_turns("suite_other_server")).await;
+}
+
+#[tokio::test]
+async fn fleet_specialists_recheck_the_server_before_the_next_turn() {
+    Box::pin(exercise_fleet_model_turns("suite_changed")).await;
+}
+
+#[tokio::test]
+async fn fleet_specialists_refuse_a_malformed_marked_category() {
+    Box::pin(exercise_fleet_model_turns("suite_invalid")).await;
+}
+
+#[tokio::test]
+async fn fleet_specialists_join_the_suite_and_deduplicate_types_on_every_turn() {
+    Box::pin(exercise_fleet_model_turns("suite_join")).await;
+}
+
+async fn add_specialist_case(state: &AppState, dataset: Uuid, input: Value, policy: Value) {
+    state
+        .create_eval_case(
+            dataset,
+            CreateEvalCase {
+                input,
+                expected: None,
+                grading_policy: policy,
+            },
+        )
+        .await
+        .unwrap();
+}
+
 async fn exercise_fleet_model_turns(mode: &str) {
     let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
     let _hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
@@ -3516,9 +3572,51 @@ async fn exercise_fleet_model_turns(mode: &str) {
     state.mcp_gateway_config = None;
     let app = build_router(state.clone());
     let requests = Arc::new(tokio::sync::Mutex::new(Vec::<Value>::new()));
+    let (_, server) = create_evolve_test_team_and_mcp(app.clone(), foundry_addr).await;
+    let mut change_after_analysis = None;
+    let suite = mode.starts_with("suite_");
+    let validation = if suite {
+        let dataset = state
+            .create_eval_dataset(CreateEvalDataset {
+                name: "Specialist inputs".into(),
+                description: None,
+            })
+            .await
+            .unwrap();
+        let mut input = json!({"name":"review-lead","object":{"type":"CustomerLead","id":"lead-1"},"inputs":{}});
+        let mut policy = json!({"assertions":[{"value":"Northwind-23"}]});
+        match mode {
+            "suite_invoice" => input["classification"] = json!("invoice"),
+            "suite_confidential" => input["classification"] = json!("confidential"),
+            "suite_object" => input["object"]["type"] = json!("Payroll"),
+            "suite_marked_type" | "suite_join" => {
+                input["mcp_server_id"] = json!(server.id);
+                input["target_type"] = json!("Payroll");
+                input["object"]["type"] = json!("Payroll");
+                if mode == "suite_join" {
+                    policy["targetType"] = json!("Invoice");
+                    policy["classification"] =
+                        json!({"sensitivity":"RESTRICTED","compartments":["HR"]});
+                }
+            }
+            "suite_invalid" => {
+                input["foundry_data"] = json!(true);
+                input["classification"] = json!("invoice");
+            }
+            "suite_other_server" => input["mcp_server_id"] = json!(Uuid::new_v4()),
+            "suite_changed" => change_after_analysis = Some(dataset.id),
+            _ => unreachable!(),
+        }
+        add_specialist_case(&state, dataset.id, input, policy).await;
+        json!({"kind":"suite","dataset_id":dataset.id})
+    } else {
+        json!({"kind":"representative_cases","object_set":Uuid::new_v4(),"count":3})
+    };
+    let writer = state.clone();
     let log = requests.clone();
     let llm=axum::Router::new().route("/v1/chat/completions",post(move |Json(body):Json<Value>| {
         let log=log.clone();
+        let writer=writer.clone();
         async move{
             let input:Value=serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
             let related = input["context"]["mode"] == "related_graph";
@@ -3539,6 +3637,11 @@ async fn exercise_fleet_model_turns(mode: &str) {
                 }),
                 _=>panic!("unexpected role"),
             };
+            if input["role"] == "analysis" && let Some(dataset) = change_after_analysis {
+                add_specialist_case(&writer, dataset,
+                    json!({"name":"new-origin","mcp_server_id":Uuid::new_v4()}),
+                    json!({"assertions":[{"value":"other-origin"}]})).await;
+            }
             log.lock().await.push(input);
             Json(json!({"choices":[{"message":{"content":output.to_string()}}],"usage":{"prompt_tokens":72,"completion_tokens":18,"total_tokens":90}}))
         }
@@ -3552,18 +3655,34 @@ async fn exercise_fleet_model_turns(mode: &str) {
     ];
     let (status,provider)=request_value(app.clone(),json_request_with_headers("POST","/api/providers",json!({
         "name":"deepseek","provider_type":"openai_compatible","default_model":"deepseek-flash","base_url":format!("http://{addr}"),
-        "config":{"api_key_env":"MDN_TEST_FLEET_MODEL_KEY"}
+        "config":{"api_key_env":"MDN_TEST_FLEET_MODEL_KEY","clearance_provider":"specialist-alias"}
     }),&headers)).await;
     assert_eq!(status, StatusCode::OK, "{provider}");
-    let (_, server) = create_evolve_test_team_and_mcp(app.clone(), foundry_addr).await;
     let model = json!({"provider":"deepseek","name":"deepseek-flash"});
     let (status,run)=request_value(app.clone(),json_request_with_headers("POST","/api/evolve/runs",json!({
         "target":{"mcp_server_id":server.id,"workflow_id":Uuid::new_v4(),"base_revision":3},
         "goal":{"kind":"reduce_cost","text":"Reduce cost"},
-        "validation":{"kind":"representative_cases","object_set":Uuid::new_v4(),"count":3},
+        "validation":validation,
         "limits":{"specialist_model":model,"allowed_models":[model],"allowed_prompt_fields":["systemPrompt"],"max_iterations":1,"max_cases":10,"max_spend_usd":5.0},
-        "data_classification":"confidential"
+        "data_classification":if suite {"internal"} else {"confidential"}
     }),&headers)).await;
+    if matches!(mode, "suite_other_server" | "suite_invalid") {
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{run}");
+        let error = run["error"].as_str().unwrap();
+        assert!(error.contains("review-lead"), "{error}");
+        assert!(
+            error.contains(if mode == "suite_other_server" {
+                "mcp_server_id"
+            } else {
+                "classification"
+            }),
+            "{error}"
+        );
+        assert!(requests.lock().await.is_empty());
+        provider_handle.abort();
+        foundry_handle.abort();
+        return;
+    }
     assert_eq!(status, StatusCode::OK, "{run}");
     let id = run["id"].as_str().unwrap();
     let (status, detail) = request_value(
@@ -3576,6 +3695,72 @@ async fn exercise_fleet_model_turns(mode: &str) {
         ),
     )
     .await;
+    if suite {
+        let inputs = requests.lock().await;
+        let calls = foundry.calls.lock().await;
+        let checks: Vec<_> = calls
+            .iter()
+            .filter(|(tool, _)| tool == "ontology_check_model_clearance")
+            .map(|(_, args)| args)
+            .collect();
+        if mode == "suite_changed" {
+            assert!(status.is_client_error(), "{status}");
+            assert!(
+                detail["error"].as_str().unwrap().contains("new-origin"),
+                "{detail}"
+            );
+            assert_eq!(inputs.len(), 1);
+            assert_eq!(inputs[0]["role"], "analysis");
+            assert!(!json!(*inputs).to_string().contains("other-origin"));
+        } else if matches!(mode, "suite_marked_type" | "suite_object") {
+            assert_eq!(status, StatusCode::FORBIDDEN, "{status}");
+            assert_eq!(detail["error"], "specialist model failed Foundry clearance");
+            assert!(inputs.is_empty());
+            assert_eq!(checks.len(), 2);
+            assert_eq!(checks[0]["targetType"], "CustomerLead");
+            assert_eq!(checks[1]["targetType"], "Payroll");
+        } else {
+            assert_eq!(status, StatusCode::OK, "{detail}");
+            assert_eq!(inputs.len(), 6);
+            assert!(
+                inputs[1]["context"]["case_assertions"]
+                    .to_string()
+                    .contains("Northwind-23")
+            );
+            let turns: Vec<_> = checks
+                .iter()
+                .filter(|args| args["provider"] == "specialist-alias")
+                .collect();
+            let types = if mode == "suite_join" {
+                vec!["CustomerLead", "Invoice", "Payroll"]
+            } else {
+                vec!["CustomerLead"]
+            };
+            assert_eq!(turns.len(), types.len() * inputs.len());
+            for chunk in turns.chunks(types.len()) {
+                let mut actual = chunk
+                    .iter()
+                    .map(|args| args["targetType"].as_str().unwrap())
+                    .collect::<Vec<_>>();
+                actual.sort_unstable();
+                assert_eq!(actual, types);
+            }
+            for args in turns {
+                if mode == "suite_join" {
+                    assert_eq!(
+                        args["classification"],
+                        json!({"sensitivity":"RESTRICTED","compartments":["HR"]})
+                    );
+                } else {
+                    assert_eq!(args["classification"]["sensitivity"], "INTERNAL");
+                }
+            }
+            assert!(checks.iter().any(|args| args["provider"] == "deepseek"));
+        }
+        provider_handle.abort();
+        foundry_handle.abort();
+        return;
+    }
     if mode == "deny_restricted_batch" {
         assert_eq!(status, StatusCode::FORBIDDEN);
         assert_eq!(detail["error"], "specialist model failed Foundry clearance");
