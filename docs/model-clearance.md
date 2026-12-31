@@ -46,8 +46,10 @@ An older MDN-Agents refuses a policy with `model_clearance`. Before a rollback, 
 In `strict` mode, each model request and workflow resume rechecks stored MCP results against the current policy and model clearance.
 The check asks each Foundry server once per request. It also applies to calls that ran before strict mode or after approval.
 When a check withholds a successful result, the model receives its label (if known), a reason, the call status and the approval.
-A withheld failure keeps its identifiers, status and reason. Its label stays on the tool row.
-Only the final failed attempt can use that row. Earlier attempts keep their events but their error text is withheld.
+A withheld failure keeps its identifiers, status and reason. Earlier failed attempts keep their events but their error text is withheld.
+Recovery and replay use the same final attempt’s `tool.error` event for the error and its label.
+Without a tool outcome, the check uses the binding recorded with the terminal error on the memory event or the PostgreSQL job.
+The tool row may describe an earlier attempt, so its label cannot authorize a failure.
 A result or error must match the ontology and organization recorded when the tool ran.
 An explicit null means the server had no pin. Missing binding information on an old MCP failure withholds its text.
 A rejected or expired approval keeps its local decision and reason. No tool ran.

@@ -296,22 +296,41 @@ fn withheld_result_notice(reason: &str) -> String {
 
 /// Recheck copies of durable events before they enter a model request. A session may have
 /// changed policy or lost clearance since the call. Never reuse an answer on the next turn.
+/// A resume passes the full history and its cursor. A turn passes a bounded window.
 pub(crate) async fn recheck_stored_results(
     state: &AppState,
     session_id: Uuid,
     mode: OagMode,
     events: &mut [SessionEvent],
+    resume_after: Option<i64>,
 ) {
     if mode != OagMode::Strict {
         return;
     }
 
+    // A tool.error may precede the cursor or be outside the harness window.
+    // Read history at most once. An unavailable history cannot prove a binding.
+    let full_history;
+    let history = if resume_after.is_some() {
+        Some(&*events)
+    } else if events
+        .iter()
+        .any(|e| e.event_type == "execution.failed" && e.payload["tool"] == "mcp.call")
+    {
+        full_history = state.list_events(session_id).await.ok();
+        full_history.as_deref()
+    } else {
+        None
+    };
     let mut clearances = HashMap::new();
-    for event in events {
-        if !matches!(
-            event.event_type.as_str(),
-            "tool.result" | "execution.failed"
-        ) || event.payload["tool"] != "mcp.call"
+    let mut withheld = Vec::new();
+    for (index, event) in events.iter().enumerate() {
+        if resume_after.is_some_and(|seq| event.seq <= seq)
+            || !matches!(
+                event.event_type.as_str(),
+                "tool.result" | "execution.failed"
+            )
+            || event.payload["tool"] != "mcp.call"
         {
             continue;
         }
@@ -321,13 +340,17 @@ pub(crate) async fn recheck_stored_results(
         if !failed && content["result"].is_null() && content["withheld"].is_string() {
             continue;
         }
-        let Some(reason) = stored_result_objection(state, session_id, event, &mut clearances)
-            .await
-            .unwrap_or(Some("the original MCP server or tool is unavailable"))
-        else {
-            continue;
-        };
-        if failed {
+        if let Some(reason) =
+            stored_result_objection(state, session_id, event, history, &mut clearances)
+                .await
+                .unwrap_or(Some("the original MCP server or tool is unavailable"))
+        {
+            withheld.push((index, reason));
+        }
+    }
+    for (index, reason) in withheld {
+        let event = &mut events[index];
+        if event.event_type == "execution.failed" {
             let notice =
                 format!("MCP call failed, and the text of the error is withheld: {reason}");
             // A worker can copy the error into several fields. Preserve only job identity
@@ -349,6 +372,7 @@ pub(crate) async fn recheck_stored_results(
             }
         } else {
             // Preserve the receipt so a model knows an approved action already ran.
+            let content = &event.payload["content"];
             let label = Classification::from_label(&content["classification"]);
             let mut receipt = json!({
                 "classification": label, "result": null, "withheld": withheld_result_notice(reason),
@@ -373,6 +397,7 @@ async fn stored_result_objection(
     state: &AppState,
     session_id: Uuid,
     event: &SessionEvent,
+    history: Option<&[SessionEvent]>,
     clearances: &mut HashMap<Uuid, Result<Classification, AppError>>,
 ) -> Result<Option<&'static str>, AppError> {
     let call_id = event.payload["tool_call_id"]
@@ -391,19 +416,33 @@ async fn stored_result_objection(
         // Rejection and expiry are local decisions. No tool ran.
         return Ok(None);
     }
+    let job;
     let record = if failed {
-        // A retry replaces the tool row. Only the final failed attempt can use
-        // its binding and label, even if earlier events remain in the session.
+        // The shared tool row may still describe a previous attempt.
         let job_id = event
             .actor_id
             .ok_or_else(|| AppError::not_found("missing execution job"))?;
-        let job = state.execution_queue.get(job_id).await?;
+        job = state.execution_queue.get(job_id).await?;
         if !crate::execution_failure_event_matches_job(event, &job) {
             return Ok(Some(
                 "the failure does not match the last execution attempt",
             ));
         }
-        &call.error.as_ref().unwrap_or(&Value::Null)["details"]
+        let Some(history) = history else {
+            return Ok(Some("the original tool history is unavailable"));
+        };
+        match crate::execution::durable_tool_outcome_for_attempt(history, &job) {
+            Some(outcome) if outcome.event_type == "tool.error" => {
+                &outcome.payload["content"]["details"]
+            }
+            Some(_) => return Ok(Some("the stored outcome does not match the failure")),
+            // Before dispatch there is no tool.error. Each backend records the
+            // binding alongside the terminal error, on the job or the event.
+            None if state.execution_queue.backend_kind() == "postgres" => {
+                &job.finalization_details["mcp_binding"]
+            }
+            None => &event.payload["mcp_binding"],
+        }
     } else {
         &event.payload["content"]
     };

@@ -749,6 +749,7 @@ pub(crate) async fn build_harness_context(
         session_id,
         policy.effective_oag_policy().model_clearance,
         &mut history.events,
+        None,
     )
     .await;
     let events = &history.events;

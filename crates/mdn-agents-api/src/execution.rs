@@ -902,24 +902,29 @@ async fn latest_durable_tool_outcome_event(
     state: &AppState,
     job: &ExecutionJob,
 ) -> Result<Option<crate::SessionEvent>, AppError> {
-    Ok(state
-        .list_events(job.session_id)
-        .await?
-        .into_iter()
-        .rev()
-        .find(|event| {
-            event.actor_type == "tool"
-                && event.actor_id == Some(job.tool_call_id)
-                && event.payload["execution_job_id"] == json!(job.id)
-                && event.payload["tool_call_id"] == json!(job.tool_call_id)
-                && event.payload["attempt_count"] == json!(job.attempt_count)
-                && event.payload["claim_generation"]
-                    .as_i64()
-                    .is_some_and(|generation| generation <= job.claim_generation)
-                && matches!(event.event_type.as_str(), "tool.result" | "tool.error")
-                && (event.event_type == "tool.result"
-                    || event.payload["execution_outcome_known"].as_bool() == Some(true))
-        }))
+    let events = state.list_events(job.session_id).await?;
+    Ok(durable_tool_outcome_for_attempt(&events, job).cloned())
+}
+
+/// Recovery and replay must choose the same durable text and classification.
+pub(crate) fn durable_tool_outcome_for_attempt<'a>(
+    events: &'a [crate::SessionEvent],
+    job: &ExecutionJob,
+) -> Option<&'a crate::SessionEvent> {
+    events.iter().rev().find(|event| {
+        event.session_id == job.session_id
+            && event.actor_type == "tool"
+            && event.actor_id == Some(job.tool_call_id)
+            && event.payload["execution_job_id"] == json!(job.id)
+            && event.payload["tool_call_id"] == json!(job.tool_call_id)
+            && event.payload["attempt_count"] == json!(job.attempt_count)
+            && event.payload["claim_generation"]
+                .as_i64()
+                .is_some_and(|generation| generation <= job.claim_generation)
+            && matches!(event.event_type.as_str(), "tool.result" | "tool.error")
+            && (event.event_type == "tool.result"
+                || event.payload["execution_outcome_known"].as_bool() == Some(true))
+    })
 }
 
 async fn record_known_tool_failure_if_missing(
@@ -1934,12 +1939,13 @@ async fn record_execution_failure_tail(
             .await?;
     }
     if !queued && state.get_tool_call(job.tool_call_id).await?.status != "failed" {
-        let mut error = json!({"error": error_message});
-        if let Some(binding) = job.finalization_details.get("mcp_binding") {
-            error["details"] = binding.clone();
-        }
         state
-            .update_tool_call_status(job.tool_call_id, "failed", None, Some(error))
+            .update_tool_call_status(
+                job.tool_call_id,
+                "failed",
+                None,
+                Some(json!({"error": error_message})),
+            )
             .await?;
     }
     Ok(())

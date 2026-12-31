@@ -2226,15 +2226,16 @@ pub(crate) async fn collect_inbound_delta_events(
     session_version_id: Option<Uuid>,
 ) -> Result<Vec<InboundRuntimeEvent>, AppError> {
     let mut events = state.list_events(session_id).await?;
-    events.retain(|event| event.seq > after_seq);
     let policy = state.policy_for_session(session_id).await?;
     crate::model_clearance::recheck_stored_results(
         state,
         session_id,
         policy.effective_oag_policy().model_clearance,
         &mut events,
+        Some(after_seq),
     )
     .await;
+    events.retain(|event| event.seq > after_seq);
     let mut delta = Vec::new();
     for event in events {
         match event.event_type.as_str() {
