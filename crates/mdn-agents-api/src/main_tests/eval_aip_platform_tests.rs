@@ -10,6 +10,7 @@ struct MockFoundryEvalMcpState {
     denied_compartment: Arc<Mutex<Option<&'static str>>>,
     denied_type: Arc<Mutex<Option<&'static str>>>,
     batch_label: Arc<Mutex<Option<Value>>>,
+    receipt_label: Arc<Mutex<Option<Value>>>,
     clearance_calls: Arc<AtomicUsize>,
     clearance_requests: Arc<tokio::sync::Mutex<Vec<Value>>>,
     trial_calls: Arc<AtomicUsize>,
@@ -35,6 +36,7 @@ impl MockFoundryEvalMcpState {
             denied_compartment: Arc::default(),
             denied_type: Arc::default(),
             batch_label: Arc::default(),
+            receipt_label: Arc::default(),
             clearance_calls: Arc::new(AtomicUsize::new(0)),
             clearance_requests: Arc::default(),
             trial_calls: Arc::new(AtomicUsize::new(0)),
@@ -576,6 +578,7 @@ async fn spawn_mock_foundry_eval_mcp_server(
                                         "jsonrpc": "2.0",
                                         "id": id,
                                         "result": {
+                                            "_meta":{"mdn.foundry/classification": *mcp_state.receipt_label.lock().unwrap()},
                                             "content": [{ "type": "text", "text": receipt.to_string() }]
                                         }
                                     }))
@@ -4895,6 +4898,8 @@ async fn trial_clearance_checks_the_workflow_result_type_and_its_response_label(
     for labelled in [false, true] {
         *mock.batch_label.lock().unwrap() =
             labelled.then(|| json!({"sensitivity":"RESTRICTED","compartments":["HR"]}));
+        *mock.receipt_label.lock().unwrap() =
+            labelled.then(|| json!({"sensitivity":"INTERNAL","compartments":["Finance"]}));
         let evidence = trial_with_judge(&probe, id, input.clone(), target.clone()).await;
         let checks = std::mem::take(&mut *mock.clearance_requests.lock().await);
         assert_eq!(checks.len(), 2, "{checks:?}");
@@ -4904,12 +4909,42 @@ async fn trial_clearance_checks_the_workflow_result_type_and_its_response_label(
         assert_eq!(evidence["allowed"], false);
         assert_eq!(evidence["classification_known"], labelled);
         for check in checks {
+            if labelled {
+                assert_eq!(
+                    check["classification"]["compartments"],
+                    json!(["Finance", "HR"])
+                );
+            }
             assert_eq!(
                 check["classification"]["sensitivity"],
                 if labelled { "RESTRICTED" } else { "INTERNAL" }
             );
         }
     }
+    assert!(probe.calls.lock().unwrap().is_empty());
+    server.abort();
+}
+
+#[tokio::test]
+async fn trial_clearance_retains_a_stricter_receipt_label_when_the_step_is_unlabelled() {
+    let _env = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let (probe, mock, id, server) = source_probe().await;
+    *mock.receipt_label.lock().unwrap() =
+        Some(json!({"sensitivity":"RESTRICTED","compartments":["HR"]}));
+    *mock.denied_compartment.lock().unwrap() = Some("HR");
+    let evidence = trial_with_judge(
+        &probe,
+        id,
+        json!({"inputs":{},"classification":"INTERNAL"}),
+        json!({"workflow_id":"wf-readback","base_revision":4,"candidate_revision":5}),
+    )
+    .await;
+    assert_eq!(
+        mock.clearance_requests.lock().await[0]["classification"]["sensitivity"],
+        "RESTRICTED"
+    );
+    assert_eq!(evidence["classification_known"], false);
+    assert_eq!(evidence["allowed"], false);
     assert!(probe.calls.lock().unwrap().is_empty());
     server.abort();
 }
