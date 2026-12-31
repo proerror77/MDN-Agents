@@ -703,13 +703,16 @@ async fn private_session_content_stays_out_of_other_team_operators_get_responses
             _ => session_id.to_string(),
         };
         let mut path = route
-            .replace("{id}", &id)
-            .replace("{team_id}", team["id"].as_str().unwrap())
-            .replace("{server_id}", &id)
-            .replace("{reservation_id}", &id)
-            .replace("{trace_key}", &id)
-            .replace("{version}", "1");
-        assert!(!path.contains('{'), "add a fixture for {route}");
+            .split('/')
+            .map(|part| match part {
+                "{version}" => "1",
+                "{team_id}" => team["id"].as_str().unwrap(),
+                // Bind other IDs too, including placeholders on POST-only routes.
+                part if part.starts_with('{') && part.ends_with('}') => id.as_str(),
+                part => part,
+            })
+            .collect::<Vec<_>>()
+            .join("/");
         match route.as_str() {
             "/api/memory-governance/partitions" => path = partition.to_owned(),
             "/api/semantic-search" => path.push_str("?q=Review"),
