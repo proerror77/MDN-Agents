@@ -502,17 +502,29 @@ pub(crate) const EVAL_LABEL_FORMAT: &str = "Use PUBLIC, INTERNAL, CONFIDENTIAL o
 fn join_source_labels<'a>(
     mut label: Option<Classification>,
     sources: impl IntoIterator<Item = &'a Value>,
+    expected: Option<&'a Value>,
 ) -> Result<Option<Classification>, &'static str> {
-    for source in sources {
+    let fields = sources
+        .into_iter()
+        .map(|s| (s, false))
+        .chain(expected.map(|s| (s, true)));
+    for (source, is_answer) in fields {
         for key in ["data_classification", "classification"] {
             let value = &source[key];
-            if present(value) {
-                let next = Classification::from_eval_input(value).ok_or(key)?;
-                label = Some(match label {
-                    Some(existing) => existing.join(next).ok_or(key)?,
-                    None => next,
-                });
+            if !present(value) {
+                continue;
             }
+            let Some(next) = Classification::from_eval_input(value) else {
+                // A classifier can return an ordinary category as its answer.
+                if is_answer && key == "classification" && value.get("sensitivity").is_none() {
+                    continue;
+                }
+                return Err(key);
+            };
+            label = Some(match label {
+                Some(existing) => existing.join(next).ok_or(key)?,
+                None => next,
+            });
         }
     }
     Ok(label)
@@ -590,14 +602,10 @@ fn resolve_foundry_clearance_context(
         ),
         SourceScope::Fleet(id) => (false, Some(id), case.expected.as_ref()),
     };
-    let sources = [
-        &case.input,
-        &case.grading_policy,
-        target_ref,
-        expected.unwrap_or(&Value::Null),
-    ];
+    let sources = [&case.input, &case.grading_policy, target_ref];
+    let all_sources = || sources.into_iter().chain(expected);
     let mut server = None;
-    for source in sources {
+    for source in all_sources() {
         for key in ["mcp_server_id", "foundry_mcp_server_id", "mcpServerId"] {
             let value = &source[key];
             if !present(value) {
@@ -614,7 +622,7 @@ fn resolve_foundry_clearance_context(
 
     let marked = trial
         || server.is_some()
-        || sources.iter().any(|s| {
+        || all_sources().any(|s| {
             present(&s["data_classification"])
                 || s["classification"].get("sensitivity").is_some()
                 || s["foundry_data"] == true
@@ -635,7 +643,7 @@ fn resolve_foundry_clearance_context(
             Some("foundry_eval_function" | "ontology_edits" | "foundry_trial_fixture")
         );
     let mut classification = if marked {
-        match join_source_labels(None, sources) {
+        match join_source_labels(None, sources, expected) {
             Ok(label) => label,
             Err(field) => return Some(Invalid(field)),
         }
@@ -657,7 +665,7 @@ fn resolve_foundry_clearance_context(
         };
     }
     let mut target_types = BTreeSet::new();
-    for source in sources.into_iter().chain(result_item) {
+    for source in all_sources().chain(result_item) {
         for (field, value) in [
             ("target_type", &source["target_type"]),
             ("targetType", &source["targetType"]),
@@ -5477,7 +5485,7 @@ pub(crate) fn record_foundry_case_source(
     item: &Value,
     fallback_type: Option<&str>,
 ) -> Result<(), AppError> {
-    let label = join_source_labels(batch_label.cloned(), [item]).map_err(|field| {
+    let label = join_source_labels(batch_label.cloned(), [item], None).map_err(|field| {
         AppError::bad_gateway(format!("invalid Foundry case {field}. {EVAL_LABEL_FORMAT}"))
     })?;
     input["mcp_server_id"] = json!(server);

@@ -30,6 +30,7 @@ Case labels accept any compartment order. Foundry response labels still require 
 A `classification` object with a `sensitivity` key identifies Foundry data, even without compartments. An invalid value blocks the case.
 A string category such as `"CONFIDENTIAL"` stays ordinary unless another field identifies Foundry data.
 With a Foundry source, both classification fields accept the same short forms and contribute to the combined label.
+Only a sensitivity name or an object with a `sensitivity` key is a label in `expected.classification`, so a category such as `"invoice"` stays an answer.
 An older `foundry_trial_fixture` without a server needs a server ID before replay.
 
 Both object-set import tools and Evolve Test Creation store the server, type and response label on each case.
