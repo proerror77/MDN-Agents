@@ -13,8 +13,8 @@ use crate::{
         SESSION_CONTEXT_PACKET_ROUTE, SESSION_EVENTS_ROUTE, SESSION_MESSAGES_ROUTE,
         SESSION_RUN_ROUTE, SESSIONS_ROUTE, SessionEventInfo, SessionFilters,
         WORKFLOW_RUN_CANCEL_ROUTE, build_session_event_body, build_session_message_body,
-        cancelable_execution_jobs, cancelable_workflow_runs, events_up_to, origin_label,
-        session_interaction_path, session_list_path, session_pending_approvals,
+        cancelable_execution_jobs, cancelable_workflow_runs, end_session_action, events_up_to,
+        origin_label, session_interaction_path, session_list_path, session_pending_approvals,
     },
     api::{AgentVersionInfo, ContextPacket, Session, api_get, api_post, create_session_body},
     components::{ApprovalRows, JsonPreview, KeyMetrics, Panel, StatusLogo},
@@ -561,6 +561,9 @@ fn SessionReplayAndControls(props: &ReplayAndControlsProps) -> Html {
     let op_busy = use_state(|| false);
     let op_notice = use_state(String::new);
     let show_event_form = use_state(|| false);
+    let confirm_end = use_state(|| false);
+    let end_reason = use_state(String::new);
+    let end_action = end_session_action(&session.status, *at_seq, &end_reason);
 
     let events = use_read::<Vec<SessionEventInfo>>(
         Some(SESSION_EVENTS_ROUTE.replace("{id}", id)),
@@ -578,7 +581,11 @@ fn SessionReplayAndControls(props: &ReplayAndControlsProps) -> Html {
 
     let pick_seq = {
         let at_seq = at_seq.clone();
+        let confirm_end = confirm_end.clone();
+        let end_reason = end_reason.clone();
         Callback::from(move |event: Event| {
+            confirm_end.set(false);
+            end_reason.set(String::new());
             at_seq.set(
                 event
                     .target_unchecked_into::<HtmlSelectElement>()
@@ -640,26 +647,21 @@ fn SessionReplayAndControls(props: &ReplayAndControlsProps) -> Html {
         })
     };
 
-    let on_send_event = {
+    let send_event = {
         let session_id = id.clone();
-        let event_type = event_type.clone();
-        let event_payload = event_payload.clone();
+        let confirm_end = confirm_end.clone();
+        let end_reason = end_reason.clone();
         let op_busy = op_busy.clone();
         let op_notice = op_notice.clone();
         let on_refresh = props.on_refresh.clone();
         let on_status = props.on_status.clone();
-        Callback::from(move |event: SubmitEvent| {
-            event.prevent_default();
+        Callback::from(move |body: Value| {
             if *op_busy {
                 return;
             }
-            let body = match build_session_event_body(&event_type, &event_payload) {
-                Ok(body) => body,
-                Err(error) => {
-                    op_notice.set(error);
-                    return;
-                }
-            };
+            let ending = body["events"][0]["type"] == "user.interrupt";
+            let confirm_end = confirm_end.clone();
+            let end_reason = end_reason.clone();
             op_busy.set(true);
             op_notice.set(
                 lang.text("Appending session event…", "正在追加会话事件…")
@@ -673,11 +675,17 @@ fn SessionReplayAndControls(props: &ReplayAndControlsProps) -> Html {
             spawn_local(async move {
                 match api_post::<Value, _>(&path, &body).await {
                     Ok(arr) => {
-                        let count = arr.as_array().map_or(1, Vec::len);
-                        let msg = format!(
-                            "{} ({count})",
-                            lang.text("Session event persisted", "会话事件已持久化")
-                        );
+                        let msg = if ending {
+                            confirm_end.set(false);
+                            end_reason.set(String::new());
+                            lang.text("Session ended", "会话已结束").to_string()
+                        } else {
+                            let count = arr.as_array().map_or(1, Vec::len);
+                            format!(
+                                "{} ({count})",
+                                lang.text("Session event persisted", "会话事件已持久化")
+                            )
+                        };
                         op_notice.set(msg.clone());
                         on_status.emit(msg);
                         on_refresh.emit(());
@@ -693,6 +701,20 @@ fn SessionReplayAndControls(props: &ReplayAndControlsProps) -> Html {
                 }
                 op_busy.set(false);
             });
+        })
+    };
+
+    let on_send_event = {
+        let send_event = send_event.clone();
+        let event_type = event_type.clone();
+        let event_payload = event_payload.clone();
+        let op_notice = op_notice.clone();
+        Callback::from(move |event: SubmitEvent| {
+            event.prevent_default();
+            match build_session_event_body(&event_type, &event_payload) {
+                Ok(body) => send_event.emit(body),
+                Err(error) => op_notice.set(error),
+            }
         })
     };
 
@@ -929,6 +951,12 @@ fn SessionReplayAndControls(props: &ReplayAndControlsProps) -> Html {
                     <div class="stack-panel-head">
                         <h3>{ lang.text("Live Operator Controls", "实时操作控制") }</h3>
                         <div class="stack-actions-row">
+                            if end_action.is_some() && !*confirm_end {
+                                <button type="button" class="action-danger" disabled={*op_busy} onclick={{
+                                    let confirm_end = confirm_end.clone();
+                                    Callback::from(move |_| confirm_end.set(true))
+                                }}>{ lang.text("End session", "结束会话") }</button>
+                            }
                             <button type="button" class="secondary" disabled={*op_busy} onclick={on_trigger_run}>
                                 { lang.text("Trigger Run", "触发运行") }
                             </button>
@@ -951,6 +979,35 @@ fn SessionReplayAndControls(props: &ReplayAndControlsProps) -> Html {
                             </button>
                         </div>
                     </div>
+
+                    if let Some(body) = end_action.filter(|_| *confirm_end) {
+                        <div class="operator-alert-strip" role="group" aria-label={lang.text("End session", "结束会话")}>
+                            <p>{ lang.text(
+                                "The agent will stop. Pending approvals will be declined and queued jobs canceled. Running tools will finish.",
+                                "智能体将停止，待审批项将被拒绝，排队中的任务将取消。正在运行的工具会继续执行到结束。"
+                            ) }</p>
+                            <label>
+                                <span>{ lang.text("Reason (optional)", "原因（可选）") }</span>
+                                <input type="text" disabled={*op_busy} value={(*end_reason).clone()} oninput={{
+                                    let end_reason = end_reason.clone();
+                                    Callback::from(move |event: InputEvent| end_reason.set(event.target_unchecked_into::<HtmlInputElement>().value()))
+                                }}/>
+                            </label>
+                            <div class="stack-actions-row">
+                                <button type="button" class="secondary" disabled={*op_busy} onclick={{
+                                    let confirm_end = confirm_end.clone();
+                                    let end_reason = end_reason.clone();
+                                    Callback::from(move |_| {
+                                        confirm_end.set(false);
+                                        end_reason.set(String::new());
+                                    })
+                                }}>{ lang.text("Cancel", "取消") }</button>
+                                <button type="button" class="action-danger" disabled={*op_busy} onclick={
+                                    Callback::from(move |_| send_event.emit(body.clone()))
+                                }>{ lang.text("Confirm end", "确认结束") }</button>
+                            </div>
+                        </div>
+                    }
 
                     if !*show_event_form {
                         <form class="stack-inline-composer" onsubmit={on_send_message}>

@@ -134,12 +134,19 @@ pub(crate) fn build_session_message_body(message: &str) -> Result<Value, String>
     Ok(json!({ "message": trimmed }))
 }
 
-pub(crate) fn end_session_action(
-    _status: &str,
-    _at_seq: Option<i64>,
-    _reason: &str,
-) -> Option<Value> {
-    None
+pub(crate) fn end_session_action(status: &str, at_seq: Option<i64>, reason: &str) -> Option<Value> {
+    if at_seq.is_some() || matches!(status, "terminated" | "failed") {
+        return None;
+    }
+    let mut payload = json!({});
+    if !reason.trim().is_empty() {
+        payload["reason"] = json!(reason.trim());
+    }
+    Some(session_event_body("user.interrupt", payload))
+}
+
+fn session_event_body(event_type: &str, payload: Value) -> Value {
+    json!({"events": [{"type": event_type, "payload": payload}]})
 }
 
 pub(crate) fn build_session_event_body(
@@ -159,12 +166,7 @@ pub(crate) fn build_session_event_body(
     if !payload.is_object() {
         return Err("Event payload must be a JSON object.".to_string());
     }
-    Ok(json!({
-        "events": [{
-            "type": event_type,
-            "payload": payload,
-        }]
-    }))
+    Ok(session_event_body(event_type, payload))
 }
 
 pub(crate) fn session_pending_approvals<'a>(
