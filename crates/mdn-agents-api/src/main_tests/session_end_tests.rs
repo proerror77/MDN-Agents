@@ -485,6 +485,51 @@ async fn session_end_during_retry_publication_does_not_rewrite_a_released_assign
 }
 
 #[tokio::test]
+async fn session_end_preserves_a_retry_event_without_a_remote_assignment() {
+    let (state, app, agent) = fixture(false).await;
+    let id = session(&app, &agent).await;
+    let job = enqueue(&state, &app, id).await;
+    let queue = &state.execution_queue;
+    let job = queue.start(job.id, "worker").await.unwrap();
+    let job = queue
+        .begin_executing_started(job.id, "worker", job.claim_generation)
+        .await
+        .unwrap();
+    let job = queue
+        .begin_finalizing_started(
+            job.id,
+            "worker",
+            job.claim_generation,
+            Some("transient"),
+            json!({"stage":"transient"}),
+        )
+        .await
+        .unwrap();
+    let event_type = "execution.retry_queued";
+    state.append_event_once_for_execution_claim(
+        &job,
+        ExecutionJobStatus::Finalizing,
+        crate::execution::execution_attempt_event_id(&job, event_type),
+        "worker",
+        Some(job.id),
+        id,
+        event_type,
+        json!({"execution_job_id":job.id, "attempt_count":job.attempt_count, "status":"queued"}),
+    ).await.unwrap();
+    let _: Value = request_json(app, interrupt(id)).await;
+    let done = run_claimed_execution_job(&state, &job, "worker")
+        .await
+        .unwrap();
+    assert_eq!(done.status, ExecutionJobStatus::Canceled);
+    let events = state.list_events(id).await.unwrap();
+    assert_eq!(
+        events.iter().filter(|e| e.event_type == event_type).count(),
+        1
+    );
+    assert!(!events.iter().any(|e| e.event_type == "execution.failed"));
+}
+
+#[tokio::test]
 async fn running_worker_keeps_its_lease_until_the_result_is_recorded() {
     let (state, app, job, lease, _) = assigned_worker().await;
     let id = job.session_id;
