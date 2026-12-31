@@ -317,3 +317,26 @@ pub(crate) fn stop_reason(reason: Option<&str>) -> Option<&'static str> {
         _ => "trial stopped",
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proposal_trial_metrics_only_copy_json_numbers() {
+        let source = json!({"baseline":{"status":"failed","quality_score":"error","tokens":{},"latency_ms":false,"cost_usd":null},
+            "candidate":{"status":"completed","quality_score":0.9,"tokens":2,"latency_ms":0,"cost_usd":0.3}});
+        let rows = comparison(&source);
+        for key in ["quality_score", "latency_ms", "cost_usd", "tokens"] {
+            assert!(rows["baseline"].get(key).is_none(), "{key}");
+            assert_eq!(rows["candidate"][key], source["candidate"][key]);
+        }
+        let scores = variant(
+            &json!({"failed_cases":"failed","total_cases":2,"aggregate_metrics":{"median_cost_usd":"unavailable","trials":1}}),
+        );
+        assert!(scores.get("failed_cases").is_none());
+        assert_eq!(scores["total_cases"], 2);
+        assert!(scores["aggregate_metrics"].get("median_cost_usd").is_none());
+        assert_eq!(scores["aggregate_metrics"]["trials"], 1);
+    }
+}

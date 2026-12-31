@@ -5820,7 +5820,29 @@ async fn proposal_model_omits_direct_guard_failure_text() {
     Box::pin(exercise_proposal_model("guard")).await;
 }
 
+#[tokio::test]
+async fn proposal_trial_no_verdict_cannot_borrow_a_later_verdict() {
+    Box::pin(exercise_proposal_model("trial_no_verdict")).await;
+}
+
+#[tokio::test]
+async fn proposal_trial_conflicting_status_cannot_supply_feedback() {
+    Box::pin(exercise_proposal_model("trial_http")).await;
+}
+
+#[tokio::test]
+async fn proposal_trial_passing_judge_keeps_its_comment_private() {
+    Box::pin(exercise_proposal_model("trial_pass")).await;
+}
+
+#[tokio::test]
+async fn proposal_trial_unambiguous_failed_verdict_keeps_its_comment() {
+    Box::pin(exercise_proposal_model("trial_fail")).await;
+}
+
 async fn exercise_proposal_model(mode: &'static str) {
+    let live_trial = mode.starts_with("trial_");
+    let repeated = matches!(mode, "trial_no_verdict" | "trial_http");
     let _env = env_lock().lock().unwrap_or_else(|e| e.into_inner());
     let _hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
     let _eval_hosts = EnvVarGuard::set("MDN_AGENTS_EVAL_ALLOWED_HOSTS", "127.0.0.1");
@@ -5841,6 +5863,19 @@ async fn exercise_proposal_model(mode: &'static str) {
             let ordinary_trials = ordinary_trials.clone();
             async move {
                 if body["model"] == "judge-2" {
+                    if live_trial {
+                        let first=ordinary_trials.fetch_add(1,Ordering::SeqCst).is_multiple_of(2);
+                        if mode=="trial_http" && first {
+                            return (StatusCode::UNPROCESSABLE_ENTITY,"trial failed").into_response();
+                        }
+                        let passed=mode=="trial_pass";
+                        let content=if mode=="trial_no_verdict" && first {
+                            "invalid verdict".to_owned()
+                        } else {
+                            json!({"passed":passed,"score":if passed {1.0} else {0.2},"rationale":"distinct trial explanation"}).to_string()
+                        };
+                        return Json(json!({"choices":[{"message":{"content":content}}]})).into_response();
+                    }
                     // The same case has one real verdict and one execution error.
                     if body.to_string().contains("ordinary-answer") && ordinary_trials.fetch_add(1, Ordering::SeqCst).is_multiple_of(2) {
                         let verdict=json!({"passed":false,"score":0.2,"rationale":"ordinary rubric feedback"});
@@ -5849,6 +5884,9 @@ async fn exercise_proposal_model(mode: &'static str) {
                     return (StatusCode::UNPROCESSABLE_ENTITY,"JUDGE_TYPED_422").into_response();
                 }
                 if body["model"] == "under-test" {
+                    if live_trial {
+                        return Json(json!({"choices":[{"message":{"role":"assistant","content":"incomplete"},"finish_reason":"stop"}],"usage":{"prompt_tokens":20,"completion_tokens":2,"total_tokens":22}})).into_response();
+                    }
                     return (StatusCode::UNPROCESSABLE_ENTITY,Json(json!({"error":{"message":"REPLAY_TYPED_422"}}))).into_response();
                 }
                 let mut requests = capture.lock().await;
@@ -5917,7 +5955,7 @@ async fn exercise_proposal_model(mode: &'static str) {
     } else {
         Value::Null
     };
-    if mode == "judge_422" {
+    if live_trial || mode == "judge_422" {
         post("/api/eval/judge-profiles", json!({"name":"proposal-judge","mode":"provider","provider_name":"proposal-host","model":"judge-2"})).await;
     }
     let agent = post(
@@ -5939,6 +5977,16 @@ async fn exercise_proposal_model(mode: &'static str) {
         "unavailable-answer",
         "unknown-answer",
     ] {
+        if live_trial {
+            // The missing fragment precedes the judge's result in the case message.
+            post(
+                &cases_url,
+                json!({"input":{"prompt":"Review."},"expected":{"contains":["x".repeat(600)]},
+                "grading_policy":{"kind":"final_answer"}}),
+            )
+            .await;
+            break;
+        }
         if matches!(mode, "judge_422" | "live_422")
             && !matches!(word, "ordinary-answer" | "allowed-answer")
         {
@@ -6006,16 +6054,19 @@ async fn exercise_proposal_model(mode: &'static str) {
         }
     }
     let job = post("/api/evolve/jobs",json!({
-        "agent_id":agent["id"],"eval_suite_id":dataset["id"],"execution_mode":match mode {"foundry_trial"=>"foundry_trial","live_422"=>"live_replay",_=>"trajectory_replay"},
+        "agent_id":agent["id"],"eval_suite_id":dataset["id"],"execution_mode":match mode {"foundry_trial"=>"foundry_trial","live_422"=>"live_replay",_ if live_trial=>"live_replay",_=>"trajectory_replay"},
         "objective":"maximize_quality","max_rounds":2,"allowed_mutation_fields":if mode=="creation" {vec!["system_prompt","model"]} else {vec!["system_prompt"]},
         "synthesizer_mode":"provider","synthesizer_model":"proposal-2",
-        "trials_per_candidate":if mode=="judge_422" {2} else {1}
+        "trials_per_candidate":if mode=="judge_422" || repeated {2} else {1},
+        "use_judge":live_trial.then_some(true),
+        "judge_profile":live_trial.then_some("proposal-judge"),
     })).await;
     let run_uri = format!("/api/evolve/jobs/{}/run", job["id"].as_str().unwrap());
-    let done = if matches!(
-        mode,
-        "resume" | "legacy" | "creation" | "judge_422" | "live_422" | "old_fields"
-    ) {
+    let done = if live_trial
+        || matches!(
+            mode,
+            "resume" | "legacy" | "creation" | "judge_422" | "live_422" | "old_fields"
+        ) {
         let paused = post(&run_uri, json!({"max_rounds_this_run":1})).await;
         assert_eq!(paused["current_round"], 1);
         assert_eq!(paused["status"], "running");
@@ -6091,6 +6142,58 @@ async fn exercise_proposal_model(mode: &'static str) {
         return;
     }
     assert_eq!(prompts.len(), 2, "{}", done["stop_reason"]);
+    if live_trial {
+        let ids = done["rounds"][0]["eval_run_ids_json"].as_array().unwrap();
+        assert_eq!(ids.len(), if repeated { 2 } else { 1 });
+        let mut cases = Vec::new();
+        for id in ids {
+            let run = state
+                .get_eval_run(Uuid::parse_str(id.as_str().unwrap()).unwrap())
+                .await
+                .unwrap();
+            cases.push(run.details["cases"][0].clone());
+        }
+        if repeated {
+            assert_eq!(
+                &cases[0]["message"].as_str().unwrap()[..512],
+                &cases[1]["message"].as_str().unwrap()[..512]
+            );
+            assert_eq!(
+                cases[0]["details"]["judge_verdict"]["execution_error"],
+                true
+            );
+            assert_eq!(
+                cases[1]["details"]["judge_verdict"]["message"],
+                "distinct trial explanation"
+            );
+        } else {
+            assert_eq!(
+                cases[0]["details"]["judge_verdict"]["passed"],
+                mode == "trial_pass"
+            );
+        }
+        for round in [
+            &prompts[0]["baseline"]["feedback"],
+            &prompts[1]["baseline"]["feedback"],
+            &prompts[1]["prior_rounds"][0],
+        ] {
+            for rows in [
+                &round["per_case_diagnostics"],
+                &round["aggregate_metrics"]["failure_diagnostics"],
+            ] {
+                assert_eq!(rows.as_array().unwrap().len(), 1);
+                let diag = &rows[0];
+                assert_eq!(diag["missing_answer_fragments"][0], "x".repeat(600));
+                assert_eq!(
+                    diag["judge_feedback"].as_str(),
+                    (mode == "trial_fail").then_some("distinct trial explanation")
+                );
+                assert!(!diag["message"].as_str().unwrap().contains("HTTP"));
+            }
+        }
+        provider.abort();
+        return;
+    }
     if matches!(
         mode,
         "creation" | "guard" | "judge_422" | "live_422" | "old_fields"
