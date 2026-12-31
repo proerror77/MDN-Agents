@@ -98,6 +98,8 @@ mod policy_runtime_tests;
 mod session_creator_tests;
 #[path = "main_tests/session_interaction_tests.rs"]
 mod session_interaction_tests;
+#[path = "main_tests/workflow_start_tests.rs"]
+mod workflow_start_tests;
 
 #[path = "main_tests/foundry_bridge_tests.rs"]
 mod foundry_bridge_tests;

@@ -921,6 +921,12 @@ pub(crate) async fn materialize_workflow_graph_start_steps(
     } else {
         "queued"
     };
+    if run.status == "initializing" {
+        return state
+            .finish_workflow_initialization(run, Ok(status))
+            .await?
+            .ok_or_else(|| AppError::conflict("workflow initialization has already ended"));
+    }
     state
         .update_workflow_run_status(run.id, status.to_string(), run.started_at, run.completed_at)
         .await

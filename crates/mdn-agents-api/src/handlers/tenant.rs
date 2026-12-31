@@ -862,10 +862,11 @@ async fn accept_tenant_invitation(
     if state
         .membership_roles_for_subject(&subject_id)
         .await?
-        .contains(&crate::Role::ReadonlyWake)
+        .iter()
+        .any(|role| matches!(role, crate::Role::ReadonlyWake | crate::Role::RunStarter))
     {
         return Err(AppError::forbidden(
-            "wake service cannot accept invitations",
+            "dedicated services cannot accept invitations",
         ));
     }
     let invitation = state.tenant_invitation_by_token(input.token.trim()).await?;
