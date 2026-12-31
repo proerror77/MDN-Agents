@@ -295,12 +295,12 @@ async fn create_session(
     headers: HeaderMap,
     Json(input): Json<CreateSessionRequest>,
 ) -> Result<Json<Session>, AppError> {
-    authorize_request(
+    let principal = crate::request_auth::authorized_resource_principal(
         &state,
         &headers,
         Permission::SessionsWrite,
-        "sessions",
-        None,
+        "agent",
+        Some(input.session.agent_id),
     )
     .await?;
     if let Some(server_id) = input.mcp_server_id {
@@ -323,13 +323,17 @@ async fn create_session(
         .message
         .as_ref()
         .is_some_and(|message| !message.trim().is_empty());
+    // A shared token without a subject header names no person. Such a session has no creator.
+    let names_person = crate::header_value(&headers, "x-mdn-agents-subject")
+        .is_some_and(|subject| !subject.trim().is_empty());
+    let created_by = names_person.then_some(principal.subject_id);
     let session = state
         .create_session_with_scope(
             input.session,
             input.mode,
             input.mcp_server_id,
             input.target_ontology,
-            crate::types::session::SessionOrigin::api(),
+            crate::types::session::SessionOrigin::direct(created_by),
         )
         .await?;
     ensure_primary_session_thread(&state, session.id).await?;
@@ -526,7 +530,16 @@ async fn send_session_events(
     headers: HeaderMap,
     Json(raw_body): Json<Value>,
 ) -> Result<Json<Vec<SessionEvent>>, AppError> {
-    let principal = crate::session_event_principal(&state, &headers, id).await?;
+    let only_foundry_wakes = raw_body["events"].as_array().is_some_and(|events| {
+        !events.is_empty()
+            && events.iter().all(|event| {
+                event["type"]
+                    .as_str()
+                    .is_some_and(is_foundry_change_wake_event)
+            })
+    });
+    let principal =
+        crate::session_event_principal(&state, &headers, id, only_foundry_wakes).await?;
     let header_idempotency_key = extract_idempotency_key_header(&headers)?;
     let body_obj = raw_body
         .as_object()

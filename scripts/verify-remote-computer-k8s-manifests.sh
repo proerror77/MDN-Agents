@@ -350,6 +350,12 @@ if grep -q "mdn-agents-api:8080" "$k8s_render" "$pilot_render" deploy/k8s/remote
   exit 1
 fi
 
+# A direct session is private to the operator who created it. The worker role reaches every session of the team.
+if grep '"x-mdn-agents-roles"' deploy/k8s/remote-computer-artifact-discovery-sidecar.yaml | grep -vq '"worker"'; then
+  echo "Remote Computer artifact sidecar must call the API with the worker role" >&2
+  exit 1
+fi
+
 if ! grep -q "http://mdn-agents-api:8787" "$k8s_render"; then
   echo "base Remote Computer render is missing the in-cluster API URL on port 8787" >&2
   exit 1

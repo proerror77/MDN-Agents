@@ -338,6 +338,7 @@ class LocalMockMdnServer:
                     "target_ontology": inp.get("target_ontology"),
                     "origin": "api",
                     "origin_ref": None,
+                    "created_by": subject,
                     "created_at": _now_iso(),
                     "updated_at": _now_iso(),
                 }
@@ -381,6 +382,8 @@ class LocalMockMdnServer:
                     rows = [r for r in rows if r["agent_version_id"] == query["agent_version_id"]]
                 if "origin" in query:
                     rows = [r for r in rows if r["origin"] == query["origin"]]
+                if "created_by" in query:
+                    rows = [r for r in rows if r["created_by"] == query["created_by"]]
                 if "limit" in query:
                     rows = rows[: int(query["limit"])]
                 return self._send_json(handler, 200, rows)

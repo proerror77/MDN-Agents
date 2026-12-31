@@ -314,6 +314,7 @@ export class MdnAgentClient {
         agent_version_id: filter.agent_version_id,
         origin: filter.origin,
         origin_ref: filter.origin_ref,
+        created_by: filter.created_by,
         limit: filter.limit,
         mcp_server_id: filter.mcp_server_id,
         target_ontology: filter.target_ontology,

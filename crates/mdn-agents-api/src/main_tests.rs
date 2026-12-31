@@ -92,6 +92,8 @@ mod migration_tests;
 mod oag_enforcement_tests;
 #[path = "main_tests/policy_runtime_tests.rs"]
 mod policy_runtime_tests;
+#[path = "main_tests/session_creator_tests.rs"]
+mod session_creator_tests;
 #[path = "main_tests/session_interaction_tests.rs"]
 mod session_interaction_tests;
 
@@ -24811,6 +24813,7 @@ async fn worker_task_board_and_execution_authorization_follow_step_session_scope
         status: SessionStatus::Idle,
         origin: Default::default(),
         origin_ref: None,
+        created_by: None,
         mode: None,
         mcp_server_id: None,
         target_ontology: None,
@@ -24826,6 +24829,7 @@ async fn worker_task_board_and_execution_authorization_follow_step_session_scope
         status: SessionStatus::Idle,
         origin: Default::default(),
         origin_ref: None,
+        created_by: None,
         mode: None,
         mcp_server_id: None,
         target_ontology: None,
@@ -37286,7 +37290,7 @@ async fn high_risk_tools_fail_closed_on_stale_or_untrusted_semantic_context() {
     .await;
     let session: Session = request_json(
         app.clone(),
-        json_request_with_headers(
+        json_request(
             "POST",
             "/api/sessions",
             json!({
@@ -37294,10 +37298,6 @@ async fn high_risk_tools_fail_closed_on_stale_or_untrusted_semantic_context() {
                 "title": "semantic context gate",
                 "message": "Run a high-risk command only if context is trusted."
             }),
-            &[
-                ("x-mdn-agents-subject", "admin-1"),
-                ("x-mdn-agents-roles", "admin"),
-            ],
         ),
     )
     .await;

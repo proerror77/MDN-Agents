@@ -81,6 +81,12 @@ class ClientEndToEndTestCase(unittest.TestCase):
             self.assertEqual(len(listed), 1)
             self.assertEqual(listed[0]["id"], session["id"])
 
+            # The creator is the subject of the request. The filter finds the sessions of one person.
+            self.assertEqual(session["created_by"], "alice-requester")
+            own = requester.list_sessions(created_by="alice-requester")
+            self.assertEqual([row["id"] for row in own], [session["id"]])
+            self.assertEqual(requester.list_sessions(created_by="bob-approver"), [])
+
             ev2 = requester.send_event(
                 session["id"], event_type="user.message", payload={"message": "Check margin"}
             )
