@@ -1,7 +1,9 @@
 use super::*;
 use crate::budget_ledger_runtime::{InternalBudgetReservation, estimate_provider_cost_microusd};
+use crate::eval_foundry_trial::join_trial_sources;
 use crate::eval_live_replay::{EVAL_ALLOWED_HOSTS_ENV, authorize_live_eval_provider_api_key};
 use crate::eval_runtime::redact_eval_secret_value;
+use crate::model_clearance::Classification;
 use std::time::Duration;
 
 const OUTPUT_LIMIT: i64 = 4096;
@@ -174,12 +176,88 @@ async fn call_model(
     Ok((envelope, prompt, completion))
 }
 
+pub(super) fn suite_sources(
+    cases: &[crate::EvalCase],
+    server_id: Uuid,
+) -> Result<(Option<Classification>, BTreeSet<String>), AppError> {
+    let mut label: Option<Classification> = None;
+    let mut types = BTreeSet::new();
+    for (index, case) in cases.iter().enumerate() {
+        let invalid = |field| {
+            AppError::bad_request(format!(
+                "validation case '{}' has an invalid or conflicting {field}",
+                trial_case_name(case, index),
+            ))
+        };
+        let (case_label, case_types) =
+            crate::eval_foundry_trial::fleet_case_source(case, server_id).map_err(invalid)?;
+        types.extend(case_types);
+        if let Some(next) = case_label {
+            label = Some(match label {
+                None => next,
+                Some(current) => current
+                    .join(next)
+                    .ok_or_else(|| invalid("classification"))?,
+            });
+        }
+    }
+    Ok((label, types))
+}
+
+/// A turn can quote any case and any earlier verified trial (also via upstream).
+async fn specialist_sources(
+    state: &AppState,
+    run: &EvolveFleetRun,
+    receipts: &ReceiptSources,
+) -> Result<(Option<String>, BTreeSet<String>), AppError> {
+    let (label, mut types) = if let Some(dataset_id) = run.eval_dataset_id {
+        let cases = state.list_eval_cases(dataset_id).await?;
+        suite_sources(&cases, run.target.mcp_server_id)?
+    } else {
+        (None, BTreeSet::new())
+    };
+    types.extend(receipts.types.iter().cloned());
+    let (label, _) = join_trial_sources(label, &[receipts.label.as_ref()], [])
+        .map_err(|_| AppError::forbidden("invalid specialist classification"))?;
+    let Some(mut label) = label else {
+        return Ok((run.data_classification.clone(), types));
+    };
+    if let Some(raw) = run.data_classification.as_deref() {
+        let value = serde_json::from_str(raw).unwrap_or_else(|_| json!(raw));
+        label = Classification::from_eval_input(&value)
+            .and_then(|run_label| run_label.join(label))
+            .ok_or_else(|| AppError::forbidden("invalid specialist classification"))?;
+    }
+    Ok((Some(serde_json::to_string(&label)?), types))
+}
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct ReceiptSources {
+    label: Option<Classification>,
+    types: BTreeSet<String>,
+}
+
+impl ReceiptSources {
+    fn include(
+        &mut self,
+        label: Option<Classification>,
+        types: BTreeSet<String>,
+    ) -> Result<(), AppError> {
+        let (joined, _) = join_trial_sources(self.label.take(), &[label.as_ref()], [])
+            .map_err(|_| AppError::forbidden("invalid specialist classification"))?;
+        self.label = joined;
+        self.types.extend(types);
+        Ok(())
+    }
+}
+
 // Keep only the latest result from each role, not raw customer inputs or model reasoning.
 // All decisions are advisory until independently checked by the deterministic coordinator.
 #[derive(Default)]
 pub(super) struct Collaboration {
     turns: BTreeMap<String, Value>,
     related_type: Option<String>,
+    receipts: ReceiptSources,
 }
 
 impl Collaboration {
@@ -188,6 +266,23 @@ impl Collaboration {
             related_type: Some(related_type.to_owned()),
             ..Self::default()
         }
+    }
+
+    pub(super) fn include_trial(
+        &mut self,
+        step_label: Option<&Classification>,
+        receipt: &VerifiedFoundryTrialReceipt,
+    ) -> Result<(), AppError> {
+        let rows = receipt.canonical_receipt["results"]
+            .as_array()
+            .ok_or_else(|| AppError::forbidden("missing trial results"))?;
+        let (label, types) = join_trial_sources(
+            None,
+            &[step_label, receipt.readback_classification.as_ref()],
+            rows,
+        )
+        .map_err(|field| AppError::forbidden(format!("invalid trial result {field}")))?;
+        self.receipts.include(label, types)
     }
 
     pub(super) async fn turn(
@@ -227,14 +322,26 @@ impl Collaboration {
         if relation && (target_type.is_none() || self.related_type.is_none()) {
             return Err(AppError::forbidden("missing relation clearance scope"));
         }
-        // Preserve the existing untyped clearance check for ordinary runs.
-        for scope in std::iter::once(target_type).chain(self.related_type.as_deref().map(Some)) {
+        let (classification, mut case_types) =
+            specialist_sources(state, run, &self.receipts).await?;
+        // Keep target and related checks first, including the untyped workflow check.
+        let related = self
+            .related_type
+            .as_deref()
+            .filter(|t| Some(*t) != target_type);
+        for name in target_type.into_iter().chain(related) {
+            case_types.remove(name);
+        }
+        let scopes = std::iter::once(target_type)
+            .chain(related.map(Some))
+            .chain(case_types.iter().map(|t| Some(t.as_str())));
+        for scope in scopes {
             let clearance = check_foundry_model_clearance(
                 state,
                 server,
-                &model.provider,
+                provider.clearance_provider(),
                 &model.name,
-                run.data_classification.as_deref(),
+                classification.as_deref(),
                 scope,
                 Some(specialist.specialist_session_id),
             )
@@ -433,6 +540,12 @@ impl Collaboration {
                 "sensitive specialist output rejected",
             ));
         }
+        // On a proposal-only resume, the workflow snapshot is no longer in memory.
+        if role == "evaluation"
+            && let Some(name) = target_type
+        {
+            self.receipts.types.insert(name.to_owned());
+        }
         let upstream_digests: Vec<_> = self.turns.values().map(|v| &v["digest"]).collect();
         let payload = json!({
             "role": role,
@@ -442,6 +555,7 @@ impl Collaboration {
             "model": model.name,
             "input_digest": compute_artifact_digest(&request),
             "upstream_digests": upstream_digests,
+            "receipt_sources": self.receipts,
             "result": result,
             "usage": {
                 "prompt_tokens": prompt,
@@ -493,6 +607,10 @@ impl Collaboration {
                 return Err(AppError::conflict("specialist artifact digest mismatch"));
             }
             validate_output(role, &item.payload["result"])?;
+            if let Some(sources) = item.payload.get("receipt_sources") {
+                let saved: ReceiptSources = serde_json::from_value(sources.clone())?;
+                self.receipts.include(saved.label, saved.types)?;
+            }
             self.turns.insert(
                 role.into(),
                 json!({"digest":item.digest,"result":item.payload["result"]}),

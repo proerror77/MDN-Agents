@@ -9,6 +9,7 @@ use crate::eval_foundry_trial::{
     FoundryTrialReceiptExpectation, FoundryTrialVariantExpectation, VerifiedFoundryTrialReceipt,
     verify_foundry_trial_receipt,
 };
+use crate::evolve_engine::model_feedback;
 use crate::{
     AgentHandoffAssignment, AgentHandoffCompletion, AgentHandoffEvent, AppError, AppState,
     Artifact, CreateAgent, CreateEvalCase, CreateEvalDataset, CreateSession,
@@ -593,6 +594,7 @@ pub(crate) async fn create_evolve_fleet_run(
                 "validation.dataset_id must reference an eval dataset with at least 1 case",
             ));
         }
+        specialists::suite_sources(&cases, target.mcp_server_id)?;
     }
 
     let data_classification = input
@@ -2947,13 +2949,16 @@ fn synthesize_prompt_variants(
     variants
 }
 
-fn eval_case_to_trial_fixture(case: &crate::EvalCase, idx: usize) -> Value {
-    let name = case
-        .input
+fn trial_case_name(case: &crate::EvalCase, idx: usize) -> String {
+    case.input
         .get("name")
         .and_then(Value::as_str)
         .map(ToString::to_string)
-        .unwrap_or_else(|| format!("case-{}-{}", idx + 1, &case.id.to_string()[..8]));
+        .unwrap_or_else(|| format!("case-{}-{}", idx + 1, &case.id.to_string()[..8]))
+}
+
+fn eval_case_to_trial_fixture(case: &crate::EvalCase, idx: usize) -> Value {
+    let name = trial_case_name(case, idx);
     let mut fixture = Map::new();
     fixture.insert("name".to_string(), json!(name));
     if let Some(obj) = case.input.get("object") {
@@ -3971,6 +3976,7 @@ async fn execute_evolve_fleet_run_body(
                 })?;
             state.ensure_eval_dataset_exists(dataset_id).await?;
             let cases = state.list_eval_cases(dataset_id).await?;
+            specialists::suite_sources(&cases, run.target.mcp_server_id)?;
             for (idx, c) in cases.iter().take(desired_case_count).enumerate() {
                 let fx = eval_case_to_trial_fixture(c, idx);
                 fixture_case_entries.push(register_trial_fixture(&mut case_id_by_name, c.id, fx)?);
@@ -4788,7 +4794,7 @@ async fn execute_evolve_fleet_run_body(
         );
         let trial_request = Value::Object(trial_request_obj);
 
-        let trial_receipt = match invoke_foundry_mcp_tool(
+        let trial_response = match invoke_foundry_mcp_tool_with_label(
             state,
             server,
             trial_tool,
@@ -4835,7 +4841,7 @@ async fn execute_evolve_fleet_run_body(
         let verified_receipt = match verify_foundry_trial_receipt(
             state,
             server,
-            &trial_receipt,
+            &trial_response.result,
             &expectation,
             &[],
             Some(eval_spec.specialist_session_id),
@@ -4907,6 +4913,10 @@ async fn execute_evolve_fleet_run_body(
         };
 
         // All scoring, accounting, and persisted evidence consume the verified readback.
+        if run.limits.specialist_model.is_some() {
+            collaboration
+                .include_trial(trial_response.classification.as_ref(), &verified_receipt)?;
+        }
         let trial_receipt = &verified_receipt.canonical_receipt;
         let mut scoring =
             score_foundry_trial_receipt_tool(trial_receipt, &run.goal, &run.constraints)?;
@@ -4986,18 +4996,20 @@ async fn execute_evolve_fleet_run_body(
         // Collect failure diagnostics for next iteration's Prompt Engineering specialist.
         prior_diagnostics.clear();
         for cand in &scoring.candidates {
-            for v in &cand.constraint_violations {
-                prior_diagnostics.push(format!("{}: {}", cand.name, v));
-            }
-            for diag in &cand.aggregate_metrics.failure_diagnostics {
-                prior_diagnostics.push(diag.message.clone());
+            if !cand.constraints_passed {
+                prior_diagnostics.push(format!(
+                    "{} failed constraints ({} failed cases, {} blocked, validation={:.3})",
+                    cand.name, cand.failed_cases, cand.blocked_cases, cand.validation_pass_rate,
+                ));
             }
         }
 
         if run.limits.specialist_model.is_some() {
             let context = json!({"verified_receipt_digest":run.foundry_receipt_digest,
-                "baseline":scoring.baseline,"candidates":scoring.candidates,
-                "case_comparison":scoring.per_case_comparison, "deterministic_winner":scoring.winning_variant_name});
+                "baseline":model_feedback::variant(&json!(scoring.baseline)),
+                "candidates":scoring.candidates.iter().map(|candidate| model_feedback::variant(&json!(candidate))).collect::<Vec<_>>(),
+                "case_comparison":scoring.per_case_comparison.iter().map(model_feedback::comparison).collect::<Vec<_>>(),
+                "deterministic_winner":scoring.winning_variant_name});
             let verdict = Box::pin(collaboration.turn(
                 state,
                 server,
@@ -5010,7 +5022,7 @@ async fn execute_evolve_fleet_run_body(
             if verdict["accept"] != true {
                 scoring.winning_variant_name = None;
                 let reason = format!("Evaluation specialist veto: {}", verdict["reason"]);
-                prior_diagnostics.push(reason.clone());
+                prior_diagnostics.push("evaluation specialist veto".to_owned());
                 all_limitations.push(reason);
             }
         }
@@ -5302,9 +5314,12 @@ async fn execute_evolve_fleet_run_body(
                 && !stopped_due_to_clearance
                 && !stopped_due_to_budget
             {
-                let context = json!({"best_candidate":run.best_candidate, "baseline":run.baseline_metrics,
+                let context = json!({
+                    "best_candidate": model_feedback::winner(run.best_candidate.as_ref()),
+                    "baseline":run.baseline_metrics.as_ref().map(model_feedback::variant),
                     "structure": latest_baseline_snapshot.as_ref().map(|s| &s.structure),
-                    "stop_reason":loop_stop_reason,"limitations":all_limitations});
+                    "stop_reason":model_feedback::stop_reason(loop_stop_reason.as_deref()),
+                    "limitation_count":all_limitations.len()});
                 Box::pin(
                     collaboration.turn(
                         state,

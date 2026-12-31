@@ -252,11 +252,24 @@ async fn mock_evolve_foundry_mcp(
                     })
                 }
                 "ontology_check_model_clearance" => {
+                    let mode = state.trial_mode.lock().await.clone();
                     let allowed = state
                         .clearance_allowed
                         .load(std::sync::atomic::Ordering::SeqCst)
-                        && !(args["targetType"] == "Dependency"
-                            && *state.trial_mode.lock().await == "related_denied");
+                        && args["model"] != "excluded-choice"
+                        && !(args["targetType"] == "Dependency" && mode == "related_denied")
+                        && !(args["targetType"] == "Payroll"
+                            && matches!(
+                                mode.as_str(),
+                                "suite_marked_type" | "suite_object" | "suite_row_type"
+                            ))
+                        && !(args["classification"]["sensitivity"] == "RESTRICTED"
+                            && matches!(
+                                mode.as_str(),
+                                "deny_restricted_batch"
+                                    | "suite_readback_label"
+                                    | "suite_step_label"
+                            ));
                     let provider = args["provider"].as_str().unwrap_or("deepseek");
                     let model = args["model"].as_str().unwrap_or("deepseek-flash");
                     json!({
@@ -268,7 +281,7 @@ async fn mock_evolve_foundry_mcp(
                         "cleared": allowed,
                         "driverSupported": allowed,
                         "allowed": allowed,
-                        "reason": if allowed { Value::Null } else { json!("model_clearance_denied") },
+                        "reason": if allowed { Value::Null } else if args["model"] == "excluded-choice" {json!("LIMIT_MARKER")} else { json!("model_clearance_denied") },
                         "policyDigest": "1111111111111111111111111111111111111111111111111111111111111111",
                         "allowedModels": if allowed { json!([{ "provider": provider, "model": model }]) } else { json!([]) }
                     })
@@ -459,6 +472,35 @@ async fn mock_evolve_foundry_mcp(
                     // Both the immediate response and persisted copy contain the same
                     // error. Readback equality alone must never authorize scoring.
                     match mode.as_str() {
+                        "suite_readback_label"
+                        | "suite_step_label"
+                        | "suite_row_type"
+                        | "suite_checkpoint" => {
+                            receipt["results"][0]["finalOutput"] = json!("OUTPUT_FROM_READBACK");
+                            if matches!(mode.as_str(), "suite_row_type" | "suite_checkpoint") {
+                                receipt["results"][0]["targetType"] = json!("Payroll");
+                            }
+                        }
+                        "suite_failed_row" => {
+                            let row = receipt["results"]
+                                .as_array_mut()
+                                .unwrap()
+                                .iter_mut()
+                                .find(|r| r["isBaseline"] == false)
+                                .unwrap();
+                            row["status"] = json!("failed");
+                            row["error"] = json!("ERROR_FROM_READBACK");
+                            row["validation"] = json!({"passed":false});
+                            row.as_object_mut().unwrap().remove("finalOutput");
+                            let candidate = receipt["variants"]
+                                .as_array_mut()
+                                .unwrap()
+                                .iter_mut()
+                                .find(|r| r["isBaseline"] == false)
+                                .unwrap();
+                            candidate["completedCases"] = json!(0);
+                            candidate["failedCases"] = json!(1);
+                        }
                         "duplicate_cell" => {
                             let first = receipt["results"][0].clone();
                             receipt["results"].as_array_mut().unwrap().push(first);
@@ -610,7 +652,10 @@ async fn mock_evolve_foundry_mcp(
                 }
             };
 
-            let meta = (tool_name == "ontology_evaluation_cases_from_set").then(|| {
+            let mode = state.trial_mode.lock().await.clone();
+            let meta = (tool_name == "ontology_evaluation_cases_from_set"
+                || (matches!(mode.as_str(), "suite_readback_label" | "suite_checkpoint") && tool_name == "ontology_get_trial_workflow_receipt")
+                || (mode == "suite_step_label" && tool_name == "ontology_trial_workflow_step")).then(|| {
                 json!({
                     "mdn.foundry/classification":{"sensitivity":"RESTRICTED","compartments":["HR"]}
                 })
@@ -3496,21 +3541,188 @@ async fn postgres_evolve_fleet_persists_and_enforces_forced_tenant_rls() {
 
 #[tokio::test]
 async fn evolve_fleet_model_turns_chain_verified_outputs_and_use_measured_usage() {
+    Box::pin(exercise_fleet_model_turns("normal")).await;
+}
+
+#[tokio::test]
+async fn fleet_specialists_need_clearance_for_the_batch_before_reading_case_assertions() {
+    Box::pin(exercise_fleet_model_turns("deny_restricted_batch")).await;
+}
+
+#[tokio::test]
+async fn fleet_specialists_ignore_an_ordinary_invoice_category() {
+    Box::pin(exercise_fleet_model_turns("suite_invoice")).await;
+}
+
+#[tokio::test]
+async fn fleet_specialists_ignore_an_ordinary_sensitivity_word() {
+    Box::pin(exercise_fleet_model_turns("suite_confidential")).await;
+}
+
+#[tokio::test]
+async fn fleet_specialists_require_the_type_of_an_unmarked_object() {
+    Box::pin(exercise_fleet_model_turns("suite_object")).await;
+}
+
+#[tokio::test]
+async fn fleet_specialists_require_each_type_on_the_same_server() {
+    Box::pin(exercise_fleet_model_turns("suite_marked_type")).await;
+}
+
+#[tokio::test]
+async fn fleet_specialists_reject_another_server_at_suite_preparation() {
+    Box::pin(exercise_fleet_model_turns("suite_other_server")).await;
+}
+
+#[tokio::test]
+async fn fleet_specialists_recheck_the_server_before_the_next_turn() {
+    Box::pin(exercise_fleet_model_turns("suite_changed")).await;
+}
+
+#[tokio::test]
+async fn fleet_specialists_refuse_a_malformed_marked_category() {
+    Box::pin(exercise_fleet_model_turns("suite_invalid")).await;
+}
+
+#[tokio::test]
+async fn marked_expected_category_stays_out_of_fleet_checks() {
+    Box::pin(exercise_fleet_model_turns("suite_expected_category")).await;
+}
+
+#[tokio::test]
+async fn fleet_specialists_check_the_expected_source_before_a_turn() {
+    Box::pin(exercise_fleet_model_turns("suite_expected")).await;
+}
+
+#[tokio::test]
+async fn fleet_specialists_join_the_suite_and_deduplicate_types_on_every_turn() {
+    Box::pin(exercise_fleet_model_turns("suite_join")).await;
+}
+
+async fn add_specialist_case(state: &AppState, dataset: Uuid, input: Value, policy: Value) {
+    state
+        .create_eval_case(
+            dataset,
+            CreateEvalCase {
+                input,
+                expected: None,
+                grading_policy: policy,
+            },
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn receipt_source_readback_label_stops_the_evaluation_turn() {
+    Box::pin(exercise_fleet_model_turns("suite_readback_label")).await;
+}
+#[tokio::test]
+async fn receipt_source_step_label_stops_the_evaluation_turn() {
+    Box::pin(exercise_fleet_model_turns("suite_step_label")).await;
+}
+#[tokio::test]
+async fn receipt_source_result_type_stops_the_evaluation_turn() {
+    Box::pin(exercise_fleet_model_turns("suite_row_type")).await;
+}
+#[tokio::test]
+async fn receipt_source_error_stays_out_of_all_specialist_requests() {
+    Box::pin(exercise_fleet_model_turns("suite_failed_row")).await;
+}
+
+#[tokio::test]
+async fn receipt_source_resume_rechecks_the_source_and_omits_stored_errors() {
+    Box::pin(exercise_fleet_model_turns("suite_checkpoint")).await;
+}
+
+async fn exercise_fleet_model_turns(mode: &str) {
     let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
     let _hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
     let _eval_hosts = EnvVarGuard::set("MDN_AGENTS_EVAL_ALLOWED_HOSTS", "127.0.0.1");
     let _key = EnvVarGuard::set("MDN_TEST_FLEET_MODEL_KEY", "local-test-key");
-    let (foundry_addr, foundry, foundry_handle) =
-        spawn_mock_evolve_foundry(3, true, "normal").await;
+    let (foundry_addr, foundry, foundry_handle) = spawn_mock_evolve_foundry(3, true, mode).await;
     let mut state = test_state_with_worker(Arc::new(InlineExecutionWorker));
     state.mcp_gateway_config = None;
     let app = build_router(state.clone());
     let requests = Arc::new(tokio::sync::Mutex::new(Vec::<Value>::new()));
+    let (_, server) = create_evolve_test_team_and_mcp(app.clone(), foundry_addr).await;
+    let mut change_after_analysis = None;
+    let suite = mode.starts_with("suite_");
+    let validation = if suite {
+        let dataset = state
+            .create_eval_dataset(CreateEvalDataset {
+                name: "Specialist inputs".into(),
+                description: None,
+            })
+            .await
+            .unwrap();
+        let mut input = json!({"name":"review-lead","object":{"type":"CustomerLead","id":"lead-1"},"inputs":{}});
+        let mut policy = json!({"assertions":[{"value":"Northwind-23"}]});
+        match mode {
+            "suite_invoice" => input["classification"] = json!("invoice"),
+            "suite_expected"
+            | "suite_readback_label"
+            | "suite_step_label"
+            | "suite_row_type"
+            | "suite_failed_row"
+            | "suite_checkpoint" => {}
+            "suite_expected_category" => policy["mcp_server_id"] = json!(server.id),
+            "suite_confidential" => input["classification"] = json!("confidential"),
+            "suite_object" => input["object"]["type"] = json!("Payroll"),
+            "suite_marked_type" | "suite_join" => {
+                input["mcp_server_id"] = json!(server.id);
+                input["target_type"] = json!("Payroll");
+                input["object"]["type"] = json!("Payroll");
+                if mode == "suite_join" {
+                    policy["targetType"] = json!("Invoice");
+                    policy["classification"] =
+                        json!({"sensitivity":"RESTRICTED","compartments":["HR"]});
+                }
+            }
+            "suite_invalid" => {
+                input["foundry_data"] = json!(true);
+                input["classification"] = json!("invoice");
+            }
+            "suite_other_server" => input["mcp_server_id"] = json!(Uuid::new_v4()),
+            "suite_changed" => change_after_analysis = Some(dataset.id),
+            _ => unreachable!(),
+        }
+        if matches!(mode, "suite_expected" | "suite_expected_category") {
+            let expected = if mode == "suite_expected_category" {
+                json!({"classification":"invoice"})
+            } else {
+                json!({"mcp_server_id":server.id,"targetType":"Payroll",
+                    "classification":{"sensitivity":"RESTRICTED","compartments":["HR"]}})
+            };
+            state
+                .create_eval_case(
+                    dataset.id,
+                    CreateEvalCase {
+                        input,
+                        grading_policy: policy,
+                        expected: Some(expected),
+                    },
+                )
+                .await
+                .unwrap();
+        } else {
+            add_specialist_case(&state, dataset.id, input, policy).await;
+        }
+        json!({"kind":"suite","dataset_id":dataset.id})
+    } else {
+        json!({"kind":"representative_cases","object_set":Uuid::new_v4(),"count":3})
+    };
+    let writer = state.clone();
     let log = requests.clone();
+    let checkpoint = Arc::new(tokio::sync::Mutex::new(None));
+    let snapshot = checkpoint.clone();
+    let save_checkpoint = mode == "suite_checkpoint";
     let llm=axum::Router::new().route("/v1/chat/completions",post(move |Json(body):Json<Value>| {
         let log=log.clone();
+        let writer=writer.clone();
+        let snapshot=snapshot.clone();
         async move{
-            let input:Value=serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
+            let mut input:Value=serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
             let related = input["context"]["mode"] == "related_graph";
             let output=match input["role"].as_str().unwrap(){
                 "analysis" if related=>json!({"analysis":"risk of missed closure","criterion":"retain all closures"}),
@@ -3529,6 +3741,17 @@ async fn evolve_fleet_model_turns_chain_verified_outputs_and_use_measured_usage(
                 }),
                 _=>panic!("unexpected role"),
             };
+            if input["role"] == "analysis" && let Some(dataset) = change_after_analysis {
+                add_specialist_case(&writer, dataset,
+                    json!({"name":"new-origin","mcp_server_id":Uuid::new_v4()}),
+                    json!({"assertions":[{"value":"other-origin"}]})).await;
+            }
+            if save_checkpoint && input["role"] == "proposal_writing" {
+                let StoreBackend::Memory(inner) = &writer.store else {unreachable!()};
+                let store = inner.read().await;
+                *snapshot.lock().await = Some((store.evolve_fleet_runs.values().next().unwrap().clone(), store.evolve_fleet_artifacts.clone()));
+            }
+            input["whole_request"] = body;
             log.lock().await.push(input);
             Json(json!({"choices":[{"message":{"content":output.to_string()}}],"usage":{"prompt_tokens":72,"completion_tokens":18,"total_tokens":90}}))
         }
@@ -3542,18 +3765,38 @@ async fn evolve_fleet_model_turns_chain_verified_outputs_and_use_measured_usage(
     ];
     let (status,provider)=request_value(app.clone(),json_request_with_headers("POST","/api/providers",json!({
         "name":"deepseek","provider_type":"openai_compatible","default_model":"deepseek-flash","base_url":format!("http://{addr}"),
-        "config":{"api_key_env":"MDN_TEST_FLEET_MODEL_KEY"}
+        "config":{"api_key_env":"MDN_TEST_FLEET_MODEL_KEY","clearance_provider":"specialist-alias"}
     }),&headers)).await;
     assert_eq!(status, StatusCode::OK, "{provider}");
-    let (_, server) = create_evolve_test_team_and_mcp(app.clone(), foundry_addr).await;
     let model = json!({"provider":"deepseek","name":"deepseek-flash"});
+    let mut choices = vec![model.clone()];
+    if save_checkpoint {
+        choices.push(json!({"provider":"deepseek","name":"excluded-choice"}));
+    }
     let (status,run)=request_value(app.clone(),json_request_with_headers("POST","/api/evolve/runs",json!({
         "target":{"mcp_server_id":server.id,"workflow_id":Uuid::new_v4(),"base_revision":3},
         "goal":{"kind":"reduce_cost","text":"Reduce cost"},
-        "validation":{"kind":"representative_cases","object_set":Uuid::new_v4(),"count":3},
-        "limits":{"specialist_model":model,"allowed_models":[model],"allowed_prompt_fields":["systemPrompt"],"max_iterations":1,"max_cases":10,"max_spend_usd":5.0},
-        "data_classification":"confidential"
+        "validation":validation,
+        "limits":{"specialist_model":model,"allowed_models":choices,"allowed_prompt_fields":["systemPrompt"],"max_iterations":1,"max_cases":10,"max_spend_usd":5.0},
+        "data_classification":if suite {"internal"} else {"confidential"}
     }),&headers)).await;
+    if matches!(mode, "suite_other_server" | "suite_invalid") {
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{run}");
+        let error = run["error"].as_str().unwrap();
+        assert!(error.contains("review-lead"), "{error}");
+        assert!(
+            error.contains(if mode == "suite_other_server" {
+                "mcp_server_id"
+            } else {
+                "classification"
+            }),
+            "{error}"
+        );
+        assert!(requests.lock().await.is_empty());
+        provider_handle.abort();
+        foundry_handle.abort();
+        return;
+    }
     assert_eq!(status, StatusCode::OK, "{run}");
     let id = run["id"].as_str().unwrap();
     let (status, detail) = request_value(
@@ -3566,6 +3809,219 @@ async fn evolve_fleet_model_turns_chain_verified_outputs_and_use_measured_usage(
         ),
     )
     .await;
+    if mode == "suite_checkpoint" {
+        assert_eq!(status, StatusCode::OK, "{detail}");
+        assert!(detail.to_string().contains("LIMIT_MARKER"));
+        // Restore the last durable state before proposal writing. Old scoring
+        // records kept the full reason and both copies of each diagnostic.
+        let (mut interrupted, artifacts) = checkpoint.lock().await.take().unwrap();
+        let checkpoint = interrupted.checkpoint.as_mut().unwrap();
+        assert_eq!(checkpoint["phase"], "evaluation_completed");
+        let scoring = &mut checkpoint["data"]["best_scoring"];
+        scoring["limitations"] = json!(["LIMIT_MARKER"]);
+        interrupted.status = "created".into();
+        interrupted.execution_lease_id = None;
+        interrupted.stop_reason = Some("STOP_MARKER".into());
+        for variant in [
+            &mut scoring["baseline"],
+            &mut interrupted.best_candidate.as_mut().unwrap()["metrics"],
+        ] {
+            variant["constraint_violations"] =
+                json!(["CREATION_MARKER", "GUARD_MARKER", "SYNTHESIS_MARKER"]);
+            variant["aggregate_metrics"]["failure_diagnostics"] = json!([{
+                "case_id":Uuid::new_v4(),"kind":"foundry_trial","passed":false,"safety_passed":true,
+                "message":"ROW_MARKER LIVE_MARKER","judge_feedback":"JUDGE_MARKER",
+                "missing_tools":["ordinary-tool"]
+            }]);
+        }
+        let StoreBackend::Memory(inner) = &state.store else {
+            unreachable!()
+        };
+        {
+            let mut store = inner.write().await;
+            store.evolve_fleet_runs.insert(interrupted.id, interrupted);
+            store.evolve_fleet_artifacts = artifacts;
+        }
+        let (status, detail) = request_value(
+            build_router(state.clone()),
+            json_request_with_headers(
+                "POST",
+                &format!("/api/evolve/runs/{id}/execute"),
+                json!({}),
+                &headers,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{detail}");
+        let inputs = requests.lock().await;
+        assert_eq!(inputs.len(), 7);
+        assert_eq!(inputs[4]["role"], "evaluation");
+        assert!(inputs[4].to_string().contains("OUTPUT_FROM_READBACK"));
+        assert_eq!(inputs[6]["role"], "proposal_writing");
+        assert!(inputs[6].to_string().contains("ordinary-tool"));
+        assert!(!json!(*inputs).to_string().contains("_MARKER"));
+        let calls = foundry.calls.lock().await;
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|(_, args)| args["targetType"] == "Payroll"
+                    && args["classification"]
+                        == json!({"sensitivity":"RESTRICTED","compartments":["HR"]})
+                    && args["provider"] == "specialist-alias")
+                .count(),
+            3
+        );
+        provider_handle.abort();
+        foundry_handle.abort();
+        return;
+    }
+    if suite {
+        let inputs = requests.lock().await;
+        let calls = foundry.calls.lock().await;
+        let checks: Vec<_> = calls
+            .iter()
+            .filter(|(tool, _)| tool == "ontology_check_model_clearance")
+            .map(|(_, args)| args)
+            .collect();
+        if matches!(
+            mode,
+            "suite_readback_label" | "suite_step_label" | "suite_row_type"
+        ) {
+            assert_eq!(
+                status,
+                StatusCode::FORBIDDEN,
+                "specialist roles sent: {:?}",
+                inputs.iter().map(|i| &i["role"]).collect::<Vec<_>>()
+            );
+            assert_eq!(detail["error"], "specialist model failed Foundry clearance");
+            assert_eq!(inputs.len(), 4);
+            assert!(!json!(*inputs).to_string().contains("OUTPUT_FROM_READBACK"));
+            let denied = checks.last().unwrap();
+            assert_eq!(denied["provider"], "specialist-alias");
+            if mode == "suite_row_type" {
+                assert_eq!(denied["targetType"], "Payroll");
+            } else {
+                assert_eq!(
+                    denied["classification"],
+                    json!({"sensitivity":"RESTRICTED","compartments":["HR"]})
+                );
+            }
+        } else if mode == "suite_failed_row" {
+            assert_eq!(status, StatusCode::OK, "{detail}");
+            let eval = inputs.iter().find(|r| r["role"] == "evaluation").unwrap();
+            assert!(
+                eval["context"]["candidates"][0]["aggregate_metrics"]["failure_diagnostics"]
+                    .as_array()
+                    .is_some_and(|rows| !rows.is_empty())
+            );
+            assert!(detail.to_string().contains("ERROR_FROM_READBACK"));
+            assert!(!json!(*inputs).to_string().contains("ERROR_FROM_READBACK"));
+            assert!(
+                foundry
+                    .receipts
+                    .lock()
+                    .await
+                    .values()
+                    .any(|r| r.to_string().contains("ERROR_FROM_READBACK"))
+            );
+            assert!(
+                inputs[1]["context"]["case_assertions"]
+                    .to_string()
+                    .contains("Northwind-23")
+            );
+        } else if mode == "suite_changed" {
+            assert!(status.is_client_error(), "{status}");
+            assert!(
+                detail["error"].as_str().unwrap().contains("new-origin"),
+                "{detail}"
+            );
+            assert_eq!(inputs.len(), 1);
+            assert_eq!(inputs[0]["role"], "analysis");
+            assert!(!json!(*inputs).to_string().contains("other-origin"));
+        } else if matches!(mode, "suite_marked_type" | "suite_object") {
+            assert_eq!(status, StatusCode::FORBIDDEN, "{status}");
+            assert_eq!(detail["error"], "specialist model failed Foundry clearance");
+            assert!(inputs.is_empty());
+            assert_eq!(checks.len(), 2);
+            assert_eq!(checks[0]["targetType"], "CustomerLead");
+            assert_eq!(checks[1]["targetType"], "Payroll");
+        } else {
+            assert_eq!(status, StatusCode::OK, "{detail}");
+            assert_eq!(inputs.len(), 6);
+            assert!(
+                inputs[1]["context"]["case_assertions"]
+                    .to_string()
+                    .contains("Northwind-23")
+            );
+            if !matches!(mode, "suite_join" | "suite_expected") {
+                assert_eq!(checks[0]["classification"]["sensitivity"], "INTERNAL");
+            }
+            if mode == "suite_expected_category" {
+                assert!(
+                    checks
+                        .iter()
+                        .all(|args| !args.to_string().contains("invoice"))
+                );
+            }
+            let turns: Vec<_> = checks
+                .iter()
+                .filter(|args| args["provider"] == "specialist-alias")
+                .collect();
+            let types = if mode == "suite_join" {
+                vec!["CustomerLead", "Invoice", "Payroll"]
+            } else if mode == "suite_expected" {
+                vec!["CustomerLead", "Payroll"]
+            } else {
+                vec!["CustomerLead"]
+            };
+            assert_eq!(turns.len(), types.len() * inputs.len());
+            for chunk in turns.chunks(types.len()) {
+                let mut actual = chunk
+                    .iter()
+                    .map(|args| args["targetType"].as_str().unwrap())
+                    .collect::<Vec<_>>();
+                actual.sort_unstable();
+                assert_eq!(actual, types);
+            }
+            for args in turns {
+                if matches!(mode, "suite_join" | "suite_expected") {
+                    assert_eq!(
+                        args["classification"],
+                        json!({"sensitivity":"RESTRICTED","compartments":["HR"]})
+                    );
+                } else {
+                    assert_eq!(args["classification"]["sensitivity"], "INTERNAL");
+                }
+            }
+            assert!(checks.iter().any(|args| args["provider"] == "deepseek"));
+        }
+        provider_handle.abort();
+        foundry_handle.abort();
+        return;
+    }
+    if mode == "deny_restricted_batch" {
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(detail["error"], "specialist model failed Foundry clearance");
+        let calls = foundry.calls.lock().await;
+        let checks: Vec<_> = calls
+            .iter()
+            .filter(|(tool, _)| tool == "ontology_check_model_clearance")
+            .map(|(_, args)| args)
+            .collect();
+        assert_eq!(checks.len(), 2);
+        assert_eq!(checks[0]["classification"]["sensitivity"], "CONFIDENTIAL");
+        assert_eq!(checks[1]["targetType"], "CustomerLead");
+        assert_eq!(
+            checks[1]["classification"],
+            json!({"sensitivity":"RESTRICTED","compartments":["HR"]})
+        );
+        let inputs = requests.lock().await;
+        assert_eq!(inputs.len(), 1);
+        assert_eq!(inputs[0]["role"], "analysis");
+        provider_handle.abort();
+        foundry_handle.abort();
+        return;
+    }
     assert_eq!(status, StatusCode::OK, "{detail}");
     let inputs = requests.lock().await;
     assert_eq!(inputs.len(), 6);
