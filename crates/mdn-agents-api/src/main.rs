@@ -265,7 +265,7 @@ use observability::{
 pub(crate) use observability_runtime::*;
 #[cfg(test)]
 use policy::ensure_read_only_sql;
-use policy::{PolicyConfig, ensure_read_only_sql_with_policy, load_policy_config};
+use policy::{PolicyConfig, ensure_read_only_sql_with_policy, is_high_risk, load_policy_config};
 pub(crate) use policy_rollout_runtime::*;
 pub(crate) use policy_runtime::runtime_policy;
 #[cfg(test)]
