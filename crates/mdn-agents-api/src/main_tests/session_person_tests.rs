@@ -141,7 +141,21 @@ async fn postgres_shared_session_instructions_detach_the_person_before_writing()
 
 #[tokio::test]
 async fn approval_changes_the_person_only_when_somebody_else_changes_args() {
-    let state = test_state_with_worker(Arc::new(QueueBackedExecutionWorker));
+    Box::pin(check_approval_identity(test_state_with_worker(Arc::new(
+        QueueBackedExecutionWorker,
+    ))))
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_approval_preserves_or_clears_the_person() {
+    let mut state = workflow_store_postgres_tests::postgres_workflow_store_state().await;
+    state.execution_worker = Arc::new(QueueBackedExecutionWorker);
+    Box::pin(check_approval_identity(state)).await;
+}
+
+async fn check_approval_identity(state: AppState) {
     let app = build_router(state.clone());
     let agent = create_agent(&app, json!({"tools":["file.write"]})).await;
     let body = workflow(&app, &agent).await;

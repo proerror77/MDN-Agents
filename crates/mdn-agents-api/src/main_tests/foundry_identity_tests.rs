@@ -190,12 +190,31 @@ async fn call(session: &StaffSession, id: Uuid, subject: &str) -> (StatusCode, V
 
 #[tokio::test]
 async fn foundry_sessions_are_per_person_and_clearance_uses_the_service() {
+    Box::pin(check_wire_identity(test_state_with_worker(Arc::new(
+        InlineExecutionWorker,
+    ))))
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_foundry_sessions_are_per_person() {
+    Box::pin(check_wire_identity(
+        workflow_store_postgres_tests::postgres_workflow_store_state().await,
+    ))
+    .await;
+}
+
+async fn check_wire_identity(state: AppState) {
     let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
     let _vault = vault().await;
-    let session = StaffSession::start(Setup {
-        on_behalf_of: Some("refuse"),
-        ..Setup::default()
-    })
+    let session = StaffSession::with_state(
+        Setup {
+            on_behalf_of: Some("refuse"),
+            ..Setup::default()
+        },
+        state,
+    )
     .await;
     let other = same_agent(&session, Some("other")).await;
     let (first, second) = tokio::join!(
