@@ -4763,3 +4763,159 @@ async fn a_failed_eval_clearance_check_reports_status_and_code_without_server_te
     assert_eq!(foundry.clearance_calls.load(Ordering::SeqCst), 1);
     server.abort();
 }
+
+#[tokio::test]
+async fn proposal_model_only_receives_case_text_with_its_own_clearance() {
+    let _env = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
+    let _eval_hosts = EnvVarGuard::set("MDN_AGENTS_EVAL_ALLOWED_HOSTS", "127.0.0.1");
+    let _key = EnvVarGuard::set("MDN_AGENTS_TEST_PROPOSAL_KEY", "local-test-key");
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    let app = build_router(state.clone());
+
+    // Capture the actual provider request, including the copy under aggregate_metrics.
+    let prompts = Arc::new(tokio::sync::Mutex::new(Vec::<Value>::new()));
+    let capture = prompts.clone();
+    let router = Router::new().route("/v1/chat/completions", axum::routing::post(
+        move |Json(body): Json<Value>| {
+            let capture = capture.clone();
+            async move {
+                let mut requests = capture.lock().await;
+                requests.push(serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap());
+                let proposal = json!({"system_prompt":format!("Try version {}",requests.len()),
+                    "model":null, "rationale":"refine", "cited_diagnostics":[]});
+                Json(json!({"choices":[{"message":{"role":"assistant", "content":proposal.to_string()}}],
+                    "usage":{"prompt_tokens":100,"completion_tokens":12,"total_tokens":112}}))
+            }
+        }
+    ));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let provider = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    state.create_provider(CreateProviderRecord {
+        provider_type:"openai_compatible".into(), name:"proposal-host".into(), base_url:Some(endpoint),
+        default_model:Some("default".into()),
+        config:json!({"api_key_env":"MDN_AGENTS_TEST_PROPOSAL_KEY","clearance_provider":"proposal-alias"}),
+    }).await.unwrap();
+    let admin = [("x-mdn-agents-roles", "admin")];
+    let post = async |uri: &str, body: Value| {
+        let (status, response) = request_value(
+            app.clone(),
+            json_request_with_headers("POST", uri, body, &admin),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {response}");
+        response
+    };
+    let agent = post(
+        "/api/agents",
+        json!({"name":"Proposal test","kind":"worker","provider":"proposal-host",
+        "model":"under-test","tools":["file.read"],"system_prompt":"Use the supplied evidence."}),
+    )
+    .await;
+    let dataset = post("/api/eval/datasets", json!({"name":"Mixed cases"})).await;
+    let cases_url = format!(
+        "/api/eval/datasets/{}/cases",
+        dataset["id"].as_str().unwrap()
+    );
+    let mut servers = Vec::new();
+    for word in [
+        "ordinary-answer",
+        "allowed-answer",
+        "denied-answer",
+        "unavailable-answer",
+        "unknown-answer",
+    ] {
+        let mut input = json!({"final_answer":"incomplete"});
+        if word == "unknown-answer" {
+            input["foundry_data"] = json!(true);
+        } else if word != "ordinary-answer" {
+            let mock = MockFoundryEvalMcpState::new();
+            mock.clearance_allowed
+                .store(word != "denied-answer", Ordering::SeqCst);
+            mock.driver_supported.store(false, Ordering::SeqCst);
+            mock.fail_check
+                .store(word == "unavailable-answer", Ordering::SeqCst);
+            let (url, handle) = spawn_mock_foundry_eval_mcp_server(mock.clone()).await;
+            input["mcp_server_id"] =
+                json!(register_test_foundry_mcp_server(&app, word, &url).await);
+            input["target_type"] = json!("Order");
+            input["data_classification"] =
+                json!({"sensitivity":"CONFIDENTIAL","compartments":["HR"]});
+            servers.push((mock, handle));
+        }
+        post(&cases_url,json!({"input":input,"expected":{"contains":[word]},"grading_policy":{"kind":"final_answer"}})).await;
+    }
+    let job = post("/api/evolve/jobs",json!({
+        "agent_id":agent["id"],"eval_suite_id":dataset["id"],"execution_mode":"trajectory_replay",
+        "objective":"maximize_quality","max_rounds":2,"allowed_mutation_fields":["system_prompt"],
+        "synthesizer_mode":"provider","synthesizer_model":"proposal-2"
+    })).await;
+    let done = post(
+        &format!(
+            "/api/evolve/jobs/{}/run",
+            job["job"]["id"].as_str().unwrap()
+        ),
+        json!({}),
+    )
+    .await;
+    let prompts = prompts.lock().await;
+    assert_eq!(prompts.len(), 2, "{}", done["job"]["stop_reason"]);
+    assert_eq!(prompts[1]["prior_rounds"].as_array().unwrap().len(), 1);
+    for prompt in prompts.iter() {
+        let sent = prompt.to_string();
+        for hidden in [
+            "denied-answer",
+            "unavailable-answer",
+            "unknown-answer",
+            "private check response",
+        ] {
+            assert!(!sent.contains(hidden), "sent {hidden}");
+        }
+        for round in std::iter::once(&prompt["baseline"]["feedback"])
+            .chain(prompt["prior_rounds"].as_array().unwrap())
+        {
+            for group in [
+                &round["per_case_diagnostics"],
+                &round["aggregate_metrics"]["failure_diagnostics"],
+            ] {
+                assert!(group.to_string().contains("ordinary-answer"));
+                assert!(group.to_string().contains("allowed-answer"));
+                let reduced: Vec<_> = group
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|d| d.get("message").is_none())
+                    .collect();
+                assert_eq!(reduced.len(), 3, "{group}");
+                for diagnostic in reduced {
+                    assert_eq!(diagnostic["kind"], "final_answer");
+                    assert_eq!(diagnostic["passed"], false);
+                    assert!(
+                        diagnostic
+                            .as_object()
+                            .unwrap()
+                            .iter()
+                            .all(|(key, value)| matches!(
+                                key.as_str(),
+                                "kind" | "passed" | "safety_passed"
+                            ) || value.is_number())
+                    );
+                }
+            }
+        }
+    }
+    drop(prompts);
+    for (mock, handle) in servers {
+        let checks = mock.clearance_requests.lock().await;
+        assert_eq!(checks.len(), 2, "one check per case per proposal");
+        for request in checks.iter() {
+            assert_eq!(request["provider"], "proposal-alias");
+            assert_eq!(request["model"], "proposal-2");
+            assert_eq!(request["targetType"], "Order");
+            assert_eq!(request["classification"]["compartments"], json!(["HR"]));
+        }
+        handle.abort();
+    }
+    provider.abort();
+}
