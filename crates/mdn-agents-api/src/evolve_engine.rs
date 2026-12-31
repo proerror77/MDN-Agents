@@ -2216,24 +2216,37 @@ fn parse_eval_run_ids(value: &Value) -> Vec<Uuid> {
     serde_json::from_value(value.clone()).unwrap_or_default()
 }
 
-// Keep the stored trial order. The representative baseline need not be
-// the first trial, and distinct failures can come from any of the others.
+// Keep the stored order for diagnostics. A missing trial can disagree with
+// every verdict we could read, so never grade a partial set on resume.
 async fn feedback_trials(
     state: &AppState,
     ids: &Value,
-    mut baseline: Option<EvalRun>,
-) -> Vec<EvalRun> {
+    representative: Option<Uuid>,
+    metrics: Option<&EvolveAggregateMetrics>,
+) -> (Vec<EvalRun>, model_feedback::Grades) {
+    let mut ids = parse_eval_run_ids(ids);
+    // Older jobs can have only the representative baseline ID.
+    if let Some(id) = representative
+        && !ids.contains(&id)
+    {
+        ids.push(id);
+    }
+    let expected = metrics.map_or(ids.len(), |m| m.trials);
     let mut trials = Vec::new();
-    for id in parse_eval_run_ids(ids) {
-        if baseline.as_ref().is_some_and(|run| run.id == id) {
-            trials.extend(baseline.take());
-        } else if let Ok(run) = state.get_eval_run(id).await {
+    let mut seen = BTreeSet::new();
+    for &id in &ids {
+        if seen.insert(id)
+            && let Ok(run) = state.get_eval_run(id).await
+        {
             trials.push(run);
         }
     }
-    // Older jobs can have only the representative baseline ID.
-    trials.extend(baseline);
-    trials
+    let grades = if trials.len() == expected && trials.len() == ids.len() {
+        model_feedback::grades(&trials)
+    } else {
+        model_feedback::Grades::default()
+    };
+    (trials, grades)
 }
 
 async fn build_feedback_from_persisted_round(
@@ -2256,8 +2269,13 @@ async fn build_feedback_from_persisted_round(
         },
     };
     let aggregate_metrics = parse_round_metrics(round);
-    let trials = feedback_trials(state, &round.eval_run_ids_json, None).await;
-    let grades = model_feedback::grades(&trials);
+    let (trials, grades) = feedback_trials(
+        state,
+        &round.eval_run_ids_json,
+        None,
+        aggregate_metrics.as_ref(),
+    )
+    .await;
     let per_case_diagnostics = trials
         .first()
         .map(extract_eval_case_diagnostics)
@@ -2567,14 +2585,25 @@ async fn execute_agent_behavior_evolve_job(
                 .baseline_aggregate_metrics_json
                 .as_ref()
                 .and_then(|val| serde_json::from_value::<EvolveAggregateMetrics>(val.clone()).ok());
-            let baseline_run = state.get_eval_run(baseline_run_id).await?;
-            let trials =
-                feedback_trials(state, &job.baseline_eval_run_ids_json, Some(baseline_run)).await;
+            let (trials, grades) = feedback_trials(
+                state,
+                &job.baseline_eval_run_ids_json,
+                Some(baseline_run_id),
+                metrics.as_ref(),
+            )
+            .await;
+            // Leave the job resumable if no baseline evidence can be read.
+            // Scoring an empty list would invent a zero-quality baseline.
+            if metrics.is_none() && trials.is_empty() {
+                return Err(AppError::service_unavailable(
+                    "baseline evaluation unavailable",
+                ));
+            }
             let per_case = trials
                 .first()
                 .map(extract_eval_case_diagnostics)
+                .or_else(|| metrics.as_ref().map(|m| m.failure_diagnostics.clone()))
                 .unwrap_or_default();
-            let grades = model_feedback::grades(&trials);
             let resolved_metrics = metrics
                 .unwrap_or_else(|| aggregate_trial_eval_runs(&trials, provider_record.as_ref()));
             (resolved_metrics, per_case, grades)
