@@ -280,12 +280,12 @@ async fn assert_interrupted_initialization_cleanup(state: &AppState) {
     let run = id(&first["id"]);
     let session = id(&first["primary_session_id"]);
     // The process stopped just after the conditional failure write.
-    state
+    let saved = state
         .update_workflow_run_status(run, "initializing".into(), None, None)
         .await
         .unwrap();
     state
-        .finish_workflow_initialization(run, "failed")
+        .finish_workflow_initialization(&saved, Err("start interrupted"))
         .await
         .unwrap()
         .unwrap();

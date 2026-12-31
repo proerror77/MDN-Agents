@@ -939,7 +939,7 @@ impl AppState {
         started_at: Option<chrono::DateTime<chrono::Utc>>,
         completed_at: Option<chrono::DateTime<chrono::Utc>>,
     ) -> Result<WorkflowRun, AppError> {
-        self.set_workflow_run_status(id, status, started_at, completed_at, false)
+        self.set_workflow_run_status(id, status, started_at, completed_at, false, None)
             .await?
             .ok_or_else(|| AppError::not_found("workflow run not found"))
     }
@@ -948,11 +948,29 @@ impl AppState {
     // never overwrite a failure, and a late retry must not fail a running workflow.
     pub(crate) async fn finish_workflow_initialization(
         &self,
-        id: Uuid,
-        status: &str,
+        run: &WorkflowRun,
+        outcome: Result<&str, &str>,
     ) -> Result<Option<WorkflowRun>, AppError> {
-        let completed_at = (status == "failed").then(Utc::now);
-        self.set_workflow_run_status(id, status.to_owned(), None, completed_at, true)
+        // Persist the failure audit with the status. A retry can resume
+        // cleanup without guessing the original error or writing another audit.
+        let (status, audit) = match outcome {
+            Ok(status) => (status, None),
+            Err(reason) => (
+                "failed",
+                Some(crate::new_audit_log(
+                    Some(run.primary_session_id),
+                    "system",
+                    Some(run.id),
+                    "workflow_run.initialization_failed",
+                    "workflow_run",
+                    Some(run.id),
+                    json!({"workflow_definition_id":run.workflow_definition_id,
+                    "primary_session_id":run.primary_session_id,"error":reason}),
+                )),
+            ),
+        };
+        let completed_at = audit.is_some().then(Utc::now);
+        self.set_workflow_run_status(run.id, status.to_owned(), None, completed_at, true, audit)
             .await
     }
 
@@ -963,6 +981,7 @@ impl AppState {
         started_at: Option<DateTime<Utc>>,
         completed_at: Option<DateTime<Utc>>,
         only_initializing: bool,
+        audit: Option<crate::AuditLog>,
     ) -> Result<Option<WorkflowRun>, AppError> {
         match &self.store {
             StoreBackend::Memory(inner) => {
@@ -978,24 +997,44 @@ impl AppState {
                 run.started_at = started_at;
                 run.completed_at = completed_at;
                 run.updated_at = chrono::Utc::now();
-                Ok(Some(run.clone()))
+                let saved = run.clone();
+                if let Some(audit) = audit {
+                    store.audit_logs.insert(audit.id, audit);
+                }
+                Ok(Some(saved))
             }
-            StoreBackend::Postgres(pool) => sqlx::query(&format!(
-                "UPDATE workflow_runs
+            StoreBackend::Postgres(pool) => {
+                let sql = format!(
+                    "UPDATE workflow_runs
                      SET status = $3, started_at = $4, completed_at = $5, updated_at = now()
                      WHERE tenant_id = $1 AND id = $2 AND (NOT $6 OR status = 'initializing')
                      RETURNING {WORKFLOW_RUN_COLUMNS}"
-            ))
-            .bind(self.current_tenant_id())
-            .bind(id)
-            .bind(&status)
-            .bind(started_at)
-            .bind(completed_at)
-            .bind(only_initializing)
-            .fetch_optional(pool)
-            .await?
-            .map(workflow_run_from_row)
-            .transpose(),
+                );
+                let query = sqlx::query(&sql)
+                    .bind(self.current_tenant_id())
+                    .bind(id)
+                    .bind(&status)
+                    .bind(started_at)
+                    .bind(completed_at)
+                    .bind(only_initializing);
+                let row = if let Some(audit) = audit {
+                    let mut tx = pool.begin().await?;
+                    let row = query.fetch_optional(&mut *tx).await?;
+                    if row.is_some() {
+                        crate::store_workflow_pack_lifecycle::insert_audit_log_tx(
+                            &mut tx,
+                            self.current_tenant_id(),
+                            &audit,
+                        )
+                        .await?;
+                    }
+                    tx.commit().await?;
+                    row
+                } else {
+                    query.fetch_optional(pool).await?
+                };
+                row.map(workflow_run_from_row).transpose()
+            }
         }
     }
 

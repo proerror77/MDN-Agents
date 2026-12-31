@@ -923,7 +923,7 @@ pub(crate) async fn materialize_workflow_graph_start_steps(
     };
     if run.status == "initializing" {
         return state
-            .finish_workflow_initialization(run.id, status)
+            .finish_workflow_initialization(run, Ok(status))
             .await?
             .ok_or_else(|| AppError::conflict("workflow initialization has already ended"));
     }

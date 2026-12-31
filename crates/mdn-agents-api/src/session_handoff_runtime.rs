@@ -916,6 +916,16 @@ pub(crate) async fn set_managed_session_status(
     status: SessionStatus,
     reason: &str,
 ) -> Result<Session, AppError> {
+    set_managed_session_status_with_event(state, session_id, status, reason, None).await
+}
+
+pub(crate) async fn set_managed_session_status_with_event(
+    state: &AppState,
+    session_id: Uuid,
+    status: SessionStatus,
+    reason: &str,
+    event_id: Option<Uuid>,
+) -> Result<Session, AppError> {
     let terminal = matches!(status, SessionStatus::Terminated | SessionStatus::Failed);
     let thread = ensure_primary_session_thread(state, session_id).await?;
     let thread_status = managed_thread_status_for_session(&status);
@@ -933,19 +943,21 @@ pub(crate) async fn set_managed_session_status(
             )
             .await?;
     }
-    state
-        .append_event(
-            "system",
-            None,
-            session_id,
-            managed_session_status_event(&session.status),
-            json!({
-                "status": session.status,
-                "reason": reason,
-                "environment_id": session.environment_id
-            }),
-        )
-        .await?;
+    let event = managed_session_status_event(&session.status);
+    let payload = json!({
+        "status": session.status,
+        "reason": reason,
+        "environment_id": session.environment_id
+    });
+    if let Some(id) = event_id {
+        state
+            .append_event_once(id, "system", None, session_id, event, payload)
+            .await?;
+    } else {
+        state
+            .append_event("system", None, session_id, event, payload)
+            .await?;
+    }
     if terminal {
         cleanup_remote_computer_session_runtimes(state, session_id, reason).await?;
     }
