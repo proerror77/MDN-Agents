@@ -503,6 +503,43 @@ async fn create_test_team(app: Router, tenant_id: Option<Uuid>, name: &str, slug
     team
 }
 
+#[test]
+fn on_behalf_of_is_opt_in_and_checks_both_secret_references() {
+    let lookup =
+        |key: &str| (key == "MDN_AGENTS_MCP_ALLOWED_HOSTS").then(|| "127.0.0.1".to_string());
+    let parse = |v: &Value| {
+        crate::mcp_gateway::StreamableHttpMcpServerConfig::from_config_with_lookup(v, &lookup)
+    };
+    let mut config =
+        json!({"endpoint":"http://127.0.0.1/mcp","auth_secret_ref":"vault:gateway#token"});
+    assert!(parse(&config).is_ok());
+    let signer = json!({"signing_key_ref":"vault:gateway#signer", "key_id":"agents-1"});
+    config["on_behalf_of"] = signer.clone();
+    parse(&config).expect("accept an explicit signer with the default policy");
+    assert_eq!(
+        crate::mcp_config_secret_refs(&config),
+        ["vault:gateway#signer", "vault:gateway#token"]
+    );
+    for mode in ["service", "refuse"] {
+        config["on_behalf_of"]["without_person"] = json!(mode);
+        assert!(parse(&config).is_ok());
+    }
+    for (name, value) in [
+        ("key_id", json!("")),
+        ("key_id", json!("k".repeat(201))),
+        ("signing_key_ref", json!("plain")),
+        ("without_person", json!("allow")),
+        ("unexpected", json!(true)),
+    ] {
+        config["on_behalf_of"] = signer.clone();
+        config["on_behalf_of"][name] = value;
+        assert!(parse(&config).is_err(), "invalid {name}");
+    }
+    config["on_behalf_of"] = signer;
+    config.as_object_mut().unwrap().remove("auth_secret_ref");
+    assert!(parse(&config).is_err());
+}
+
 #[tokio::test]
 async fn streamable_http_mcp_config_validation_rejects_secrets_ssrf_and_invalid_pins() {
     let _env_guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
