@@ -207,7 +207,8 @@ pub(crate) async fn run_execution_job(
     worker_id: &str,
 ) -> Result<ExecutionJob, AppError> {
     let job = claim_execution_job(state, job_id, worker_id).await?;
-    run_claimed_execution_job(state, &job, worker_id).await
+    // Inline approval can run the full worker inside the request future.
+    Box::pin(run_claimed_execution_job(state, &job, worker_id)).await
 }
 
 pub(crate) async fn claim_execution_job(

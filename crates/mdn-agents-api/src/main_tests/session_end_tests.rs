@@ -1045,6 +1045,7 @@ async fn postgres_decline_modify_and_tool_start_share_a_lock_order() {
     });
     let modifying = waiter(pool, &[rejecting], 0).await;
     tool.id = Uuid::new_v4();
+    tool.event_id = Some(Uuid::new_v4());
     let start_state = state.clone();
     let start = tokio::spawn(async move {
         start_state
