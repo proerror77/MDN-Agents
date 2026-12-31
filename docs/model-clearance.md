@@ -23,6 +23,11 @@ The check still uses the ontology, the available type and any item label. It can
 If the check fails, the evidence records its status and error code without server text.
 These checks apply independently of the session policy.
 
+AIP Evolve checks the proposal model separately before sending case diagnostics.
+Each proposal checks a marked case once, including copies in earlier rounds and aggregate failure lists.
+If the model lacks clearance, the check fails or the case is unavailable, only the case kind, pass state and numeric measures remain.
+The job continues. Stored diagnostics stay intact.
+
 ## Modes
 
 Set `oag_policy.model_clearance` in the policy. The default is `off`.
@@ -71,4 +76,3 @@ An older MDN-Agents refuses a policy with `model_clearance`. Before a rollback, 
 - Foundry objects that the semantic source sync stores have no label.
 - Text that a model writes has no label, for example a handoff to an agent with another model.
 - Cases generated or captured from sessions or workflow runs can include Foundry data in prompts or summaries without a Foundry marker. Such cases do not trigger a check.
-- AIP Evolve sends case diagnostics to the model that proposes the next candidate without checking that model's clearance.

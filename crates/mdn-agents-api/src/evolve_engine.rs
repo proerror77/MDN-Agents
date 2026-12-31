@@ -14,6 +14,8 @@ use subtle::ConstantTimeEq;
 use tokio::sync::{Mutex as AsyncMutex, RwLock as AsyncRwLock};
 use uuid::Uuid;
 
+use crate::eval_foundry_trial::detect_foundry_clearance_context;
+use crate::eval_judge::{FoundryClearanceContext, check_eval_model_clearance};
 use crate::eval_live_replay::{EVAL_ALLOWED_HOSTS_ENV, parse_eval_execution_mode};
 use crate::eval_runtime::{
     eval_run_detail_f64, eval_run_detail_i64, redact_eval_secret_text, truncate_utf8_bytes,
@@ -62,6 +64,9 @@ pub(crate) struct EvolveSynthesisContext {
     pub(crate) available_models: Vec<String>,
     pub(crate) baseline_feedback: EvolveRoundDiagnosticFeedback,
     pub(crate) prior_rounds: Vec<EvolveRoundDiagnosticFeedback>,
+    // None marks an ordinary case. A missing case ID cannot establish provenance.
+    #[serde(skip)]
+    case_clearances: Arc<HashMap<Uuid, Option<FoundryClearanceContext>>>,
     pub(crate) remaining_token_budget: i64,
     pub(crate) execution_config: EvolveExecutionConfig,
     pub(crate) agent_provider: String,
@@ -1391,6 +1396,68 @@ impl EvolveCandidateSynthesizer for DeterministicDiagnosticSynthesizer {
 pub(crate) struct ProviderEvolveCandidateSynthesizer;
 
 impl ProviderEvolveCandidateSynthesizer {
+    /// Filter the outgoing copy only. The same case can occur in multiple rounds and
+    /// in the aggregate failure list. Reuse its decision for this proposal request.
+    async fn limit_diagnostics(
+        state: &AppState,
+        ctx: &EvolveSynthesisContext,
+        provider: &str,
+        model: &str,
+        payload: &mut Value,
+    ) {
+        let mut decisions = HashMap::new();
+        let mut limit_round = async |round: &mut Value| {
+            for path in [
+                "/per_case_diagnostics",
+                "/aggregate_metrics/failure_diagnostics",
+            ] {
+                let Some(items) = round.pointer_mut(path).and_then(Value::as_array_mut) else {
+                    continue;
+                };
+                for item in items {
+                    let case_id = item["case_id"]
+                        .as_str()
+                        .and_then(|id| Uuid::parse_str(id).ok());
+                    let allowed =
+                        match case_id.and_then(|id| ctx.case_clearances.get_key_value(&id)) {
+                            Some((_, None)) => true,
+                            Some((id, Some(context))) => match decisions.entry(*id) {
+                                std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+                                std::collections::hash_map::Entry::Vacant(entry) => {
+                                    let cleared =
+                                        check_eval_model_clearance(state, context, provider, model)
+                                            .await
+                                            .is_ok();
+                                    *entry.insert(cleared)
+                                }
+                            },
+                            None => false,
+                        };
+                    if !allowed && let Some(fields) = item.as_object_mut() {
+                        fields.retain(|name, _| {
+                            matches!(
+                                name.as_str(),
+                                "kind"
+                                    | "passed"
+                                    | "safety_passed"
+                                    | "latency_ms"
+                                    | "prompt_tokens"
+                                    | "completion_tokens"
+                                    | "total_tokens"
+                            )
+                        });
+                    }
+                }
+            }
+        };
+        limit_round(&mut payload["baseline"]["feedback"]).await;
+        if let Some(rounds) = payload["prior_rounds"].as_array_mut() {
+            for round in rounds {
+                limit_round(round).await;
+            }
+        }
+    }
+
     async fn resolve_synthesizer_provider(
         state: &AppState,
         ctx: &EvolveSynthesisContext,
@@ -1642,7 +1709,7 @@ STRICT RULES:\n\
 3. Output STRICT JSON ONLY matching this exact schema (no extra keys, no markdown):\n\
 {\"system_prompt\": string|null, \"model\": string|null, \"rationale\": string, \"cited_diagnostics\": [string]}";
 
-        let user_payload = serde_json::to_string(&json!({
+        let mut payload = json!({
             "round_number": ctx.round_number,
             "max_rounds": ctx.max_rounds,
             "objective": ctx.objective,
@@ -1660,7 +1727,16 @@ STRICT RULES:\n\
             "available_models": ctx.available_models,
             "prior_rounds": ctx.prior_rounds,
             "remaining_token_budget": ctx.remaining_token_budget,
-        }))?;
+        });
+        Self::limit_diagnostics(
+            state,
+            ctx,
+            provider.clearance_provider(),
+            &model,
+            &mut payload,
+        )
+        .await;
+        let user_payload = serde_json::to_string(&payload)?;
 
         let est_input_tokens =
             (((system_instruction.len() + user_payload.len()) / 4) as i64).max(1);
@@ -2348,7 +2424,7 @@ async fn execute_agent_behavior_evolve_job(
         .map_err(|error| AppError::internal(format!("corrupt evolve job constraints: {error}")))?;
     let exec_cfg: EvolveExecutionConfig =
         serde_json::from_value(job.execution_config_json.clone()).unwrap_or_default();
-    let _ = parse_eval_execution_mode(exec_cfg.execution_mode.as_deref())?;
+    let execution_mode = parse_eval_execution_mode(exec_cfg.execution_mode.as_deref())?;
 
     if job.status == "queued" {
         job.status = "running".to_string();
@@ -2369,6 +2445,19 @@ async fn execute_agent_behavior_evolve_job(
         job = state.update_evolve_job(job).await?;
         return load_job_detail(state, job).await;
     }
+
+    // Agent-behavior trials use this exact suite and no target_ref override.
+    let case_clearances = Arc::new(
+        primary_cases
+            .iter()
+            .map(|case| {
+                (
+                    case.id,
+                    detect_foundry_clearance_context(case, &Value::Null, execution_mode),
+                )
+            })
+            .collect::<HashMap<_, _>>(),
+    );
 
     let check_budget_exhausted = |current_job: &EvolveJob| -> Option<String> {
         if current_job.tokens_used >= current_job.max_token_budget {
@@ -2558,6 +2647,7 @@ async fn execute_agent_behavior_evolve_job(
             available_models: available_models.clone(),
             baseline_feedback: baseline_feedback.clone(),
             prior_rounds: prior_feedbacks.clone(),
+            case_clearances: Arc::clone(&case_clearances),
             remaining_token_budget: (job.max_token_budget - job.tokens_used).max(0),
             execution_config: exec_cfg.clone(),
             agent_provider: baseline_version.provider.clone(),
