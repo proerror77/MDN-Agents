@@ -58,14 +58,28 @@ flowchart TB
 
 ## 2. Ownership Rules (Preventing Split-Brain)
 
-All three repositories evolved independently and therefore contain overlapping prototypes (for example, MDN Foundry has its own `AgentDriver`/`Tasks`, and Operation Forge Ontology has a local Python `of_executor.py`/`of_proposals.py` loop). When deployed together as one integrated platform, ownership MUST follow strict single-owner boundaries:
+**Add each feature to the repository that owns the concept.** Other repositories call the owner and may record its answer for audit. They do not make or store a second decision.
 
-1. **Single Agent Orchestration & Approval Control Plane (`mdn-agents`)**:
-   - MDN Agents owns agent sessions, external CLI/RPC harnesses (Codex, Claude Code, Pi), human approval queues, 4-eyes `ApprovalCommitToken` issuance, tenant-scoped policy rollouts, and AIP Evolve regression gates.
-   - MDN Agents deliberately dropped its legacy built-in Ontology engine (`db/migrations/0084_drop_legacy_ontology_engine.sql`); it does **not** store authoritative enterprise domain state.
-2. **Single Enterprise Ontology & Data Plane (`MDN-Foundry`)**:
-   - MDN Foundry owns authoritative Object/Link/Bitemporal state, Rust Query Kernel, WASM Functions, transactional Actions + Submission Criteria, Scenarios, D1 Pipelines, and D2 CandidateBundle activation gates.
-   - When MDN Agents invokes MDN Foundry write actions (`apply_ontology_action`, `complete_with_action`) under a `commit_write` `TaskGrant` or an approval-gated tenant/agent policy rule, MDN Agents enforces policy + human approval + `ApprovalCommitToken` (bound to args, endpoint, and scope pins) **before** issuing the MCP call with the caller-supplied `requestId`, while MDN Foundry enforces row/object/marking permissions and declarative `submissionCriteria` transactionally inside Postgres.
+| Concept | Owner | How the repositories work together |
+| --- | --- | --- |
+| Business objects, links, history, row and property access | MDN-Foundry | Agents queries Foundry for authoritative data and keeps the classification on labelled MCP results. |
+| Data classification and model clearance | MDN-Foundry | Session checks default to `off` (`oag_policy.model_clearance`). Agents logs violations in `audit` mode and enforces clearance in `strict` mode. [Agent Evals](model-clearance.md#agent-evals) always checks live replay models and judges before sending them identified Foundry data. |
+| Business processes, including Machinery, saved workflows, Scenarios and Actions | MDN-Foundry | Agents can invoke a workflow or call an Action through MCP. |
+| Business approval, including Scenario review, branch review and bundle sign-off | MDN-Foundry | Foundry checks the required approvals when applying the change. A client registered for delegation cannot approve, reject, publish or sign off, even when acting as the service. |
+| Permission for a session to call a tool with specific arguments | MDN-Agents | Agents checks policy and collects any required human approval. If Foundry also requires business approval, both approvals are necessary. |
+| Agent sessions, runtimes, tools, provider selection and budget | MDN-Agents | Foundry uses its own provider slots and model grants for the model steps it runs. |
+| Agent evaluation cases, graders, scores and Evolve | MDN-Agents | Foundry runs workflow trials against objects in isolated Scenarios and returns receipts for Agents to score. |
+| Platform releases, installed versions, rollout and recall | MDN-Apollo | Agents can publish signed releases to Apollo. Foundry publishes verified release packs with SHA-256 digests. |
+| Audit | Each repository for its own decisions | Use session, tool call and request IDs where available. Agents can link a workflow run to a Foundry request, task or Scenario through trace correlation. |
+
+For example, under a `commit_write` TaskGrant, Agents checks the `ApprovalCommitToken` before sending `apply_ontology_action` or `complete_with_action` with the caller's `requestId`. The token covers only that tool call, including its arguments, endpoint and scope pins. Foundry enforces permissions and `submissionCriteria` in the write transaction. Agents does not yet send `X-Foundry-On-Behalf-Of` for a person.
+
+Keep these existing overlaps in place without adding new uses.
+
+- **Foundry** runs its existing model steps through `AgentDriver` and `Tasks`.
+- **Foundry** maintains its saved Scenario evaluation suites.
+- **Agents** stores synchronized objects for semantic context. These copies lack Foundry classification labels.
+
 3. **Domain Semantics Authoring & Formal Proof (`operation-forge-ontology`)**:
    - Operation Forge Ontology owns formal domain semantics (OWL 2 DL, BFO/FIBO alignment, SHACL rules) that Foundry-style engines do not natively reason over.
    - For enterprise multi-tenant runtime deployment, Operation Forge Ontology compiles its domain pack into `eigos-ontology-package-v1` / `mdn-solution-package-v1` artifacts deployed onto MDN Foundry, rather than running a parallel flat-file `data/state.ttl` production database. (Local CLI / stdio `of_mcp.py` remains valid for personal/offline single-user mode.)
