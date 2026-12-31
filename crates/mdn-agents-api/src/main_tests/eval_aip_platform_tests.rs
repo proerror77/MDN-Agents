@@ -5833,13 +5833,16 @@ async fn exercise_proposal_model(mode: &'static str) {
     let capture = prompts.clone();
     let unavailable = Arc::new(AtomicBool::new(false));
     let fail_next = unavailable.clone();
+    let ordinary_trials = Arc::new(AtomicUsize::new(0));
     let router = Router::new().route("/v1/chat/completions", axum::routing::post(
         move |Json(body): Json<Value>| {
             let capture = capture.clone();
             let fail_next = fail_next.clone();
+            let ordinary_trials = ordinary_trials.clone();
             async move {
                 if body["model"] == "judge-2" {
-                    if body.to_string().contains("ordinary-answer") {
+                    // The same case has one real verdict and one execution error.
+                    if body.to_string().contains("ordinary-answer") && ordinary_trials.fetch_add(1, Ordering::SeqCst).is_multiple_of(2) {
                         let verdict=json!({"passed":false,"score":0.2,"rationale":"ordinary rubric feedback"});
                         return Json(json!({"choices":[{"message":{"content":verdict.to_string()}}]})).into_response();
                     }
@@ -6005,7 +6008,8 @@ async fn exercise_proposal_model(mode: &'static str) {
     let job = post("/api/evolve/jobs",json!({
         "agent_id":agent["id"],"eval_suite_id":dataset["id"],"execution_mode":match mode {"foundry_trial"=>"foundry_trial","live_422"=>"live_replay",_=>"trajectory_replay"},
         "objective":"maximize_quality","max_rounds":2,"allowed_mutation_fields":if mode=="creation" {vec!["system_prompt","model"]} else {vec!["system_prompt"]},
-        "synthesizer_mode":"provider","synthesizer_model":"proposal-2"
+        "synthesizer_mode":"provider","synthesizer_model":"proposal-2",
+        "trials_per_candidate":if mode=="judge_422" {2} else {1}
     })).await;
     let run_uri = format!("/api/evolve/jobs/{}/run", job["id"].as_str().unwrap());
     let done = if matches!(
@@ -6134,6 +6138,29 @@ async fn exercise_proposal_model(mode: &'static str) {
             if mode == "judge_422" {
                 assert!(prompts[0].to_string().contains("ordinary rubric feedback"));
                 assert!(next.contains("ordinary rubric feedback"));
+                for round in [
+                    &prompts[0]["baseline"]["feedback"],
+                    &prompts[1]["prior_rounds"][0],
+                ] {
+                    let failures = round["aggregate_metrics"]["failure_diagnostics"]
+                        .as_array()
+                        .unwrap();
+                    assert_eq!(failures.len(), 3);
+                    assert_eq!(
+                        failures
+                            .iter()
+                            .filter(|d| d["judge_feedback"] == "ordinary rubric feedback")
+                            .count(),
+                        1
+                    );
+                    assert_eq!(
+                        failures
+                            .iter()
+                            .filter(|d| d["message"] == "judge case failed (HTTP 422)")
+                            .count(),
+                        2
+                    );
+                }
             }
         } else {
             assert!(next.contains("ordinary-answer"));
