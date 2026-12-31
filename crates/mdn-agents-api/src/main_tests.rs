@@ -64,6 +64,8 @@ mod approval_notification_controller_tests;
 mod codex_app_server_tests;
 #[path = "main_tests/core_gaps_tests.rs"]
 mod core_gaps_tests;
+#[path = "main_tests/critical_risk_tests.rs"]
+mod critical_risk_tests;
 #[path = "main_tests/environment_tests.rs"]
 mod environment_tests;
 #[path = "main_tests/eval_aip_platform_tests.rs"]
