@@ -171,6 +171,14 @@ impl Drop for StaffSession {
 
 impl StaffSession {
     async fn start(setup: Setup) -> Self {
+        Self::with_state(
+            setup,
+            test_state_with_worker(Arc::new(InlineExecutionWorker)),
+        )
+        .await
+    }
+
+    async fn with_state(setup: Setup, state: AppState) -> Self {
         let foundry = Arc::new(LabellingFoundry::default());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -183,7 +191,6 @@ impl StaffSession {
             axum::serve(listener, router).await.expect("serve foundry");
         });
 
-        let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
         let mut policy = serde_json::to_value(PolicyConfig::default()).expect("policy json");
         policy["oag_policy"]["model_clearance"] = json!(setup.model_clearance);
         let policy = serde_json::from_value(policy).expect("policy");
@@ -1313,7 +1320,14 @@ async fn declined_approvals_keep_the_local_reason_without_claiming_execution() {
         assert_eq!(receipt["reason"], json!(approval.reason));
         assert!(receipt.get("withheld").is_none());
         let prompt = session.resume_prompt().await;
-        assert!(prompt.contains(r#""status": "denied""#));
+        let (_, encoded) = prompt.split_once('\n').unwrap();
+        let entries: Vec<Value> = serde_json::from_str(encoded).unwrap();
+        let result = entries
+            .iter()
+            .find(|entry| entry["content"]["approval"] == decision)
+            .unwrap();
+        assert_eq!(result["succeeded"], false);
+        assert_eq!(result["content"]["status"], "denied");
         assert!(prompt.contains(&receipt["reason"].to_string()));
         assert!(prompt.contains(decision));
         assert!(!prompt.contains("The call ran"));
@@ -1380,4 +1394,108 @@ async fn stored_data_without_a_label_needs_no_clearance_request() {
         assert!(output.contains("withheld"));
     }
     assert_eq!(session.foundry.calls("ontology_check_model_clearance"), 0);
+}
+
+#[tokio::test]
+async fn only_the_last_failed_attempt_can_use_the_stored_error_label() {
+    let _env = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
+    let _backoff = EnvVarGuard::set("MDN_AGENTS_EXECUTION_JOB_RETRY_BACKOFF_BASE_MS", "0");
+    let session = StaffSession::start(Setup {
+        model_clearance: "off",
+        approval_required: &["query_ontology"],
+        ..Setup::default()
+    })
+    .await;
+    let (_, body) = session
+        .call("query_ontology", read(label("INTERNAL", &[])))
+        .await;
+    let state = &session.state;
+    let approval_id = Uuid::parse_str(body["approval_id"].as_str().unwrap()).unwrap();
+    let tool_call_id = state
+        .get_approval(approval_id)
+        .await
+        .unwrap()
+        .tool_call_id
+        .unwrap();
+    let queue = &state.execution_queue;
+    let job = queue
+        .enqueue(ExecutionJobRequest {
+            session_id: session.id,
+            environment_id: None,
+            approval_id,
+            tool_call_id,
+            tool_name: "mcp.call".into(),
+            max_attempts: Some(2),
+        })
+        .await
+        .unwrap();
+
+    // Each attempt leaves an event. The tool row holds only the last failure.
+    for (sensitivity, text) in [
+        ("RESTRICTED", "first-private-error"),
+        ("INTERNAL", "last-visible-error"),
+    ] {
+        let attempt = queue.start(job.id, "worker").await.unwrap();
+        state.update_tool_call_status(tool_call_id, "failed", None, Some(json!({
+            "message":text, "details":{"pinned_ontology":"Staff","pinned_organization_id":null,
+            "classification":label(sensitivity,&[])}
+        }))).await.unwrap();
+        state.append_event("worker",Some(job.id),session.id,"execution.failed",json!({
+            "execution_job_id":job.id,"tool_call_id":tool_call_id,"approval_id":approval_id,
+            "tool":"mcp.call","status":"failed","last_error":text,
+            "attempt_count":attempt.attempt_count,"claim_generation":attempt.claim_generation,
+        })).await.unwrap();
+        queue.retry_or_fail(job.id, text).await.unwrap();
+    }
+    assert_eq!(
+        queue.get(job.id).await.unwrap().status,
+        ExecutionJobStatus::Failed
+    );
+    session.enable_strict().await;
+    let prompt = session.resume_prompt().await;
+    assert!(!prompt.contains("first-private-error"));
+    assert!(prompt.contains("withheld"));
+    assert!(prompt.contains("last-visible-error"));
+    assert_eq!(session.foundry.calls("ontology_check_model_clearance"), 1);
+    let history = json!(state.list_events(session.id).await.unwrap()).to_string();
+    assert!(history.contains("first-private-error"));
+    assert!(history.contains("last-visible-error"));
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_an_approved_failure_keeps_its_binding_after_a_pin_change() {
+    let _env = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
+    let mut state = workflow_store_postgres_tests::postgres_workflow_store_state().await;
+    let StoreBackend::Postgres(pool) = &state.store else {
+        unreachable!()
+    };
+    state.execution_queue = ExecutionQueue::postgres(pool.clone(), state.tenant_id);
+    let session = StaffSession::with_state(
+        Setup {
+            model_clearance: "off",
+            approval_required: &["query_ontology"],
+            ..Setup::default()
+        },
+        state,
+    )
+    .await;
+    let call = session
+        .approve("query_ontology", failing_read(label("INTERNAL", &[])))
+        .await;
+    assert_eq!(call.status, "failed");
+    let error = call.error.as_ref().unwrap();
+    assert_eq!(error["details"]["pinned_ontology"], "Staff");
+    assert_eq!(error["details"]["classification"], label("INTERNAL", &[]));
+    session.enable_strict().await;
+    for output in session.failed_call_outputs(&call).await {
+        assert!(output.contains(SALARY));
+    }
+    session.change_pin(Some("Benefits")).await;
+    for output in session.failed_call_outputs(&call).await {
+        assert!(!output.contains(SALARY));
+        assert!(output.contains("withheld"));
+    }
 }
