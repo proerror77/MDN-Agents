@@ -209,7 +209,7 @@ fn uuid_from_json_value(value: &serde_json::Value) -> Option<Uuid> {
     value.as_str().and_then(|value| Uuid::parse_str(value).ok())
 }
 
-fn uuid_from_semantic_scope(scopes: &serde_json::Value, key: &str) -> Option<Uuid> {
+pub(crate) fn uuid_from_semantic_scope(scopes: &serde_json::Value, key: &str) -> Option<Uuid> {
     scopes.get(key).and_then(uuid_from_json_value)
 }
 
@@ -740,14 +740,7 @@ pub(crate) async fn visible_semantic_objects_for_principal(
     state: &AppState,
     principal: &Principal,
 ) -> Result<Vec<SemanticObject>, AppError> {
-    filter_visible_semantic_objects(state, principal, state.list_semantic_objects().await?).await
-}
-
-pub(crate) async fn filter_visible_semantic_objects(
-    state: &AppState,
-    principal: &Principal,
-    objects: Vec<SemanticObject>,
-) -> Result<Vec<SemanticObject>, AppError> {
+    let objects = state.list_semantic_objects().await?;
     if principal.roles.contains(&Role::Admin) {
         return Ok(objects);
     }

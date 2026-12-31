@@ -453,7 +453,8 @@ async fn a_semantic_object_keeps_its_session_scope_inside_a_team_source() {
             &app,
             "/api/semantic-objects",
             json!({
-                "source_id": source_id, "object_type": "memory", "object_key": key,
+                "source_id": source_id, "source_uri": "memory://team",
+                "object_type": "memory", "object_key": key,
                 "title": "Decision", "summary": "Private to this review", "semantic_scopes": scopes
             }),
             ADMIN,
