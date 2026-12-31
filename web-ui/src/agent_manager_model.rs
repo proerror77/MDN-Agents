@@ -138,9 +138,9 @@ pub(crate) fn end_session_action(
     status: &str,
     at_seq: Option<i64>,
     reason: &str,
-    _runs: &[&WorkflowRun],
+    runs: &[&WorkflowRun],
 ) -> Option<Value> {
-    if at_seq.is_some() || matches!(status, "terminated" | "failed") {
+    if !runs.is_empty() || at_seq.is_some() || matches!(status, "terminated" | "failed") {
         return None;
     }
     let mut payload = json!({});
