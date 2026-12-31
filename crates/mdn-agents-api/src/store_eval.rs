@@ -984,6 +984,7 @@ impl AppState {
                 } = Box::pin(execute_foundry_trial_batch(
                     self,
                     &f_target,
+                    &target_ref,
                     cases,
                     agent_version.as_ref(),
                     &live_config,

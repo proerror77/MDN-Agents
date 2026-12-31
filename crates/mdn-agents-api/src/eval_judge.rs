@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -59,7 +59,7 @@ pub(crate) enum FoundryClearanceContext {
         mcp_server_id: Uuid,
         classification: Option<crate::model_clearance::Classification>,
         classification_known: bool,
-        target_type: Option<String>,
+        target_types: BTreeSet<String>,
         trigger_reason: &'static str,
     },
 }
@@ -646,7 +646,8 @@ pub(crate) async fn check_eval_model_clearance(
             json!({"checked":false,"allowed":false,"http_status":400,"error_code":code,"field":field}),
         )
     };
-    let (server_id, classification, classification_known, target_type, trigger_reason) = match ctx {
+    let (server_id, classification, classification_known, target_types, trigger_reason) = match ctx
+    {
         FoundryClearanceContext::MissingServer => {
             return Err(invalid(
                 "mcp_server_id",
@@ -666,7 +667,9 @@ pub(crate) async fn check_eval_model_clearance(
                 "classification" | "data_classification" => {
                     crate::eval_foundry_trial::EVAL_LABEL_FORMAT
                 }
-                "target_type" | "targetType" | "object.type" => "Specify a type name.",
+                "target_type" | "targetType" | "object.type" | "targetObject.type" => {
+                    "Specify a type name."
+                }
                 _ => "Specify a server UUID.",
             };
             return Err(invalid(field, "INVALID_FOUNDRY_SOURCE", reason));
@@ -675,43 +678,54 @@ pub(crate) async fn check_eval_model_clearance(
             mcp_server_id,
             classification,
             classification_known,
-            target_type,
+            target_types,
             trigger_reason,
         } => (
             *mcp_server_id,
             classification,
             classification_known,
-            target_type,
+            target_types,
             trigger_reason,
         ),
     };
-    let decision = check_foundry_model_clearance(
-        state,
-        server_id,
-        provider,
-        model,
-        classification.as_ref().map(|value| json!(value)),
-        target_type.clone(),
-    )
-    .await
-    .map_err(|error| {
-        // Keep only the structured status and code. Server text may contain case data.
-        let status = error
-            .structured_details
-            .as_ref()
-            .and_then(|details| details["http_status"].as_u64())
-            .unwrap_or_else(|| u64::from(error.status.as_u16()));
-        (
-            format!("clearance_check_failed for provider='{provider}' model='{model}'"),
-            json!({
-                "checked": true,
-                "allowed": false,
-                "http_status": status,
-                "classification_known": classification_known,
-                "error_code": error.error_code.as_deref().unwrap_or("CLEARANCE_CHECK_FAILED"),
-            }),
+    // An untyped source still requires one ontology and classification check.
+    let mut types = target_types.iter().peekable();
+    let mut checked_types = Vec::new();
+    let decision = loop {
+        let target_type = types.next();
+        checked_types.extend(target_type);
+        let decision = check_foundry_model_clearance(
+            state,
+            server_id,
+            provider,
+            model,
+            classification.as_ref().map(|value| json!(value)),
+            target_type.cloned(),
         )
-    })?;
+        .await
+        .map_err(|error| {
+            // Keep only the structured status and code. Server text may contain case data.
+            let status = error
+                .structured_details
+                .as_ref()
+                .and_then(|details| details["http_status"].as_u64())
+                .unwrap_or_else(|| u64::from(error.status.as_u16()));
+            (
+                format!("clearance_check_failed for provider='{provider}' model='{model}'"),
+                json!({
+                    "checked": true,
+                    "allowed": false,
+                    "http_status": status,
+                    "classification_known": classification_known,
+                    "target_types": checked_types,
+                    "error_code": error.error_code.as_deref().unwrap_or("CLEARANCE_CHECK_FAILED"),
+                }),
+            )
+        })?;
+        if !decision.cleared || types.peek().is_none() {
+            break decision;
+        }
+    };
     // Agents runs these models. Foundry's driver support is informational here.
     let mut evidence = json!({
         "checked": true,
@@ -724,6 +738,7 @@ pub(crate) async fn check_eval_model_clearance(
         "ontology": decision.ontology,
         "release": decision.release,
         "trigger_reason": trigger_reason,
+        "target_types": checked_types,
         "classification_known": classification_known,
     });
     if decision.cleared {

@@ -5427,7 +5427,7 @@ async fn a_failed_eval_clearance_check_reports_status_and_code_without_server_te
                 mcp_server_id,
                 classification: None,
                 classification_known: false,
-                target_type: None,
+                target_types: Default::default(),
                 trigger_reason: "foundry_case_data",
             },
         };
