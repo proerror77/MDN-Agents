@@ -582,7 +582,7 @@ fn SessionReplayAndControls(props: &ReplayAndControlsProps) -> Html {
         *at_seq,
         &end_reason,
         &active_workflows,
-        props.data.workflow_runs.status,
+        &props.data.workflow_runs,
     );
 
     let pick_seq = {

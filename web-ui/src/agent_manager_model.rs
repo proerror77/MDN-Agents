@@ -1,7 +1,7 @@
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::api::{Approval, LoadStatus, WorkerJob, WorkflowRun, percent_encode};
+use crate::api::{ApiState, Approval, LoadStatus, WorkerJob, WorkflowRun, percent_encode};
 use crate::is_active_status;
 use crate::state::UiLang;
 
@@ -139,9 +139,10 @@ pub(crate) fn end_session_action(
     at_seq: Option<i64>,
     reason: &str,
     runs: &[&WorkflowRun],
-    run_status: LoadStatus,
+    workflow_runs: &ApiState<Vec<WorkflowRun>>,
 ) -> Option<Value> {
-    if run_status != LoadStatus::Ready
+    if !workflow_runs.loaded
+        || workflow_runs.status == LoadStatus::Error
         || !runs.is_empty()
         || at_seq.is_some()
         || matches!(status, "terminated" | "failed")
@@ -314,20 +315,27 @@ mod tests {
         }];
         let active = cancelable_workflow_runs(&runs, "session");
         assert_eq!(active.len(), 1);
-        assert!(end_session_action("idle", None, "", &active, LoadStatus::Ready).is_none());
+        assert!(end_session_action("idle", None, "", &active, &ready_workflows()).is_none());
+    }
+
+    fn ready_workflows() -> ApiState<Vec<WorkflowRun>> {
+        ApiState {
+            loaded: true,
+            status: LoadStatus::Ready,
+            ..Default::default()
+        }
     }
 
     #[test]
     fn end_needs_a_successful_workflow_poll() {
-        let can_end = |poll: &crate::api::ApiState<Vec<WorkflowRun>>| {
-            end_session_action("idle", None, "", &[], poll.status).is_some()
+        let can_end = |poll: &ApiState<Vec<WorkflowRun>>| {
+            end_session_action("idle", None, "", &[], poll).is_some()
         };
-        let mut poll = crate::api::ApiState::default();
+        let mut poll = ApiState::default();
         assert!(!can_end(&poll));
         poll.status = LoadStatus::Loading;
         assert!(!can_end(&poll));
-        poll.loaded = true;
-        poll.status = LoadStatus::Ready;
+        poll = ready_workflows();
         assert!(can_end(&poll));
         poll.status = LoadStatus::Loading;
         assert!(
@@ -342,22 +350,22 @@ mod tests {
     fn end_session_action_only_interrupts_a_live_nonterminal_session() {
         for status in ["failed", "terminated"] {
             assert_eq!(
-                end_session_action(status, None, "", &[], LoadStatus::Ready),
+                end_session_action(status, None, "", &[], &ready_workflows()),
                 None
             );
         }
         for status in ["idle", "running", "requires_action", "rescheduling"] {
             assert_eq!(
-                end_session_action(status, Some(7), "", &[], LoadStatus::Ready),
+                end_session_action(status, Some(7), "", &[], &ready_workflows()),
                 None
             );
             assert_eq!(
-                end_session_action(status, None, "   ", &[], LoadStatus::Ready),
+                end_session_action(status, None, "   ", &[], &ready_workflows()),
                 Some(json!({"events":[{"type":"user.interrupt","payload":{}}]}))
             );
         }
         assert_eq!(
-            end_session_action("requires_action", None, "  done  ", &[], LoadStatus::Ready),
+            end_session_action("requires_action", None, "  done  ", &[], &ready_workflows()),
             Some(json!({"events":[{"type":"user.interrupt","payload":{"reason":"done"}}]}))
         );
     }
@@ -431,11 +439,12 @@ mod tests {
         let active = cancelable_workflow_runs(&runs, "s-1");
         assert_eq!(active.len(), 1);
         assert!(
-            end_session_action("requires_action", None, "", &active, LoadStatus::Ready).is_none()
+            end_session_action("requires_action", None, "", &active, &ready_workflows()).is_none()
         );
         let ordinary = cancelable_workflow_runs(&runs, "s-2");
         assert!(
-            end_session_action("requires_action", None, "", &ordinary, LoadStatus::Ready).is_some()
+            end_session_action("requires_action", None, "", &ordinary, &ready_workflows())
+                .is_some()
         );
         assert!(
             end_session_action(
@@ -443,7 +452,7 @@ mod tests {
                 None,
                 "",
                 &cancelable_workflow_runs(&runs[1..], "s-1"),
-                LoadStatus::Ready,
+                &ready_workflows(),
             )
             .is_some()
         );
