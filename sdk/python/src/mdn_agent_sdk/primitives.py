@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -182,13 +183,16 @@ class AgentSpec:
     def interaction_contract(self) -> dict[str, Any] | None:
         if isinstance(self.session_interaction, SessionInteractionSpec):
             return self.session_interaction.to_dict()
-        return self.session_interaction
+        if self.session_interaction is not None:
+            return self.session_interaction
+        return self.runtime_config.get("session_interaction")
 
     def published_policy(self) -> dict[str, Any]:
         return {"approval_required": [], "blocked_tools": [], **self.approval_policy}
 
     def to_create_agent_payload(self) -> dict[str, Any]:
-        return {
+        _refuse_unsupported(self.runtime_config)
+        return deepcopy({
             **self._shared_payload(),
             "name": self.name,
             "kind": self.kind,
@@ -198,7 +202,7 @@ class AgentSpec:
             "tool_policy": self.published_policy(),
             "release_state": self.release_state,
             "fde_profile": self.fde_profile,
-        }
+        })
 
     def to_create_version_payload(
         self, overrides: dict[str, Any] | None = None
@@ -209,7 +213,7 @@ class AgentSpec:
             **(overrides or {}),
         }
         _refuse_unsupported(version["runtime_config"] or {})
-        return version
+        return deepcopy(version)
 
     def _shared_payload(self) -> dict[str, Any]:
         runtime_config = dict(self.runtime_config)

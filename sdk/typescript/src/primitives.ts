@@ -276,10 +276,10 @@ export function defineAgent(options: DefineAgentOptions): AgentDefinition {
     name,
     tools: Object.freeze([...tools]),
     approvalPolicy,
-    sessionInteraction: options.sessionInteraction,
+    sessionInteraction: shared.runtime_config["session_interaction"] as unknown as SessionInteractionDefinition | undefined,
 
     toCreateAgentPayload(): CreateAgentInput {
-      return {
+      return structuredClone({
         ...shared,
         name,
         kind: options.kind?.trim() || "managed",
@@ -289,7 +289,7 @@ export function defineAgent(options: DefineAgentOptions): AgentDefinition {
         tool_policy: approvalPolicy,
         release_state: options.releaseState?.trim() || "draft",
         fde_profile: options.fdeProfile ?? null,
-      };
+      });
     },
 
     toCreateVersionPayload(
@@ -300,7 +300,7 @@ export function defineAgent(options: DefineAgentOptions): AgentDefinition {
         if (value !== undefined) Object.assign(version, { [key]: value });
       }
       refuseUnsupported(name, version.runtime_config);
-      return version;
+      return structuredClone(version);
     },
   });
 }
