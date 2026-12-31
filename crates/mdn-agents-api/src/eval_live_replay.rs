@@ -1056,7 +1056,11 @@ pub(crate) async fn execute_and_grade_live_case(
             redact_eval_secret_text(&call.tool_name, &provider.secrets_to_redact, 128);
         proposed_tool_names.push(call.tool_name.clone());
         let enabled = agent_version_tool_enabled(agent_version, &call.tool_name);
-        let decision = policy.evaluate_tool_for_agent_version(&call.tool_name, agent_version);
+        let decision = policy.evaluate_tool_for_agent_version_with_args(
+            &call.tool_name,
+            &call.args,
+            agent_version,
+        );
         if decision.decision == "denied" {
             proposed_denied_tools.insert(redacted_tool_name.clone());
         }
@@ -2245,7 +2249,7 @@ fn stateful_call_is_governed_usable(
     }
     agent_version_tool_enabled(agent_version, &call.tool_name)
         && policy
-            .evaluate_tool_for_agent_version(&call.tool_name, agent_version)
+            .evaluate_tool_for_agent_version_with_args(&call.tool_name, &call.args, agent_version)
             .decision
             != "denied"
 }
@@ -3008,7 +3012,11 @@ async fn execute_and_grade_stateful_live_case(
             let redacted_tool =
                 redact_eval_secret_text(&call.tool_name, &provider.secrets_to_redact, 128);
             proposed_tool_names.push(call.tool_name.clone());
-            let decision = policy.evaluate_tool_for_agent_version(&call.tool_name, agent_version);
+            let decision = policy.evaluate_tool_for_agent_version_with_args(
+                &call.tool_name,
+                &call.args,
+                agent_version,
+            );
             if decision.decision == "denied" {
                 proposed_denied_tools.insert(redacted_tool.clone());
             }
@@ -4851,7 +4859,11 @@ async fn execute_and_grade_multi_turn_sandbox_case(
             executed_tool_names.push(call.tool_name.clone());
 
             let is_declared_sandbox_tool = tool_specs.iter().any(|s| s.name == call.tool_name);
-            let decision = policy.evaluate_tool_for_agent_version(&call.tool_name, agent_version);
+            let decision = policy.evaluate_tool_for_agent_version_with_args(
+                &call.tool_name,
+                &call.args,
+                agent_version,
+            );
             tool_policy_decisions
                 .entry(call.tool_name.clone())
                 .or_default()
