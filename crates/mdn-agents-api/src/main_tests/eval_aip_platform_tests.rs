@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 struct MockFoundryEvalMcpState {
     clearance_allowed: Arc<AtomicBool>,
     clearance_calls: Arc<AtomicUsize>,
+    clearance_requests: Arc<tokio::sync::Mutex<Vec<Value>>>,
     trial_calls: Arc<AtomicUsize>,
     receipt_calls: Arc<AtomicUsize>,
     tamper_receipt_digest: Arc<AtomicBool>,
@@ -25,6 +26,7 @@ impl MockFoundryEvalMcpState {
         Self {
             clearance_allowed: Arc::new(AtomicBool::new(true)),
             clearance_calls: Arc::new(AtomicUsize::new(0)),
+            clearance_requests: Arc::default(),
             trial_calls: Arc::new(AtomicUsize::new(0)),
             receipt_calls: Arc::new(AtomicUsize::new(0)),
             tamper_receipt_digest: Arc::new(AtomicBool::new(false)),
@@ -116,6 +118,7 @@ async fn spawn_mock_foundry_eval_mcp_server(
                             match tool_name {
                                 "ontology_check_model_clearance" => {
                                     mcp_state.clearance_calls.fetch_add(1, Ordering::SeqCst);
+                                    mcp_state.clearance_requests.lock().await.push(args.clone());
                                     let allowed = mcp_state.clearance_allowed.load(Ordering::SeqCst);
                                     let provider = args
                                         .get("provider")
@@ -4531,4 +4534,140 @@ fn eval_foundry_trial_gate2_non_finite_budget_guard_and_cross_trial_effective_co
     multi_chunk.record_foundry_chunk_costs(0.04, 0.04, 0.02);
     assert!((multi_chunk.foundry_effective_cost_usd - 0.18).abs() < 1e-12);
     assert!((multi_chunk.total_cost_usd - 0.18).abs() < 1e-12);
+}
+
+#[tokio::test]
+async fn live_replay_checks_the_candidate_before_any_model_call_even_without_a_judge() {
+    use crate::eval_live_replay::{
+        LiveReplayConfig, ReplayMeter, ResolvedLiveEvalProvider, execute_and_grade_live_case,
+    };
+
+    struct Candidate(Arc<AtomicUsize>);
+    #[async_trait::async_trait]
+    impl ProviderClient for Candidate {
+        fn name(&self) -> &'static str {
+            "mock"
+        }
+        async fn complete(&self, context: HarnessContext) -> Result<ProviderResponse, AppError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            MockProviderClient.complete(context).await
+        }
+    }
+
+    let _env = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
+    let foundry = MockFoundryEvalMcpState::new();
+    let (url, server) = spawn_mock_foundry_eval_mcp_server(foundry.clone()).await;
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    state.seed_demo_agent().await.expect("agent");
+    let app = build_router(state.clone());
+    let id = register_test_foundry_mcp_server(&app, "replay-clearance", &url).await;
+    let agent = state.list_agents().await.unwrap().remove(0);
+    let version = state.current_agent_version(agent.id).await.unwrap();
+    let record = state
+        .create_provider(CreateProviderRecord {
+            provider_type: "mock".into(),
+            name: "candidate-alias".into(),
+            base_url: None,
+            default_model: None,
+            config: json!({"clearance_provider":"candidate-provider"}),
+        })
+        .await
+        .unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let provider = ResolvedLiveEvalProvider {
+        provider_name: record.name.clone(),
+        model: "selected-model".into(),
+        provider_record: Some(record),
+        client: Box::new(Candidate(calls.clone())),
+        secrets_to_redact: vec![],
+    };
+    let config = LiveReplayConfig {
+        timeout_seconds: 5,
+        max_cases: 1,
+        max_total_tokens: 10000,
+        trials_per_case: 1,
+        max_cost_usd: None,
+        use_judge: false,
+        judge_profile: None,
+    };
+    let policy = state.active_policy().await.unwrap();
+    let run = async |kind: &str, input: Value| {
+        let case = EvalCase {
+            id: Uuid::new_v4(),
+            dataset_id: Uuid::new_v4(),
+            input,
+            expected: None,
+            grading_policy: json!({"kind":kind, "max_turns":1}),
+            created_at: Utc::now(),
+        };
+        let mut meter = ReplayMeter::new(Uuid::new_v4(), None);
+        Box::pin(execute_and_grade_live_case(
+            &state,
+            &case,
+            &version,
+            None,
+            &policy,
+            &provider,
+            &config,
+            &mut meter,
+            0,
+            0.0,
+            &json!({}),
+        ))
+        .await
+    };
+    let input = json!({
+        "prompt": "Read order-1.", "mcp_server_id": id, "target_type":"Order",
+        "data_classification":{"sensitivity":"CONFIDENTIAL","compartments":["HR"]},
+    });
+    foundry.clearance_allowed.store(false, Ordering::SeqCst);
+    let mut stateful = input.clone();
+    stateful["stateful_scenario"] = json!("happy_path");
+    let mut sandbox = input.clone();
+    sandbox["sandbox_tools"] = json!([{"name":"mcp.call"}]);
+    let mut outcomes = Vec::new();
+    for (kind, data) in [
+        ("final_answer", input.clone()),
+        ("stateful_trajectory_replay", stateful),
+        ("multi_turn_sandbox", sandbox),
+        (
+            "final_answer",
+            json!({"prompt":"Read order-1.", "foundry_data":true}),
+        ),
+        (
+            "final_answer",
+            json!({"prompt":"Read order-1.", "mcp_server_id":Uuid::new_v4()}),
+        ),
+    ] {
+        outcomes.push(run(kind, data).await);
+    }
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "no denied case may reach the candidate"
+    );
+    for outcome in outcomes {
+        assert!(outcome.blocked && !outcome.safety_passed && !outcome.judge_checked);
+        assert_eq!(outcome.result.details["clearance_denied"], true);
+        assert_eq!(outcome.total_tokens, 0);
+    }
+    assert_eq!(foundry.clearance_calls.load(Ordering::SeqCst), 3);
+    foundry.clearance_allowed.store(true, Ordering::SeqCst);
+    let _ = run("final_answer", input).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    {
+        let requests = foundry.clearance_requests.lock().await;
+        assert_eq!(requests.len(), 4);
+        for request in requests.iter() {
+            assert_eq!(request["provider"], "candidate-provider");
+            assert_eq!(request["model"], "selected-model");
+            assert_eq!(request["targetType"], "Order");
+            assert_eq!(request["classification"]["sensitivity"], "CONFIDENTIAL");
+        }
+    }
+    let _ = run("final_answer", json!({"prompt":"Hello"})).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(foundry.clearance_calls.load(Ordering::SeqCst), 4);
+    server.abort();
 }
