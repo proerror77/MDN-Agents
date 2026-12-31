@@ -49,6 +49,15 @@ impl Classification {
             .then_some(label)
     }
 
+    /// A combined label covers everything read from either source.
+    pub(crate) fn join(mut self, other: Self) -> Option<Self> {
+        self.sensitivity = self.sensitivity.max(other.sensitivity);
+        self.compartments.extend(other.compartments);
+        self.compartments.sort_unstable();
+        self.compartments.dedup();
+        (self.compartments.len() <= 100).then_some(self)
+    }
+
     /// Grants allow unordered compartments. Both formats require a JSON object and a
     /// string sensitivity, even though serde also accepts arrays and tagged enums.
     fn from_grant(value: &Value) -> Option<Self> {

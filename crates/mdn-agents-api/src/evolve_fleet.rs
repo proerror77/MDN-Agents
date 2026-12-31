@@ -820,6 +820,20 @@ async fn invoke_foundry_mcp_tool(
     args: Value,
     session_id: Option<Uuid>,
 ) -> Result<Value, AppError> {
+    Ok(
+        invoke_foundry_mcp_tool_with_label(state, server, tool_name, args, session_id)
+            .await?
+            .result,
+    )
+}
+
+async fn invoke_foundry_mcp_tool_with_label(
+    state: &AppState,
+    server: &McpServerRecord,
+    tool_name: &str,
+    args: Value,
+    session_id: Option<Uuid>,
+) -> Result<crate::mcp_gateway::McpCallResponse, AppError> {
     let cfg = validate_governed_foundry_server(server, tool_name)?;
     let secrets = resolve_mcp_runtime_secrets(state, server).await?;
     let bearer_token = secrets
@@ -831,9 +845,7 @@ async fn invoke_foundry_mcp_tool(
         session_id,
         tool_call_id: None,
     };
-    let response =
-        call_streamable_http_mcp_tool(cfg, tool_name, &args, bearer_token, &trace).await?;
-    Ok(response.result)
+    call_streamable_http_mcp_tool(cfg, tool_name, &args, bearer_token, &trace).await
 }
 
 /// Fail-closed Foundry model clearance check (Section 5 Model Egress).
@@ -3945,6 +3957,7 @@ async fn execute_evolve_fleet_run_body(
         let mut fixture_case_entries: Vec<(Uuid, String, Value)> = Vec::new();
         let mut case_id_by_name = BTreeMap::new();
         let mut seeded_from_foundry = 0usize;
+        let mut warnings = Vec::new();
 
         if run.validation.kind == "suite" {
             let dataset_id = run
@@ -3984,6 +3997,7 @@ async fn execute_evolve_fleet_run_body(
 
             if fixture_case_entries.is_empty() {
                 let mut raw_fixtures: Vec<Value> = Vec::new();
+                let mut batch_label = None;
                 if let Some((set_uuid, set_param)) =
                     parse_foundry_object_set_spec(run.validation.object_set.as_deref())
                 {
@@ -4003,7 +4017,7 @@ async fn execute_evolve_fleet_run_body(
                         "parameter": set_param,
                         "limit": desired_case_count.clamp(1, 8),
                     });
-                    let set_resp = invoke_foundry_mcp_tool(
+                    let response = invoke_foundry_mcp_tool_with_label(
                         state,
                         server,
                         eval_set_tool,
@@ -4011,6 +4025,11 @@ async fn execute_evolve_fleet_run_body(
                         Some(test_spec.specialist_session_id),
                     )
                     .await?;
+                    batch_label = response.classification;
+                    if batch_label.is_none() {
+                        warnings.push(crate::eval_foundry_trial::UNKNOWN_BATCH_LABEL);
+                    }
+                    let set_resp = response.result;
                     let items = set_resp
                         .get("cases")
                         .or_else(|| set_resp.get("items"))
@@ -4124,11 +4143,19 @@ async fn execute_evolve_fleet_run_body(
                     })
                     .await?;
                 for fx in &raw_fixtures {
+                    let mut input = fx.clone();
+                    crate::eval_foundry_trial::record_foundry_case_source(
+                        &mut input,
+                        server.id,
+                        batch_label.as_ref(),
+                        &fx["inputs"],
+                        snapshot.target_type.as_deref(),
+                    )?;
                     let created_case = state
                         .create_eval_case(
                             dataset.id,
                             CreateEvalCase {
-                                input: fx.clone(),
+                                input,
                                 expected: Some(json!({ "validation_passed": true })),
                                 grading_policy: json!({
                                     "kind": "foundry_trial_fixture",
@@ -4199,6 +4226,7 @@ async fn execute_evolve_fleet_run_body(
                 "dataset_snapshot_digest": dataset_snapshot_digest,
                 "case_count": fixture_cases.len(),
                 "seeded_from_foundry": seeded_from_foundry,
+                "warnings":warnings,
             }),
         )
         .await?;
@@ -4209,6 +4237,7 @@ async fn execute_evolve_fleet_run_body(
             "case_count": fixture_cases.len(),
             "case_names": case_names,
             "seeded_from_foundry": seeded_from_foundry,
+            "warnings":warnings,
             "redacted_cases": true,
         });
         record_artifact(

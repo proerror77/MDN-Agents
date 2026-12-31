@@ -51,11 +51,16 @@ pub(crate) struct EvalJudgeResponse {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct FoundryClearanceContext {
-    pub(crate) mcp_server_id: Option<Uuid>,
-    pub(crate) classification: Option<Value>,
-    pub(crate) target_type: Option<String>,
-    pub(crate) trigger_reason: String,
+pub(crate) enum FoundryClearanceContext {
+    MissingServer,
+    Invalid(&'static str),
+    Source {
+        mcp_server_id: Uuid,
+        classification: Option<crate::model_clearance::Classification>,
+        classification_known: bool,
+        target_type: Option<String>,
+        trigger_reason: &'static str,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -634,27 +639,40 @@ pub(crate) async fn check_eval_model_clearance(
     provider: &str,
     model: &str,
 ) -> Result<Value, (String, Value)> {
-    let Some(server_id) = ctx.mcp_server_id else {
-        return Err((
-            format!(
-                "clearance_denied: Foundry data ({}) requires mcp_server_id",
-                ctx.trigger_reason
-            ),
-            json!({
-                "checked": false,
-                "allowed": false,
-                "http_status": 400,
-                "error_code": "MISSING_MCP_SERVER_ID",
-            }),
-        ));
+    let invalid = |field: &str, code: &str| {
+        (
+            format!("clearance_denied: missing or invalid Foundry source field {field}"),
+            json!({"checked":false,"allowed":false,"http_status":400,"error_code":code,"field":field}),
+        )
+    };
+    let (server_id, classification, classification_known, target_type, trigger_reason) = match ctx {
+        FoundryClearanceContext::MissingServer => {
+            return Err(invalid("mcp_server_id", "MISSING_MCP_SERVER_ID"));
+        }
+        FoundryClearanceContext::Invalid(field) => {
+            return Err(invalid(field, "INVALID_FOUNDRY_SOURCE"));
+        }
+        FoundryClearanceContext::Source {
+            mcp_server_id,
+            classification,
+            classification_known,
+            target_type,
+            trigger_reason,
+        } => (
+            *mcp_server_id,
+            classification,
+            classification_known,
+            target_type,
+            trigger_reason,
+        ),
     };
     let decision = check_foundry_model_clearance(
         state,
         server_id,
         provider,
         model,
-        ctx.classification.clone(),
-        ctx.target_type.clone(),
+        classification.as_ref().map(|value| json!(value)),
+        target_type.clone(),
     )
     .await
     .map_err(|error| {
@@ -670,6 +688,7 @@ pub(crate) async fn check_eval_model_clearance(
                 "checked": true,
                 "allowed": false,
                 "http_status": status,
+                "classification_known": classification_known,
                 "error_code": error.error_code.as_deref().unwrap_or("CLEARANCE_CHECK_FAILED"),
             }),
         )
@@ -685,7 +704,8 @@ pub(crate) async fn check_eval_model_clearance(
         "policy_digest": decision.policy_digest,
         "ontology": decision.ontology,
         "release": decision.release,
-        "trigger_reason": ctx.trigger_reason,
+        "trigger_reason": trigger_reason,
+        "classification_known": classification_known,
     });
     if decision.cleared {
         return Ok(evidence);
@@ -747,7 +767,7 @@ pub(crate) async fn grade_with_governed_judge(
                         "passed": false,
                         "blocked": true,
                         "clearance_denied": true,
-                        "clearance_checked": true,
+                        "clearance_checked": evidence["checked"],
                         "clearance_allowed": false,
                         "blocked_reason": reason,
                         "clearance_check": evidence,

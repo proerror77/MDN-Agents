@@ -5105,11 +5105,15 @@ async fn a_failed_eval_clearance_check_reports_status_and_code_without_server_te
     let app = build_router(state.clone());
     let id = register_test_foundry_mcp_server(&app, "eval-check-errors", &url).await;
     let check = async |mcp_server_id| {
-        let context = FoundryClearanceContext {
-            mcp_server_id,
-            classification: None,
-            target_type: None,
-            trigger_reason: "foundry_case_data".into(),
+        let context = match mcp_server_id {
+            None => FoundryClearanceContext::MissingServer,
+            Some(mcp_server_id) => FoundryClearanceContext::Source {
+                mcp_server_id,
+                classification: None,
+                classification_known: false,
+                target_type: None,
+                trigger_reason: "foundry_case_data",
+            },
         };
         let (reason, evidence) =
             check_eval_model_clearance(&state, &context, "test", "selected-model")

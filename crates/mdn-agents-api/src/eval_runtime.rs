@@ -1554,6 +1554,32 @@ fn is_sensitive_eval_object_key(key: &str) -> bool {
         || normalized.ends_with("token")
 }
 
+/// Only known source fields may outlive the generic 64-item display limit.
+/// Keep one extra compartment on invalid input so an oversized label stays invalid.
+pub(crate) fn redact_eval_target(value: &Value, max_bytes: usize) -> Value {
+    let mut target = redact_eval_secret_value(value, &[], max_bytes, 0);
+    for key in [
+        "mcp_server_id",
+        "foundry_mcp_server_id",
+        "mcpServerId",
+        "foundry_data",
+        "target_type",
+        "targetType",
+        "data_classification",
+        "classification",
+    ] {
+        if let Some(field) = value.get(key) {
+            let limit = if matches!(key, "classification" | "data_classification") {
+                101
+            } else {
+                64
+            };
+            target[key] = redact_eval_secret_value_with_limits(field, &[], max_bytes, 1, 8, limit);
+        }
+    }
+    target
+}
+
 pub(crate) fn redact_eval_secret_value(
     value: &Value,
     exact_secrets: &[String],
