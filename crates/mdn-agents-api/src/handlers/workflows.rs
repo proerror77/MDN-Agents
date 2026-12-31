@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use axum::{
     Json, Router,
-    extract::{Path, Query, State},
+    extract::{FromRequest, Path, Query, Request, State},
     http::HeaderMap,
     routing::{get, patch, post},
 };
@@ -10,6 +10,7 @@ use chrono::Utc;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use crate::store_workflows::WorkflowStartKey;
 use crate::{
     AgentInboxSnapshot, AppError, AppState, AuthorizationRequest, CancelWorkflowRun,
     ClaimWorkflowStepRun, ClaimWorkflowStepRunResponse, CreateSession, CreateTaskGrant,
@@ -991,30 +992,163 @@ async fn cancel_workflow_run(
     Ok(Json(updated))
 }
 
+fn workflow_start_key(
+    headers: &HeaderMap,
+    principal: &Principal,
+    input: &CreateWorkflowRun,
+) -> Result<Option<WorkflowStartKey>, AppError> {
+    use sha2::{Digest, Sha256};
+    let mut values = headers.get_all("idempotency-key").iter();
+    let Some(value) = values.next() else {
+        if principal.roles.contains(&Role::RunStarter) {
+            return Err(AppError::bad_request(
+                "run_starter requires Idempotency-Key",
+            ));
+        }
+        return Ok(None);
+    };
+    if values.next().is_some()
+        || !(1..=200).contains(&value.len())
+        || !value.as_bytes().iter().all(u8::is_ascii_graphic)
+    {
+        return Err(AppError::bad_request(
+            "supply one Idempotency-Key with 1 to 200 visible ASCII characters",
+        ));
+    }
+    let canonical = crate::canonical_json::jcs_string(&serde_json::to_value(input)?);
+    Ok(Some(WorkflowStartKey {
+        subject: principal.subject_id.clone(),
+        key: value
+            .to_str()
+            .map_err(|_| AppError::bad_request("invalid Idempotency-Key"))?
+            .to_owned(),
+        digest: format!("{:x}", Sha256::digest(canonical.as_bytes())),
+    }))
+}
+
+async fn fail_workflow_initialization(
+    state: &AppState,
+    run: &WorkflowRun,
+    reason: &str,
+) -> Result<WorkflowRun, AppError> {
+    let Some(failed) = state
+        .finish_workflow_initialization(run.id, "failed")
+        .await?
+    else {
+        return state.get_workflow_run(run.id).await;
+    };
+    // Attempt every cleanup even if one write fails.
+    let grants = state
+        .close_active_task_grants_for_workflow_run(run.id, "cancelled")
+        .await;
+    let session = set_managed_session_status(
+        state,
+        run.primary_session_id,
+        SessionStatus::Failed,
+        "workflow run initialization failed",
+    )
+    .await;
+    let audit = state
+        .append_audit_log(new_audit_log(
+            Some(run.primary_session_id),
+            "system",
+            Some(run.id),
+            "workflow_run.initialization_failed",
+            "workflow_run",
+            Some(run.id),
+            json!({
+                "workflow_definition_id": run.workflow_definition_id,
+                "primary_session_id": run.primary_session_id,
+                "error": reason
+            }),
+        ))
+        .await;
+    grants?;
+    session?;
+    audit?;
+    Ok(failed)
+}
+
+async fn replay_workflow_start(
+    state: &AppState,
+    key: Option<&WorkflowStartKey>,
+) -> Result<Option<Json<WorkflowRun>>, AppError> {
+    let Some(key) = key else {
+        return Ok(None);
+    };
+    let Some(mut run) = state.workflow_run_for_key(key).await? else {
+        return Ok(None);
+    };
+    if run.status == "initializing" && run.created_at < Utc::now() - chrono::Duration::minutes(5) {
+        run =
+            fail_workflow_initialization(state, &run, "workflow initialization timed out").await?;
+    }
+    Ok(Some(Json(run)))
+}
+
 async fn create_workflow_run(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(input): Json<CreateWorkflowRun>,
+    request: Request,
+) -> axum::response::Result<Json<WorkflowRun>> {
+    let principal = crate::workflow_start_principal(&state, &headers).await?;
+    let input = if principal.roles.contains(&Role::RunStarter) {
+        // Inspect the original keys, including unknown fields and explicit nulls.
+        let Json(raw) = Json::<Value>::from_request(request, &state).await?;
+        if let Some(field) = raw.as_object().and_then(|obj| {
+            obj.keys().find(|k| {
+                !matches!(
+                    k.as_str(),
+                    "workflow_definition_id" | "title" | "input_payload"
+                )
+            })
+        }) {
+            return Err(AppError::bad_request(format!("run_starter cannot set {field}")).into());
+        }
+        serde_json::from_value(raw).map_err(|e| AppError::bad_request(e.to_string()))?
+    } else {
+        Json::<CreateWorkflowRun>::from_request(request, &state)
+            .await?
+            .0
+    };
+    Ok(start_workflow_run(state, headers, principal, input).await?)
+}
+
+async fn start_workflow_run(
+    state: AppState,
+    headers: HeaderMap,
+    principal: Principal,
+    input: CreateWorkflowRun,
 ) -> Result<Json<WorkflowRun>, AppError> {
-    authorize_request(
-        &state,
-        &headers,
-        Permission::SessionsWrite,
-        "workflow_runs",
-        None,
-    )
-    .await?;
     let definition = state
-        .get_workflow_definition(input.workflow_definition_id)
+        .workflow_definition_for_start(
+            input.workflow_definition_id,
+            headers.contains_key("idempotency-key"),
+        )
         .await?;
-    authorize_request(
-        &state,
-        &headers,
-        Permission::AgentsRead,
-        "agent",
-        Some(definition.default_agent_id),
-    )
-    .await?;
+    let starter = principal.roles.contains(&Role::RunStarter);
+    let agent = AuthorizationRequest {
+        tenant_id: state.current_tenant_id(),
+        permission: if starter {
+            Permission::StartWorkflowRun
+        } else {
+            Permission::AgentsRead
+        },
+        resource_type: "agent".into(),
+        resource_id: Some(definition.default_agent_id),
+    };
+    state.authorizer.authorize(&principal, &agent).await?;
+    crate::enforce_resource_scope(&state, &principal, &agent).await?;
+    let key = workflow_start_key(&headers, &principal, &input)?;
+    if let Some(existing) = replay_workflow_start(&state, key.as_ref()).await? {
+        return Ok(existing);
+    }
+    if definition.archived_at.is_some() {
+        return Err(AppError::not_found("workflow definition not found"));
+    }
+    if starter && definition.trigger_type != "api" {
+        return Err(AppError::forbidden("run_starter requires an api trigger"));
+    }
     if definition.release_state != "released" {
         return Err(AppError::bad_request(
             "workflow run requires a released workflow definition",
@@ -1092,43 +1226,50 @@ async fn create_workflow_run(
     }
     let now = Utc::now();
     let run = match state
-        .create_workflow_run(WorkflowRun {
-            id: Uuid::new_v4(),
-            workflow_definition_id: definition.id,
-            pack_installation_id: definition.pack_installation_id,
-            source_event_id: input.source_event_id,
-            source_work_item_id: input.source_work_item_id,
-            source_schedule_id: input.source_schedule_id,
-            status: "initializing".to_string(),
-            primary_session_id: session.id,
-            root_task_grant_id: None,
-            input_payload: input.input_payload,
-            input_digest,
-            execution_strategy,
-            runtime_adapter,
-            runtime_mode,
-            delegation_status,
-            external_run_ref,
-            runtime_event_cursor,
-            runtime_envelope,
-            started_at: None,
-            completed_at: None,
-            audit_trace_id: None,
-            created_at: now,
-            updated_at: now,
-        })
+        .insert_workflow_run(
+            WorkflowRun {
+                id: Uuid::new_v4(),
+                workflow_definition_id: definition.id,
+                pack_installation_id: definition.pack_installation_id,
+                source_event_id: input.source_event_id,
+                source_work_item_id: input.source_work_item_id,
+                source_schedule_id: input.source_schedule_id,
+                status: "initializing".to_string(),
+                primary_session_id: session.id,
+                root_task_grant_id: None,
+                input_payload: input.input_payload,
+                input_digest,
+                execution_strategy,
+                runtime_adapter,
+                runtime_mode,
+                delegation_status,
+                external_run_ref,
+                runtime_event_cursor,
+                runtime_envelope,
+                started_at: None,
+                completed_at: None,
+                audit_trace_id: None,
+                created_at: now,
+                updated_at: now,
+            },
+            key.as_ref(),
+        )
         .await
     {
-        Ok(run) => run,
-        Err(error) => {
-            let _ = set_managed_session_status(
+        Ok(Some(run)) => run,
+        result => {
+            let closed = set_managed_session_status(
                 &state,
                 session.id,
                 SessionStatus::Failed,
                 "workflow run persistence failed",
             )
             .await;
-            return Err(error);
+            let _ = result?;
+            closed?;
+            return replay_workflow_start(&state, key.as_ref())
+                .await?
+                .ok_or_else(|| AppError::internal("workflow start winner is missing"));
         }
     };
     let initialized = async {
@@ -1150,35 +1291,7 @@ async fn create_workflow_run(
     let run = match initialized {
         Ok(run) => run,
         Err(error) => {
-            let failed_at = Utc::now();
-            let _ = state
-                .update_workflow_run_status(run.id, "failed".to_string(), None, Some(failed_at))
-                .await;
-            let _ = state
-                .close_active_task_grants_for_workflow_run(run.id, "cancelled")
-                .await;
-            let _ = set_managed_session_status(
-                &state,
-                session.id,
-                SessionStatus::Failed,
-                "workflow run initialization failed",
-            )
-            .await;
-            let _ = state
-                .append_audit_log(new_audit_log(
-                    Some(session.id),
-                    "system",
-                    Some(run.id),
-                    "workflow_run.initialization_failed",
-                    "workflow_run",
-                    Some(run.id),
-                    json!({
-                        "workflow_definition_id": definition.id,
-                        "primary_session_id": session.id,
-                        "error": error.message
-                    }),
-                ))
-                .await;
+            let _ = fail_workflow_initialization(&state, &run, &error.message).await;
             return Err(error);
         }
     };

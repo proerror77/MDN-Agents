@@ -17,6 +17,18 @@ use crate::{
 
 pub(crate) const TASK_GRANT_COLUMNS: &str = "id, workflow_run_id, workflow_step_run_id, session_id, parent_grant_id, source_event_id, source_handoff_id, issuer_subject, grantee_agent_id, grantee_session_id, agent_class, objective, risk_level, status, expires_at, max_turns, max_tool_calls, max_runtime_seconds, max_cost_usd_micros, turns_used, tool_calls_used, cost_usd_micros_used, semantic_scopes, memory_scope, tool_scope, connector_scope, approval_policy, external_effects, context_packet_id, policy_revision_id, immutable_args_hash, audit_trace_id, created_at, updated_at";
 
+pub(crate) struct WorkflowStartKey {
+    pub(crate) subject: String,
+    pub(crate) key: String,
+    pub(crate) digest: String,
+}
+
+impl WorkflowStartKey {
+    fn index(&self, tenant: Uuid) -> (Uuid, String, String) {
+        (tenant, self.subject.clone(), self.key.clone())
+    }
+}
+
 const WORKFLOW_RUN_COLUMNS: &str = "id, workflow_definition_id, pack_installation_id, source_event_id, source_work_item_id, source_schedule_id, status, primary_session_id, root_task_grant_id, input_payload, input_digest, execution_strategy, runtime_adapter, runtime_mode, delegation_status, external_run_ref, runtime_event_cursor, runtime_envelope, started_at, completed_at, audit_trace_id, created_at, updated_at";
 
 const WORKFLOW_STEP_RUN_COLUMNS: &str = "id, workflow_run_id, step_key, step_type, agent_id, agent_version_id, session_id, thread_id, handoff_id, task_grant_id, environment_id, status, input_payload, output_payload, artifact_ids, approval_ids, tool_call_ids, claimed_by_worker, claim_owner_version, lease_expires_at, context_packet_id, external_run_ref, runtime_event_cursor, resume_after_event_seq, active_attempt_id, started_at, completed_at, scheduled_at, created_at, updated_at";
@@ -615,23 +627,33 @@ impl AppState {
         &self,
         id: uuid::Uuid,
     ) -> Result<WorkflowDefinition, AppError> {
+        self.workflow_definition_for_start(id, false).await
+    }
+
+    // A retry still needs the default agent for its permission check after archival.
+    pub(crate) async fn workflow_definition_for_start(
+        &self,
+        id: Uuid,
+        include_archived: bool,
+    ) -> Result<WorkflowDefinition, AppError> {
         match &self.store {
             StoreBackend::Memory(inner) => inner
                 .read()
                 .await
                 .workflow_definitions
                 .get(&id)
-                .filter(|definition| definition.archived_at.is_none())
+                .filter(|definition| include_archived || definition.archived_at.is_none())
                 .cloned()
                 .ok_or_else(|| AppError::not_found("workflow definition not found")),
             StoreBackend::Postgres(pool) => {
                 let row = sqlx::query(
                     "SELECT id, pack_installation_id, pack_id, pack_version, name, entrypoint, trigger_type, default_agent_id, default_environment_id, input_schema_ref, output_schema_ref, step_graph, handoff_rules, execution_strategy, runtime_adapter, runtime_mode, runtime_capability_contract, event_ingestion_policy, approval_policy_ref, eval_gate_refs, release_state, created_at, updated_at, archived_at
                      FROM workflow_definitions
-                     WHERE tenant_id = $1 AND id = $2 AND archived_at IS NULL",
+                     WHERE tenant_id = $1 AND id = $2 AND ($3 OR archived_at IS NULL)",
                 )
                 .bind(self.current_tenant_id())
                 .bind(id)
+                .bind(include_archived)
                 .fetch_optional(pool)
                 .await?
                 .ok_or_else(|| AppError::not_found("workflow definition not found"))?;
@@ -711,26 +733,88 @@ impl AppState {
         }
     }
 
+    pub(crate) async fn workflow_run_for_key(
+        &self,
+        key: &WorkflowStartKey,
+    ) -> Result<Option<WorkflowRun>, AppError> {
+        let tenant = self.current_tenant_id();
+        let (run, digest) = match &self.store {
+            StoreBackend::Memory(inner) => {
+                let store = inner.read().await;
+                let Some((id, digest)) = store.workflow_start_keys.get(&key.index(tenant)) else {
+                    return Ok(None);
+                };
+                let run = store
+                    .workflow_runs
+                    .get(id)
+                    .ok_or_else(|| AppError::internal("workflow start index has no run"))?;
+                (run.clone(), digest.clone())
+            }
+            StoreBackend::Postgres(pool) => {
+                let Some(row) = sqlx::query(&format!(
+                    "SELECT {WORKFLOW_RUN_COLUMNS}, idempotency_digest FROM workflow_runs
+                     WHERE tenant_id = $1 AND idempotency_subject = $2 AND idempotency_key = $3"
+                ))
+                .bind(tenant)
+                .bind(&key.subject)
+                .bind(&key.key)
+                .fetch_optional(pool)
+                .await?
+                else {
+                    return Ok(None);
+                };
+                let digest = row.try_get::<String, _>("idempotency_digest")?;
+                (workflow_run_from_row(row)?, digest)
+            }
+        };
+        if digest != key.digest {
+            return Err(AppError::conflict(
+                "Idempotency-Key already used with a different workflow request",
+            )
+            .with_error_code("idempotency_key_reused"));
+        }
+        Ok(Some(run))
+    }
+
     pub(crate) async fn create_workflow_run(
         &self,
         run: WorkflowRun,
     ) -> Result<WorkflowRun, AppError> {
+        self.insert_workflow_run(run, None)
+            .await?
+            .ok_or_else(|| AppError::internal("unkeyed workflow insert returned no row"))
+    }
+
+    // None means a concurrent insert owns this key. The caller closes its own session
+    // before it reads the winner in a new statement.
+    pub(crate) async fn insert_workflow_run(
+        &self,
+        run: WorkflowRun,
+        key: Option<&WorkflowStartKey>,
+    ) -> Result<Option<WorkflowRun>, AppError> {
         match &self.store {
             StoreBackend::Memory(inner) => {
-                inner
-                    .write()
-                    .await
-                    .workflow_runs
-                    .insert(run.id, run.clone());
-                Ok(run)
+                let mut store = inner.write().await;
+                if let Some(key) = key {
+                    let std::collections::hash_map::Entry::Vacant(entry) =
+                        store.workflow_start_keys.entry(key.index(self.current_tenant_id())) else {
+                        return Ok(None);
+                    };
+                    entry.insert((run.id, key.digest.clone()));
+                }
+                store.workflow_runs.insert(run.id, run.clone());
+                Ok(Some(run))
             }
             StoreBackend::Postgres(pool) => {
-                let row = sqlx::query(
+                sqlx::query(&format!(
                     "INSERT INTO workflow_runs
-                        (id, tenant_id, workflow_definition_id, pack_installation_id, source_event_id, source_work_item_id, source_schedule_id, status, primary_session_id, root_task_grant_id, input_payload, input_digest, execution_strategy, runtime_adapter, runtime_mode, delegation_status, external_run_ref, runtime_event_cursor, runtime_envelope, started_at, completed_at, audit_trace_id, created_at, updated_at)
-                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24)
-                     RETURNING id, workflow_definition_id, pack_installation_id, source_event_id, source_work_item_id, source_schedule_id, status, primary_session_id, root_task_grant_id, input_payload, input_digest, execution_strategy, runtime_adapter, runtime_mode, delegation_status, external_run_ref, runtime_event_cursor, runtime_envelope, started_at, completed_at, audit_trace_id, created_at, updated_at",
-                )
+                        (id, tenant_id, workflow_definition_id, pack_installation_id, source_event_id, source_work_item_id, source_schedule_id, status, primary_session_id, root_task_grant_id, input_payload, input_digest, execution_strategy, runtime_adapter, runtime_mode, delegation_status, external_run_ref, runtime_event_cursor, runtime_envelope, started_at, completed_at, audit_trace_id, created_at, updated_at,
+                         idempotency_subject, idempotency_key, idempotency_digest)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27)
+                     ON CONFLICT (tenant_id, idempotency_subject, idempotency_key)
+                         WHERE idempotency_key IS NOT NULL DO NOTHING
+                     RETURNING {WORKFLOW_RUN_COLUMNS}"
+                ))
                 .bind(run.id)
                 .bind(self.current_tenant_id())
                 .bind(run.workflow_definition_id)
@@ -755,9 +839,13 @@ impl AppState {
                 .bind(run.audit_trace_id)
                 .bind(run.created_at)
                 .bind(run.updated_at)
-                .fetch_one(pool)
-                .await?;
-                workflow_run_from_row(row)
+                .bind(key.map(|k| &k.subject))
+                .bind(key.map(|k| &k.key))
+                .bind(key.map(|k| &k.digest))
+                .fetch_optional(pool)
+                .await?
+                .map(workflow_run_from_row)
+                .transpose()
             }
         }
     }
@@ -851,6 +939,31 @@ impl AppState {
         started_at: Option<chrono::DateTime<chrono::Utc>>,
         completed_at: Option<chrono::DateTime<chrono::Utc>>,
     ) -> Result<WorkflowRun, AppError> {
+        self.set_workflow_run_status(id, status, started_at, completed_at, false)
+            .await?
+            .ok_or_else(|| AppError::not_found("workflow run not found"))
+    }
+
+    // Only one initializer or timeout can finish the run. A late start must
+    // never overwrite a failure, and a late retry must not fail a running workflow.
+    pub(crate) async fn finish_workflow_initialization(
+        &self,
+        id: Uuid,
+        status: &str,
+    ) -> Result<Option<WorkflowRun>, AppError> {
+        let completed_at = (status == "failed").then(Utc::now);
+        self.set_workflow_run_status(id, status.to_owned(), None, completed_at, true)
+            .await
+    }
+
+    async fn set_workflow_run_status(
+        &self,
+        id: Uuid,
+        status: String,
+        started_at: Option<DateTime<Utc>>,
+        completed_at: Option<DateTime<Utc>>,
+        only_initializing: bool,
+    ) -> Result<Option<WorkflowRun>, AppError> {
         match &self.store {
             StoreBackend::Memory(inner) => {
                 let mut store = inner.write().await;
@@ -858,29 +971,31 @@ impl AppState {
                     .workflow_runs
                     .get_mut(&id)
                     .ok_or_else(|| AppError::not_found("workflow run not found"))?;
+                if only_initializing && run.status != "initializing" {
+                    return Ok(None);
+                }
                 run.status = status;
                 run.started_at = started_at;
                 run.completed_at = completed_at;
                 run.updated_at = chrono::Utc::now();
-                Ok(run.clone())
+                Ok(Some(run.clone()))
             }
-            StoreBackend::Postgres(pool) => {
-                let row = sqlx::query(
-                    "UPDATE workflow_runs
+            StoreBackend::Postgres(pool) => sqlx::query(&format!(
+                "UPDATE workflow_runs
                      SET status = $3, started_at = $4, completed_at = $5, updated_at = now()
-                     WHERE tenant_id = $1 AND id = $2
-                     RETURNING id, workflow_definition_id, pack_installation_id, source_event_id, source_work_item_id, source_schedule_id, status, primary_session_id, root_task_grant_id, input_payload, input_digest, execution_strategy, runtime_adapter, runtime_mode, delegation_status, external_run_ref, runtime_event_cursor, runtime_envelope, started_at, completed_at, audit_trace_id, created_at, updated_at",
-                )
-                .bind(self.current_tenant_id())
-                .bind(id)
-                .bind(&status)
-                .bind(started_at)
-                .bind(completed_at)
-                .fetch_optional(pool)
-                .await?
-                .ok_or_else(|| AppError::not_found("workflow run not found"))?;
-                workflow_run_from_row(row)
-            }
+                     WHERE tenant_id = $1 AND id = $2 AND (NOT $6 OR status = 'initializing')
+                     RETURNING {WORKFLOW_RUN_COLUMNS}"
+            ))
+            .bind(self.current_tenant_id())
+            .bind(id)
+            .bind(&status)
+            .bind(started_at)
+            .bind(completed_at)
+            .bind(only_initializing)
+            .fetch_optional(pool)
+            .await?
+            .map(workflow_run_from_row)
+            .transpose(),
         }
     }
 

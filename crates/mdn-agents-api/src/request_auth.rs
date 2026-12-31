@@ -24,6 +24,7 @@ pub(crate) enum ResourceScope {
 
 tokio::task_local! {
     static REQUEST_TENANT_ID: Uuid;
+    static INGRESS_MEMBERSHIP: Principal;
 }
 
 pub(crate) fn current_request_tenant_id(default_tenant_id: Uuid) -> Uuid {
@@ -39,6 +40,15 @@ where
     REQUEST_TENANT_ID.scope(tenant_id, future).await
 }
 
+pub(crate) fn request_ingress_roles(tenant_id: Uuid, subject: &str) -> Option<Vec<Role>> {
+    INGRESS_MEMBERSHIP
+        .try_with(|p| {
+            (p.tenant_id == tenant_id && p.subject_id == subject).then(|| p.roles.clone())
+        })
+        .ok()
+        .flatten()
+}
+
 pub(crate) async fn tenant_context_middleware(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -46,7 +56,35 @@ pub(crate) async fn tenant_context_middleware(
     next: Next,
 ) -> Result<Response, AppError> {
     let tenant_id = resolve_request_tenant_id_for_path(&state, &headers, request.uri().path())?;
-    Ok(REQUEST_TENANT_ID.scope(tenant_id, next.run(request)).await)
+    REQUEST_TENANT_ID
+        .scope(tenant_id, async {
+            // Some routes, including probes and invitation acceptance, do not call
+            // principal_from_request. Fence a verified starter before routing or body extraction.
+            if let Some(subject) = header_value(&headers, "x-mdn-agents-subject").map(str::trim)
+                && let Some(token) = trusted_ingress_token()?
+                && authenticate_ingress_peer(&headers, &token).is_ok()
+            {
+                let roles = state.membership_roles_for_subject(subject).await?;
+                if roles.contains(&Role::RunStarter)
+                    && (request.method() != axum::http::Method::POST
+                        || request.uri().path() != "/api/workflow-runs")
+                {
+                    return Err(AppError::forbidden(
+                        "workflow starter cannot access this route",
+                    ));
+                }
+                let membership = Principal {
+                    tenant_id,
+                    subject_id: subject.to_owned(),
+                    roles,
+                };
+                return Ok(INGRESS_MEMBERSHIP
+                    .scope(membership, next.run(request))
+                    .await);
+            }
+            Ok(next.run(request).await)
+        })
+        .await
 }
 
 pub(crate) async fn authorize_request(

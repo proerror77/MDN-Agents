@@ -14,6 +14,7 @@ pub(crate) enum Role {
     Approver,
     Viewer,
     ReadonlyWake,
+    RunStarter,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -26,6 +27,7 @@ pub(crate) enum Permission {
     SessionsRun,
     SessionsWrite,
     DeliverBoundWake,
+    StartWorkflowRun,
     ToolsExecute,
     ApprovalsDecide,
     ExecutionJobsRun,
@@ -73,6 +75,17 @@ impl Authorizer for RoleBasedAuthorizer {
         if principal.tenant_id != request.tenant_id {
             return Err(AppError::forbidden(
                 "principal tenant does not match requested tenant",
+            ));
+        }
+        if principal.roles.contains(&Role::RunStarter)
+            && (principal.roles.as_slice() != [Role::RunStarter]
+                || !matches!(
+                    (request.resource_type.as_str(), request.resource_id),
+                    ("workflow_runs", None) | ("agent", Some(_))
+                ))
+        {
+            return Err(AppError::forbidden(
+                "dedicated workflow start membership required",
             ));
         }
         if principal.roles.contains(&Role::ReadonlyWake)
@@ -147,6 +160,7 @@ fn role_allows_permission(role: Role, permission: Permission) -> bool {
                 | Permission::AuditRead
         ),
         Role::ReadonlyWake => permission == Permission::DeliverBoundWake,
+        Role::RunStarter => permission == Permission::StartWorkflowRun,
         Role::Viewer => matches!(
             permission,
             Permission::AgentsRead | Permission::SessionsRead | Permission::AuditRead

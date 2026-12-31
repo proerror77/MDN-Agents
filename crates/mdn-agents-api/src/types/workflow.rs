@@ -137,7 +137,7 @@ pub(crate) struct WorkflowRun {
     pub(crate) updated_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub(crate) struct CreateWorkflowRun {
     pub(crate) workflow_definition_id: Uuid,
     #[serde(default)]

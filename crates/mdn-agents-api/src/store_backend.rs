@@ -96,6 +96,8 @@ pub(crate) struct MemoryStore {
     pub(crate) workflow_pack_runtime_objects: HashMap<Uuid, WorkflowPackRuntimeObject>,
     pub(crate) workflow_definitions: HashMap<Uuid, WorkflowDefinition>,
     pub(crate) workflow_runs: HashMap<Uuid, WorkflowRun>,
+    // (tenant, caller, key) -> (run, digest). Held under the same write lock as workflow_runs.
+    pub(crate) workflow_start_keys: HashMap<(Uuid, String, String), (Uuid, String)>,
     pub(crate) workflow_step_runs: HashMap<Uuid, WorkflowStepRun>,
     pub(crate) workflow_transitions: HashMap<Uuid, WorkflowTransition>,
     pub(crate) task_grants: HashMap<Uuid, TaskGrant>,

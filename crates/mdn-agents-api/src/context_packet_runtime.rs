@@ -3121,7 +3121,10 @@ pub(crate) fn trusted_ingress_token() -> Result<Option<String>, AppError> {
     Ok(Some(token))
 }
 
-fn authenticate_ingress_peer(headers: &HeaderMap, expected: &str) -> Result<(), AppError> {
+pub(crate) fn authenticate_ingress_peer(
+    headers: &HeaderMap,
+    expected: &str,
+) -> Result<(), AppError> {
     use subtle::ConstantTimeEq;
     let denied = || AppError::unauthorized("trusted ingress authentication required");
     let token = extract_bearer_token(headers).ok_or_else(denied)?;
@@ -3148,6 +3151,41 @@ pub(crate) async fn principal_from_request(
     if principal.roles.contains(&Role::ReadonlyWake) {
         return Err(AppError::forbidden("wake service cannot access this route"));
     }
+    if principal.roles.contains(&Role::RunStarter) {
+        return Err(AppError::forbidden(
+            "workflow starter cannot access this route",
+        ));
+    }
+    Ok(principal)
+}
+
+pub(crate) async fn workflow_start_principal(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<Principal, AppError> {
+    let principal = authenticated_principal(state, headers).await?;
+    let permission = if principal.roles.contains(&Role::RunStarter) {
+        if trusted_ingress_token()?.is_none() || principal.roles.as_slice() != [Role::RunStarter] {
+            return Err(AppError::forbidden(
+                "trusted ingress and an exclusive run_starter membership required",
+            ));
+        }
+        Permission::StartWorkflowRun
+    } else {
+        Permission::SessionsWrite
+    };
+    state
+        .authorizer
+        .authorize(
+            &principal,
+            &AuthorizationRequest {
+                tenant_id: state.current_tenant_id(),
+                permission,
+                resource_type: "workflow_runs".into(),
+                resource_id: None,
+            },
+        )
+        .await?;
     Ok(principal)
 }
 
@@ -3272,6 +3310,8 @@ async fn authenticated_principal(
         return Err(AppError::forbidden(
             "x-mdn-agents-roles is only accepted in explicit insecure dev auth mode",
         ));
+    } else if let Some(roles) = request_ingress_roles(tenant_id, &subject_id) {
+        roles
     } else {
         state.membership_roles_for_subject(&subject_id).await?
     };
