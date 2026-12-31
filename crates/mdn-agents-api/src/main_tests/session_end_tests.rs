@@ -1099,8 +1099,31 @@ async fn check_parked_end(pg: bool) {
         )
         .await;
         let step = claimed_step(&state, &run).await;
-        let id = run.primary_session_id;
-        let approval = pending(&state, &app, id).await;
+        let id = step.session_id.unwrap_or(run.primary_session_id);
+        // A delegated runtime persists a waiting call and its approval before parking.
+        let template = pending(&state, &app, session(&app, &agent).await).await;
+        let call = state
+            .insert_tool_call(ToolCall {
+                id: Uuid::new_v4(),
+                session_id: id,
+                event_id: None,
+                task_grant_id: step.task_grant_id.or(run.root_task_grant_id),
+                ..state
+                    .get_tool_call(template.tool_call_id.unwrap())
+                    .await
+                    .unwrap()
+            })
+            .await
+            .unwrap();
+        let approval = state
+            .insert_approval(Approval {
+                id: Uuid::new_v4(),
+                session_id: id,
+                tool_call_id: Some(call.id),
+                ..template
+            })
+            .await
+            .unwrap();
         state
             .park_workflow_step_for_approval(
                 step.id,
