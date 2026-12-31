@@ -1,0 +1,240 @@
+use super::*;
+
+const ADMIN: &[(&str, &str)] = &[
+    ("x-mdn-agents-subject", "admin-1"),
+    ("x-mdn-agents-roles", "admin"),
+];
+const ALICE: &[(&str, &str)] = &[
+    ("x-mdn-agents-subject", "alice"),
+    ("x-mdn-agents-roles", "operator"),
+];
+const BOB: &[(&str, &str)] = &[
+    ("x-mdn-agents-subject", "bob"),
+    ("x-mdn-agents-roles", "operator"),
+];
+
+async fn send(
+    app: &Router,
+    method: &str,
+    path: &str,
+    body: Value,
+    headers: &[(&str, &str)],
+) -> (StatusCode, Value) {
+    request_value(
+        app.clone(),
+        json_request_with_headers(method, path, body, headers),
+    )
+    .await
+}
+
+async fn created(app: &Router, path: &str, body: Value, headers: &[(&str, &str)]) -> Value {
+    let (status, created) = send(app, "POST", path, body, headers).await;
+    assert_eq!(status, StatusCode::OK, "{path}: {created}");
+    created
+}
+
+async fn create_agent(app: &Router, overrides: Value) -> Value {
+    let mut body = json!({
+        "name": format!("Session desk {}", Uuid::new_v4()),
+        "provider": "mock",
+        "model": "mock-1",
+        "tools": ["file.read", "approval.request"]
+    });
+    for (key, value) in overrides.as_object().expect("overrides object") {
+        body[key] = value.clone();
+    }
+    created(app, "/api/agents", body, ADMIN).await
+}
+
+async fn can_read(app: &Router, session_id: &Value, headers: &[(&str, &str)]) -> bool {
+    let id = session_id.as_str().expect("session id");
+    let path = format!("/api/sessions/{id}");
+    let (status, session) = send(app, "GET", &path, Value::Null, headers).await;
+    assert!(
+        [StatusCode::OK, StatusCode::FORBIDDEN].contains(&status),
+        "{status}: {session}"
+    );
+    status == StatusCode::OK
+}
+
+/// The ids in this field of every row of a list route.
+async fn ids(app: &Router, path: &str, field: &str, headers: &[(&str, &str)]) -> Vec<Value> {
+    let (status, rows) = send(app, "GET", path, Value::Null, headers).await;
+    assert_eq!(status, StatusCode::OK, "{path}: {rows}");
+    let rows = rows.as_array().expect("list of rows");
+    rows.iter().map(|row| row[field].clone()).collect()
+}
+
+async fn assert_direct_sessions_are_private(state: AppState) {
+    let app = build_router(state);
+    let agent = create_agent(&app, json!({})).await;
+    let body = json!({"agent_id": agent["id"], "title": "Alice asks", "created_by": "bob"});
+    let session = created(&app, "/api/sessions", body, ALICE).await;
+    assert_eq!(session["created_by"], "alice");
+    let id = &session["id"];
+    let base = format!("/api/sessions/{}", id.as_str().expect("session id"));
+    let body = json!({"session_id": id, "args": {"action": "manual.review"}});
+    created(&app, "/api/tools/approval.request/execute", body, ALICE).await;
+
+    let message = json!({"message": "Continue"});
+    let tool = json!({"session_id": id, "args": {"path": "README.md"}});
+    for (method, path, body) in [
+        ("GET", base.clone(), Value::Null),
+        ("GET", format!("{base}/events"), Value::Null),
+        ("GET", format!("{base}/tool-calls"), Value::Null),
+        ("GET", format!("{base}/audit-logs"), Value::Null),
+        ("POST", format!("{base}/messages"), message.clone()),
+        (
+            "POST",
+            "/api/tools/file.read/execute".to_string(),
+            tool.clone(),
+        ),
+    ] {
+        let (status, body) = send(&app, method, &path, body, BOB).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}: {body}");
+    }
+    assert!(!ids(&app, "/api/sessions", "id", BOB).await.contains(id));
+    for path in ["/api/tool-calls", "/api/approvals", "/api/audit-logs"] {
+        let rows = ids(&app, path, "session_id", BOB).await;
+        assert!(!rows.contains(id), "{path}");
+    }
+
+    // The creator, and every role that reads for the team.
+    for (subject, roles) in [
+        ("alice", "operator"),
+        ("viewer-1", "viewer"),
+        ("approver-1", "approver"),
+        ("worker-1", "worker"),
+        ("admin-1", "admin"),
+        ("bob", "operator,viewer"),
+    ] {
+        let headers = [
+            ("x-mdn-agents-subject", subject),
+            ("x-mdn-agents-roles", roles),
+        ];
+        assert!(can_read(&app, id, &headers).await, "{roles}");
+        assert!(
+            ids(&app, "/api/sessions", "id", &headers)
+                .await
+                .contains(id),
+            "{roles}"
+        );
+    }
+
+    // The viewer role lets Bob read the session. It does not let Bob continue it.
+    let bob_reads = [
+        ("x-mdn-agents-subject", "bob"),
+        ("x-mdn-agents-roles", "operator,viewer"),
+    ];
+    for (path, body) in [
+        (format!("{base}/messages"), message),
+        ("/api/tools/file.read/execute".to_string(), tool),
+    ] {
+        let (status, body) = send(&app, "POST", &path, body, &bob_reads).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}: {body}");
+    }
+
+    let by_alice = ids(&app, "/api/sessions?created_by=alice", "id", ADMIN).await;
+    assert!(by_alice.contains(id));
+    let by_bob = ids(&app, "/api/sessions?created_by=bob", "id", ADMIN).await;
+    assert!(!by_bob.contains(id));
+}
+
+#[tokio::test]
+async fn a_direct_session_is_private_to_the_operator_who_created_it() {
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    assert_direct_sessions_are_private(state).await;
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_a_direct_session_is_private_to_the_operator_who_created_it() {
+    let state = workflow_store_postgres_tests::postgres_workflow_store_state().await;
+    assert_direct_sessions_are_private(state).await;
+}
+
+#[tokio::test]
+async fn a_workflow_session_stays_visible_to_every_operator() {
+    let app = test_app().await;
+    let agent = create_agent(&app, json!({})).await;
+    let body = json!({
+        "name": "Shared work",
+        "entrypoint": "shared-work",
+        "default_agent_id": agent["id"],
+        "release_state": "released"
+    });
+    let definition = created(&app, "/api/workflow-definitions", body, ADMIN).await;
+    let body = json!({"workflow_definition_id": definition["id"]});
+    let run = created(&app, "/api/workflow-runs", body, ALICE).await;
+    assert!(can_read(&app, &run["primary_session_id"], BOB).await);
+}
+
+#[tokio::test]
+async fn a_handoff_session_has_the_creator_of_its_source_session() {
+    let app = test_app().await;
+    let target = create_agent(&app, json!({})).await;
+    let rule = json!({
+        "target_agent_id": target["id"],
+        "intents": ["review"],
+        "schema_versions": ["handoff.v1"],
+        "risk_levels": ["low"],
+        "approval_required": false
+    });
+    let runtime_config = json!({"handoffs": {"allowed_targets": [rule]}});
+    let source = create_agent(&app, json!({"runtime_config": runtime_config})).await;
+    let body = json!({"agent_id": source["id"], "title": "Alice delegates"});
+    let session = created(&app, "/api/sessions", body, ALICE).await;
+
+    let path = format!(
+        "/api/sessions/{}/agent-handoffs",
+        session["id"].as_str().expect("session id")
+    );
+    let body = json!({
+        "target_agent_id": target["id"],
+        "intent": "review",
+        "payload": {},
+        "schema_version": "handoff.v1",
+        "risk_level": "low"
+    });
+    let handoff = created(&app, &path, body, ALICE).await;
+    let base = format!(
+        "/api/agent-handoffs/{}",
+        handoff["id"].as_str().expect("handoff id")
+    );
+    created(&app, &format!("{base}/accept"), json!({}), ALICE).await;
+    let assignment = created(&app, &format!("{base}/assignment"), json!({}), ALICE).await;
+
+    let specialist = &assignment["specialist_session_id"];
+    assert!(can_read(&app, specialist, ALICE).await);
+    assert!(!can_read(&app, specialist, BOB).await);
+}
+
+#[tokio::test]
+async fn a_person_can_start_a_session_only_for_an_agent_that_they_can_use() {
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    let app = build_router(state.clone());
+    let slug = || format!("session-creator-{}", Uuid::new_v4());
+    let body = json!({"name": "Session Org", "slug": slug()});
+    let organization = created(&app, "/api/organizations", body, ADMIN).await;
+    let base = format!(
+        "/api/organizations/{}",
+        organization["id"].as_str().expect("id")
+    );
+    let body = json!({"name": "Session Team", "slug": slug()});
+    let team = created(&app, &format!("{base}/teams"), body, ADMIN).await;
+    let path = format!(
+        "/api/teams/{}/provider-access",
+        team["id"].as_str().expect("id")
+    );
+    let body = json!({"provider_name": "mock", "model_allowlist": ["mock-1"]});
+    created(&app, &path, body, ADMIN).await;
+    let body = json!({"user_id": "alice", "team_id": team["id"], "role": "operator"});
+    created(&app, &format!("{base}/memberships"), body, ADMIN).await;
+
+    let agent = create_agent(&app, json!({"team_id": team["id"]})).await;
+    let body = json!({"agent_id": agent["id"], "title": "Team work", "message": "Start"});
+    let (status, error) = send(&app, "POST", "/api/sessions", body.clone(), BOB).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{error}");
+    assert!(state.list_sessions().await.expect("sessions").is_empty());
+    created(&app, "/api/sessions", body, ALICE).await;
+}

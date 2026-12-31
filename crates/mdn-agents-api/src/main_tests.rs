@@ -88,6 +88,8 @@ mod migration_tests;
 mod oag_enforcement_tests;
 #[path = "main_tests/policy_runtime_tests.rs"]
 mod policy_runtime_tests;
+#[path = "main_tests/session_creator_tests.rs"]
+mod session_creator_tests;
 #[path = "main_tests/session_interaction_tests.rs"]
 mod session_interaction_tests;
 
