@@ -4953,8 +4953,15 @@ async fn trial_clearance_retains_a_stricter_receipt_label_when_the_step_is_unlab
 async fn trial_clearance_replay_checks_each_distinct_type_until_the_first_refusal() {
     let _env = env_lock().lock().unwrap_or_else(|e| e.into_inner());
     let (probe, mock, id, server) = source_probe().await;
-    let dataset=probe.case(json!({"prompt":"Read.","mcp_server_id":id,"target_type":"Case","targetType":" Case ","object":{"type":"Line"}}),
-        json!({"kind":"final_answer","targetType":"Policy"})).await;
+    let dataset = probe
+        .case(
+            json!({
+                "prompt": "Read.", "mcp_server_id": id,
+                "target_type": "Case", "targetType": " Case ", "object": {"type":"Line"}
+            }),
+            json!({"kind":"final_answer","targetType":"Policy"}),
+        )
+        .await;
     let target = json!({"target_type":"Run","targetType":"RunAlias"});
     probe.run(dataset, target.clone(), true).await;
     let checks = std::mem::take(&mut *mock.clearance_requests.lock().await);
@@ -4975,6 +4982,24 @@ async fn trial_clearance_replay_checks_each_distinct_type_until_the_first_refusa
     assert!(probe.calls.lock().unwrap().is_empty());
     server.abort();
 }
+
+#[test]
+fn trial_clearance_preserves_nested_target_types_past_the_display_limit() {
+    let mut target = json!({});
+    let mut object = json!({});
+    for i in 0..65 {
+        target[format!("extra{i}")] = json!(i);
+        object[format!("extra{i}")] = json!(i);
+    }
+    object["type"] = json!("Payroll");
+    target["object"] = object;
+    target["targetObject"] = json!({"type": 17});
+    let redacted = crate::eval_runtime::redact_eval_target(&target, 8192);
+    assert_eq!(redacted["object"]["type"], "Payroll");
+    assert_eq!(redacted["targetObject"]["type"], 17);
+    assert!(redacted.as_object().unwrap().len() <= 66);
+}
+
 #[tokio::test]
 async fn invalid_or_inconsistent_foundry_sources_stop_before_the_first_model() {
     let _env = env_lock().lock().unwrap_or_else(|e| e.into_inner());
