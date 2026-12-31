@@ -139,9 +139,13 @@ pub(crate) fn end_session_action(
     at_seq: Option<i64>,
     reason: &str,
     runs: &[&WorkflowRun],
-    _run_status: LoadStatus,
+    run_status: LoadStatus,
 ) -> Option<Value> {
-    if !runs.is_empty() || at_seq.is_some() || matches!(status, "terminated" | "failed") {
+    if run_status != LoadStatus::Ready
+        || !runs.is_empty()
+        || at_seq.is_some()
+        || matches!(status, "terminated" | "failed")
+    {
         return None;
     }
     let mut payload = json!({});
@@ -204,7 +208,10 @@ pub(crate) fn cancelable_workflow_runs<'a>(
     session_id: &str,
 ) -> Vec<&'a WorkflowRun> {
     runs.iter()
-        .filter(|run| run.primary_session_id == session_id && is_active_status(&run.status))
+        .filter(|run| {
+            run.primary_session_id == session_id
+                && (run.status == "initializing" || is_active_status(&run.status))
+        })
         .collect()
 }
 
