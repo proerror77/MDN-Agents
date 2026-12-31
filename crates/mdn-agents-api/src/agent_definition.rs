@@ -16,8 +16,11 @@ const RUNTIME_CONFIG_KEYS: &[&str] = &[
     "fde_profile",
     "four_eyes_required",
     "handoffs",
+    "ontology",
+    "pinned_ontology",
     "readonly_wake",
     "session_interaction",
+    "target_ontology",
 ];
 
 /// `runtime_config` labels that the server writes for people. A new version can only repeat them.
