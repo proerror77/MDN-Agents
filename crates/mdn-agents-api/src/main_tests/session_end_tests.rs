@@ -295,6 +295,7 @@ async fn postgres_session_end() {
     check_interruption(true).await;
     check_decisions(true).await;
     check_race(true).await;
+    check_delayed_enqueue(true).await;
 }
 
 #[tokio::test]
@@ -337,4 +338,89 @@ async fn cancel_workflow_closes_its_session_approval() {
         state.get_approval(approval.id).await.unwrap().status,
         "rejected"
     );
+}
+
+// Reproduce an interrupt between the decision and the queue write, even on
+// a single-threaded memory store where concurrent HTTP calls may run serially.
+async fn check_delayed_enqueue(pg: bool) {
+    let (state, app, agent) = fixture(pg).await;
+    let id = session(&app, &agent).await;
+    let call = pending(&state, &app, id).await;
+    let approved = state.decide_approval(call.id, "approved").await.unwrap();
+    let _: Value = request_json(app, interrupt(id)).await;
+    let error = state
+        .execution_worker
+        .execute_approved_tool(&state, &approved)
+        .await
+        .unwrap_err();
+    assert_eq!(error.status, StatusCode::CONFLICT);
+    assert!(
+        state
+            .execution_queue
+            .list_for_session(id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn delayed_approval_cannot_enqueue_after_interrupt() {
+    check_delayed_enqueue(false).await;
+}
+
+#[tokio::test]
+async fn running_worker_keeps_its_lease_until_the_result_is_recorded() {
+    let (state, app, agent) = fixture(false).await;
+    let id = session(&app, &agent).await;
+    let job = enqueue(&state, &app, id).await;
+    let job = state.execution_queue.start(job.id, "worker").await.unwrap();
+    let computer: RemoteComputer = request_json(app.clone(),post("/api/remote-computers",
+        json!({"name":"worker-on-session-end","profile":"workspace-write","pod_name":"test-end"}))).await;
+    let lease: RemoteComputerLease = request_json(
+        app.clone(),
+        post(
+            &format!("/api/remote-computers/{}/leases", computer.id),
+            json!({"session_id":id,"worker_id":"worker","lease_seconds":900}),
+        ),
+    )
+    .await;
+    let _: RemoteComputerJobAssignment = request_json(
+        app.clone(),
+        post(
+            &format!("/api/execution-jobs/{}/remote-computer-lease", job.id),
+            json!({"lease_id":lease.id}),
+        ),
+    )
+    .await;
+    let _: Value = request_json(app, interrupt(id)).await;
+    let lease_status = || async {
+        state
+            .list_remote_computer_leases()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|l| l.id == lease.id)
+            .unwrap()
+            .status
+    };
+    assert_eq!(lease_status().await, "leased");
+    let job = state
+        .execution_queue
+        .begin_finalizing_started(job.id, "worker", job.claim_generation, None, json!({}))
+        .await
+        .unwrap();
+    let done = run_claimed_execution_job(&state, &job, "worker")
+        .await
+        .unwrap();
+    assert_eq!(done.status, ExecutionJobStatus::Completed);
+    assert!(
+        state
+            .list_events(id)
+            .await
+            .unwrap()
+            .iter()
+            .any(|e| e.event_type == "execution.completed")
+    );
+    assert_eq!(lease_status().await, "released");
 }
