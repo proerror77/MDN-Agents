@@ -320,7 +320,24 @@ async fn cancel_workflow_closes_its_session_approval() {
         ),
     )
     .await;
-    let approval = pending(&state, &app, run.primary_session_id).await;
+    // A workflow can wait for a human decision without a tool call.
+    let approval = state
+        .insert_approval(Approval {
+            id: Uuid::new_v4(),
+            session_id: run.primary_session_id,
+            tool_call_id: None,
+            action: "manual.review".into(),
+            risk_level: "low".into(),
+            reason: "Review workflow".into(),
+            evidence: json!({}),
+            decision_payload: json!({}),
+            status: "pending".into(),
+            expires_at: None,
+            created_at: Utc::now(),
+            decided_at: None,
+        })
+        .await
+        .unwrap();
     let _: Value = request_json(
         app,
         post(&format!("/api/workflow-runs/{}/cancel", run.id), json!({})),
