@@ -319,10 +319,23 @@ mod tests {
 
     #[test]
     fn end_needs_a_successful_workflow_poll() {
-        for state in [LoadStatus::Idle, LoadStatus::Loading, LoadStatus::Error] {
-            assert!(end_session_action("idle", None, "", &[], state).is_none());
-        }
-        assert!(end_session_action("idle", None, "", &[], LoadStatus::Ready).is_some());
+        let can_end = |poll: &crate::api::ApiState<Vec<WorkflowRun>>| {
+            end_session_action("idle", None, "", &[], poll.status).is_some()
+        };
+        let mut poll = crate::api::ApiState::default();
+        assert!(!can_end(&poll));
+        poll.status = LoadStatus::Loading;
+        assert!(!can_end(&poll));
+        poll.loaded = true;
+        poll.status = LoadStatus::Ready;
+        assert!(can_end(&poll));
+        poll.status = LoadStatus::Loading;
+        assert!(
+            can_end(&poll),
+            "a background poll must keep the form mounted"
+        );
+        poll.status = LoadStatus::Error;
+        assert!(!can_end(&poll));
     }
 
     #[test]

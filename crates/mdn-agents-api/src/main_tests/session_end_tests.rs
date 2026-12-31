@@ -1859,6 +1859,161 @@ async fn check_recovered_cancellation(pg: bool, recover: bool) {
     );
 }
 
+enum Sweep {
+    Worker,
+    SessionEnd,
+}
+
+async fn check_canceling_computer(pg: bool, sweep: Sweep, claim_lease: bool) {
+    let (state, app, b, lease, assignment) = assigned_worker_in(pg, false).await;
+    let queue = &state.execution_queue;
+    let a = enqueue(&state, &app, b.session_id).await;
+    let a = queue.start(a.id, "sibling").await.unwrap();
+    for id in [a.id, b.id] {
+        assert_eq!(
+            queue.cancel(id).await.unwrap().status,
+            ExecutionJobStatus::CancelRequested
+        );
+    }
+    if matches!(sweep, Sweep::Worker) {
+        commit_end(&state, b.session_id).await;
+    }
+
+    // Pause B after marking its assignment, or one write later with its lease claimed.
+    state
+        .finalize_remote_computer_job_assignment_for_attempt(
+            assignment.id,
+            b.id,
+            b.attempt_count,
+            b.claim_generation,
+            "worker",
+            ExecutionJobStatus::CancelRequested,
+            "assigned",
+            json!({"execution_cancellation_cleanup":{"status":"started"}}),
+        )
+        .await
+        .unwrap();
+    let claimed = if claim_lease {
+        Some(
+            state
+                .claim_remote_computer_lease_runtime_cleanup(
+                    lease.id,
+                    "execution_job_cancel",
+                    "canceled",
+                    None,
+                )
+                .await
+                .unwrap()
+                .expect("B owns the cleanup"),
+        )
+    } else {
+        None
+    };
+
+    if matches!(sweep, Sweep::SessionEnd) {
+        let _: Value = request_json(app.clone(), interrupt(b.session_id)).await;
+    }
+    let run = |id, worker| {
+        request_json::<execution_queue::ExecutionJob>(
+            app.clone(),
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/execution-jobs/{id}/run"))
+                .header("x-mdn-agents-worker-id", worker)
+                .header("x-mdn-agents-subject", "worker")
+                .header("x-mdn-agents-roles", "worker")
+                .body(Body::empty())
+                .unwrap(),
+        )
+    };
+    assert_eq!(
+        run(a.id, "sibling").await.status,
+        ExecutionJobStatus::Canceled
+    );
+    if let Some(mut claimed) = claimed {
+        // Let B resume the same intent through /run without waiting for claim expiry.
+        claimed
+            .metadata
+            .as_object_mut()
+            .unwrap()
+            .remove(REMOTE_COMPUTER_RUNTIME_CLEANUP_CLAIM_UNTIL_MARKER);
+        state
+            .schedule_remote_computer_lease_cleanup_retry(lease.id, claimed.metadata)
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        run(b.id, "worker").await.status,
+        ExecutionJobStatus::Canceled
+    );
+    for id in [a.id, b.id] {
+        assert_eq!(
+            queue.get(id).await.unwrap().status,
+            ExecutionJobStatus::Canceled
+        );
+    }
+    let stored = state
+        .list_remote_computer_job_assignments()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|item| item.id == assignment.id)
+        .unwrap();
+    assert_eq!(stored.status, "canceled");
+    let stored = state
+        .list_remote_computer_leases()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|item| item.id == lease.id)
+        .unwrap();
+    assert_eq!(stored.status, "released");
+}
+
+#[tokio::test]
+async fn worker_sweep_keeps_canceling_computer() {
+    Box::pin(check_canceling_computer(false, Sweep::Worker, false)).await;
+}
+
+#[tokio::test]
+async fn worker_sweep_keeps_canceling_computer_claim() {
+    Box::pin(check_canceling_computer(false, Sweep::Worker, true)).await;
+}
+
+#[tokio::test]
+async fn end_sweep_keeps_canceling_computer() {
+    Box::pin(check_canceling_computer(false, Sweep::SessionEnd, false)).await;
+}
+
+#[tokio::test]
+async fn end_sweep_keeps_canceling_computer_claim() {
+    Box::pin(check_canceling_computer(false, Sweep::SessionEnd, true)).await;
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_worker_sweep_keeps_canceling_computer() {
+    Box::pin(check_canceling_computer(true, Sweep::Worker, false)).await;
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_worker_sweep_keeps_canceling_computer_claim() {
+    Box::pin(check_canceling_computer(true, Sweep::Worker, true)).await;
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_end_sweep_keeps_canceling_computer() {
+    Box::pin(check_canceling_computer(true, Sweep::SessionEnd, false)).await;
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_end_sweep_keeps_canceling_computer_claim() {
+    Box::pin(check_canceling_computer(true, Sweep::SessionEnd, true)).await;
+}
+
 async fn check_unknown_outcome(pg: bool) {
     let (state, app, job, lease, assignment) = assigned_worker_in(pg, true).await;
     let _: Value = request_json(app, interrupt(job.session_id)).await;
