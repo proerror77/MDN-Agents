@@ -150,6 +150,16 @@ async fn check_interruption(pg: bool) {
         queue.get(claimed.id).await.unwrap().status,
         ExecutionJobStatus::Running
     );
+    for active in [&claimed, &running] {
+        assert_eq!(
+            state
+                .get_tool_call(active.tool_call_id)
+                .await
+                .unwrap()
+                .status,
+            "waiting_approval"
+        );
+    }
     assert_eq!(
         queue.get(running.id).await.unwrap().status,
         ExecutionJobStatus::Executing
@@ -640,6 +650,104 @@ async fn repeated_cancel_repairs_interrupted_cleanup_once() {
 
 // Reproduce an interrupt between the decision and the queue write, even on
 // a single-threaded memory store where concurrent HTTP calls may run serially.
+async fn assert_approved_but_stopped(state: &AppState, approval_id: Uuid, job_count: usize) {
+    let decision = state.get_approval(approval_id).await.unwrap();
+    assert_eq!(decision.status, "approved");
+    let call = state
+        .get_tool_call(decision.tool_call_id.unwrap())
+        .await
+        .unwrap();
+    assert_eq!(call.status, "denied");
+    assert_eq!(call.result.unwrap()["reason"], "session ended");
+    assert!(
+        state
+            .approval_commit_token_for_approval(approval_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let jobs = state
+        .execution_queue
+        .list_for_session(decision.session_id)
+        .await
+        .unwrap();
+    assert_eq!(jobs.len(), job_count);
+    assert!(
+        jobs.iter()
+            .all(|j| j.status == ExecutionJobStatus::Canceled)
+    );
+    let events = state.list_events(decision.session_id).await.unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e.event_type == "approval.approved" && e.actor_id == Some(approval_id))
+            .count(),
+        1
+    );
+    let audit = state
+        .list_audit_logs(Some(decision.session_id))
+        .await
+        .unwrap();
+    assert_eq!(
+        audit
+            .iter()
+            .filter(|a| a.action == "approval.approved" && a.resource_id == Some(approval_id))
+            .count(),
+        1
+    );
+}
+
+struct EndBeforeEnqueue;
+
+#[async_trait::async_trait]
+impl ExecutionWorker for EndBeforeEnqueue {
+    fn mode(&self) -> &'static str {
+        "queue"
+    }
+    async fn execute_approved_tool(
+        &self,
+        state: &AppState,
+        approval: &Approval,
+    ) -> Result<ExecutionWorkerOutcome, AppError> {
+        // End after the decision and before enqueue. No other caller runs cleanup.
+        commit_end(state, approval.session_id).await;
+        QueueBackedExecutionWorker
+            .execute_approved_tool(state, approval)
+            .await
+    }
+}
+
+async fn commit_end(state: &AppState, id: Uuid) {
+    let thread = ensure_primary_session_thread(state, id).await.unwrap();
+    state
+        .set_session_and_primary_thread_status(
+            id,
+            thread.id,
+            SessionStatus::Terminated,
+            "terminated",
+        )
+        .await
+        .unwrap();
+}
+
+async fn check_accepted_end(pg: bool, interrupt_enqueue: bool) {
+    let (mut state, _, agent) = fixture(pg).await;
+    if interrupt_enqueue {
+        state.execution_worker = Arc::new(EndBeforeEnqueue);
+    }
+    let app = build_router(state.clone());
+    let id = session(&app, &agent).await;
+    let approval = pending(&state, &app, id).await;
+    let (status, body) = request_value(app.clone(), approve(approval.id)).await;
+    if interrupt_enqueue {
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    } else {
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let _: Value = request_json(app, interrupt(id)).await;
+    }
+    assert_approved_but_stopped(&state, approval.id, usize::from(!interrupt_enqueue)).await;
+}
+
 async fn check_delayed_enqueue(pg: bool) {
     let (state, app, agent) = fixture(pg).await;
     let id = session(&app, &agent).await;
@@ -652,6 +760,14 @@ async fn check_delayed_enqueue(pg: bool) {
         .await
         .unwrap_err();
     assert_eq!(error.status, StatusCode::CONFLICT);
+    assert_eq!(
+        state
+            .get_tool_call(call.tool_call_id.unwrap())
+            .await
+            .unwrap()
+            .status,
+        "denied"
+    );
     assert!(
         state
             .execution_queue
@@ -726,14 +842,10 @@ async fn session_end_before_dispatch_releases_an_attached_worker_lease() {
             .status
     };
     assert_eq!(lease_status().await, "leased");
-    let error = run_claimed_execution_job(&state, &job, "worker")
+    let ended = run_claimed_execution_job(&state, &job, "worker")
         .await
-        .unwrap_err();
-    assert!(error.message.contains("no longer active"), "{error:?}");
-    assert_eq!(
-        state.execution_queue.get(job.id).await.unwrap().status,
-        ExecutionJobStatus::Failed
-    );
+        .unwrap();
+    assert_eq!(ended.status, ExecutionJobStatus::Canceled);
     let assigned = state
         .list_remote_computer_job_assignments()
         .await
@@ -741,7 +853,7 @@ async fn session_end_before_dispatch_releases_an_attached_worker_lease() {
         .into_iter()
         .find(|a| a.id == assignment.id)
         .unwrap();
-    assert_eq!(assigned.status, "failed");
+    assert_eq!(assigned.status, "canceled");
     assert_eq!(lease_status().await, "released");
 }
 
@@ -875,4 +987,389 @@ async fn running_worker_keeps_its_lease_until_the_result_is_recorded() {
             .any(|e| e.event_type == "execution.completed")
     );
     assert_eq!(lease_status().await, "released");
+}
+
+// Hold the tool row until rejection, modification and another tool start
+// have reached their respective locks. Use real Postgres waiters as barriers.
+async fn waiter(pool: &sqlx::PgPool, blockers: &[i32], exclude: i32) -> i32 {
+    tokio::time::timeout(std::time::Duration::from_secs(6),async {
+        loop {
+            let pid=sqlx::query_scalar::<_,i32>(
+                "SELECT pid FROM pg_stat_activity WHERE pid<>$2 AND pg_blocking_pids(pid) && $1::int[] LIMIT 1"
+            ).bind(blockers).bind(exclude).fetch_optional(pool).await.unwrap();
+            if let Some(pid)=pid {return pid}
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }).await.expect("expected lock waiter")
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_decline_modify_and_tool_start_share_a_lock_order() {
+    let (state, app, agent) = fixture(true).await;
+    let id = session(&app, &agent).await;
+    let approval = pending(&state, &app, id).await;
+    let mut tool = state
+        .get_tool_call(approval.tool_call_id.unwrap())
+        .await
+        .unwrap();
+    let version = state.current_agent_version(agent.id).await.unwrap();
+    let StoreBackend::Postgres(pool) = &state.store else {
+        unreachable!()
+    };
+    let mut barrier = pool.begin().await.unwrap();
+    let holding = sqlx::query_scalar::<_, i32>(
+        "SELECT pg_backend_pid() FROM tool_calls WHERE tenant_id=$1 AND id=$2 FOR UPDATE",
+    )
+    .bind(state.current_tenant_id())
+    .bind(tool.id)
+    .fetch_one(&mut *barrier)
+    .await
+    .unwrap();
+    let reject_state = state.clone();
+    let reject = tokio::spawn(async move {
+        reject_state
+            .decline_approval_and_tool_call(approval.id, "rejected", "user")
+            .await
+    });
+    let rejecting = waiter(pool, &[holding], 0).await;
+    let modify_state = state.clone();
+    let modify = tokio::spawn(async move {
+        modify_state
+            .modify_approval(
+                approval.id,
+                json!({"path":"test.txt","content":"edited"}),
+                None,
+            )
+            .await
+    });
+    let modifying = waiter(pool, &[rejecting], 0).await;
+    tool.id = Uuid::new_v4();
+    let start_state = state.clone();
+    let start = tokio::spawn(async move {
+        start_state
+            .commit_tool_invocation_start(tool, version.id, version.version)
+            .await
+    });
+    waiter(pool, &[rejecting, modifying], modifying).await;
+    barrier.commit().await.unwrap();
+    let (reject, modify, start) = tokio::join!(reject, modify, start);
+    assert_eq!(reject.unwrap().unwrap().0.status, "rejected");
+    let error = modify.unwrap().unwrap_err();
+    assert!(
+        matches!(error.status, StatusCode::BAD_REQUEST | StatusCode::CONFLICT),
+        "{error:?}"
+    );
+    start.unwrap().unwrap();
+}
+
+async fn claimed_step(state: &AppState, run: &WorkflowRun) -> WorkflowStepRun {
+    let mut step = state
+        .list_workflow_step_runs(run.id)
+        .await
+        .unwrap()
+        .remove(0);
+    let now = Utc::now();
+    step.status = "running".into();
+    step.claimed_by_worker = Some("claim".into());
+    step.claim_owner_version = crate::WORKFLOW_STEP_CLAIM_OWNER_VERSION;
+    step.lease_expires_at = Some(now + chrono::Duration::minutes(1));
+    step.started_at = Some(now);
+    state
+        .claim_workflow_step_run_if_available(step, now)
+        .await
+        .unwrap()
+}
+
+async fn check_parked_end(pg: bool) {
+    let (state, app, agent) = fixture(pg).await;
+    for failed in [false, true] {
+        let definition:WorkflowDefinition=request_json(app.clone(), post("/api/workflow-definitions",json!({
+            "name":format!("Parked {}",Uuid::new_v4()),"entrypoint":"session-end",
+            "execution_strategy":"delegated_runtime","runtime_adapter":"pi","runtime_mode":"normal",
+            "release_state":"released","default_agent_id":agent.id,
+            "step_graph":{"steps":[{"key":"one","type":"agent","start":true}]}
+        }))).await;
+        let run: WorkflowRun = request_json(
+            app.clone(),
+            post(
+                "/api/workflow-runs",
+                json!({"workflow_definition_id":definition.id}),
+            ),
+        )
+        .await;
+        let step = claimed_step(&state, &run).await;
+        let id = run.primary_session_id;
+        let approval = pending(&state, &app, id).await;
+        state
+            .park_workflow_step_for_approval(
+                step.id,
+                "claim",
+                Uuid::new_v4(),
+                1,
+                None,
+                None,
+                json!({}),
+            )
+            .await
+            .unwrap();
+        if failed {
+            set_managed_session_status(&state, id, SessionStatus::Failed, "failed")
+                .await
+                .unwrap();
+        } else {
+            let _: Value = request_json(app.clone(), interrupt(id)).await;
+        }
+        assert_eq!(
+            state.get_approval(approval.id).await.unwrap().status,
+            "rejected"
+        );
+        assert_eq!(
+            state
+                .get_tool_call(approval.tool_call_id.unwrap())
+                .await
+                .unwrap()
+                .status,
+            "denied"
+        );
+        assert_eq!(
+            state.get_workflow_step_run(step.id).await.unwrap().status,
+            "waiting_approval"
+        );
+        assert_eq!(
+            state
+                .get_workflow_run(run.id)
+                .await
+                .unwrap()
+                .delegation_status
+                .as_deref(),
+            Some("waiting_approval")
+        );
+    }
+}
+
+async fn check_late_worker_status(pg: bool) {
+    let (state, app, agent) = fixture(pg).await;
+    let run = start_run(
+        &app,
+        &agent,
+        json!({"steps":[{"key":"one","type":"agent","start":true}]}),
+    )
+    .await;
+    let mut late = claimed_step(&state, &run).await;
+    let ended: WorkflowRun = request_json(app, cancel(&run)).await;
+    assert_eq!(ended.status, "cancelled");
+    let before = state
+        .list_events(run.primary_session_id)
+        .await
+        .unwrap()
+        .len();
+    let logs = state
+        .list_audit_logs(Some(run.primary_session_id))
+        .await
+        .unwrap()
+        .len();
+    let recorded = update_workflow_run_status_and_record(&state, &run, "requires_action")
+        .await
+        .unwrap();
+    assert_eq!(recorded.status, "cancelled");
+    assert_eq!(
+        state
+            .list_events(run.primary_session_id)
+            .await
+            .unwrap()
+            .len(),
+        before
+    );
+    assert_eq!(
+        state
+            .list_audit_logs(Some(run.primary_session_id))
+            .await
+            .unwrap()
+            .len(),
+        logs
+    );
+    late.status = "requires_action".into();
+    late.output_payload = json!({"worker_execution":{"status":"requires_action"}});
+    late.lease_expires_at = None;
+    let saved = state
+        .update_claimed_workflow_step_run(late, "claim")
+        .await
+        .unwrap();
+    assert_eq!(saved.status, "canceled");
+    assert_eq!(
+        saved.output_payload["worker_execution"]["status"],
+        "canceled"
+    );
+    assert!(saved.completed_at.is_some());
+    assert_eq!(
+        state.get_workflow_run(run.id).await.unwrap().status,
+        "cancelled"
+    );
+}
+
+// A worker can still claim before the sweep, or immediately after a retry
+// commits. Recovery of an earlier published decision must never republish it.
+enum StopPoint {
+    BeforeSweep,
+    AfterRetry,
+    LiveRecovery,
+}
+async fn check_stopped_worker(pg: bool, stop: StopPoint) {
+    let (mut state, _, agent) = fixture(pg).await;
+    let clock = if pg {
+        None
+    } else {
+        let (queue, clock) = ExecutionQueue::memory_with_test_clock();
+        state.execution_queue = queue;
+        Some(clock)
+    };
+    let app = build_router(state.clone());
+    let id = session(&app, &agent).await;
+    let job = enqueue(&state, &app, id).await;
+    let queue = &state.execution_queue;
+    let first_retry = !matches!(stop, StopPoint::BeforeSweep);
+    let live = matches!(stop, StopPoint::LiveRecovery);
+    let result = if first_retry {
+        let first = queue.start(job.id, "first").await.unwrap();
+        let held = queue
+            .begin_executing_started(first.id, "first", first.claim_generation)
+            .await
+            .unwrap();
+        let details = json!({"stage":"transient","retry_after_ms":1});
+        let finalizing = queue
+            .begin_finalizing_started(
+                held.id,
+                "first",
+                held.claim_generation,
+                Some("retry"),
+                details.clone(),
+            )
+            .await
+            .unwrap();
+        crate::execution::record_execution_failure_tail(&state, &finalizing, None, true, details)
+            .await
+            .unwrap();
+        if !live {
+            let _: Value = request_json(app, interrupt(id)).await;
+            let queued = queue
+                .finish_finalizing_started(held.id, "first", held.claim_generation, true)
+                .await
+                .unwrap();
+            assert_eq!(queued.status, ExecutionJobStatus::Queued);
+        }
+        if let Some(clock) = clock {
+            clock.write().await.expire_for_test(job.id);
+        } else if let StoreBackend::Postgres(pool) = &state.store {
+            sqlx::query("UPDATE execution_jobs SET lease_expires_at=now()-interval '1 second',available_at=NULL WHERE tenant_id=$1 AND id=$2")
+              .bind(state.current_tenant_id()).bind(job.id).execute(pool).await.unwrap();
+        }
+        let second = if live {
+            queue.resume_finalizing(job.id, "second").await.unwrap()
+        } else {
+            queue.start(job.id, "second").await.unwrap()
+        };
+        assert!(second.claim_generation > held.claim_generation);
+        run_claimed_execution_job(&state, &second, "second").await
+    } else {
+        commit_end(&state, id).await;
+        let claimed = queue.start(job.id, "first").await.unwrap();
+        run_claimed_execution_job(&state, &claimed, "first").await
+    };
+    let settled = result.unwrap();
+    if live {
+        assert_eq!(settled.status, ExecutionJobStatus::Queued);
+        assert_eq!(settled.attempt_count, 1);
+    } else {
+        assert_eq!(settled.status, ExecutionJobStatus::Canceled);
+        assert_eq!(
+            state.get_tool_call(job.tool_call_id).await.unwrap().status,
+            "denied"
+        );
+    }
+    let events = state.list_events(id).await.unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e.event_type == "execution.retry_queued")
+            .count(),
+        usize::from(first_retry)
+    );
+    assert!(!events.iter().any(|e| e.event_type == "execution.failed"));
+}
+#[tokio::test]
+async fn session_end_approved_idle() {
+    check_accepted_end(false, false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_session_end_approved_idle() {
+    check_accepted_end(true, false).await;
+}
+
+#[tokio::test]
+async fn session_end_approved_late_enqueue() {
+    check_accepted_end(false, true).await;
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_session_end_approved_late_enqueue() {
+    check_accepted_end(true, true).await;
+}
+
+#[tokio::test]
+async fn session_end_delegated_parked() {
+    check_parked_end(false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_session_end_delegated_parked() {
+    check_parked_end(true).await;
+}
+
+#[tokio::test]
+async fn session_end_late_workflow_status() {
+    check_late_worker_status(false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_session_end_late_workflow_status() {
+    check_late_worker_status(true).await;
+}
+
+#[tokio::test]
+async fn session_end_ended_after_claim() {
+    check_stopped_worker(false, StopPoint::BeforeSweep).await;
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_session_end_ended_after_claim() {
+    check_stopped_worker(true, StopPoint::BeforeSweep).await;
+}
+
+#[tokio::test]
+async fn session_end_ended_after_retry() {
+    check_stopped_worker(false, StopPoint::AfterRetry).await;
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_session_end_ended_after_retry() {
+    check_stopped_worker(true, StopPoint::AfterRetry).await;
+}
+
+#[tokio::test]
+async fn session_end_live_retry_recovery() {
+    check_stopped_worker(false, StopPoint::LiveRecovery).await;
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_session_end_live_retry_recovery() {
+    check_stopped_worker(true, StopPoint::LiveRecovery).await;
 }

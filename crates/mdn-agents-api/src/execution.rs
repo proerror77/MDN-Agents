@@ -1923,7 +1923,7 @@ async fn retry_or_fail_started_execution_job(
     }
 }
 
-async fn record_execution_failure_tail(
+pub(crate) async fn record_execution_failure_tail(
     state: &AppState,
     job: &ExecutionJob,
     assignment: Option<&RemoteComputerJobAssignment>,

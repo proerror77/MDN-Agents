@@ -25,6 +25,13 @@ impl Default for ExecutionQueue {
 
 impl ExecutionQueue {
     #[cfg(test)]
+    pub(crate) fn memory_with_test_clock() -> (Self, Arc<RwLock<ExecutionQueueState>>) {
+        let backend = Arc::new(MemoryExecutionQueue::default());
+        let clock = backend.inner.clone();
+        (Self { backend }, clock)
+    }
+
+    #[cfg(test)]
     pub(crate) fn memory_expiring_first_failure_tail() -> Self {
         Self {
             backend: Arc::new(MemoryExecutionQueue {
@@ -826,6 +833,15 @@ mod tests {
         assert_eq!(unknown.attempt_count, executing.attempt_count);
         assert!(unknown.completed_at.is_some());
         assert!(unknown.lease_expires_at.is_none());
+    }
+}
+
+#[cfg(test)]
+impl ExecutionQueueState {
+    pub(crate) fn expire_for_test(&mut self, id: Uuid) {
+        let job = self.jobs.iter_mut().find(|job| job.id == id).unwrap();
+        job.lease_expires_at = Some(Utc::now() - chrono::Duration::seconds(1));
+        job.available_at = None;
     }
 }
 
