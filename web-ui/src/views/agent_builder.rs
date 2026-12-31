@@ -2350,7 +2350,7 @@ mod tests {
 
         draft.mcp_server_ids_csv = "11111111-2222-3333-4444-555555555555".to_string();
         draft.semantic_source_ids = vec!["src-1".to_string()];
-        draft.custom_tools_csv = "mcp.call, semantic.object.search".to_string();
+        draft.custom_tools_csv = "mcp.call, semantic_object.search".to_string();
         let body = build_create_agent_body(&draft).unwrap();
         assert_eq!(body["name"], "Order Intake Agent");
         assert_eq!(body["provider"], "deepseek");
@@ -2359,37 +2359,90 @@ mod tests {
             json!(["11111111-2222-3333-4444-555555555555"])
         );
         assert_eq!(
-            body["semantic_scopes"]["semantic_source_ids"],
-            json!(["src-1"])
+            body["tools"],
+            json!([
+                "mcp.call",
+                "semantic_object.fetch",
+                "semantic_object.search"
+            ])
         );
-        assert_eq!(body["tool_policy"]["require_approval_for_high_risk"], true);
-
-        let ver = build_create_agent_version_body(&draft).unwrap();
-        assert_eq!(
-            ver["approval_policy"]["require_approval_for_external_writes"],
-            true
-        );
-        assert!(ver["runtime_config"]["input_schema"].is_object());
-        assert!(ver["runtime_config"]["context_variables"].is_array());
     }
 
     #[test]
-    fn schema_field_and_context_variable_helpers_mutate_json_cleanly() {
-        let updated = append_input_schema_field(
-            r#"{"type":"object","properties":{},"required":[]}"#,
-            "order_id",
-            "string",
-            true,
-        )
-        .unwrap();
-        let parsed: Value = serde_json::from_str(&updated).unwrap();
-        assert_eq!(parsed["properties"]["order_id"]["type"], "string");
-        assert_eq!(parsed["required"], json!(["order_id"]));
+    fn a_new_draft_contains_only_settings_that_the_server_uses() {
+        let draft = BuilderDraft {
+            name: "Order Intake Agent".to_string(),
+            ..Default::default()
+        };
+        let body = build_create_agent_body(&draft).unwrap();
+        assert_eq!(
+            body["tools"],
+            json!(["semantic_object.fetch", "semantic_object.search"])
+        );
+        assert_eq!(body["runtime_config"], json!({}));
+        assert_eq!(
+            body["tool_policy"],
+            json!({
+                "approval_required": [
+                    "agent_cli.exec",
+                    "codex.exec",
+                    "native.connector.call",
+                    "shell.exec"
+                ]
+            })
+        );
+        let version = build_create_agent_version_body(&draft).unwrap();
+        assert_eq!(version["approval_policy"], body["tool_policy"]);
+    }
 
-        let vars = append_context_variable("[]", "customer", "src-99", "Customer").unwrap();
-        let parsed_vars: Value = serde_json::from_str(&vars).unwrap();
-        assert_eq!(parsed_vars[0]["name"], "customer");
-        assert_eq!(parsed_vars[0]["semantic_source_id"], "src-99");
+    /// Earlier versions of this page wrote settings and tool names that the server never read.
+    #[test]
+    fn loading_an_older_version_drops_settings_that_the_server_never_used() {
+        let agent = Agent {
+            id: "agent-1".to_string(),
+            name: "Order Intake Agent".to_string(),
+            ..Default::default()
+        };
+        let handoffs = json!({"allowed_targets": []});
+        let version = AgentVersionInfo {
+            provider: "mock".to_string(),
+            model: "mock-1".to_string(),
+            tools: vec![
+                "file.read".to_string(),
+                "semantic.object.search".to_string(),
+            ],
+            runtime_config: json!({
+                "input_schema": {"type": "object"},
+                "context_variables": [],
+                "handoffs": handoffs
+            }),
+            approval_policy: json!({
+                "require_approval_for_high_risk": true,
+                "require_approval_for_external_writes": true,
+                "approval_required_tools": ["file.write"],
+                "approval_required": [{"tool": "shell.exec", "risk": "critical"}],
+                "blocked_tools": []
+            }),
+            semantic_scopes: json!({"domain_scope": "sales", "semantic_source_ids": ["src-1"]}),
+            ..Default::default()
+        };
+
+        let draft = BuilderDraft::from_agent(&agent, Some(&version));
+        let body = build_create_agent_version_body(&draft).unwrap();
+
+        assert_eq!(
+            body["tools"],
+            json!(["file.read", "semantic_object.search"])
+        );
+        assert_eq!(body["runtime_config"], json!({"handoffs": handoffs}));
+        assert_eq!(
+            body["approval_policy"],
+            json!({
+                "approval_required": [{"tool": "shell.exec", "risk": "critical"}, "file.write"],
+                "blocked_tools": []
+            })
+        );
+        assert_eq!(body["semantic_scopes"], json!({"domain_scope": "sales"}));
     }
 
     #[test]
