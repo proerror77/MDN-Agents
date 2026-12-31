@@ -4708,11 +4708,7 @@ async fn ordinary_text_classification_does_not_require_foundry() {
         InlineExecutionWorker,
     ))))
     .await;
-    for category in [
-        json!("spam"),
-        json!("CONFIDENTIAL"),
-        json!({"sensitivity":"CONFIDENTIAL"}),
-    ] {
+    for category in [json!("spam"), json!("CONFIDENTIAL")] {
         let dataset = probe
             .case(
                 json!({"prompt":"Read mail","classification":category}),
@@ -4842,6 +4838,32 @@ async fn invalid_or_inconsistent_foundry_sources_stop_before_the_first_model() {
                 "{reason}"
             );
         }
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_classification_object_with_sensitivity_identifies_foundry_even_without_a_server() {
+    let _env = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let (probe, mock, _, server) = source_probe().await;
+    for (sensitivity, field) in [
+        (json!("CONFIDENTIAL"), "mcp_server_id"),
+        (json!("UNKNOWN"), "classification"),
+        (Value::Null, "classification"),
+    ] {
+        let dataset = probe
+            .case(
+                json!({"prompt":"Answer.","classification":{"sensitivity":sensitivity}}),
+                json!({"kind":"final_answer"}),
+            )
+            .await;
+        let run = probe.run(dataset, json!({}), true).await;
+        let details = &run["details"]["cases"][0]["details"];
+        assert!(probe.calls.lock().unwrap().is_empty(), "{run}");
+        assert_eq!(mock.clearance_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(details["blocked"], true);
+        assert_eq!(details["clearance_check"]["field"], field, "{details}");
+        assert_eq!(details["clearance_checked"], false);
     }
     server.abort();
 }
