@@ -15382,7 +15382,7 @@ async fn workflow_fan_out_max_parallel_defers_extra_ready_steps() {
 async fn workflow_handoff_assignment_materializes_step_and_child_grant() {
     assert_workflow_handoff_result(
         test_state_with_worker(Arc::new(InlineExecutionWorker)),
-        false,
+        HandoffOutcome::Complete,
     )
     .await;
 }
@@ -15392,7 +15392,7 @@ async fn workflow_handoff_assignment_materializes_step_and_child_grant() {
 async fn postgres_workflow_handoff_result_and_artifact_readback() {
     assert_workflow_handoff_result(
         workflow_store_postgres_tests::postgres_workflow_store_state().await,
-        false,
+        HandoffOutcome::Complete,
     )
     .await;
 }
@@ -15402,12 +15402,28 @@ async fn postgres_workflow_handoff_result_and_artifact_readback() {
 async fn postgres_handoff_recovers_worker_finalization_after_workflow_completion() {
     assert_workflow_handoff_result(
         workflow_store_postgres_tests::postgres_workflow_store_state().await,
-        true,
+        HandoffOutcome::Recover,
     )
     .await;
 }
 
-async fn assert_workflow_handoff_result(state: AppState, worker_recovery: bool) {
+#[tokio::test]
+async fn late_remote_attachment_does_not_wake_a_cancelled_handoff() {
+    assert_workflow_handoff_result(
+        test_state_with_worker(Arc::new(InlineExecutionWorker)),
+        HandoffOutcome::CancelBeforeAttach,
+    )
+    .await;
+}
+
+enum HandoffOutcome {
+    Complete,
+    Recover,
+    CancelBeforeAttach,
+}
+
+async fn assert_workflow_handoff_result(state: AppState, outcome: HandoffOutcome) {
+    let worker_recovery = matches!(outcome, HandoffOutcome::Recover);
     state.seed_demo_agent().await.expect("seed demo agent");
     let app = build_router(state.clone());
     let specialist: Agent = request_json(
@@ -15853,6 +15869,39 @@ async fn assert_workflow_handoff_result(state: AppState, worker_recovery: bool) 
         json_request("POST", &assignment_path, assignment_input.clone()),
     )
     .await;
+    if matches!(outcome, HandoffOutcome::CancelBeforeAttach) {
+        // The run has ended but the specialist session has not closed yet.
+        let mut step = state
+            .workflow_step_for_handoff(handoff.id)
+            .await
+            .unwrap()
+            .unwrap();
+        step.status = "requires_action".into();
+        state.update_workflow_step_run(step.clone()).await.unwrap();
+        state
+            .update_workflow_run_status(
+                step.workflow_run_id,
+                "cancelled".into(),
+                None,
+                Some(Utc::now()),
+            )
+            .await
+            .unwrap();
+        let child = assignment.specialist_session_id;
+        let before = state.list_events(child).await.unwrap().len();
+        start_assigned_handoff_work(&state, &assignment, true)
+            .await
+            .unwrap();
+        assert_eq!(state.list_events(child).await.unwrap().len(), before);
+        assert!(
+            state
+                .list_session_loop_jobs_for_session(child)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        return;
+    }
     if let Some((assignment_id, session_id)) = recovered {
         assert_eq!(assignment.id, assignment_id);
         assert_eq!(assignment.specialist_session_id, session_id);
