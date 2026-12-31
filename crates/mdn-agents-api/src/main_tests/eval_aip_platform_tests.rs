@@ -4855,6 +4855,48 @@ async fn expected_source_server_and_ordinary_category_are_distinct() {
 }
 
 #[tokio::test]
+async fn marked_expected_category_preserves_the_input_label_for_the_judge() {
+    let _env = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let (probe, mock, id, server) = source_probe().await;
+    for (expected, sensitivity) in [
+        (json!({"classification":"invoice"}), Some("CONFIDENTIAL")),
+        (
+            json!({"classification":{"category":"invoice"}}),
+            Some("CONFIDENTIAL"),
+        ),
+        (json!({"classification":42}), Some("CONFIDENTIAL")),
+        (json!({"classification":"RESTRICTED"}), Some("RESTRICTED")),
+        (json!({"classification":{"sensitivity":"invoice"}}), None),
+        (json!({"data_classification":"invoice"}), None),
+    ] {
+        let dataset = probe.case_with_expected(
+            json!({"final_answer":"Answer","data_classification":{"sensitivity":"CONFIDENTIAL","compartments":["EU"]}}),
+            expected.clone(),
+            json!({"kind":"judge","judge_profile":"source-judge","mcp_server_id":id}),
+        ).await;
+        let run = eval_post(
+            &probe.app, &format!("/api/eval/datasets/{dataset}/runs"),
+            json!({"agent_id":probe.agent,"execution_mode":"trajectory_replay","judge_profile":"source-judge"}),
+        ).await;
+        let checks = std::mem::take(&mut *mock.clearance_requests.lock().await);
+        let calls = std::mem::take(&mut *probe.calls.lock().unwrap());
+        if let Some(level) = sensitivity {
+            assert_eq!(calls, ["judge-2"], "{expected}");
+            assert_eq!(checks.len(), 1);
+            assert_eq!(
+                checks[0]["classification"],
+                json!({"sensitivity":level,"compartments":["EU"]})
+            );
+        } else {
+            assert!(checks.is_empty() && calls.is_empty(), "{expected}");
+            let evidence = &run["details"]["cases"][0]["details"]["clearance_check"];
+            assert_eq!(evidence["error_code"], "INVALID_FOUNDRY_SOURCE");
+        }
+    }
+    server.abort();
+}
+
+#[tokio::test]
 async fn expected_source_second_check_error_names_both_types_and_preserves_status() {
     let _env = env_lock().lock().unwrap_or_else(|e| e.into_inner());
     let (probe, mock, id, server) = source_probe().await;
@@ -5819,6 +5861,8 @@ async fn exercise_proposal_model(mode: &'static str) {
             .await;
             add(input, "also-hidden").await;
         } else if word == "allowed-answer" {
+            post(&cases_url,json!({"input":input,"expected":{"contains":["allowed-invoice"],"classification":"invoice"},
+                "grading_policy":{"kind":"final_answer"}})).await;
             // A different type or label on the same server needs its own decision.
             let mut typed = input.clone();
             typed["target_type"] = json!("Delivery");
@@ -5952,6 +5996,7 @@ async fn exercise_proposal_model(mode: &'static str) {
             ] {
                 assert!(group.to_string().contains("ordinary-answer"));
                 assert!(group.to_string().contains("allowed-answer"));
+                assert!(group.to_string().contains("allowed-invoice"));
                 let reduced: Vec<_> = group
                     .as_array()
                     .unwrap()

@@ -3544,6 +3544,11 @@ async fn fleet_specialists_refuse_a_malformed_marked_category() {
 }
 
 #[tokio::test]
+async fn marked_expected_category_stays_out_of_fleet_checks() {
+    Box::pin(exercise_fleet_model_turns("suite_expected_category")).await;
+}
+
+#[tokio::test]
 async fn fleet_specialists_check_the_expected_source_before_a_turn() {
     Box::pin(exercise_fleet_model_turns("suite_expected")).await;
 }
@@ -3593,6 +3598,7 @@ async fn exercise_fleet_model_turns(mode: &str) {
         match mode {
             "suite_invoice" => input["classification"] = json!("invoice"),
             "suite_expected" => {}
+            "suite_expected_category" => policy["mcp_server_id"] = json!(server.id),
             "suite_confidential" => input["classification"] = json!("confidential"),
             "suite_object" => input["object"]["type"] = json!("Payroll"),
             "suite_marked_type" | "suite_join" => {
@@ -3613,15 +3619,20 @@ async fn exercise_fleet_model_turns(mode: &str) {
             "suite_changed" => change_after_analysis = Some(dataset.id),
             _ => unreachable!(),
         }
-        if mode == "suite_expected" {
+        if matches!(mode, "suite_expected" | "suite_expected_category") {
+            let expected = if mode == "suite_expected_category" {
+                json!({"classification":"invoice"})
+            } else {
+                json!({"mcp_server_id":server.id,"targetType":"Payroll",
+                    "classification":{"sensitivity":"RESTRICTED","compartments":["HR"]}})
+            };
             state
                 .create_eval_case(
                     dataset.id,
                     CreateEvalCase {
                         input,
                         grading_policy: policy,
-                        expected: Some(json!({"mcp_server_id":server.id,"targetType":"Payroll",
-                    "classification":{"sensitivity":"RESTRICTED","compartments":["HR"]}})),
+                        expected: Some(expected),
                     },
                 )
                 .await
@@ -3750,6 +3761,13 @@ async fn exercise_fleet_model_turns(mode: &str) {
             );
             if !matches!(mode, "suite_join" | "suite_expected") {
                 assert_eq!(checks[0]["classification"]["sensitivity"], "INTERNAL");
+            }
+            if mode == "suite_expected_category" {
+                assert!(
+                    checks
+                        .iter()
+                        .all(|args| !args.to_string().contains("invoice"))
+                );
             }
             let turns: Vec<_> = checks
                 .iter()
