@@ -28,6 +28,10 @@ A session with a creator is private to that operator. This rule also applies to 
 | `operator` and `viewer` | Can read it. Cannot continue it or run a tool in it |
 | `admin` | Full access |
 
+Artifact sync and discovery require permission to run the session and to use the Remote Computer. The session binding still applies. Running due steps requires permission to run the primary session. It activates only steps whose own session the caller can run.
+
+Session ownership follows semantic sources, objects and both ends of a link. On an object, a session ID takes precedence over team and project keys. A shared source can contain a session-specific object. The agent can use a session-owned source only in that session.
+
 A Foundry change wake is not limited to the creator, because a service sends it. The wake allow-list decides which subjects can send one, and the sender gets no other access to the session.
 
 A session without a creator is visible to every operator of its team. `GET /api/sessions?created_by=<subject>` filters the visible sessions. To create a session, a person must have access to the team and project of the agent.

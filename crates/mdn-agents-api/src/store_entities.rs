@@ -1067,11 +1067,20 @@ impl AppState {
         &self,
         principal: &Principal,
     ) -> Result<Vec<Session>, AppError> {
+        self.list_sessions_open_to(principal, Permission::SessionsRead)
+            .await
+    }
+
+    pub(crate) async fn list_sessions_open_to(
+        &self,
+        principal: &Principal,
+        permission: Permission,
+    ) -> Result<Vec<Session>, AppError> {
         let mut sessions = self.list_sessions().await?;
         if principal.roles.contains(&Role::Admin) {
             return Ok(sessions);
         }
-        sessions.retain(|session| session_open_to(principal, session, Permission::SessionsRead));
+        sessions.retain(|session| session_open_to(principal, session, permission));
         let agents_by_id: HashMap<Uuid, Agent> = self
             .list_agents()
             .await?

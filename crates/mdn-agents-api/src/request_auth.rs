@@ -135,15 +135,6 @@ pub(crate) async fn visible_work_items_for_principal(
     Ok(visible)
 }
 
-async fn session_scope(state: &AppState, session_id: Uuid) -> Result<ResourceScope, AppError> {
-    let session = state.get_session(session_id).await?;
-    let agent = state.get_agent(session.agent_id).await?;
-    Ok(ResourceScope::TeamProject {
-        team_id: agent.team_id,
-        project_id: agent.project_id,
-    })
-}
-
 async fn team_scope(state: &AppState, team_id: Uuid) -> Result<ResourceScope, AppError> {
     state.get_team(team_id).await?;
     Ok(ResourceScope::TeamProject {
@@ -234,14 +225,14 @@ pub(crate) async fn semantic_scopes_scope(
     state: &AppState,
     scopes: &serde_json::Value,
 ) -> Result<ResourceScope, AppError> {
+    if let Some(session_id) = uuid_from_semantic_scope(scopes, "session_id") {
+        return Ok(ResourceScope::Session(session_id));
+    }
     if let Some(project_id) = uuid_from_semantic_scope(scopes, "project_id") {
         return project_scope(state, project_id).await;
     }
     if let Some(team_id) = uuid_from_semantic_scope(scopes, "team_id") {
         return team_scope(state, team_id).await;
-    }
-    if let Some(session_id) = uuid_from_semantic_scope(scopes, "session_id") {
-        return session_scope(state, session_id).await;
     }
     if let Some(agent_id) = uuid_from_semantic_scope(scopes, "agent_id") {
         let agent = state.get_agent(agent_id).await?;
@@ -310,7 +301,7 @@ async fn semantic_source_scope(
                 project_id: agent.project_id,
             })
         }
-        "session" => session_scope(state, owner_id).await,
+        "session" => Ok(ResourceScope::Session(owner_id)),
         "work_item" => {
             let work_item = state.get_work_item(owner_id).await?;
             Ok(ResourceScope::TeamProject {
@@ -342,29 +333,10 @@ pub(crate) async fn semantic_object_scope(
     state: &AppState,
     object: &SemanticObject,
 ) -> Result<ResourceScope, AppError> {
-    if let Some(source_id) = object.source_id {
-        let source = match state.get_semantic_source(source_id).await {
-            Ok(source) => source,
-            Err(error) if error.status == axum::http::StatusCode::NOT_FOUND => {
-                return Ok(ResourceScope::ScopedUnknown);
-            }
-            Err(error) => return Err(error),
-        };
-        let scope = semantic_source_scope(state, &source, None).await?;
-        if !matches!(scope, ResourceScope::Tenant) {
-            return Ok(scope);
-        }
-    }
-    match semantic_scopes_scope(state, &object.semantic_scopes).await {
-        Ok(scope) => Ok(scope),
-        Err(error) if error.status == axum::http::StatusCode::NOT_FOUND => {
-            Ok(ResourceScope::ScopedUnknown)
-        }
-        Err(error) => Err(error),
-    }
+    semantic_object_scope_with_source_scopes(state, object, &HashMap::new()).await
 }
 
-pub(crate) async fn semantic_object_scope_with_source_scopes(
+async fn semantic_object_scope_with_source_scopes(
     state: &AppState,
     object: &SemanticObject,
     source_scopes: &HashMap<Uuid, ResourceScope>,
@@ -381,7 +353,31 @@ pub(crate) async fn semantic_object_scope_with_source_scopes(
             },
         };
         if !matches!(scope, ResourceScope::Tenant) {
-            return Ok(scope);
+            let Some(session_id) = uuid_from_semantic_scope(&object.semantic_scopes, "session_id")
+            else {
+                return Ok(scope);
+            };
+            // A session can narrow its source, but cannot move an object out of that source.
+            let session = match state.get_session(session_id).await {
+                Ok(session) => session,
+                Err(error) if error.status == axum::http::StatusCode::NOT_FOUND => {
+                    return Ok(ResourceScope::ScopedUnknown);
+                }
+                Err(error) => return Err(error),
+            };
+            let agent = state.get_agent(session.agent_id).await?;
+            return Ok(
+                if resource_scope_visible_to_session_agent(
+                    &scope,
+                    session_id,
+                    agent.team_id,
+                    agent.project_id,
+                ) {
+                    ResourceScope::Session(session_id)
+                } else {
+                    ResourceScope::ScopedUnknown
+                },
+            );
         }
     }
     match semantic_scopes_scope(state, &object.semantic_scopes).await {
@@ -631,7 +627,7 @@ async fn semantic_link_endpoint_resource_scope(
             })
         }
         "project" => project_scope(state, resource_id).await,
-        "session" => session_scope(state, resource_id).await,
+        "session" => Ok(ResourceScope::Session(resource_id)),
         "work_item" => {
             let work_item = state.get_work_item(resource_id).await?;
             Ok(ResourceScope::TeamProject {
@@ -744,7 +740,14 @@ pub(crate) async fn visible_semantic_objects_for_principal(
     state: &AppState,
     principal: &Principal,
 ) -> Result<Vec<SemanticObject>, AppError> {
-    let objects = state.list_semantic_objects().await?;
+    filter_visible_semantic_objects(state, principal, state.list_semantic_objects().await?).await
+}
+
+pub(crate) async fn filter_visible_semantic_objects(
+    state: &AppState,
+    principal: &Principal,
+    objects: Vec<SemanticObject>,
+) -> Result<Vec<SemanticObject>, AppError> {
     if principal.roles.contains(&Role::Admin) {
         return Ok(objects);
     }
@@ -1039,33 +1042,7 @@ async fn resource_scope(
             let object = state.get_semantic_object(resource_id).await?;
             semantic_object_scope(state, &object).await
         }
-        "semantic_link" => {
-            let link = state.get_semantic_link(resource_id).await?;
-            let from_scope =
-                semantic_link_endpoint_scope(state, &link.from_entity_type, &link.from_entity_id)
-                    .await?;
-            let to_scope =
-                semantic_link_endpoint_scope(state, &link.to_entity_type, &link.to_entity_id)
-                    .await?;
-            match (from_scope, to_scope) {
-                (ResourceScope::ScopedUnknown, _) | (_, ResourceScope::ScopedUnknown) => {
-                    Ok(ResourceScope::ScopedUnknown)
-                }
-                (ResourceScope::Tenant, scope) | (scope, ResourceScope::Tenant) => Ok(scope),
-                (ResourceScope::Session(session_id), _) => Ok(ResourceScope::Session(session_id)),
-                (scope, ResourceScope::Session(_)) => Ok(scope),
-                (
-                    ResourceScope::TeamProject {
-                        team_id,
-                        project_id,
-                    },
-                    _,
-                ) => Ok(ResourceScope::TeamProject {
-                    team_id,
-                    project_id,
-                }),
-            }
-        }
+        // enforce_resource_scope checks both endpoints of a semantic link separately.
         "agent_release" => {
             let release = state
                 .list_all_agent_releases()

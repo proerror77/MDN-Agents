@@ -127,13 +127,18 @@ async fn authorized_workflow_session_ids(
     run: &WorkflowRun,
 ) -> Result<(Principal, HashSet<Uuid>), AppError> {
     let principal = authorize_collection_request(state, headers, permission, "session").await?;
-    let visible_session_ids = visible_session_ids_for_principal(state, &principal).await?;
-    if !visible_session_ids.contains(&run.primary_session_id) {
+    let session_ids: HashSet<_> = state
+        .list_sessions_open_to(&principal, permission)
+        .await?
+        .into_iter()
+        .map(|session| session.id)
+        .collect();
+    if !session_ids.contains(&run.primary_session_id) {
         return Err(AppError::forbidden(
             "principal has no membership for the workflow primary session",
         ));
     }
-    Ok((principal, visible_session_ids))
+    Ok((principal, session_ids))
 }
 
 pub(crate) async fn worker_get_task_board(
@@ -1318,11 +1323,11 @@ async fn run_due_workflow_steps(
 ) -> Result<Json<WorkflowScheduledStepActivationRun>, AppError> {
     let _ = input;
     let run = state.get_workflow_run(id).await?;
-    let (_, visible_session_ids) =
+    let (_, runnable_session_ids) =
         authorized_workflow_session_ids(&state, &headers, Permission::SessionsRun, &run).await?;
     let checked_at = Utc::now();
     Ok(Json(
-        activate_due_workflow_steps_for_run(&state, &run, checked_at, Some(&visible_session_ids))
+        activate_due_workflow_steps_for_run(&state, &run, checked_at, Some(&runnable_session_ids))
             .await?,
     ))
 }

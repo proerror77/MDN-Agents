@@ -222,7 +222,7 @@ async fn list_semantic_source_objects(
     Path(id): Path<Uuid>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<SemanticObject>>, AppError> {
-    authorize_request(
+    let principal = crate::authorized_resource_principal(
         &state,
         &headers,
         Permission::AgentsRead,
@@ -230,7 +230,10 @@ async fn list_semantic_source_objects(
         Some(id),
     )
     .await?;
-    Ok(Json(state.list_semantic_objects_for_source(id).await?))
+    let objects = state.list_semantic_objects_for_source(id).await?;
+    Ok(Json(
+        crate::filter_visible_semantic_objects(&state, &principal, objects).await?,
+    ))
 }
 
 async fn sync_semantic_source_from_foundry_handler(
