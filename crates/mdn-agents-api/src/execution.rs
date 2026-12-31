@@ -1346,14 +1346,18 @@ async fn execute_approved_mcp_call(
             session_id: Some(approval.session_id),
             tool_call_id: Some(tool_call.id),
         };
-        let prepared = prepare_streamable_http_mcp_call(
+        let prepared = match prepare_streamable_http_mcp_call(
             server_cfg,
             &request.tool,
             &request.args,
             bearer_token,
             &trace,
         )
-        .await?;
+        .await
+        {
+            Ok(prepared) => prepared,
+            Err(error) => return Err(clearance.admit_error(state, error).await),
+        };
         if let Err(err) = commit.begin().await {
             teardown_prepared_streamable_http_mcp_call(prepared, bearer_token, &trace).await;
             return Err(err);

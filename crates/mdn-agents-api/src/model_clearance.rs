@@ -87,7 +87,7 @@ impl AppError {
         let retryable = self
             .structured_details
             .take()
-            .and_then(|details| details.get("retryable").cloned());
+            .and_then(|details| details.get("retryable")?.as_bool());
         self.message = message;
         self.structured_details = Some(json!({ "classification": label, "retryable": retryable }));
         self
@@ -180,39 +180,49 @@ impl ModelClearance {
         }
     }
 
-    /// Lets a result, or the text of an error, enter the session if the clearance covers its label.
+    async fn withheld_reason(
+        &self,
+        state: &AppState,
+        label: Option<&Classification>,
+    ) -> Option<String> {
+        let check = self.0.as_ref()?;
+        let (code, reason) = check.objection(label)?;
+        check.record(state, code, &reason, label).await;
+        (check.mode == OagMode::Strict).then_some(reason)
+    }
+
+    /// An error can arrive during initialization, before a tool request is sent.
+    pub(crate) async fn admit_error(&self, state: &AppState, error: AppError) -> AppError {
+        match self
+            .withheld_reason(state, error.classification().as_ref())
+            .await
+        {
+            Some(reason) => error.with_withheld_text(format!(
+                "MCP call failed, and the text of the error is withheld: {reason}"
+            )),
+            None => error,
+        }
+    }
+
     pub(crate) async fn admit(
         self,
         state: &AppState,
         response: Result<McpCallResponse, AppError>,
     ) -> Result<McpCallResponse, AppError> {
-        let Some(check) = self.0 else {
-            return response;
+        let mut response = match response {
+            Ok(response) => response,
+            Err(error) => return Err(self.admit_error(state, error).await),
         };
-        let label = match &response {
-            Ok(response) => response.classification.clone(),
-            Err(error) => error.classification(),
-        };
-        let Some((code, reason)) = check.objection(label.as_ref()) else {
-            return response;
-        };
-        check.record(state, code, &reason, label.as_ref()).await;
-        if check.mode == OagMode::Audit {
-            return response;
+        if let Some(reason) = self
+            .withheld_reason(state, response.classification.as_ref())
+            .await
+        {
+            response.result = Value::Null;
+            response.withheld = Some(format!(
+                "The call ran, but its result is withheld: {reason}"
+            ));
         }
-        match response {
-            Ok(response) => Ok(McpCallResponse {
-                result: Value::Null,
-                withheld: Some(format!(
-                    "The call ran, but its result is withheld: {reason}"
-                )),
-                ..response
-            }),
-            Err(error) => Err(error.with_withheld_text(format!(
-                "MCP tool {} failed, and the text of the error is withheld: {reason}",
-                check.tool
-            ))),
-        }
+        Ok(response)
     }
 }
 
@@ -289,15 +299,23 @@ async fn foundry_clearance(
 ) -> Result<Classification, AppError> {
     let decision = check_foundry_model_clearance(state, server_id, provider, model, None, None)
         .await
-        .map_err(|mut error| {
-            error.message = format!("the model clearance check failed: {}", error.message);
-            error
+        .map_err(|error| {
+            // The clearance check is itself a Foundry call. Its error has no trusted clearance.
+            let error = error.with_withheld_text("Foundry model clearance check failed".into());
+            if error.status == axum::http::StatusCode::FORBIDDEN {
+                error.with_known_execution_outcome()
+            } else {
+                error
+            }
         })?;
+    // Agents runs the model itself. Foundry's driver support is independent of clearance.
     decision.raw_response["clearedModels"]
         .as_array()
+        .filter(|_| decision.cleared)
         .into_iter()
         .flatten()
         .find(|entry| entry["provider"] == provider && entry["model"] == model)
+        .filter(|entry| entry["clearance"].is_object())
         .and_then(|entry| Classification::deserialize(&entry["clearance"]).ok())
         .ok_or_else(|| {
             AppError::forbidden(format!(

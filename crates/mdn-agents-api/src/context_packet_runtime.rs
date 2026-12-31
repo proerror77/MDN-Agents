@@ -2780,14 +2780,18 @@ impl ToolExecutor for McpCallTool {
                 session_id: Some(input.session_id),
                 tool_call_id: Some(tool_call.id),
             };
-            let prepared = prepare_streamable_http_mcp_call(
+            let prepared = match prepare_streamable_http_mcp_call(
                 server_cfg,
                 &request.tool,
                 &request.args,
                 bearer_token,
                 &trace,
             )
-            .await?;
+            .await
+            {
+                Ok(prepared) => prepared,
+                Err(error) => return Err(clearance.admit_error(state, error).await),
+            };
             let response =
                 execute_prepared_streamable_http_mcp_call(prepared, bearer_token, &trace).await;
             let response = clearance.admit(state, response).await?;

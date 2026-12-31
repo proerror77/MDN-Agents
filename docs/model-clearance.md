@@ -28,7 +28,7 @@ A tool result has these fields in each mode:
 - `result`: the data, or `null` if it is withheld.
 - `withheld`: the reason. This field exists only if the data is withheld.
 
-A withheld error keeps its status, code and retry information. A withheld read does not count as the read that must come before an action.
+A withheld error keeps its status, code and retry information. Errors during the clearance check never copy server text to the session or audit. A refused permission ends an approved call. A withheld read does not count as the read that must come before an action.
 
 ## Before you use `strict`
 
@@ -42,6 +42,8 @@ A withheld error keeps its status, code and retry information. A withheld read d
 An older MDN-Agents refuses a policy with `model_clearance`. Before a rollback, activate a policy without this field.
 
 ## Limits
+
+- The check runs when a result arrives. A later policy change or clearance revocation does not recheck stored results before another turn.
 
 - Foundry does not label the results of actions, tasks and workflow history. In `strict` mode the agent learns only that such a call ran.
 - A transport error has no label, so `strict` withholds its text.
