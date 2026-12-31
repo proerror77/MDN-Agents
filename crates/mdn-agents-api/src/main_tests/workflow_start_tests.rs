@@ -154,6 +154,74 @@ async fn assert_replay(state: &AppState) {
     }
 }
 
+#[tokio::test]
+async fn keyed_inputs_distinguish_adjacent_large_integers() {
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    let app = build_router(state.clone());
+    let mut body = definition(&app, &create_agent(&app, json!({})).await, json!({})).await;
+    for (key, sign) in [("large", 1_i64), ("negative", -1_i64)] {
+        body["input_payload"] = json!({"items": [{"id": sign * 9_007_199_254_740_992_i64}]});
+        let (status, first) = keyed(&app, &body, key).await;
+        assert_eq!(status, StatusCode::OK, "{first}");
+        let before = counts(&state, id(&first["id"])).await;
+        body["input_payload"]["items"][0]["id"] = json!(sign * 9_007_199_254_740_993_i64);
+        let (status, error) = keyed(&app, &body, key).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{error}");
+        assert_eq!(error["code"], "idempotency_key_reused");
+        assert_eq!(counts(&state, id(&first["id"])).await, before);
+    }
+}
+
+#[tokio::test]
+async fn replay_requires_scope_on_the_original_agent_after_a_default_change() {
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    let app = build_router(state.clone());
+    let (base, team) = team_for_alice(&app).await;
+    let original = create_agent(&app, json!({"team_id":team["id"]})).await;
+    let body = definition(&app, &original, json!({})).await;
+    let first = created(
+        &app,
+        RUNS,
+        body.clone(),
+        &[ALICE[0], ALICE[1], (KEY, "move")],
+    )
+    .await;
+    let run = id(&first["id"]);
+    let (_, new_team) = team_for_alice(&app).await;
+    let other = create_agent(&app, json!({"team_id":new_team["id"]})).await;
+    let (status, updated) = send(
+        &app,
+        "PATCH",
+        &format!(
+            "/api/workflow-definitions/{}",
+            id(&body["workflow_definition_id"])
+        ),
+        json!({"default_agent_id":other["id"]}),
+        ADMIN,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(keyed(&app, &body, "move").await.1["id"], first["id"]);
+    let org = Uuid::parse_str(base.rsplit('/').next().unwrap()).unwrap();
+    let membership = state
+        .list_memberships(org)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|m| m.user_id == "alice")
+        .unwrap();
+    state.delete_membership(membership.id).await.unwrap();
+    let path = format!("{RUNS}/{run}");
+    assert_eq!(
+        send(&app, "GET", &path, Value::Null, ALICE).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(keyed(&app, &body, "new").await.0, StatusCode::OK);
+    let before = counts(&state, run).await;
+    assert_eq!(keyed(&app, &body, "move").await.0, StatusCode::FORBIDDEN);
+    assert_eq!(counts(&state, run).await, before);
+}
+
 async fn assert_concurrent_starts(state: &AppState) {
     let app = build_router(state.clone());
     let agent = create_agent(&app, json!({})).await;
@@ -202,6 +270,55 @@ async fn assert_failed_start(state: &AppState) {
     assert_eq!(replay["id"], json!(run.id));
     assert_eq!(replay["status"], "failed");
     assert_eq!(counts(state, run.id).await, before);
+}
+
+async fn assert_interrupted_initialization_cleanup(state: &AppState) {
+    let app = build_router(state.clone());
+    let body = definition(&app, &create_agent(&app, json!({})).await, json!({})).await;
+    let key = Uuid::new_v4().to_string();
+    let first = keyed(&app, &body, &key).await.1;
+    let run = id(&first["id"]);
+    let session = id(&first["primary_session_id"]);
+    // The process stopped just after the conditional failure write.
+    state
+        .update_workflow_run_status(run, "initializing".into(), None, None)
+        .await
+        .unwrap();
+    state
+        .finish_workflow_initialization(run, "failed")
+        .await
+        .unwrap()
+        .unwrap();
+    let (one, two) = tokio::join!(keyed(&app, &body, &key), keyed(&app, &body, &key));
+    for (status, replay) in [one, two] {
+        assert_eq!(status, StatusCode::OK, "{replay}");
+        assert_eq!(replay["id"], first["id"]);
+        assert_eq!(replay["status"], "failed");
+    }
+    assert_eq!(
+        state.get_session(session).await.unwrap().status,
+        SessionStatus::Failed
+    );
+    let grants = state.list_task_grants_for_workflow_run(run).await.unwrap();
+    assert!(!grants.is_empty() && grants.iter().all(|g| g.status == "cancelled"));
+    let logs = state.list_audit_logs(Some(session)).await.unwrap();
+    assert_eq!(
+        logs.iter()
+            .filter(|a| a.action == "workflow_run.initialization_failed")
+            .count(),
+        1
+    );
+    let before = counts(state, run).await;
+    assert_eq!(keyed(&app, &body, &key).await.1["status"], "failed");
+    assert_eq!(counts(state, run).await, before);
+}
+
+#[tokio::test]
+async fn retry_finishes_interrupted_initialization_cleanup_once() {
+    assert_interrupted_initialization_cleanup(&test_state_with_worker(Arc::new(
+        InlineExecutionWorker,
+    )))
+    .await;
 }
 
 async fn assert_stale_initialization(state: &AppState) {
@@ -296,6 +413,7 @@ async fn postgres_keyed_workflow_starts() {
     assert_concurrent_starts(&state).await;
     assert_failed_start(&state).await;
     assert_stale_initialization(&state).await;
+    assert_interrupted_initialization_cleanup(&state).await;
 }
 
 const SERVICE: &str = "workflow-start-test";
