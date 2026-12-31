@@ -17,7 +17,7 @@ pub(super) async fn postgres_workflow_store_state() -> AppState {
     state
 }
 
-fn postgres_workflow_run(
+pub(super) fn postgres_workflow_run(
     workflow_definition_id: Uuid,
     primary_session_id: Uuid,
     status: &str,
@@ -50,7 +50,7 @@ fn postgres_workflow_run(
     }
 }
 
-fn postgres_workflow_step(
+pub(super) fn postgres_workflow_step(
     workflow_run_id: Uuid,
     step_key: &str,
     now: DateTime<Utc>,

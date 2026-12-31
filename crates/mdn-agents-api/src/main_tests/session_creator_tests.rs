@@ -497,3 +497,270 @@ async fn a_semantic_link_checks_the_session_at_either_end() {
         check_private_record(&app, "/api/semantic-links", &link["id"]).await;
     }
 }
+
+// Axum exposes no route iterator. Exercise every literal handler route with GET,
+// including routes added after this test. POST-only routes return 405.
+fn handler_paths() -> std::collections::BTreeSet<String> {
+    let mut paths = std::collections::BTreeSet::new();
+    let handlers = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/handlers");
+    for entry in fs::read_dir(handlers).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_none_or(|ext| ext != "rs") {
+            continue;
+        }
+        let source = fs::read_to_string(path).unwrap();
+        for route in source.split(".route(").skip(1) {
+            let literal = route.trim_start().strip_prefix('"').expect("literal route");
+            paths.insert(literal.split_once('"').unwrap().0.to_owned());
+        }
+    }
+    assert!(paths.contains("/api/sessions/{id}/events"));
+    paths
+}
+
+#[tokio::test]
+async fn private_session_content_stays_out_of_other_team_operators_get_responses() {
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    let app = build_router(state.clone());
+    let (base, team) = team_for_alice(&app).await;
+    created(
+        &app,
+        &format!("{base}/memberships"),
+        json!({
+            "user_id": "bob", "team_id": team["id"], "role": "operator"
+        }),
+        ADMIN,
+    )
+    .await;
+    let agent = create_agent(
+        &app,
+        json!({
+            "team_id":team["id"], "agent_role":"manager", "kind":"manager"
+        }),
+    )
+    .await;
+    let private = created(
+        &app,
+        "/api/sessions",
+        json!({
+            "agent_id":agent["id"], "title":"marker-private-session"
+        }),
+        ALICE,
+    )
+    .await;
+    let session_id = Uuid::parse_str(private["id"].as_str().unwrap()).unwrap();
+    let session = state.get_session(session_id).await.unwrap();
+    let manager = state.get_agent(session.agent_id).await.unwrap();
+    let shared = state
+        .create_session(CreateSession {
+            agent_id: manager.id,
+            environment_id: None,
+            title: "Team session".into(),
+            message: None,
+        })
+        .await
+        .unwrap();
+    assert!(can_read(&app, &json!(shared.id), BOB).await);
+    assert!(!can_read(&app, &private["id"], BOB).await);
+    let work = created(
+        &app,
+        "/api/work-items",
+        json!({
+            "team_id":team["id"], "title":"Team work"
+        }),
+        ADMIN,
+    )
+    .await;
+    let work_id = Uuid::parse_str(work["id"].as_str().unwrap()).unwrap();
+    let plan = created(
+        &app,
+        &format!("/api/sessions/{session_id}/manager-plans"),
+        json!({
+            "work_item_id":work_id, "task_intake":{"goal":"marker-private-plan"},
+            "decomposition":{}, "specialist_selection":{}, "risk_classification":"low",
+            "review":{"notes":"marker-private-activity"}
+        }),
+        ALICE,
+    )
+    .await;
+    let event = state
+        .append_event(
+            "user",
+            None,
+            session_id,
+            "user.message",
+            json!({"message":"marker-private-event"}),
+        )
+        .await
+        .unwrap();
+    let tool = state
+        .insert_tool_call(ToolCall {
+            id: Uuid::new_v4(),
+            session_id,
+            event_id: Some(event.id),
+            tool_name: "file.read".into(),
+            args: json!({}),
+            task_grant_id: None,
+            normalized_args_hash: None,
+            target_binding: json!({}),
+            status: "completed".into(),
+            risk_level: "low".into(),
+            policy_decision: json!({}),
+            result: Some(json!({"text":"marker-private-tool"})),
+            error: None,
+            started_at: None,
+            completed_at: None,
+            created_at: Utc::now(),
+        })
+        .await
+        .unwrap();
+    let artifact = state
+        .insert_artifact(Artifact {
+            id: Uuid::new_v4(),
+            session_id,
+            artifact_type: "text".into(),
+            name: "marker-private-artifact".into(),
+            content: json!({}),
+            path: None,
+            created_at: Utc::now(),
+        })
+        .await
+        .unwrap();
+    let mut candidate = memory_candidate_from_artifact(&session, &manager, &artifact);
+    candidate.title = "marker-private-candidate".into();
+    let candidate = state
+        .create_memory_writeback_candidate(candidate)
+        .await
+        .unwrap();
+    let object = created(
+        &app,
+        "/api/semantic-objects",
+        json!({
+            "object_type":"memory","object_key":"mixed","source_uri":"memory://review",
+            "title":"marker-private-object","summary":"Review",
+            "semantic_scopes":{"session_id":session_id, "domain_scope":"marker-private-partition"},
+            "content":{"related_session_id":shared.id}
+        }),
+        ADMIN,
+    )
+    .await;
+    // Old inbox entries identify the step, without an explicit session field.
+    let run = state
+        .create_workflow_run(workflow_store_postgres_tests::postgres_workflow_run(
+            Uuid::new_v4(),
+            shared.id,
+            "running",
+            Utc::now(),
+        ))
+        .await
+        .unwrap();
+    let mut step =
+        workflow_store_postgres_tests::postgres_workflow_step(run.id, "review", Utc::now());
+    step.session_id = Some(session_id);
+    let step = state.create_workflow_step_run(step).await.unwrap();
+    state.append_work_item_activity_entry(work_id,"agent_inbox.claimed",None,
+        Some("workflow_step_run"),Some(step.id),"Claimed step".into(),
+        json!({"workflow_run_id":run.id,"workflow_step_run_id":step.id,"worker_id":"marker-private-claim"})
+    ).await.unwrap();
+
+    let partition = "/api/memory-governance/partitions?partition_key=domain%3Dmarker-private-partition%7Cworkflow%3Dunspecified%7Cmemory%3Dunspecified";
+    for (path, marker) in [
+        (format!("/api/sessions/{session_id}"), "session"),
+        (format!("/api/sessions/{session_id}/events"), "event"),
+        (format!("/api/sessions/{session_id}/tool-calls"), "tool"),
+        (format!("/api/sessions/{session_id}/artifacts"), "artifact"),
+        (format!("/api/work-items/{work_id}/manager-plans"), "plan"),
+        (format!("/api/work-items/{work_id}/activity"), "activity"),
+        (format!("/api/work-items/{work_id}/activity"), "claim"),
+        ("/api/memory-governance/writebacks".to_owned(), "candidate"),
+        (partition.to_owned(), "object"),
+    ] {
+        let (status, body) = send(&app, "GET", &path, Value::Null, ALICE).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {body}");
+        assert!(
+            body.to_string()
+                .contains(&format!("marker-private-{marker}")),
+            "{path}: {body}"
+        );
+    }
+    let thread = state.list_session_threads(Some(session_id)).await.unwrap();
+    let mut failures = Vec::new();
+    for route in handler_paths() {
+        let resource = route.split('/').nth(2).unwrap_or_default();
+        let id = match resource {
+            "organizations" => base.rsplit('/').next().unwrap().to_owned(),
+            "teams" => team["id"].as_str().unwrap().to_owned(),
+            "agents" => manager.id.to_string(),
+            "session-threads" => thread[0].id.to_string(),
+            "manager-plans" => plan["id"].as_str().unwrap().to_owned(),
+            "work-items" => work_id.to_string(),
+            "semantic-objects" => object["id"].as_str().unwrap().to_owned(),
+            "memory-writeback-candidates" => candidate.id.to_string(),
+            "tool-calls" => tool.id.to_string(),
+            "artifacts" => artifact.id.to_string(),
+            "events" => event.id.to_string(),
+            "workflow-runs" => run.id.to_string(),
+            _ => session_id.to_string(),
+        };
+        let mut path = route
+            .replace("{id}", &id)
+            .replace("{team_id}", team["id"].as_str().unwrap())
+            .replace("{server_id}", &id)
+            .replace("{reservation_id}", &id)
+            .replace("{trace_key}", &id)
+            .replace("{version}", "1");
+        assert!(!path.contains('{'), "add a fixture for {route}");
+        match route.as_str() {
+            "/api/memory-governance/partitions" => path = partition.to_owned(),
+            "/api/semantic-search" => path.push_str("?q=Review"),
+            _ => {}
+        }
+        let response = app
+            .clone()
+            .oneshot(json_request_with_headers("GET", &path, Value::Null, BOB))
+            .await
+            .unwrap();
+        let status = response.status();
+        if route.ends_with("/stream") {
+            assert_eq!(status, StatusCode::FORBIDDEN, "{route}");
+        }
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        if text.contains("marker-private-") {
+            failures.push(route.clone());
+        }
+        if route == "/api/work-items/{id}/activity" {
+            assert!(text.contains("work_item.created"), "keep public activity");
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "private session material on {failures:?}"
+    );
+}
+
+#[tokio::test]
+async fn memory_governance_requires_every_referenced_session() {
+    let app = test_app().await;
+    let (private, _, _) = session_records(&app).await;
+    let id = Uuid::parse_str(private["id"].as_str().unwrap()).unwrap();
+    let shared = Uuid::new_v4();
+    let mut object: SemanticObject = serde_json::from_value(created(&app, "/api/semantic-objects",
+        json!({"object_type":"memory","object_key":"scope-only","title":"Scoped","summary":"Note",
+        "source_uri":"memory://scope","semantic_scopes":{"session_id":id}}),ADMIN).await).unwrap();
+    let both = [id, shared].into_iter().collect();
+    let one = [shared].into_iter().collect();
+    assert!(semantic_object_visible_to_sessions(&object, &both));
+    object.content = json!({"source_session_id":shared});
+    assert!(!semantic_object_visible_to_sessions(&object, &one));
+    object.semantic_scopes = json!({});
+    object.provenance = json!({"origin":{"session_id":id}});
+    assert!(semantic_object_visible_to_sessions(&object, &both));
+    assert!(!semantic_object_visible_to_sessions(&object, &one));
+    object.provenance = json!({});
+    object.source_uri = Some(format!("session://{id}/review"));
+    assert!(!semantic_object_visible_to_sessions(&object, &one));
+    object.source_uri = None;
+    object.content = json!({});
+    assert!(!semantic_object_visible_to_sessions(&object, &both));
+}
