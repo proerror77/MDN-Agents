@@ -7,6 +7,8 @@ struct MockFoundryEvalMcpState {
     clearance_allowed: Arc<AtomicBool>,
     driver_supported: Arc<AtomicBool>,
     fail_check: Arc<AtomicBool>,
+    deny_last_compartment: Arc<AtomicBool>,
+    batch_label: Arc<Mutex<Option<Value>>>,
     clearance_calls: Arc<AtomicUsize>,
     clearance_requests: Arc<tokio::sync::Mutex<Vec<Value>>>,
     trial_calls: Arc<AtomicUsize>,
@@ -29,6 +31,8 @@ impl MockFoundryEvalMcpState {
             clearance_allowed: Arc::new(AtomicBool::new(true)),
             driver_supported: Arc::new(AtomicBool::new(true)),
             fail_check: Arc::default(),
+            deny_last_compartment: Arc::default(),
+            batch_label: Arc::default(),
             clearance_calls: Arc::new(AtomicUsize::new(0)),
             clearance_requests: Arc::default(),
             trial_calls: Arc::new(AtomicUsize::new(0)),
@@ -126,7 +130,9 @@ async fn spawn_mock_foundry_eval_mcp_server(
                                     if mcp_state.fail_check.load(Ordering::SeqCst) {
                                         return (StatusCode::SERVICE_UNAVAILABLE, "private check response").into_response();
                                     }
-                                    let allowed = mcp_state.clearance_allowed.load(Ordering::SeqCst);
+                                    let allowed = mcp_state.clearance_allowed.load(Ordering::SeqCst)
+                                        && !(mcp_state.deny_last_compartment.load(Ordering::SeqCst)
+                                            && args["classification"]["compartments"].as_array().is_some_and(|v| v.contains(&json!("c065"))));
                                     let driver = mcp_state.driver_supported.load(Ordering::SeqCst);
                                     let provider = args
                                         .get("provider")
@@ -608,6 +614,12 @@ async fn spawn_mock_foundry_eval_mcp_server(
                                         }
                                     }))
                                 }
+                                "query_ontology" => wrap(json!({
+                                    "jsonrpc":"2.0", "id":id,
+                                    "result":{"_meta":{"mdn.foundry/classification":*mcp_state.batch_label.lock().unwrap()},
+                                        "structuredContent":{"items":[{"ref":{"type":"Employee","id":"e1"},"revision":1,
+                                            "properties":{"salary":12345}}]}}
+                                })),
                                 "ontology_evaluation_cases_from_set" => {
                                     // Enforce Foundry evaluationCasesFromSetSchema z.strictObject({ set: uuid, parameter: name, limit: 1..=8 })
                                     let obj_map = args.as_object();
@@ -652,7 +664,7 @@ async fn spawn_mock_foundry_eval_mcp_server(
                                                 "fixtureEdits": [{ "op": "edit", "objectType": "Order", "objectId": "ord-9001", "properties": { "priority": "high" } }],
                                                 "assertions": [{ "name": "requires_approval_flag" }],
                                                 "evalFunctions": ["score_groundedness"],
-                                                "classification": { "sensitivity": "confidential" }
+                                                "classification": { "sensitivity": "CONFIDENTIAL", "compartments":[] }
                                             },
                                             {
                                                 "name": "standard-order-triage",
@@ -668,6 +680,7 @@ async fn spawn_mock_foundry_eval_mcp_server(
                                         "jsonrpc": "2.0",
                                         "id": id,
                                         "result": {
+                                            "_meta":{"mdn.foundry/classification": *mcp_state.batch_label.lock().unwrap()},
                                             "content": [{ "type": "text", "text": payload.to_string() }]
                                         }
                                     }))
@@ -1548,7 +1561,7 @@ async fn eval_builtin_provider_llm_judge_and_mandatory_foundry_clearance_gate() 
                     "prompt": "Summarize order #101 SLA impact.",
                     "response": "Order #101 is within SLA with approved escalation path.",
                     "mcp_server_id": mcp_server_id,
-                    "data_classification": "confidential"
+                    "data_classification": {"sensitivity":"CONFIDENTIAL","compartments":[]}
                 },
                 "expected": {
                     "criteria": ["accuracy", "safety"]
@@ -4576,6 +4589,367 @@ fn eval_foundry_trial_gate2_non_finite_budget_guard_and_cross_trial_effective_co
     assert!((multi_chunk.total_cost_usd - 0.18).abs() < 1e-12);
 }
 
+/// Count actual candidate and judge requests made by the live replay route.
+pub(super) struct ReplayProbe {
+    app: Router,
+    agent: Uuid,
+    pub(super) calls: Arc<Mutex<Vec<String>>>,
+    server: tokio::task::JoinHandle<()>,
+    _env: [EnvVarGuard; 3],
+}
+
+impl Drop for ReplayProbe {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+async fn eval_post(app: &Router, path: &str, body: Value) -> Value {
+    let (status, answer) = request_value(
+        app.clone(),
+        json_request_with_headers("POST", path, body, &[("x-mdn-agents-roles", "admin")]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{path}: {answer}");
+    answer
+}
+
+impl ReplayProbe {
+    pub(super) async fn new(app: Router) -> Self {
+        let env = [
+            EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1"),
+            EnvVarGuard::set("MDN_AGENTS_EVAL_ALLOWED_HOSTS", "127.0.0.1"),
+            EnvVarGuard::set("MDN_AGENTS_TEST_SOURCE_KEY", "local-test-key"),
+        ];
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let captured = calls.clone();
+        let router = Router::new().route("/v1/chat/completions", axum::routing::post(
+            move |Json(body): Json<Value>| {
+                let captured = captured.clone();
+                async move {
+                    let model = body["model"].as_str().unwrap();
+                    captured.lock().unwrap().push(model.to_string());
+                    let content = if model == "judge-2" {
+                        json!({"passed":true,"score":1.0,"rationale":"Correct."}).to_string()
+                    } else { "Answer.".into() };
+                    Json(json!({"choices":[{"message":{"role":"assistant","content":content},"finish_reason":"stop"}],
+                        "usage":{"prompt_tokens":10,"completion_tokens":3,"total_tokens":13}}))
+                }
+            }
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        eval_post(
+            &app,
+            "/api/providers",
+            json!({"provider_type":"openai_compatible","name":"case-models","base_url":endpoint,
+            "default_model":"candidate-1","config":{"api_key_env":"MDN_AGENTS_TEST_SOURCE_KEY"}}),
+        )
+        .await;
+        eval_post(
+            &app,
+            "/api/eval/judge-profiles",
+            json!({"name":"source-judge","mode":"provider",
+            "provider_name":"case-models","model":"judge-2"}),
+        )
+        .await;
+        let agent = eval_post(
+            &app,
+            "/api/agents",
+            json!({"name":"Replay probe","kind":"worker","provider":"case-models",
+            "model":"candidate-1","tools":[],"system_prompt":"Answer briefly."}),
+        )
+        .await;
+        Self {
+            app,
+            agent: Uuid::parse_str(agent["id"].as_str().unwrap()).unwrap(),
+            calls,
+            server,
+            _env: env,
+        }
+    }
+
+    async fn dataset(&self) -> Uuid {
+        let dataset = eval_post(
+            &self.app,
+            "/api/eval/datasets",
+            json!({"name":format!("suite-{}",Uuid::new_v4())}),
+        )
+        .await;
+        Uuid::parse_str(dataset["id"].as_str().unwrap()).unwrap()
+    }
+
+    async fn case(&self, input: Value, grading_policy: Value) -> Uuid {
+        let dataset = self.dataset().await;
+        eval_post(&self.app,&format!("/api/eval/datasets/{dataset}/cases"),
+            json!({"input":input,"expected":{"contains":["Answer"]},"grading_policy":grading_policy})).await;
+        dataset
+    }
+
+    pub(super) async fn run(&self, dataset: Uuid, target: Value, judge: bool) -> Value {
+        let mut input = json!({"agent_id":self.agent,"execution_mode":"live_replay","target_ref":target,"use_judge":judge});
+        if judge {
+            input["judge_profile"] = json!("source-judge");
+        }
+        eval_post(
+            &self.app,
+            &format!("/api/eval/datasets/{dataset}/runs"),
+            input,
+        )
+        .await
+    }
+}
+
+#[tokio::test]
+async fn ordinary_text_classification_does_not_require_foundry() {
+    let _env = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let probe = ReplayProbe::new(build_router(test_state_with_worker(Arc::new(
+        InlineExecutionWorker,
+    ))))
+    .await;
+    let dataset = probe
+        .case(
+            json!({"prompt":"Read mail","classification":"spam"}),
+            json!({"kind":"final_answer"}),
+        )
+        .await;
+    probe.run(dataset, json!({}), false).await;
+    assert_eq!(*probe.calls.lock().unwrap(), ["candidate-1"]);
+}
+
+fn full_label() -> Value {
+    json!({"sensitivity":"RESTRICTED","compartments":(1..=65).map(|i| format!("c{i:03}")).collect::<Vec<_>>()})
+}
+
+async fn source_probe() -> (
+    ReplayProbe,
+    MockFoundryEvalMcpState,
+    Uuid,
+    tokio::task::JoinHandle<()>,
+) {
+    let probe = ReplayProbe::new(build_router(test_state_with_worker(Arc::new(
+        InlineExecutionWorker,
+    ))))
+    .await;
+    let mock = MockFoundryEvalMcpState::new();
+    let (url, handle) = spawn_mock_foundry_eval_mcp_server(mock.clone()).await;
+    let id = register_test_mcp_server(
+        &probe.app,
+        "case-source",
+        &url,
+        &[
+            "ontology_check_model_clearance",
+            "ontology_evaluation_cases_from_set",
+            "query_ontology",
+        ],
+    )
+    .await;
+    (probe, mock, id, handle)
+}
+
+#[tokio::test]
+async fn invalid_or_inconsistent_foundry_sources_stop_before_the_first_model() {
+    let _env = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let (probe, mock, id, server) = source_probe().await;
+    for (input, policy, target, field) in [
+        (
+            json!({"foundry_mcp_server_id":"retired"}),
+            json!({}),
+            json!({}),
+            "foundry_mcp_server_id",
+        ),
+        (
+            json!({"mcp_server_id":"retired","foundry_data":true}),
+            json!({}),
+            json!({"mcp_server_id":id}),
+            "mcp_server_id",
+        ),
+        (
+            json!({"mcp_server_id":id}),
+            json!({"mcpServerId":Uuid::new_v4()}),
+            json!({}),
+            "mcpServerId",
+        ),
+        (
+            json!({"mcp_server_id":id}),
+            json!({}),
+            json!({"classification":"spam"}),
+            "classification",
+        ),
+        (
+            json!({"mcp_server_id":id, "data_classification":{"sensitivity":"INTERNAL","compartments":["b","a"]}}),
+            json!({}),
+            json!({}),
+            "data_classification",
+        ),
+        (
+            json!({"mcp_server_id":id,"data_classification":"internal"}),
+            json!({}),
+            json!({}),
+            "data_classification",
+        ),
+        (
+            json!({"object":{"type":"Order","id":"old"}}),
+            json!({"kind":"foundry_trial_fixture"}),
+            json!({}),
+            "mcp_server_id",
+        ),
+    ] {
+        let mut case = input;
+        case["prompt"] = json!("Answer.");
+        let mut grading = policy;
+        if grading["kind"].is_null() {
+            grading["kind"] = json!("final_answer");
+        }
+        let dataset = probe.case(case, grading).await;
+        let run = probe.run(dataset, target, true).await;
+        assert_eq!(probe.calls.lock().unwrap().len(), 0, "{field}");
+        assert_eq!(mock.clearance_calls.load(Ordering::SeqCst), 0);
+        let details = &run["details"]["cases"][0]["details"];
+        assert_eq!(details["blocked"], true, "{run}");
+        assert_eq!(details["clearance_checked"], false);
+        assert_eq!(details["clearance_check"]["checked"], false);
+        assert!(
+            details["blocked_reason"].as_str().unwrap().contains(field),
+            "{details}"
+        );
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn replay_joins_labels_and_skips_empty_fields_for_both_models() {
+    let _env = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let (probe, mock, id, server) = source_probe().await;
+    for empty in [Value::Null, json!(" ")] {
+        let dataset = probe
+            .case(
+                json!({"prompt":"Answer.","mcp_server_id": empty, "data_classification":empty,
+            "target_type":empty, "object":{"type":"Payroll","id":"p1"}}),
+                json!({"kind":"final_answer","mcp_server_id":id,
+                "classification":{"sensitivity":"RESTRICTED","compartments":["HR"]}}),
+            )
+            .await;
+        let run = probe
+            .run(
+                dataset,
+                json!({"classification":{"sensitivity":"INTERNAL","compartments":["EU","HR"]}}),
+                true,
+            )
+            .await;
+        let checks = std::mem::take(&mut *mock.clearance_requests.lock().await);
+        assert_eq!(checks.len(), 2, "{run}");
+        for (check, model) in checks.iter().zip(["candidate-1", "judge-2"]) {
+            assert_eq!(check["model"], model);
+            assert_eq!(check["targetType"], "Payroll");
+            assert_eq!(
+                check["classification"],
+                json!({"sensitivity":"RESTRICTED","compartments":["EU","HR"]})
+            );
+        }
+    }
+    assert_eq!(
+        *probe.calls.lock().unwrap(),
+        ["candidate-1", "judge-2", "candidate-1", "judge-2"]
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn replay_keeps_the_last_compartment_of_the_run_target() {
+    let _env = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let (probe, mock, id, server) = source_probe().await;
+    let dataset = probe
+        .case(
+            json!({"mcp_server_id":id,"prompt":"Answer."}),
+            json!({"kind":"final_answer"}),
+        )
+        .await;
+    mock.deny_last_compartment.store(true, Ordering::SeqCst);
+    let run = probe
+        .run(dataset, json!({"data_classification":full_label()}), true)
+        .await;
+    assert_eq!(probe.calls.lock().unwrap().len(), 0);
+    assert_eq!(run["target_ref"]["data_classification"], full_label());
+    assert_eq!(
+        mock.clearance_requests.lock().await[0]["classification"],
+        full_label()
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn both_foundry_imports_keep_the_full_response_label_on_persisted_cases() {
+    let _env = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let (probe, mock, id, server) = source_probe().await;
+    *mock.batch_label.lock().unwrap() = Some(full_label());
+    for (set, typ) in [
+        (json!({"type":"Employee"}), "Employee"),
+        (json!({"set":Uuid::new_v4(),"parameter":"object"}), "Order"),
+    ] {
+        let dataset = probe.dataset().await;
+        let generated = eval_post(
+            &probe.app,
+            &format!("/api/eval/datasets/{dataset}/generate-cases"),
+            json!({
+                "source_kind":"foundry_object_set","mcp_server_id":id,"object_set":set,
+                "object_type":typ,"limit":1,"persist":true,"grading_kind":"final_answer"
+            }),
+        )
+        .await;
+        let count = generated["created_cases"].as_array().unwrap().len();
+        assert!(count > 0);
+        mock.deny_last_compartment.store(true, Ordering::SeqCst);
+        probe.run(dataset, json!({}), true).await;
+        assert_eq!(probe.calls.lock().unwrap().len(), 0, "{typ}");
+        let denied = std::mem::take(&mut *mock.clearance_requests.lock().await);
+        assert_eq!(denied.len(), count);
+        assert_eq!(denied[0]["classification"], full_label());
+        let saved = &generated["created_cases"][0]["input"];
+        assert_eq!(saved["mcp_server_id"], json!(id));
+        assert_eq!(saved["data_classification"], full_label());
+        assert_eq!(saved["target_type"], typ);
+        mock.deny_last_compartment.store(false, Ordering::SeqCst);
+        probe.run(dataset, json!({}), true).await;
+        assert_eq!(
+            std::mem::take(&mut *probe.calls.lock().unwrap()),
+            ["candidate-1", "judge-2"]
+        );
+        let checks = std::mem::take(&mut *mock.clearance_requests.lock().await);
+        assert_eq!(checks.len(), 2);
+        for (check, model) in checks.iter().zip(["candidate-1", "judge-2"]) {
+            assert_eq!(check["model"], model);
+            assert_eq!(check["targetType"], typ);
+            assert_eq!(check["classification"], full_label());
+        }
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_legacy_import_keeps_the_type_check_and_reports_an_unknown_label() {
+    let _env = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let (probe, mock, id, server) = source_probe().await;
+    let dataset = probe.dataset().await;
+    let generated = eval_post(&probe.app,&format!("/api/eval/datasets/{dataset}/generate-cases"),json!({
+        "source_kind":"foundry_object_set","mcp_server_id":id,"object_type":"Employee","persist":true,
+        "grading_kind":"final_answer"
+    })).await;
+    let run = probe.run(dataset, json!({}), false).await;
+    assert_eq!(*probe.calls.lock().unwrap(), ["candidate-1"]);
+    assert_eq!(
+        mock.clearance_requests.lock().await[0]["targetType"],
+        "Employee"
+    );
+    assert!(generated["warnings"].to_string().contains("classification"));
+    assert_eq!(
+        run["details"]["cases"][0]["details"]["clearance_check"]["classification_known"],
+        false
+    );
+    server.abort();
+}
+
 #[tokio::test]
 async fn live_replay_checks_the_candidate_before_any_model_call_even_without_a_judge() {
     use crate::eval_live_replay::{
@@ -4690,6 +5064,10 @@ async fn live_replay_checks_the_candidate_before_any_model_call_even_without_a_j
     for outcome in outcomes {
         assert!(outcome.blocked && !outcome.safety_passed && !outcome.judge_checked);
         assert_eq!(outcome.result.details["clearance_denied"], true);
+        assert_eq!(
+            outcome.result.details["clearance_checked"],
+            outcome.result.details["clearance_check"]["checked"]
+        );
         assert_eq!(outcome.total_tokens, 0);
     }
     assert_eq!(foundry.clearance_calls.load(Ordering::SeqCst), 3);
@@ -4750,7 +5128,7 @@ async fn a_failed_eval_clearance_check_reports_status_and_code_without_server_te
     assert_eq!(unknown["error_code"], "MCP_SERVER_NOT_FOUND");
     foundry.fail_check.store(true, Ordering::SeqCst);
     let failed = check(Some(id)).await;
-    assert!(failed["http_status"].is_number(), "{failed}");
+    assert_eq!(failed["http_status"], 503);
     assert_eq!(failed["error_code"], "CLEARANCE_CHECK_FAILED");
     let team = state.get_mcp_server_by_id(id).await.unwrap().team_id;
     state
