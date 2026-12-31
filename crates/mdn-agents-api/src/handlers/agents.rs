@@ -8,6 +8,7 @@ use serde_json::json;
 use uuid::Uuid;
 
 use crate::agent_definition::{AgentDefinition, refuse_unused_settings};
+use crate::store_entities::validate_agent_version_json;
 use crate::{
     Agent, AgentRuntimeProfile, AgentRuntimeProfileReleaseGate, AgentVersion, AppError, AppState,
     AuthorizationRequest, CreateAgent, CreateAgentRuntimeProfile, CreateAgentVersion,
@@ -79,6 +80,14 @@ async fn create_agent(
 ) -> Result<Json<Agent>, AppError> {
     authorize_request(&state, &headers, Permission::AgentsWrite, "agents", None).await?;
     let principal = principal_from_request(&state, &headers).await?;
+    for (field, value) in [
+        ("runtime_config", &input.runtime_config),
+        ("tool_policy", &input.tool_policy),
+        ("remote_computer_profile", &input.remote_computer_profile),
+        ("semantic_scopes", &input.semantic_scopes),
+    ] {
+        validate_agent_version_json(value, field)?;
+    }
     refuse_unused_settings(
         &state,
         AgentDefinition {

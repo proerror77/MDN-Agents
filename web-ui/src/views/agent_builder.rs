@@ -47,11 +47,20 @@ const SESSION_INTERACTION_EXAMPLE: &str = r#"{
   "events": { "order.review": { "from": ["waiting"], "to": "review", "context_type": "note" } }
 }"#;
 
-// Settings that earlier versions of this page wrote. The server never read them and now refuses them.
-const UNUSED_RUNTIME_KEYS: [&str; 2] = ["context_variables", "input_schema"];
-const UNUSED_POLICY_KEYS: [&str; 2] = [
+// Settings that earlier versions of this page and of the SDKs wrote. The server never read them and
+// now refuses them.
+const UNUSED_RUNTIME_KEYS: [&str; 5] = [
+    "context_items",
+    "context_variables",
+    "effects",
+    "input_schema",
+    "inputs_schema",
+];
+const UNUSED_POLICY_KEYS: [&str; 4] = [
+    "max_auto_approve_risk",
     "require_approval_for_external_writes",
     "require_approval_for_high_risk",
+    "require_four_eyes",
 ];
 
 #[derive(Clone, Debug, PartialEq)]
@@ -375,8 +384,9 @@ pub(crate) fn set_requires_approval(
     Ok(pretty_json(&Value::Object(policy)))
 }
 
-/// Binds or unbinds an MCP server. The server refuses names of tools that the agent cannot use, so
-/// their rules go. If external writes need approval, every write tool that it can use keeps a rule.
+/// Binds or unbinds an MCP server. The server refuses policy entries for tools that the agent cannot
+/// use. If external writes need approval, this page writes the rules for the write tools itself.
+/// The author must remove every other entry first.
 pub(crate) fn toggle_mcp_server(
     draft: &BuilderDraft,
     servers: &[McpServerInfo],
@@ -398,16 +408,43 @@ pub(crate) fn toggle_mcp_server(
             .collect::<BTreeSet<_>>()
     };
     let gone = &mcp_tools(draft) - &mcp_tools(&next);
+    let write_tools = external_write_tools(draft, servers);
+    let writes_need_approval = requires_approval(&draft.approval_policy_json, &write_tools);
+    let policy = parse_json_object("approval_policy", &draft.approval_policy_json)?;
+    let mut entries = Vec::new();
+    for key in ["allowed_tools", "approval_required", "blocked_tools"] {
+        for rule in policy
+            .get(key)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let Some(tool) = rule_tool(rule).filter(|tool| gone.contains(*tool)) else {
+                continue;
+            };
+            let written_by_page = key == "approval_required"
+                && writes_need_approval
+                && rule.is_string()
+                && write_tools.iter().any(|name| name == tool);
+            if !written_by_page {
+                entries.push(format!("{key}: {tool}"));
+            }
+        }
+    }
+    if !entries.is_empty() {
+        return Err(format!(
+            "The agent would lose tools that its approval policy names. Remove these entries first: {}.",
+            entries.join(", ")
+        ));
+    }
+
     next.tools.retain(|tool| !gone.contains(tool));
     next.approval_policy_json = set_requires_approval(
         &draft.approval_policy_json,
         &gone.into_iter().collect::<Vec<_>>(),
         false,
     )?;
-    if requires_approval(
-        &draft.approval_policy_json,
-        &external_write_tools(draft, servers),
-    ) {
+    if writes_need_approval {
         next.approval_policy_json = set_requires_approval(
             &next.approval_policy_json,
             &external_write_tools(&next, servers),
