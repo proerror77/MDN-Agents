@@ -28,7 +28,7 @@ A tool result has these fields in each mode:
 - `result`: the data, or `null` if it is withheld.
 - `withheld`: the reason. This field exists only if the data is withheld.
 
-A withheld error keeps its status, code and retry information. Errors during the clearance check never copy server text to the session or audit. A refused permission ends an approved call. A withheld read does not count as the read that must come before an action.
+A withheld error keeps its status, code and retry information. Errors during the clearance check never copy server text to the session or audit. A refusal ends an approved call. If the clearance request fails before dispatch, the worker can retry it within the job's attempt limit. The internal check does not affect the circuit breaker for business calls. A withheld read does not count as the read that must come before an action.
 
 ## Before you use `strict`
 

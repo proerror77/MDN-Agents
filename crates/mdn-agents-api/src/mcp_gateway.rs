@@ -28,7 +28,8 @@ use crate::{
         compute_inline_rate_limit_sleep, enrich_truncated_graph_result, is_graph_traversal_tool,
     },
     mcp_circuit_breaker::{
-        CircuitBreakerPermit, WarmMcpCircuitBreakerConfig, global_warm_mcp_circuit_breaker,
+        CircuitBreakerPermit, WarmMcpCircuitBreakerConfig, WarmMcpCircuitBreakerRegistry,
+        global_warm_mcp_circuit_breaker,
     },
     model_clearance::{CLASSIFICATION_META_KEY, Classification},
 };
@@ -2298,6 +2299,37 @@ pub(crate) async fn prepare_streamable_http_mcp_call(
     bearer_token: Option<&str>,
     trace: &StreamableHttpMcpTraceContext,
 ) -> Result<PreparedStreamableHttpMcpCall, AppError> {
+    prepare_mcp_call(
+        cfg,
+        tool_name,
+        args,
+        bearer_token,
+        trace,
+        Some(global_warm_mcp_circuit_breaker()),
+    )
+    .await
+}
+
+/// An internal clearance check must neither trip nor reset the business endpoint's circuit.
+pub(crate) async fn call_mcp_clearance_check(
+    cfg: StreamableHttpMcpServerConfig,
+    tool_name: &str,
+    args: &Value,
+    bearer_token: Option<&str>,
+    trace: &StreamableHttpMcpTraceContext,
+) -> Result<McpCallResponse, AppError> {
+    let prepared = prepare_mcp_call(cfg, tool_name, args, bearer_token, trace, None).await?;
+    execute_prepared_streamable_http_mcp_call(prepared, bearer_token, trace).await
+}
+
+async fn prepare_mcp_call(
+    cfg: StreamableHttpMcpServerConfig,
+    tool_name: &str,
+    args: &Value,
+    bearer_token: Option<&str>,
+    trace: &StreamableHttpMcpTraceContext,
+    breaker: Option<&Arc<WarmMcpCircuitBreakerRegistry>>,
+) -> Result<PreparedStreamableHttpMcpCall, AppError> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(cfg.timeout_seconds);
     let mut effective_args = apply_streamable_http_scope_pinning(&cfg, tool_name, args)?;
     let applied_limit = apply_graph_traversal_default_limits(tool_name, &mut effective_args)?;
@@ -2308,9 +2340,11 @@ pub(crate) async fn prepare_streamable_http_mcp_call(
         cfg.timeout_seconds,
     )
     .await?;
-    let breaker_cfg = cfg.effective_circuit_breaker_config();
-    let permit = global_warm_mcp_circuit_breaker()
-        .try_acquire(endpoint.as_str(), breaker_cfg)
+    let permit = breaker
+        .map(|registry| {
+            registry.try_acquire(endpoint.as_str(), cfg.effective_circuit_breaker_config())
+        })
+        .transpose()
         .map_err(|open_err| open_err.into_app_error())?;
 
     let pool_key = StreamableHttpSessionPoolKey::new(
@@ -2332,21 +2366,24 @@ pub(crate) async fn prepare_streamable_http_mcp_call(
     {
         Ok(acquired) => acquired,
         Err(StreamableHttpRpcError::Infrastructure(err)) => {
-            if permit.record_infrastructure_failure() {
+            if permit.is_some_and(CircuitBreakerPermit::record_infrastructure_failure) {
                 evict_warm_streamable_http_sessions_for_endpoint(endpoint.as_str()).await;
             }
             return Err(err.with_known_execution_outcome());
         }
-        Err(StreamableHttpRpcError::RateLimited(structured)) => {
-            permit.record_non_tripping_outcome();
-            return Err(structured.into_app_error(Some(tool_name)));
-        }
-        Err(StreamableHttpRpcError::DeterministicClient(structured)) => {
-            permit.record_non_tripping_outcome();
+        Err(
+            StreamableHttpRpcError::RateLimited(structured)
+            | StreamableHttpRpcError::DeterministicClient(structured),
+        ) => {
+            if let Some(permit) = permit {
+                permit.record_non_tripping_outcome();
+            }
             return Err(structured.into_app_error(Some(tool_name)));
         }
         Err(other) => {
-            permit.record_non_tripping_outcome();
+            if let Some(permit) = permit {
+                permit.record_non_tripping_outcome();
+            }
             return Err(other.into_app_error().with_known_execution_outcome());
         }
     };
@@ -2358,7 +2395,7 @@ pub(crate) async fn prepare_streamable_http_mcp_call(
         tool: tool_name.to_string(),
         effective_args,
         applied_limit,
-        circuit_permit: Some(permit),
+        circuit_permit: permit,
         deadline,
     })
 }

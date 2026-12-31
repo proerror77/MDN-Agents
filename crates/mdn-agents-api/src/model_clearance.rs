@@ -44,20 +44,25 @@ pub(crate) struct Classification {
 impl Classification {
     /// A valid label of the contract `mdn-classification-v1`. `None`: the classification is unknown.
     pub(crate) fn from_label(label: &Value) -> Option<Self> {
-        // serde also reads a struct from an array.
-        if !label.is_object() {
-            return None;
-        }
-        let label = Self::deserialize(label).ok()?;
+        let label = Self::from_grant(label)?;
+        label
+            .compartments
+            .is_sorted_by(|a, b| a < b)
+            .then_some(label)
+    }
+
+    /// Grants allow unordered compartments. Both formats require a JSON object and a
+    /// string sensitivity, even though serde also accepts arrays and tagged enums.
+    fn from_grant(value: &Value) -> Option<Self> {
+        value.as_object()?.get("sensitivity")?.as_str()?;
+        let label = Self::deserialize(value).ok()?;
         let valid_name = |name: &String| {
             (1..=80).contains(&name.len())
                 && name
                     .bytes()
                     .all(|byte| byte.is_ascii_alphanumeric() || b"_.:-".contains(&byte))
         };
-        let valid = label.compartments.len() <= 100
-            && label.compartments.is_sorted_by(|a, b| a < b)
-            && label.compartments.iter().all(valid_name);
+        let valid = label.compartments.len() <= 100 && label.compartments.iter().all(valid_name);
         valid.then_some(label)
     }
 
@@ -74,8 +79,10 @@ impl Classification {
 /// An error that an MCP tool reports can contain the data that the tool read.
 impl AppError {
     pub(crate) fn with_classification(mut self, label: Option<Classification>) -> Self {
-        let details = self.structured_details.get_or_insert_with(|| json!({}));
-        details["classification"] = json!(label);
+        if let Some(label) = label {
+            let details = self.structured_details.get_or_insert_with(|| json!({}));
+            details["classification"] = json!(label);
+        }
         self
     }
 
@@ -432,7 +439,8 @@ async fn foundry_clearance(
             if error.status == axum::http::StatusCode::FORBIDDEN {
                 error.with_known_execution_outcome()
             } else {
-                error
+                // Even a completed check with an error precedes the business call.
+                error.with_retryable_pre_execution_outcome(None)
             }
         })?;
     // Agents runs the model itself. Foundry's driver support is independent of clearance.
@@ -442,8 +450,7 @@ async fn foundry_clearance(
         .into_iter()
         .flatten()
         .find(|entry| entry["provider"] == provider && entry["model"] == model)
-        .filter(|entry| entry["clearance"].is_object())
-        .and_then(|entry| Classification::deserialize(&entry["clearance"]).ok())
+        .and_then(|entry| Classification::from_grant(&entry["clearance"]))
         .ok_or_else(|| {
             AppError::forbidden(format!(
                 "Foundry has no clearance for model {provider}/{model}"
@@ -481,7 +488,9 @@ mod tests {
                 .iter()
                 .map(valid)
                 .collect();
-            let cap = case.get("cap").map(valid);
+            let cap = case
+                .get("cap")
+                .map(|cap| Classification::from_grant(cap).expect("valid grant"));
             if case["expected"].is_null() {
                 // Foundry leaves the label out if the data is above the cap of the client.
                 if let Some(cap) = cap {
@@ -520,6 +529,11 @@ mod tests {
             (vec![String::new()], false),
         ] {
             let label = json!({ "sensitivity": "INTERNAL", "compartments": compartments });
+            assert_eq!(
+                Classification::from_grant(&label).is_some(),
+                valid,
+                "{label}"
+            );
             assert_eq!(
                 Classification::from_label(&label).is_some(),
                 valid,
