@@ -1538,11 +1538,13 @@ async fn finish_finalizing_execution_job(
     let failed = job.last_error.is_some();
     let committed_known_failure = details["stage"] == "tool_known_failure"
         && reconcile_durable_tool_outcome(state, job).await? == DurableToolOutcome::Failure;
-    let non_retryable_policy_failure = matches!(
+    // The memory queue prepares a failure only after the terminal decision.
+    // A new claim must finish publication without queuing another tool attempt.
+    let non_retryable_stage = matches!(
         details["stage"].as_str(),
-        Some("oag_policy_revalidation" | "tool_policy_revalidation")
+        Some("failure_pending" | "oag_policy_revalidation" | "tool_policy_revalidation")
     );
-    let retryable_failure = failed && !committed_known_failure && !non_retryable_policy_failure;
+    let retryable_failure = failed && !committed_known_failure && !non_retryable_stage;
     let terminal_failure = failed && (!retryable_failure || job.attempt_count >= job.max_attempts);
     let queue_backend = state.execution_queue.backend_kind();
     let mut finalizing = job.clone();
