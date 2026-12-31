@@ -12,7 +12,7 @@ use crate::store_rows::{
     work_item_review_from_row,
 };
 use crate::{
-    AgentTeammate, AppError, AppState, CreateAgentTeammate, CreateMcpServerRecord,
+    AgentTeammate, AgentVersion, AppError, AppState, CreateAgentTeammate, CreateMcpServerRecord,
     CreateMembership, CreateOrganization, CreateProject, CreateProviderAccess,
     CreateProviderRecord, CreateSquad, CreateSquadMember, CreateTeam, CreateTenantInvitation,
     CreateWorkItem, CreateWorkItemAssignment, CreateWorkItemReview, McpServerRecord, Membership,
