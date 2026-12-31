@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
-use crate::eval_foundry_trial::detect_foundry_clearance_context;
+use crate::eval_foundry_trial::{candidate_clearance_context, detect_foundry_clearance_context};
 use crate::eval_judge::{
     EvalJudgeRequest, FoundryClearanceContext, GovernedJudgeOutcome, check_eval_model_clearance,
     grade_with_governed_judge,
@@ -577,10 +577,8 @@ pub(crate) async fn execute_and_grade_live_case(
         None
     };
     // All three replay modes pass here before they construct prompts or reserve a budget.
-    let clearance_ctx =
-        detect_foundry_clearance_context(case, target_ref, EvalExecutionMode::LiveReplay);
-    let clearance_ctx = clearance_ctx.as_ref();
-    let candidate_check = if let Some(ctx) = clearance_ctx {
+    let candidate = candidate_clearance_context(case, target_ref);
+    let candidate_check = if let Some(ctx) = candidate.as_ref() {
         let provider_name = provider
             .provider_record
             .as_ref()
@@ -631,6 +629,8 @@ pub(crate) async fn execute_and_grade_live_case(
     } else {
         None
     };
+    let judge_source =
+        detect_foundry_clearance_context(case, target_ref, EvalExecutionMode::LiveReplay);
     let mut outcome = Box::pin(execute_live_case_after_clearance(
         state,
         case,
@@ -644,7 +644,7 @@ pub(crate) async fn execute_and_grade_live_case(
         cumulative_cost_usd,
         original_kind,
         wake,
-        clearance_ctx,
+        judge_source.as_ref(),
     ))
     .await;
     if let Some(check) = candidate_check {

@@ -518,6 +518,15 @@ fn join_source_labels<'a>(
     Ok(label)
 }
 
+/// A replay candidate receives the input but never the expected answer.
+pub(crate) fn candidate_clearance_context(
+    case: &EvalCase,
+    target_ref: &Value,
+) -> Option<FoundryClearanceContext> {
+    resolve_foundry_clearance_context(case, target_ref, SourceScope::Candidate, &[], None)
+}
+
+/// Judges receive the expected answer. Proposal feedback can quote it.
 /// None means ordinary case data. A malformed source is a refusal, never a fallback.
 pub(crate) fn detect_foundry_clearance_context(
     case: &EvalCase,
@@ -534,6 +543,7 @@ pub(crate) fn detect_foundry_clearance_context(
 }
 
 enum SourceScope {
+    Candidate,
     Eval(EvalExecutionMode),
     Fleet(Uuid),
 }
@@ -571,7 +581,21 @@ fn resolve_foundry_clearance_context(
     result_item: Option<&Value>,
 ) -> Option<FoundryClearanceContext> {
     use FoundryClearanceContext::{Invalid, MissingServer, Source};
-    let sources = [&case.input, &case.grading_policy, target_ref];
+    let (trial, fleet_server, expected) = match scope {
+        SourceScope::Candidate => (false, None, None),
+        SourceScope::Eval(mode) => (
+            mode == EvalExecutionMode::FoundryTrial,
+            None,
+            case.expected.as_ref(),
+        ),
+        SourceScope::Fleet(id) => (false, Some(id), case.expected.as_ref()),
+    };
+    let sources = [
+        &case.input,
+        &case.grading_policy,
+        target_ref,
+        expected.unwrap_or(&Value::Null),
+    ];
     let mut server = None;
     for source in sources {
         for key in ["mcp_server_id", "foundry_mcp_server_id", "mcpServerId"] {
@@ -588,10 +612,6 @@ fn resolve_foundry_clearance_context(
         }
     }
 
-    let (trial, fleet_server) = match scope {
-        SourceScope::Eval(mode) => (mode == EvalExecutionMode::FoundryTrial, None),
-        SourceScope::Fleet(id) => (false, Some(id)),
-    };
     let marked = trial
         || server.is_some()
         || sources.iter().any(|s| {

@@ -10,7 +10,10 @@ A live replay that identifies Foundry data checks the model under test before it
 This applies to single-turn, stateful and multi-turn sandbox cases, even with no judge.
 If a judge runs, it needs a separate decision for its own provider and model.
 Agents runs these models, so it requires `cleared: true`. Foundry driver support is informational.
-The source combines the case input, grading policy and run target. It uses the highest sensitivity and the union of all compartments.
+The model under test uses the case input, grading policy and run target. It never receives the expected answer.
+Judges also receive `case.expected`. Its server, classification and types count for the judge.
+Proposal diagnostics and specialist turns can quote the expected answer, so their checks include it too.
+Each check uses the highest sensitivity and the union of all compartments from its sources.
 Every distinct type in `target_type`, `targetType`, `object.type` or `targetObject.type` counts.
 Null and blank types are absent. Other non-string types block the model call.
 Agents asks Foundry once per type, or once without a type if there are none.
