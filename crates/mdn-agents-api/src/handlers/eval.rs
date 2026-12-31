@@ -2922,7 +2922,7 @@ async fn build_eval_run_detail(state: &AppState, run_id: Uuid) -> Result<EvalRun
     }
 
     let target_kind = run.target_kind.clone();
-    let target_ref = redact_eval_secret_value(&run.target_ref);
+    let target_ref = crate::eval_runtime::redact_eval_target(&run.target_ref, 4096);
     let trials_per_case = run.trials_per_case;
     let mut redacted_run = run;
     redacted_run.target_ref = target_ref.clone();
@@ -3837,7 +3837,7 @@ async fn get_eval_dataset_metrics_history(
             created_at: run.created_at,
             label,
             target_kind: run.target_kind.clone(),
-            target_ref: redact_eval_secret_value(&run.target_ref),
+            target_ref: crate::eval_runtime::redact_eval_target(&run.target_ref, 4096),
             agent_id: run.agent_id,
             agent_version_id: run.agent_version_id,
             execution_mode,
@@ -4358,8 +4358,6 @@ async fn generate_eval_cases(
                 let mut case_input_obj = Map::new();
                 case_input_obj.insert("name".to_string(), json!(case_name));
                 case_input_obj.insert("label".to_string(), json!(case_name));
-                case_input_obj.insert("mcp_server_id".to_string(), json!(mcp_server_id));
-                case_input_obj.insert("foundry_data".to_string(), json!(true));
                 case_input_obj.insert("object".to_string(), object_ref.clone());
                 if let Some(ref wf) = input.workflow_id {
                     case_input_obj.insert("workflow_id".to_string(), json!(wf));
@@ -4395,12 +4393,14 @@ async fn generate_eval_cases(
                 {
                     case_input_obj.insert("evalFunctions".to_string(), eval_fns.clone());
                 }
-                if let Some(cls) = item_obj.and_then(|o| {
-                    o.get("classification")
-                        .or_else(|| o.get("data_classification"))
-                }) {
-                    case_input_obj.insert("data_classification".to_string(), cls.clone());
-                }
+                let mut case_input = redact_eval_secret_value(&Value::Object(case_input_obj));
+                crate::eval_foundry_trial::record_foundry_case_source(
+                    &mut case_input,
+                    mcp_server_id,
+                    batch.classification.as_ref(),
+                    &item,
+                    input.object_type.as_deref(),
+                )?;
 
                 let expected = item_obj
                     .and_then(|o| o.get("expected"))
@@ -4430,7 +4430,7 @@ async fn generate_eval_cases(
                 }
 
                 draft_cases.push(CreateEvalCase {
-                    input: redact_eval_secret_value(&Value::Object(case_input_obj)),
+                    input: case_input,
                     expected: Some(redact_eval_secret_value(&expected)),
                     grading_policy: Value::Object(policy),
                 });

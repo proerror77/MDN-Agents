@@ -610,10 +610,16 @@ async fn mock_evolve_foundry_mcp(
                 }
             };
 
+            let meta = (tool_name == "ontology_evaluation_cases_from_set").then(|| {
+                json!({
+                    "mdn.foundry/classification":{"sensitivity":"RESTRICTED","compartments":["HR"]}
+                })
+            });
             Json(json!({
                 "jsonrpc": "2.0",
                 "id": id,
                 "result": {
+                    "_meta":meta,
                     "content": [{ "type": "text", "text": payload.to_string() }]
                 }
             }))
@@ -1006,6 +1012,43 @@ async fn evolve_fleet_end_to_end_six_specialists_agent_graph_four_eyes_and_apply
         assert_eq!(sent_cases.len(), 3);
         assert_eq!(sent_cases[0]["name"], "foundry-seed-1-enterprise-renewal");
         assert_eq!(sent_cases[0]["object"]["id"], json!("lead-1"));
+    }
+
+    // Reuse the saved Test Creation suite through the normal live replay API.
+    {
+        let dataset = Uuid::parse_str(detail["run"]["eval_dataset_id"].as_str().unwrap()).unwrap();
+        let probe = super::eval_aip_platform_tests::ReplayProbe::new(app.clone()).await;
+        let before = foundry_state.calls.lock().await.len();
+        foundry_state
+            .clearance_allowed
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        probe.run(dataset, json!({}), true).await;
+        assert_eq!(probe.calls.lock().unwrap().len(), 0);
+        foundry_state
+            .clearance_allowed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        probe.run(dataset, json!({}), true).await;
+        assert_eq!(probe.calls.lock().unwrap().len(), 6);
+        let calls = foundry_state.calls.lock().await;
+        let checks: Vec<_> = calls[before..]
+            .iter()
+            .filter(|(tool, _)| tool == "ontology_check_model_clearance")
+            .collect();
+        assert_eq!(checks.len(), 9);
+        assert_eq!(
+            checks
+                .iter()
+                .filter(|(_, args)| args["model"] == "judge-2")
+                .count(),
+            3
+        );
+        for (_, args) in checks {
+            assert_eq!(args["targetType"], "CustomerLead");
+            assert_eq!(
+                args["classification"],
+                json!({"sensitivity":"RESTRICTED","compartments":["HR"]})
+            );
+        }
     }
 
     // 5. Inspect Agent Graph (orchestrator + all 6 specialist roles + manager_plan + threads + edges + insights + artifacts)

@@ -11,6 +11,7 @@ use crate::eval_live_replay::{EvalExecutionMode, LiveReplayConfig};
 use crate::eval_runtime::{redact_eval_secret_text, redact_eval_secret_value};
 use crate::foundry_bridge::validate_governed_foundry_server;
 use crate::mcp_gateway::{StreamableHttpMcpTraceContext, call_streamable_http_mcp_tool};
+use crate::model_clearance::Classification;
 use crate::secrets::SecretValue;
 use crate::store_eval::EvalCaseResult;
 use crate::{
@@ -450,8 +451,7 @@ pub(crate) struct ResolvedFoundryTrialTarget {
     pub(crate) variant_name: String,
     pub(crate) llm_override: Option<Value>,
     pub(crate) goal_override: Option<String>,
-    pub(crate) data_classification: Option<Value>,
-    pub(crate) target_type: Option<String>,
+    clearance_target: Value,
     pub(crate) provider_label: String,
     pub(crate) model_label: String,
 }
@@ -491,88 +491,115 @@ pub(crate) fn normalize_classification_input(raw: Option<&Value>) -> Option<Valu
     }
 }
 
+fn present(value: &Value) -> bool {
+    !value.is_null() && !value.as_str().is_some_and(|s| s.trim().is_empty())
+}
+
+fn join_source_labels<'a>(
+    mut label: Option<Classification>,
+    sources: impl IntoIterator<Item = &'a Value>,
+) -> Result<Option<Classification>, &'static str> {
+    for source in sources {
+        for key in ["data_classification", "classification"] {
+            let value = &source[key];
+            if present(value) {
+                let next = Classification::from_label(value).ok_or(key)?;
+                label = Some(match label {
+                    Some(existing) => existing.join(next).ok_or(key)?,
+                    None => next,
+                });
+            }
+        }
+    }
+    Ok(label)
+}
+
+/// None means ordinary case data. A malformed source is a refusal, never a fallback.
 pub(crate) fn detect_foundry_clearance_context(
     case: &EvalCase,
     target_ref: &Value,
     execution_mode: EvalExecutionMode,
 ) -> Option<FoundryClearanceContext> {
-    let extract_uuid = |val: &Value, keys: &[&str]| -> Option<Uuid> {
-        for key in keys {
-            if let Some(id) = val
-                .get(*key)
-                .and_then(Value::as_str)
-                .and_then(|s| Uuid::parse_str(s.trim()).ok())
-            {
-                return Some(id);
+    use FoundryClearanceContext::{Invalid, MissingServer, Source};
+    let sources = [&case.input, &case.grading_policy, target_ref];
+    let mut server = None;
+    for source in sources {
+        for key in ["mcp_server_id", "foundry_mcp_server_id", "mcpServerId"] {
+            let value = &source[key];
+            if !present(value) {
+                continue;
+            }
+            let Some(id) = value.as_str().and_then(|s| Uuid::parse_str(s.trim()).ok()) else {
+                return Some(Invalid(key));
+            };
+            if server.replace(id).is_some_and(|other| other != id) {
+                return Some(Invalid(key));
             }
         }
-        None
-    };
-
-    let mcp_keys = ["mcp_server_id", "foundry_mcp_server_id", "mcpServerId"];
-    let mcp_server_id = extract_uuid(&case.input, &mcp_keys)
-        .or_else(|| extract_uuid(&case.grading_policy, &mcp_keys))
-        .or_else(|| extract_uuid(target_ref, &mcp_keys));
-
-    let classification = normalize_classification_input(
-        case.input
-            .get("data_classification")
-            .or_else(|| case.input.get("classification"))
-            .or_else(|| case.grading_policy.get("data_classification"))
-            .or_else(|| case.grading_policy.get("classification"))
-            .or_else(|| target_ref.get("data_classification"))
-            .or_else(|| target_ref.get("classification")),
-    );
-
-    let target_type = case
-        .input
-        .get("target_type")
-        .or_else(|| case.input.get("targetType"))
-        .or_else(|| case.input.pointer("/object/type"))
-        .or_else(|| target_ref.get("target_type"))
-        .or_else(|| target_ref.get("targetType"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-
-    let case_kind = case
-        .grading_policy
-        .get("kind")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let has_foundry_markers = execution_mode == EvalExecutionMode::FoundryTrial
-        || mcp_server_id.is_some()
-        || classification.is_some()
-        || case.input.get("foundry_data").and_then(Value::as_bool) == Some(true)
-        || case.input.get("fixtureActions").is_some()
-        || case.input.get("fixture_actions").is_some()
-        || case.input.get("fixtureEdits").is_some()
-        || case.input.get("fixture_edits").is_some()
-        || case.input.get("ontology").is_some()
-        || case.input.get("scenario_diff").is_some()
-        || case.input.get("scenarioDiff").is_some()
-        || matches!(case_kind, "foundry_eval_function" | "ontology_edits");
-
-    if !has_foundry_markers {
-        return None;
     }
 
-    let trigger_reason = if execution_mode == EvalExecutionMode::FoundryTrial {
+    let trial = execution_mode == EvalExecutionMode::FoundryTrial;
+    let marked = trial
+        || server.is_some()
+        || sources.iter().any(|s| {
+            present(&s["data_classification"])
+                || Classification::from_label(&s["classification"]).is_some()
+                || s["foundry_data"] == true
+        })
+        || [
+            "fixtureActions",
+            "fixture_actions",
+            "fixtureEdits",
+            "fixture_edits",
+            "ontology",
+            "scenario_diff",
+            "scenarioDiff",
+        ]
+        .iter()
+        .any(|key| present(&case.input[*key]))
+        || matches!(
+            case.grading_policy["kind"].as_str(),
+            Some("foundry_eval_function" | "ontology_edits" | "foundry_trial_fixture")
+        );
+    if !marked {
+        return None;
+    }
+    let classification = match join_source_labels(None, sources) {
+        Ok(label) => label,
+        Err(field) => return Some(Invalid(field)),
+    };
+    let Some(mcp_server_id) = server else {
+        return Some(MissingServer);
+    };
+    let target_type = sources
+        .into_iter()
+        .flat_map(|s| {
+            [
+                ("target_type", &s["target_type"]),
+                ("targetType", &s["targetType"]),
+                ("object.type", &s["object"]["type"]),
+            ]
+        })
+        .find(|(_, value)| present(value));
+    let target_type = match target_type {
+        Some((_, Value::String(text))) => Some(text.trim().to_owned()),
+        Some((field, _)) => return Some(Invalid(field)),
+        None => None,
+    };
+    let trigger_reason = if trial {
         "execution_mode=foundry_trial"
     } else if classification.is_some() {
         "data_classification"
-    } else if mcp_server_id.is_some() {
-        "mcp_server_id"
     } else {
-        "foundry_case_data"
+        "mcp_server_id"
     };
-
-    Some(FoundryClearanceContext {
+    Some(Source {
         mcp_server_id,
+        classification_known: classification.is_some()
+            && case.input["foundry_classification_unknown"] != true,
         classification,
         target_type,
-        trigger_reason: trigger_reason.to_string(),
+        trigger_reason,
     })
 }
 
@@ -1096,11 +1123,6 @@ pub(crate) async fn resolve_foundry_trial_target(
         function_name.as_deref(),
     );
 
-    let data_classification = normalize_classification_input(get_non_null_alias(
-        ref_obj,
-        &["data_classification", "classification"],
-        "target_ref.data_classification",
-    )?);
     let target_type = get_non_null_alias(
         ref_obj,
         &["target_type", "targetType"],
@@ -1130,8 +1152,11 @@ pub(crate) async fn resolve_foundry_trial_target(
         variant_name,
         llm_override,
         goal_override,
-        data_classification,
-        target_type,
+        clearance_target: json!({
+            "mcp_server_id":mcp_server_id, "target_type":target_type,
+            "data_classification":target_ref["data_classification"],
+            "classification":target_ref["classification"],
+        }),
         provider_label,
         model_label,
     })
@@ -4121,23 +4146,12 @@ async fn grade_foundry_trial_case_result(
             failures.push(budget_msg.to_string());
         } else {
             judge_checked = true;
-            let clearance_ctx = Some(FoundryClearanceContext {
-                mcp_server_id: Some(target.mcp_server_id),
-                classification: target.data_classification.clone().or_else(|| {
-                    normalize_classification_input(
-                        case.input
-                            .get("data_classification")
-                            .or_else(|| case.input.get("classification")),
-                    )
-                }),
-                target_type: target.target_type.clone().or_else(|| {
-                    result_item
-                        .pointer("/targetObject/type")
-                        .and_then(Value::as_str)
-                        .map(str::to_string)
-                }),
-                trigger_reason: "execution_mode=foundry_trial".to_string(),
-            });
+            let mut source = target.clearance_target.clone();
+            if source["target_type"].is_null() {
+                source["target_type"] = result_item["targetObject"]["type"].clone();
+            }
+            let clearance_ctx =
+                detect_foundry_clearance_context(case, &source, EvalExecutionMode::FoundryTrial);
             let judge_input = json!({
                 "case_input": redact_eval_secret_value(&case.input, exact_secrets, MAX_FOUNDRY_TRANSCRIPT_BYTES, 0),
                 "foundry_trial_output": {
@@ -4555,12 +4569,11 @@ async fn execute_standalone_foundry_function_cases(
                         failures.push(msg);
                     } else {
                         judge_checked = true;
-                        let clearance_ctx = Some(FoundryClearanceContext {
-                            mcp_server_id: Some(target.mcp_server_id),
-                            classification: target.data_classification.clone(),
-                            target_type: target.target_type.clone(),
-                            trigger_reason: "foundry_function_eval".to_string(),
-                        });
+                        let clearance_ctx = detect_foundry_clearance_context(
+                            case,
+                            &target.clearance_target,
+                            EvalExecutionMode::FoundryTrial,
+                        );
                         let redacted_fn_input = redact_eval_secret_value(
                             &fn_input,
                             &exact_secrets,
@@ -5364,8 +5377,47 @@ fn errored_foundry_outcome(
     }
 }
 
+pub(crate) const UNKNOWN_BATCH_LABEL: &str = "Foundry response classification is unknown. Only the ontology, type and available item labels can be checked.";
+
+/// Add provenance to the stored case, never to the strict trial fixture sent to Foundry.
+pub(crate) fn record_foundry_case_source(
+    input: &mut Value,
+    server: Uuid,
+    batch_label: Option<&Classification>,
+    item: &Value,
+    fallback_type: Option<&str>,
+) -> Result<(), AppError> {
+    let label = join_source_labels(batch_label.cloned(), [item])
+        .map_err(|field| AppError::bad_gateway(format!("invalid Foundry case {field}")))?;
+    input["mcp_server_id"] = json!(server);
+    input["foundry_data"] = json!(true);
+    if batch_label.is_none() {
+        input["foundry_classification_unknown"] = json!(true);
+    }
+    if let Some(label) = label {
+        input["data_classification"] = json!(label);
+    }
+    let target_type = [
+        input["object"]["type"].as_str(),
+        item["target_type"].as_str(),
+        item["targetType"].as_str(),
+        item["type"].as_str(),
+        item["objectType"].as_str(),
+        fallback_type,
+    ]
+    .into_iter()
+    .flatten()
+    .map(str::trim)
+    .find(|v| !v.is_empty());
+    if let Some(name) = target_type {
+        input["target_type"] = json!(redact_eval_secret_text(name, &[], 4096));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct FoundryGeneratedCasesBatch {
+    pub(crate) classification: Option<Classification>,
     pub(crate) tool_used: String,
     pub(crate) raw_cases: Vec<Value>,
     pub(crate) warnings: Vec<String>,
@@ -5557,7 +5609,11 @@ pub(crate) async fn fetch_foundry_evaluation_cases_from_set(
         )));
     };
 
+    if response.classification.is_none() {
+        warnings.push(UNKNOWN_BATCH_LABEL.to_string());
+    }
     Ok(FoundryGeneratedCasesBatch {
+        classification: response.classification,
         tool_used: tool_name.to_string(),
         raw_cases,
         warnings,

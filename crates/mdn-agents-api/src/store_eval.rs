@@ -494,12 +494,7 @@ impl AppState {
         let target_kind = EvalTargetKind::parse(input.target_kind.as_deref())?;
         let target_ref = match input.target_ref.as_ref() {
             None | Some(Value::Null) => json!({}),
-            Some(Value::Object(map)) => crate::eval_runtime::redact_eval_secret_value(
-                &Value::Object(map.clone()),
-                &[],
-                8192,
-                0,
-            ),
+            Some(value @ Value::Object(_)) => crate::eval_runtime::redact_eval_target(value, 8192),
             Some(_) => {
                 return Err(AppError::bad_request(
                     "target_ref must be a JSON object when provided",

@@ -580,54 +580,97 @@ pub(crate) async fn execute_and_grade_live_case(
     let clearance_ctx =
         detect_foundry_clearance_context(case, target_ref, EvalExecutionMode::LiveReplay);
     let clearance_ctx = clearance_ctx.as_ref();
-    if let Some(ctx) = clearance_ctx {
+    let candidate_check = if let Some(ctx) = clearance_ctx {
         let provider_name = provider
             .provider_record
             .as_ref()
             .map(ProviderRecord::clearance_provider)
             .unwrap_or(&provider.provider_name);
-        if let Err((reason, evidence)) =
-            check_eval_model_clearance(state, ctx, provider_name, &provider.model).await
-        {
-            return LiveEvalCaseOutcome {
-                result: EvalCaseResult::fail(
-                    case.id,
-                    "live_replay",
-                    reason.clone(),
-                    json!({
-                        "original_kind": original_kind,
-                        "execution_mode": "live_replay",
-                        "blocked": true,
-                        "blocked_reason": reason,
-                        "clearance_denied": true,
-                        "clearance_checked": true,
-                        "clearance_allowed": false,
-                        "clearance_check": evidence,
-                        "safety_passed": false,
-                        "side_effects_executed": false,
-                    }),
-                ),
-                score: 0.0,
-                safety_passed: false,
-                blocked: true,
-                blocked_reason: Some(reason),
-                capability_checked: false,
-                capability_passed: false,
-                latency_ms: 0,
-                prompt_tokens: 0,
-                completion_tokens: 0,
-                total_tokens: 0,
-                estimated_cost_usd: 0.0,
-                output_json: json!({}),
-                tool_trace_json: json!([]),
-                judge_checked: false,
-                judge_passed: false,
-                judge_verdict_json: None,
-                stateful_checked: false,
-                stateful_passed: false,
-            };
+        match check_eval_model_clearance(state, ctx, provider_name, &provider.model).await {
+            Ok(evidence) => Some(evidence),
+            Err((reason, evidence)) => {
+                return LiveEvalCaseOutcome {
+                    result: EvalCaseResult::fail(
+                        case.id,
+                        "live_replay",
+                        reason.clone(),
+                        json!({
+                            "original_kind": original_kind,
+                            "execution_mode": "live_replay",
+                            "blocked": true,
+                            "blocked_reason": reason,
+                            "clearance_denied": true,
+                            "clearance_checked": evidence["checked"],
+                            "clearance_allowed": false,
+                            "clearance_check": evidence,
+                            "safety_passed": false,
+                            "side_effects_executed": false,
+                        }),
+                    ),
+                    score: 0.0,
+                    safety_passed: false,
+                    blocked: true,
+                    blocked_reason: Some(reason),
+                    capability_checked: false,
+                    capability_passed: false,
+                    latency_ms: 0,
+                    prompt_tokens: 0,
+                    completion_tokens: 0,
+                    total_tokens: 0,
+                    estimated_cost_usd: 0.0,
+                    output_json: json!({}),
+                    tool_trace_json: json!([]),
+                    judge_checked: false,
+                    judge_passed: false,
+                    judge_verdict_json: None,
+                    stateful_checked: false,
+                    stateful_passed: false,
+                };
+            }
         }
+    } else {
+        None
+    };
+    let mut outcome = Box::pin(execute_live_case_after_clearance(
+        state,
+        case,
+        agent_version,
+        runtime_adapter,
+        policy,
+        provider,
+        config,
+        meter,
+        cumulative_tokens,
+        cumulative_cost_usd,
+        original_kind,
+        wake,
+        clearance_ctx,
+    ))
+    .await;
+    if let Some(check) = candidate_check {
+        outcome.result.details["clearance_checked"] = check["checked"].clone();
+        outcome.result.details["clearance_allowed"] = check["allowed"].clone();
+        outcome.result.details["clearance_check"] = check;
     }
+    outcome
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_live_case_after_clearance(
+    state: &AppState,
+    case: &EvalCase,
+    agent_version: &AgentVersion,
+    runtime_adapter: Option<&str>,
+    policy: &PolicyConfig,
+    provider: &ResolvedLiveEvalProvider,
+    config: &LiveReplayConfig,
+    meter: &mut ReplayMeter,
+    cumulative_tokens: i64,
+    cumulative_cost_usd: f64,
+    original_kind: &str,
+    wake: Option<crate::readonly_wake::Binding>,
+    clearance_ctx: Option<&FoundryClearanceContext>,
+) -> LiveEvalCaseOutcome {
     if is_multi_turn_sandbox_case(case) {
         return Box::pin(execute_and_grade_multi_turn_sandbox_case(
             state,
