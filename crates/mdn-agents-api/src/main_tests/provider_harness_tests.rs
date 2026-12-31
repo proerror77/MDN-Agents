@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "interrupted_turn_tests.rs"]
+mod interrupted_turn_tests;
+
 struct HarnessTestProvider {
     fail: bool,
 }

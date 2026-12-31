@@ -1,7 +1,7 @@
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::api::{Approval, WorkerJob, WorkflowRun, percent_encode};
+use crate::api::{ApiState, Approval, LoadStatus, WorkerJob, WorkflowRun, percent_encode};
 use crate::is_active_status;
 use crate::state::UiLang;
 
@@ -134,6 +134,32 @@ pub(crate) fn build_session_message_body(message: &str) -> Result<Value, String>
     Ok(json!({ "message": trimmed }))
 }
 
+pub(crate) fn end_session_action(
+    status: &str,
+    at_seq: Option<i64>,
+    reason: &str,
+    runs: &[&WorkflowRun],
+    workflow_runs: &ApiState<Vec<WorkflowRun>>,
+) -> Option<Value> {
+    if !workflow_runs.loaded
+        || workflow_runs.status == LoadStatus::Error
+        || !runs.is_empty()
+        || at_seq.is_some()
+        || matches!(status, "terminated" | "failed")
+    {
+        return None;
+    }
+    let mut payload = json!({});
+    if !reason.trim().is_empty() {
+        payload["reason"] = json!(reason.trim());
+    }
+    Some(session_event_body("user.interrupt", payload))
+}
+
+fn session_event_body(event_type: &str, payload: Value) -> Value {
+    json!({"events": [{"type": event_type, "payload": payload}]})
+}
+
 pub(crate) fn build_session_event_body(
     event_type: &str,
     payload_raw: &str,
@@ -151,12 +177,7 @@ pub(crate) fn build_session_event_body(
     if !payload.is_object() {
         return Err("Event payload must be a JSON object.".to_string());
     }
-    Ok(json!({
-        "events": [{
-            "type": event_type,
-            "payload": payload,
-        }]
-    }))
+    Ok(session_event_body(event_type, payload))
 }
 
 pub(crate) fn session_pending_approvals<'a>(
@@ -188,7 +209,10 @@ pub(crate) fn cancelable_workflow_runs<'a>(
     session_id: &str,
 ) -> Vec<&'a WorkflowRun> {
     runs.iter()
-        .filter(|run| run.primary_session_id == session_id && is_active_status(&run.status))
+        .filter(|run| {
+            run.primary_session_id == session_id
+                && (run.status == "initializing" || is_active_status(&run.status))
+        })
         .collect()
 }
 
@@ -282,6 +306,71 @@ mod tests {
     }
 
     #[test]
+    fn an_initializing_workflow_offers_cancellation_instead_of_end() {
+        let runs = [WorkflowRun {
+            id: "starting".into(),
+            primary_session_id: "session".into(),
+            status: "initializing".into(),
+            ..Default::default()
+        }];
+        let active = cancelable_workflow_runs(&runs, "session");
+        assert_eq!(active.len(), 1);
+        assert!(end_session_action("idle", None, "", &active, &ready_workflows()).is_none());
+    }
+
+    fn ready_workflows() -> ApiState<Vec<WorkflowRun>> {
+        ApiState {
+            loaded: true,
+            status: LoadStatus::Ready,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn end_needs_a_successful_workflow_poll() {
+        let can_end = |poll: &ApiState<Vec<WorkflowRun>>| {
+            end_session_action("idle", None, "", &[], poll).is_some()
+        };
+        let mut poll = ApiState::default();
+        assert!(!can_end(&poll));
+        poll.status = LoadStatus::Loading;
+        assert!(!can_end(&poll));
+        poll = ready_workflows();
+        assert!(can_end(&poll));
+        poll.status = LoadStatus::Loading;
+        assert!(
+            can_end(&poll),
+            "a background poll must keep the form mounted"
+        );
+        poll.status = LoadStatus::Error;
+        assert!(!can_end(&poll));
+    }
+
+    #[test]
+    fn end_session_action_only_interrupts_a_live_nonterminal_session() {
+        for status in ["failed", "terminated"] {
+            assert_eq!(
+                end_session_action(status, None, "", &[], &ready_workflows()),
+                None
+            );
+        }
+        for status in ["idle", "running", "requires_action", "rescheduling"] {
+            assert_eq!(
+                end_session_action(status, Some(7), "", &[], &ready_workflows()),
+                None
+            );
+            assert_eq!(
+                end_session_action(status, None, "   ", &[], &ready_workflows()),
+                Some(json!({"events":[{"type":"user.interrupt","payload":{}}]}))
+            );
+        }
+        assert_eq!(
+            end_session_action("requires_action", None, "  done  ", &[], &ready_workflows()),
+            Some(json!({"events":[{"type":"user.interrupt","payload":{"reason":"done"}}]}))
+        );
+    }
+
+    #[test]
     fn operator_message_event_and_cancel_helpers_validate_and_scope() {
         assert!(build_session_message_body("   ").is_err());
         assert_eq!(
@@ -347,6 +436,25 @@ mod tests {
                 ..Default::default()
             },
         ];
-        assert_eq!(cancelable_workflow_runs(&runs, "s-1").len(), 1);
+        let active = cancelable_workflow_runs(&runs, "s-1");
+        assert_eq!(active.len(), 1);
+        assert!(
+            end_session_action("requires_action", None, "", &active, &ready_workflows()).is_none()
+        );
+        let ordinary = cancelable_workflow_runs(&runs, "s-2");
+        assert!(
+            end_session_action("requires_action", None, "", &ordinary, &ready_workflows())
+                .is_some()
+        );
+        assert!(
+            end_session_action(
+                "idle",
+                None,
+                "",
+                &cancelable_workflow_runs(&runs[1..], "s-1"),
+                &ready_workflows(),
+            )
+            .is_some()
+        );
     }
 }

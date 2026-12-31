@@ -423,16 +423,22 @@ async fn assert_cancelled_claim(state: &AppState, delegated: bool) {
     if delegated {
         assert_eq!(ended["delegation_status"], "cancel_requested");
     }
-    let active = state.get_session(session).await.unwrap().status;
-    assert!(!matches!(
-        active,
-        SessionStatus::Terminated | SessionStatus::Failed
-    ));
+    let after_cancel = state.get_session(session).await.unwrap().status;
+    if delegated {
+        assert!(!after_cancel.is_terminal());
+    } else {
+        // Managed cancellation ends the session immediately. The worker
+        // still owns its claim until it settles the step.
+        assert_eq!(after_cancel, SessionStatus::Terminated);
+    }
     let before = counts(state, run).await;
     let (status, replay) = keyed(&app, &body, &key).await;
     assert_eq!(status, StatusCode::OK, "{replay}");
     assert_eq!(replay, ended);
-    assert_eq!(state.get_session(session).await.unwrap().status, active);
+    assert_eq!(
+        state.get_session(session).await.unwrap().status,
+        after_cancel
+    );
     let after = state.get_workflow_step_run(claimed.id).await.unwrap();
     assert_eq!(after.status, "running");
     assert_eq!(after.claimed_by_worker, claimed.claimed_by_worker);

@@ -700,9 +700,25 @@ pub(crate) async fn append_incoming_session_event_with_idempotency(
             ))
         }
         "user.interrupt" => {
-            let stored = state
-                .append_event("user", None, session_id, &event.event_type, event.payload)
+            if state.get_session(session_id).await?.status == SessionStatus::Failed {
+                set_managed_session_status(
+                    state,
+                    session_id,
+                    SessionStatus::Failed,
+                    "session already failed",
+                )
                 .await?;
+                return Err(AppError::conflict("session already failed"));
+            }
+            let (stored, replayed) = append_end_event(
+                state,
+                "user",
+                None,
+                session_id,
+                "user.interrupt",
+                event.payload,
+            )
+            .await?;
             set_managed_session_status(
                 state,
                 session_id,
@@ -710,19 +726,19 @@ pub(crate) async fn append_incoming_session_event_with_idempotency(
                 "user interrupt",
             )
             .await?;
-            state
-                .append_event(
-                    "system",
-                    Some(stored.id),
-                    session_id,
-                    "session.interrupted",
-                    json!({
-                        "source_event_id": stored.id,
-                        "reason": "user interrupt"
-                    }),
-                )
-                .await?;
-            Ok((stored, false))
+            append_end_event(
+                state,
+                "system",
+                Some(stored.id),
+                session_id,
+                "session.interrupted",
+                json!({
+                    "source_event_id": stored.id,
+                    "reason": "user interrupt"
+                }),
+            )
+            .await?;
+            Ok((stored, replayed))
         }
         other => Err(AppError::bad_request(format!(
             "unsupported session event type {other}"
@@ -910,113 +926,128 @@ pub(crate) async fn session_accepts_worker_execution(
     ))
 }
 
+// The first end reason wins, including when two callers finish together.
+// A retry after either status write must be able to publish just the missing event.
+async fn append_end_event(
+    state: &AppState,
+    actor: &str,
+    actor_id: Option<Uuid>,
+    session_id: Uuid,
+    kind: &str,
+    payload: Value,
+) -> Result<(SessionEvent, bool), AppError> {
+    let previous = || state.latest_session_event(session_id, actor_id, kind);
+    if let Some(event) = previous().await?
+        && (kind != "thread.status_changed" || event.payload["status"] == payload["status"])
+    {
+        return Ok((event, true));
+    }
+    let id = deterministic_record_id(actor_id.unwrap_or(session_id), "session-end", &[kind]);
+    match state
+        .append_event_once_with_replay(id, actor, actor_id, session_id, kind, payload)
+        .await
+    {
+        Err(error) => match previous().await? {
+            Some(event) if event.id == id => Ok((event, true)),
+            _ => Err(error),
+        },
+        result => result,
+    }
+}
+
 pub(crate) async fn set_managed_session_status(
     state: &AppState,
     session_id: Uuid,
     status: SessionStatus,
     reason: &str,
 ) -> Result<Session, AppError> {
-    Box::pin(set_managed_session_status_with_event(
-        state, session_id, status, reason, None,
+    Box::pin(set_managed_session_status_inner(
+        state, session_id, status, reason,
     ))
     .await
 }
 
-pub(crate) async fn set_managed_session_status_with_event(
+async fn set_managed_session_status_inner(
     state: &AppState,
     session_id: Uuid,
     status: SessionStatus,
     reason: &str,
-    event_id: Option<Uuid>,
 ) -> Result<Session, AppError> {
-    let terminal = matches!(status, SessionStatus::Terminated | SessionStatus::Failed);
+    let requested = status.as_str();
     let thread = ensure_primary_session_thread(state, session_id).await?;
     let thread_status = managed_thread_status_for_session(&status);
-    let current = if event_id.is_some() {
-        Some(state.get_session(session_id).await?)
+    let (session, updated_thread) = state
+        .set_session_and_primary_thread_status(session_id, thread.id, status, thread_status)
+        .await?;
+    // Recover both events for the stored outcome even when another end won.
+    // The losing request cannot supply the reason for that outcome.
+    let reason = if session.status.as_str() == requested {
+        reason
     } else {
-        None
+        "session already ended"
     };
-    let (session, updated_thread) = match current {
-        Some(previous) if previous.status == status => (previous, None),
-        Some(previous)
-            if matches!(
-                previous.status,
-                SessionStatus::Failed | SessionStatus::Terminated
-            ) =>
-        {
-            return Ok(previous);
-        }
-        _ => {
-            state
-                .set_session_and_primary_thread_status(session_id, thread.id, status, thread_status)
-                .await?
-        }
-    };
-    if let Some(id) = event_id {
-        // A start can stop after committing both statuses or after publishing
-        // just the thread event. Older thread events have random IDs.
-        let prior = if updated_thread.is_none() {
-            state.list_events(session_id).await?
-        } else {
-            Vec::new()
+    let thread_status = managed_thread_status_for_session(&session.status);
+    let kind = managed_session_status_event(&session.status);
+    let payload = json!({
+        "status":session.status, "reason":reason, "environment_id":session.environment_id
+    });
+    if session.status.is_terminal() {
+        // The transaction may have completed in a previous call.
+        let thread = match updated_thread {
+            Some(updated) => updated,
+            None if thread.status == thread_status => thread,
+            None => state.get_session_thread(thread.id).await?,
         };
-        if !prior.iter().any(|e| {
-            e.actor_id == Some(thread.id)
-                && e.event_type == "thread.status_changed"
-                && e.payload["status"] == thread_status
-        }) {
-            let updated = match updated_thread {
-                Some(updated) => updated,
-                None => state.get_session_thread(thread.id).await?,
-            };
+        append_end_event(
+            state,
+            "system",
+            Some(thread.id),
+            session_id,
+            "thread.status_changed",
+            session_thread_event_payload(&thread),
+        )
+        .await?;
+        let (ended, _) = append_end_event(state, "system", None, session_id, kind, payload).await?;
+        Box::pin(close_session_work(
+            state,
+            session_id,
+            ended.payload["reason"].as_str().unwrap_or(reason),
+        ))
+        .await?;
+    } else {
+        if let Some(updated_thread) = updated_thread {
             state
-                .append_event_once(
-                    deterministic_record_id(id, "workflow-start-thread-ended", &[]),
+                .append_event(
                     "system",
-                    Some(thread.id),
+                    Some(updated_thread.id),
                     session_id,
                     "thread.status_changed",
-                    session_thread_event_payload(&updated),
+                    session_thread_event_payload(&updated_thread),
                 )
                 .await?;
         }
-        if prior
-            .iter()
-            .any(|e| e.event_type == managed_session_status_event(&session.status))
-        {
-            return Ok(session);
-        }
-    } else if let Some(updated_thread) = updated_thread {
         state
-            .append_event(
-                "system",
-                Some(updated_thread.id),
-                session_id,
-                "thread.status_changed",
-                session_thread_event_payload(&updated_thread),
-            )
+            .append_event("system", None, session_id, kind, payload)
             .await?;
-    }
-    let event = managed_session_status_event(&session.status);
-    let payload = json!({
-        "status": session.status,
-        "reason": reason,
-        "environment_id": session.environment_id
-    });
-    if let Some(id) = event_id {
-        state
-            .append_event_once(id, "system", None, session_id, event, payload)
-            .await?;
-    } else {
-        state
-            .append_event("system", None, session_id, event, payload)
-            .await?;
-    }
-    if terminal {
-        cleanup_remote_computer_session_runtimes(state, session_id, reason).await?;
     }
     Ok(session)
+}
+
+pub(crate) async fn close_session_work(
+    state: &AppState,
+    session_id: Uuid,
+    reason: &str,
+) -> Result<(), AppError> {
+    // Attempt each step even if an earlier one failed. A retry finishes the rest.
+    let approvals = state.close_session_approvals(session_id).await;
+    let jobs = crate::handlers::execution_jobs::cancel_queued_session_jobs(state, session_id).await;
+    let calls = state.deny_waiting_session_calls(session_id).await;
+    let runtimes = cleanup_remote_computer_session_runtimes(state, session_id, reason).await;
+    approvals?;
+    jobs?;
+    calls?;
+    runtimes?;
+    Ok(())
 }
 
 pub(crate) fn session_thread_event_payload(thread: &SessionThread) -> Value {
@@ -1574,6 +1605,11 @@ pub(crate) async fn materialize_handoff_artifacts(
     Ok(ids)
 }
 
+pub(crate) fn handoff_step_cancelled((step, run): &(WorkflowStepRun, WorkflowRun)) -> bool {
+    matches!(step.status.as_str(), "cancelled" | "canceled")
+        || matches!(run.status.as_str(), "cancelled" | "canceled")
+}
+
 pub(crate) async fn start_assigned_handoff_work(
     state: &AppState,
     assignment: &AgentHandoffAssignment,
@@ -1586,6 +1622,10 @@ pub(crate) async fn start_assigned_handoff_work(
         return Ok(());
     }
     let session = state.get_session(assignment.specialist_session_id).await?;
+    let linked = verified_workflow_step_for_handoff(state, &handoff, Some(session.id)).await?;
+    if session.status.is_terminal() || linked.as_ref().is_some_and(handoff_step_cancelled) {
+        return Ok(());
+    }
     if assignment.status == "assigned"
         && session.status == SessionStatus::Idle
         && !state.list_events(session.id).await?.iter().any(|event| {
@@ -1601,10 +1641,7 @@ pub(crate) async fn start_assigned_handoff_work(
         )
         .await?;
     }
-    let step =
-        verified_workflow_step_for_handoff(state, &handoff, Some(assignment.specialist_session_id))
-            .await?
-            .map(|(step, _)| step);
+    let step = linked.map(|(step, _)| step);
     // A directly assigned workflow step is already on its workflow queue.
     // Do NOT insert a `user.message` event for directly assigned workflow steps
     // because PostgreSQL Trigger 0077 immediately projects `user.message` into

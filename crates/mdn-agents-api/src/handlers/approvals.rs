@@ -92,6 +92,9 @@ async fn modify_approval(
 ) -> Result<Json<Approval>, AppError> {
     authorize_approval_decision(&state, &headers, id).await?;
     let approval = state.get_approval(id).await?;
+    state
+        .ensure_approval_session_open(approval.session_id)
+        .await?;
     if approval.status != "pending" {
         return Err(AppError::bad_request(
             "only pending approvals can be modified",
@@ -104,6 +107,15 @@ async fn modify_approval(
     let updated = state
         .modify_approval(id, input.args.clone(), input.comment.clone())
         .await?;
+    finish_modified_approval(&state, updated, input).await
+}
+
+pub(crate) async fn finish_modified_approval(
+    state: &AppState,
+    updated: Approval,
+    input: ModifyApproval,
+) -> Result<Json<Approval>, AppError> {
+    let id = updated.id;
     state
         .append_event(
             "user",
@@ -133,6 +145,7 @@ async fn modify_approval(
             }),
         ))
         .await?;
+    crate::check_session_after_decision(state, updated.session_id).await?;
     Ok(Json(updated))
 }
 

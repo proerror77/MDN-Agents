@@ -184,8 +184,10 @@ impl StaffSession {
             .await
             .expect("bind foundry");
         let address = listener.local_addr().expect("foundry address");
+        // A recycled local port must not reuse an earlier mock's warm MCP session.
+        let path = format!("/mcp/{}", Uuid::new_v4());
         let router = Router::new()
-            .route("/mcp", post(labelling_foundry))
+            .route(&path, post(labelling_foundry))
             .with_state(foundry.clone());
         let server = tokio::spawn(async move {
             axum::serve(listener, router).await.expect("serve foundry");
@@ -233,7 +235,7 @@ impl StaffSession {
             json!({ "provider_name": "staff-llm", "model_allowlist": ["mock-1"] }),
         )
         .await;
-        let mut config = json!({ "endpoint": format!("http://{address}/mcp") });
+        let mut config = json!({ "endpoint": format!("http://{address}{path}") });
         if let Some(ontology) = setup.pinned_ontology {
             config["pinned_ontology"] = json!(ontology);
         }

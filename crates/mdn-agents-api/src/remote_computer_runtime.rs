@@ -670,6 +670,24 @@ pub(crate) async fn cleanup_remote_computer_session_runtimes(
         let assignment = assignments
             .iter()
             .find(|assignment| assignment.lease_id == lease.id && assignment.status == "assigned");
+        // The worker needs its assignment to publish the outcome or finish cancellation.
+        // Its finalizer releases the lease, including when recovery takes over.
+        if let Some(assigned) = assignment
+            && state.get_session(session_id).await?.status.is_terminal()
+            && matches!(
+                state
+                    .execution_queue
+                    .get(assigned.execution_job_id)
+                    .await?
+                    .status,
+                crate::ExecutionJobStatus::Running
+                    | crate::ExecutionJobStatus::Executing
+                    | crate::ExecutionJobStatus::Finalizing
+                    | crate::ExecutionJobStatus::CancelRequested
+            )
+        {
+            continue;
+        }
         match cleanup_remote_computer_lease_runtime(state, lease, assignment, reason, "released")
             .await
         {

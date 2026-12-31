@@ -410,8 +410,11 @@ pub(crate) async fn finalize_workflow_graph_after_transition_policy(
 ) -> Result<(), AppError> {
     let current_run = state.get_workflow_run(run.id).await?;
     if workflow_graph_run_completed(state, definition, &current_run).await? {
-        let updated =
-            update_workflow_run_status_and_record(state, &current_run, "completed").await?;
+        let Some(updated) =
+            try_update_workflow_run_status_and_record(state, &current_run, "completed").await?
+        else {
+            return Ok(());
+        };
         record_workflow_transition(
             state,
             &updated,
@@ -434,8 +437,11 @@ pub(crate) async fn finalize_workflow_graph_after_transition_policy(
     } else if let Some(failure_status) =
         workflow_graph_terminal_failure_status(state, &current_run).await?
     {
-        let updated =
-            update_workflow_run_status_and_record(state, &current_run, &failure_status).await?;
+        let Some(updated) =
+            try_update_workflow_run_status_and_record(state, &current_run, &failure_status).await?
+        else {
+            return Ok(());
+        };
         let failed_step_keys = workflow_graph_failed_step_keys(state, &updated).await?;
         record_workflow_transition(
             state,
@@ -711,9 +717,22 @@ pub(crate) async fn update_workflow_run_status_and_record(
     run: &WorkflowRun,
     status: &str,
 ) -> Result<WorkflowRun, AppError> {
+    match try_update_workflow_run_status_and_record(state, run, status).await? {
+        Some(updated) => Ok(updated),
+        None if run.status == status => Ok(run.clone()),
+        None => state.get_workflow_run(run.id).await,
+    }
+}
+
+// Only the writer that changed the run may record a graph transition.
+async fn try_update_workflow_run_status_and_record(
+    state: &AppState,
+    run: &WorkflowRun,
+    status: &str,
+) -> Result<Option<WorkflowRun>, AppError> {
     if run.status == status {
         finish_completed_workflow_session(state, run).await?;
-        return Ok(run.clone());
+        return Ok(None);
     }
     let now = Utc::now();
     let terminal = workflow_step_status_terminal(status);
@@ -723,9 +742,12 @@ pub(crate) async fn update_workflow_run_status_and_record(
     } else {
         None
     };
-    let updated = state
-        .update_workflow_run_status(run.id, status.to_string(), started_at, completed_at)
-        .await?;
+    let Some(updated) = state
+        .try_update_workflow_run_status(run.id, status.to_string(), started_at, completed_at)
+        .await?
+    else {
+        return Ok(None);
+    };
     if terminal {
         let grant_status = if workflow_step_status_successful(status) {
             "completed"
@@ -770,5 +792,5 @@ pub(crate) async fn update_workflow_run_status_and_record(
         .await?;
     // Persist completion evidence before fallible session/runtime finalization.
     finish_completed_workflow_session(state, &updated).await?;
-    Ok(updated)
+    Ok(Some(updated))
 }

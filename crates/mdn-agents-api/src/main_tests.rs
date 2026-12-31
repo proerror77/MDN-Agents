@@ -96,6 +96,8 @@ mod oag_enforcement_tests;
 mod policy_runtime_tests;
 #[path = "main_tests/session_creator_tests.rs"]
 mod session_creator_tests;
+#[path = "main_tests/session_end_tests.rs"]
+pub(crate) mod session_end_tests;
 #[path = "main_tests/session_interaction_tests.rs"]
 mod session_interaction_tests;
 #[path = "main_tests/workflow_start_tests.rs"]
@@ -2791,13 +2793,14 @@ async fn session_loop_job_lease_renewal_is_owner_fenced() {
 async fn workflow_step_lease_renewal_is_owner_fenced() {
     let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
     let now = Utc::now();
-    let mut step = test_workflow_step_run(
+    let run = workflow_store_postgres_tests::postgres_workflow_run(
         Uuid::new_v4(),
-        "lease-renewal",
+        Uuid::new_v4(),
         "running",
-        empty_json_object(),
         now,
     );
+    let mut step =
+        test_workflow_step_run(run.id, "lease-renewal", "running", empty_json_object(), now);
     step.claimed_by_worker = Some("worker-a".to_string());
     step.claim_owner_version = WORKFLOW_STEP_CLAIM_OWNER_VERSION;
     step.lease_expires_at = Some(now + chrono::Duration::seconds(60));
@@ -2805,6 +2808,7 @@ async fn workflow_step_lease_renewal_is_owner_fenced() {
     let StoreBackend::Memory(inner) = &state.store else {
         panic!("test state must use memory store");
     };
+    inner.write().await.workflow_runs.insert(run.id, run);
     inner
         .write()
         .await
@@ -2841,8 +2845,14 @@ async fn workflow_step_lease_renewal_is_owner_fenced() {
 async fn workflow_step_requires_action_can_resume_on_new_worker() {
     let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
     let now = Utc::now();
-    let mut step = test_workflow_step_run(
+    let run = workflow_store_postgres_tests::postgres_workflow_run(
         Uuid::new_v4(),
+        Uuid::new_v4(),
+        "running",
+        now,
+    );
+    let mut step = test_workflow_step_run(
+        run.id,
         "approval-resume",
         "requires_action",
         empty_json_object(),
@@ -2854,6 +2864,7 @@ async fn workflow_step_requires_action_can_resume_on_new_worker() {
     let StoreBackend::Memory(inner) = &state.store else {
         panic!("test state must use memory store");
     };
+    inner.write().await.workflow_runs.insert(run.id, run);
     inner
         .write()
         .await
@@ -15382,7 +15393,7 @@ async fn workflow_fan_out_max_parallel_defers_extra_ready_steps() {
 async fn workflow_handoff_assignment_materializes_step_and_child_grant() {
     assert_workflow_handoff_result(
         test_state_with_worker(Arc::new(InlineExecutionWorker)),
-        false,
+        HandoffOutcome::Complete,
     )
     .await;
 }
@@ -15392,7 +15403,7 @@ async fn workflow_handoff_assignment_materializes_step_and_child_grant() {
 async fn postgres_workflow_handoff_result_and_artifact_readback() {
     assert_workflow_handoff_result(
         workflow_store_postgres_tests::postgres_workflow_store_state().await,
-        false,
+        HandoffOutcome::Complete,
     )
     .await;
 }
@@ -15402,12 +15413,28 @@ async fn postgres_workflow_handoff_result_and_artifact_readback() {
 async fn postgres_handoff_recovers_worker_finalization_after_workflow_completion() {
     assert_workflow_handoff_result(
         workflow_store_postgres_tests::postgres_workflow_store_state().await,
-        true,
+        HandoffOutcome::Recover,
     )
     .await;
 }
 
-async fn assert_workflow_handoff_result(state: AppState, worker_recovery: bool) {
+#[tokio::test]
+async fn late_remote_attachment_does_not_wake_a_cancelled_handoff() {
+    assert_workflow_handoff_result(
+        test_state_with_worker(Arc::new(InlineExecutionWorker)),
+        HandoffOutcome::CancelBeforeAttach,
+    )
+    .await;
+}
+
+enum HandoffOutcome {
+    Complete,
+    Recover,
+    CancelBeforeAttach,
+}
+
+async fn assert_workflow_handoff_result(state: AppState, outcome: HandoffOutcome) {
+    let worker_recovery = matches!(outcome, HandoffOutcome::Recover);
     state.seed_demo_agent().await.expect("seed demo agent");
     let app = build_router(state.clone());
     let specialist: Agent = request_json(
@@ -15853,6 +15880,39 @@ async fn assert_workflow_handoff_result(state: AppState, worker_recovery: bool) 
         json_request("POST", &assignment_path, assignment_input.clone()),
     )
     .await;
+    if matches!(outcome, HandoffOutcome::CancelBeforeAttach) {
+        // The run has ended but the specialist session has not closed yet.
+        let mut step = state
+            .workflow_step_for_handoff(handoff.id)
+            .await
+            .unwrap()
+            .unwrap();
+        step.status = "requires_action".into();
+        state.update_workflow_step_run(step.clone()).await.unwrap();
+        state
+            .update_workflow_run_status(
+                step.workflow_run_id,
+                "cancelled".into(),
+                None,
+                Some(Utc::now()),
+            )
+            .await
+            .unwrap();
+        let child = assignment.specialist_session_id;
+        let before = state.list_events(child).await.unwrap().len();
+        start_assigned_handoff_work(&state, &assignment, true)
+            .await
+            .unwrap();
+        assert_eq!(state.list_events(child).await.unwrap().len(), before);
+        assert!(
+            state
+                .list_session_loop_jobs_for_session(child)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        return;
+    }
     if let Some((assignment_id, session_id)) = recovered {
         assert_eq!(assignment.id, assignment_id);
         assert_eq!(assignment.specialist_session_id, session_id);
@@ -33280,6 +33340,28 @@ async fn mcp_commit_write_uses_approval_commit_token_exact_binding() {
         StoreBackend::Postgres(_) => panic!("test uses memory store"),
     }
 
+    // Use the same commit_write grant that issued a token above.
+    let open: Value = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/tools/mcp.call/execute",
+            json!({
+                "session_id": run.primary_session_id,
+                "task_grant_id": root_task_grant_id,
+                "args": {"server":"social", "tool":"publish_post", "args":{
+                    "account":"brand-main", "channel":"x", "content":"Pending review"
+                }}
+            }),
+            &[
+                ("x-mdn-agents-subject", "admin-1"),
+                ("x-mdn-agents-roles", "admin"),
+            ],
+        ),
+    )
+    .await;
+    let open_id: Uuid = serde_json::from_value(open["approval_id"].clone()).unwrap();
+
     let revoked_required: Value = request_json(
         app.clone(),
         Request::builder()
@@ -33358,6 +33440,39 @@ async fn mcp_commit_write_uses_approval_commit_token_exact_binding() {
         1,
         "gateway should not be called after connector scope is revoked"
     );
+
+    set_managed_session_status(
+        &state,
+        run.primary_session_id,
+        SessionStatus::Terminated,
+        "end",
+    )
+    .await
+    .unwrap();
+    let (status, _) = request_value(
+        app,
+        approve_request(format!("/api/approvals/{open_id}/approve")),
+    )
+    .await;
+    assert!(
+        state
+            .approval_commit_token_for_approval(open_id)
+            .await
+            .unwrap()
+            .is_none(),
+        "approval after session end issued a commit token"
+    );
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(
+        state
+            .execution_queue
+            .list_for_session(run.primary_session_id)
+            .await
+            .unwrap()
+            .iter()
+            .all(|job| job.approval_id != open_id)
+    );
+    assert_eq!(mcp_client.requests.lock().await.len(), 1);
 }
 
 #[tokio::test]

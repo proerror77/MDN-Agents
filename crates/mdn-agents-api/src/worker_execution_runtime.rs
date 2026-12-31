@@ -164,20 +164,22 @@ pub(crate) async fn settle_session_loop_attempt(
     };
     let error_message = result.as_ref().err().map(|error| error.message.clone());
     outcome.last_error = error_message.clone();
+    let mut session = state.get_session(running.session_id).await?;
     if let Some(error) = &error_message
-        && error != "session is terminal and cannot run session loop work"
+        && !session.status.is_terminal()
     {
-        set_managed_session_status(
+        session = set_managed_session_status(
             state,
             running.session_id,
             SessionStatus::Failed,
             "session loop failed",
         )
         .await?;
-        state.append_event("system", Some(running.id), running.session_id, "session.failed",
-            json!({"session_loop_job_id": running.id, "reason": "session loop failed", "error": error})).await?;
+        if session.status == SessionStatus::Failed {
+            state.append_event("system", Some(running.id), running.session_id, "session.failed",
+                json!({"session_loop_job_id": running.id, "reason": "session loop failed", "error": error})).await?;
+        }
     }
-    let session = state.get_session(running.session_id).await?;
     let step_id = workflow_step.as_ref().map(|attempt| attempt.step.id);
     let handoff_settlement = if result.is_ok() {
         finish_specialist_handoff_from_outputs(state, &outcome, worker_id).await?

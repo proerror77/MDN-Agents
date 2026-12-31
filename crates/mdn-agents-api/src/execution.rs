@@ -180,14 +180,17 @@ async fn enqueue_approved_job(
     let environment_id = state.get_session(approval.session_id).await?.environment_id;
     let enqueued = state
         .execution_queue
-        .enqueue(ExecutionJobRequest {
-            session_id: approval.session_id,
-            environment_id,
-            approval_id: approval.id,
-            tool_call_id,
-            tool_name: tool_call.tool_name,
-            max_attempts: None,
-        })
+        .enqueue_approved(
+            state,
+            ExecutionJobRequest {
+                session_id: approval.session_id,
+                environment_id,
+                approval_id: approval.id,
+                tool_call_id,
+                tool_name: tool_call.tool_name,
+                max_attempts: None,
+            },
+        )
         .await?;
     crate::store_session_loop_jobs::notify_state_work_available(
         state,
@@ -204,7 +207,8 @@ pub(crate) async fn run_execution_job(
     worker_id: &str,
 ) -> Result<ExecutionJob, AppError> {
     let job = claim_execution_job(state, job_id, worker_id).await?;
-    run_claimed_execution_job(state, &job, worker_id).await
+    // Inline approval can run the full worker inside the request future.
+    Box::pin(run_claimed_execution_job(state, &job, worker_id)).await
 }
 
 pub(crate) async fn claim_execution_job(
@@ -250,6 +254,20 @@ pub(crate) async fn run_claimed_execution_job(
         .await;
     }
     if !crate::session_accepts_worker_execution(state, job.session_id).await? {
+        if state
+            .get_session(job.session_id)
+            .await?
+            .status
+            .is_terminal()
+        {
+            // Keep the original claim fence even if the lease changed owners.
+            state.execution_queue.cancel(job.id).await?;
+            let settled = Box::pin(
+                crate::handlers::execution_jobs::finalize_execution_cancellation(state, job),
+            )
+            .await?;
+            return Box::pin(settle_ended_session_job(state, settled)).await;
+        }
         return retry_or_fail_started_execution_job(
             state,
             job,
@@ -1536,6 +1554,14 @@ async fn finish_finalizing_execution_job(
 ) -> Result<ExecutionJob, AppError> {
     let details = job.finalization_details.clone();
     let failed = job.last_error.is_some();
+    // An early stop can precede the worker's assignment lookup. Settle any
+    // assignment for this attempt before releasing its deferred lease.
+    let deferred = if failed && assignment.is_none() {
+        remote_computer_assignment_for_job(state, job).await?
+    } else {
+        None
+    };
+    let assignment = assignment.or(deferred.as_ref());
     let committed_known_failure = details["stage"] == "tool_known_failure"
         && reconcile_durable_tool_outcome(state, job).await? == DurableToolOutcome::Failure;
     // The memory queue prepares a failure only after the terminal decision.
@@ -1544,12 +1570,33 @@ async fn finish_finalizing_execution_job(
         details["stage"].as_str(),
         Some("failure_pending" | "oag_policy_revalidation" | "tool_policy_revalidation")
     );
-    let retryable_failure = failed && !committed_known_failure && !non_retryable_stage;
+    // A retry may already have released its assignment or published the
+    // attempt event when the session ends. Finish that decision, then cancel
+    // the queued job below. A fresh failure must not schedule a new attempt.
+    let candidate = failed && !committed_known_failure && !non_retryable_stage;
+    let ended = candidate
+        && state
+            .get_session(job.session_id)
+            .await?
+            .status
+            .is_terminal();
+    let published_retry = candidate
+        && state
+            .has_session_event(
+                job.session_id,
+                execution_attempt_event_id(job, "execution.retry_queued"),
+            )
+            .await?;
+    let retryable_failure = candidate
+        && (!ended || published_retry || assignment.is_some_and(|a| a.status == "released"));
     let terminal_failure = failed && (!retryable_failure || job.attempt_count >= job.max_attempts);
     let queue_backend = state.execution_queue.backend_kind();
     let mut finalizing = job.clone();
     if failed {
-        record_execution_failure_tail(state, job, assignment, retryable_failure, details).await?;
+        if !published_retry {
+            record_execution_failure_tail(state, job, assignment, retryable_failure, details)
+                .await?;
+        }
     } else {
         finalize_remote_computer_assignment_for_job(
             state,
@@ -1585,7 +1632,30 @@ async fn finish_finalizing_execution_job(
         }
         _ => {}
     }
-    Ok(finished)
+    Box::pin(settle_ended_session_job(state, finished)).await
+}
+
+// The first cleanup can leave a live worker in charge of a call or a computer.
+// Recheck after settlement, outside the cancellation primitive used by cleanup.
+pub(crate) async fn settle_ended_session_job(
+    state: &AppState,
+    job: ExecutionJob,
+) -> Result<ExecutionJob, AppError> {
+    if state
+        .get_session(job.session_id)
+        .await?
+        .status
+        .is_terminal()
+    {
+        Box::pin(crate::close_session_work(
+            state,
+            job.session_id,
+            "session ended",
+        ))
+        .await?;
+        return state.execution_queue.get(job.id).await;
+    }
+    Ok(job)
 }
 
 pub(crate) async fn publish_execution_completion_tail(
@@ -1760,10 +1830,11 @@ async fn record_execution_outcome_unknown_started(
 ) -> Result<ExecutionJob, AppError> {
     append_execution_outcome_unknown_evidence(state, job, crate::ExecutionJobStatus::Executing)
         .await?;
-    state
+    let settled = state
         .execution_queue
         .mark_outcome_unknown_started(job.id, worker_id, job.claim_generation, &error.message)
-        .await
+        .await?;
+    Box::pin(settle_ended_session_job(state, settled)).await
 }
 
 async fn record_execution_outcome_unknown_finalizing(
@@ -1773,7 +1844,7 @@ async fn record_execution_outcome_unknown_finalizing(
 ) -> Result<ExecutionJob, AppError> {
     append_execution_outcome_unknown_evidence(state, job, crate::ExecutionJobStatus::Finalizing)
         .await?;
-    state
+    let settled = state
         .execution_queue
         .mark_outcome_unknown_finalizing(
             job.id,
@@ -1781,7 +1852,8 @@ async fn record_execution_outcome_unknown_finalizing(
             job.claim_generation,
             EXECUTION_OUTCOME_UNKNOWN_REASON,
         )
-        .await
+        .await?;
+    Box::pin(settle_ended_session_job(state, settled)).await
 }
 
 async fn append_execution_outcome_unknown_evidence(
@@ -1866,7 +1938,7 @@ async fn retry_or_fail_started_execution_job(
     }
 }
 
-async fn record_execution_failure_tail(
+pub(crate) async fn record_execution_failure_tail(
     state: &AppState,
     job: &ExecutionJob,
     assignment: Option<&RemoteComputerJobAssignment>,
@@ -7667,6 +7739,44 @@ mod tests {
     use super::*;
 
     static ENV_VAR_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    async fn check_session_end_unknown_started(pg: bool) {
+        let (state, _, job, lease, _) =
+            crate::tests::session_end_tests::assigned_worker_in(pg, true).await;
+        crate::set_managed_session_status(
+            &state,
+            job.session_id,
+            crate::SessionStatus::Terminated,
+            "interrupt",
+        )
+        .await
+        .unwrap();
+        let settled = record_execution_outcome_unknown_started(
+            &state,
+            &job,
+            "worker",
+            AppError::internal("lost outcome"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(settled.status, crate::ExecutionJobStatus::OutcomeUnknown);
+        let leases = state.list_remote_computer_leases().await.unwrap();
+        assert_eq!(
+            leases.iter().find(|l| l.id == lease.id).unwrap().status,
+            "released"
+        );
+    }
+
+    #[tokio::test]
+    async fn session_end_releases_the_lease_after_unknown_started() {
+        Box::pin(check_session_end_unknown_started(false)).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+    async fn postgres_session_end_releases_the_lease_after_unknown_started() {
+        Box::pin(check_session_end_unknown_started(true)).await;
+    }
 
     #[test]
     fn remote_codex_output_splits_jsonl_from_final_message() {
