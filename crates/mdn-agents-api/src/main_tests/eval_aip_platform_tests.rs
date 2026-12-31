@@ -6111,6 +6111,26 @@ async fn exercise_proposal_model(mode: &'static str) {
                 "baseline quoted {marker}"
             );
             assert!(!next.contains(marker), "resume quoted {marker}");
+            for round in [
+                &prompts[0]["baseline"]["feedback"],
+                &prompts[1]["prior_rounds"][0],
+            ] {
+                for diagnostics in [
+                    &round["per_case_diagnostics"],
+                    &round["aggregate_metrics"]["failure_diagnostics"],
+                ] {
+                    assert!(
+                        diagnostics
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|item| item["message"]
+                                .as_str()
+                                .is_some_and(|msg| msg.ends_with("(HTTP 422)"))),
+                        "missing status {diagnostics}"
+                    );
+                }
+            }
             if mode == "judge_422" {
                 assert!(prompts[0].to_string().contains("ordinary rubric feedback"));
                 assert!(next.contains("ordinary rubric feedback"));
