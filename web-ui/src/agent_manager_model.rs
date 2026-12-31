@@ -1,7 +1,7 @@
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::api::{Approval, WorkerJob, WorkflowRun, percent_encode};
+use crate::api::{Approval, LoadStatus, WorkerJob, WorkflowRun, percent_encode};
 use crate::is_active_status;
 use crate::state::UiLang;
 
@@ -139,6 +139,7 @@ pub(crate) fn end_session_action(
     at_seq: Option<i64>,
     reason: &str,
     runs: &[&WorkflowRun],
+    _run_status: LoadStatus,
 ) -> Option<Value> {
     if !runs.is_empty() || at_seq.is_some() || matches!(status, "terminated" | "failed") {
         return None;
@@ -297,19 +298,46 @@ mod tests {
     }
 
     #[test]
+    fn an_initializing_workflow_offers_cancellation_instead_of_end() {
+        let runs = [WorkflowRun {
+            id: "starting".into(),
+            primary_session_id: "session".into(),
+            status: "initializing".into(),
+            ..Default::default()
+        }];
+        let active = cancelable_workflow_runs(&runs, "session");
+        assert_eq!(active.len(), 1);
+        assert!(end_session_action("idle", None, "", &active, LoadStatus::Ready).is_none());
+    }
+
+    #[test]
+    fn end_needs_a_successful_workflow_poll() {
+        for state in [LoadStatus::Idle, LoadStatus::Loading, LoadStatus::Error] {
+            assert!(end_session_action("idle", None, "", &[], state).is_none());
+        }
+        assert!(end_session_action("idle", None, "", &[], LoadStatus::Ready).is_some());
+    }
+
+    #[test]
     fn end_session_action_only_interrupts_a_live_nonterminal_session() {
         for status in ["failed", "terminated"] {
-            assert_eq!(end_session_action(status, None, "", &[]), None);
+            assert_eq!(
+                end_session_action(status, None, "", &[], LoadStatus::Ready),
+                None
+            );
         }
         for status in ["idle", "running", "requires_action", "rescheduling"] {
-            assert_eq!(end_session_action(status, Some(7), "", &[]), None);
             assert_eq!(
-                end_session_action(status, None, "   ", &[]),
+                end_session_action(status, Some(7), "", &[], LoadStatus::Ready),
+                None
+            );
+            assert_eq!(
+                end_session_action(status, None, "   ", &[], LoadStatus::Ready),
                 Some(json!({"events":[{"type":"user.interrupt","payload":{}}]}))
             );
         }
         assert_eq!(
-            end_session_action("requires_action", None, "  done  ", &[]),
+            end_session_action("requires_action", None, "  done  ", &[], LoadStatus::Ready),
             Some(json!({"events":[{"type":"user.interrupt","payload":{"reason":"done"}}]}))
         );
     }
@@ -382,15 +410,20 @@ mod tests {
         ];
         let active = cancelable_workflow_runs(&runs, "s-1");
         assert_eq!(active.len(), 1);
-        assert!(end_session_action("requires_action", None, "", &active).is_none());
+        assert!(
+            end_session_action("requires_action", None, "", &active, LoadStatus::Ready).is_none()
+        );
         let ordinary = cancelable_workflow_runs(&runs, "s-2");
-        assert!(end_session_action("requires_action", None, "", &ordinary).is_some());
+        assert!(
+            end_session_action("requires_action", None, "", &ordinary, LoadStatus::Ready).is_some()
+        );
         assert!(
             end_session_action(
                 "idle",
                 None,
                 "",
-                &cancelable_workflow_runs(&runs[1..], "s-1")
+                &cancelable_workflow_runs(&runs[1..], "s-1"),
+                LoadStatus::Ready,
             )
             .is_some()
         );
