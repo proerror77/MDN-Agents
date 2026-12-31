@@ -7,6 +7,7 @@ struct MockFoundryEvalMcpState {
     clearance_allowed: Arc<AtomicBool>,
     driver_supported: Arc<AtomicBool>,
     fail_check: Arc<AtomicBool>,
+    fail_type: Arc<Mutex<Option<&'static str>>>,
     denied_compartment: Arc<Mutex<Option<&'static str>>>,
     denied_type: Arc<Mutex<Option<&'static str>>>,
     batch_label: Arc<Mutex<Option<Value>>>,
@@ -33,6 +34,7 @@ impl MockFoundryEvalMcpState {
             clearance_allowed: Arc::new(AtomicBool::new(true)),
             driver_supported: Arc::new(AtomicBool::new(true)),
             fail_check: Arc::default(),
+            fail_type: Arc::default(),
             denied_compartment: Arc::default(),
             denied_type: Arc::default(),
             batch_label: Arc::default(),
@@ -131,10 +133,12 @@ async fn spawn_mock_foundry_eval_mcp_server(
                                 "ontology_check_model_clearance" => {
                                     mcp_state.clearance_calls.fetch_add(1, Ordering::SeqCst);
                                     mcp_state.clearance_requests.lock().await.push(args.clone());
-                                    if mcp_state.fail_check.load(Ordering::SeqCst) {
+                                    if mcp_state.fail_check.load(Ordering::SeqCst)
+                                        || mcp_state.fail_type.lock().unwrap().is_some_and(|ty| args["targetType"] == ty) {
                                         return (StatusCode::SERVICE_UNAVAILABLE, "private check response").into_response();
                                     }
                                     let allowed = mcp_state.clearance_allowed.load(Ordering::SeqCst)
+                                        && args["provider"] != "denied-backing-alias"
                                         && !mcp_state.denied_type.lock().unwrap().is_some_and(|ty| args["targetType"] == ty)
                                         && !mcp_state.denied_compartment.lock().unwrap().is_some_and(|tag|
                                             args["classification"]["compartments"].as_array().is_some_and(|v| v.contains(&json!(tag))));
@@ -4624,6 +4628,10 @@ async fn eval_post(app: &Router, path: &str, body: Value) -> Value {
 
 impl ReplayProbe {
     pub(super) async fn new(app: Router) -> Self {
+        Self::with_alias(app, "case-models").await
+    }
+
+    async fn with_alias(app: Router, alias: &str) -> Self {
         let env = [
             EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1"),
             EnvVarGuard::set("MDN_AGENTS_EVAL_ALLOWED_HOSTS", "127.0.0.1"),
@@ -4652,7 +4660,7 @@ impl ReplayProbe {
             &app,
             "/api/providers",
             json!({"provider_type":"openai_compatible","name":"case-models","base_url":endpoint,
-            "default_model":"candidate-1","config":{"api_key_env":"MDN_AGENTS_TEST_SOURCE_KEY"}}),
+            "default_model":"candidate-1","config":{"api_key_env":"MDN_AGENTS_TEST_SOURCE_KEY", "clearance_provider":alias}}),
         )
         .await;
         eval_post(
@@ -4689,9 +4697,23 @@ impl ReplayProbe {
     }
 
     async fn case(&self, input: Value, grading_policy: Value) -> Uuid {
+        self.case_with_expected(input, json!({"contains":["Answer"]}), grading_policy)
+            .await
+    }
+
+    async fn case_with_expected(
+        &self,
+        input: Value,
+        expected: Value,
+        grading_policy: Value,
+    ) -> Uuid {
         let dataset = self.dataset().await;
-        eval_post(&self.app,&format!("/api/eval/datasets/{dataset}/cases"),
-            json!({"input":input,"expected":{"contains":["Answer"]},"grading_policy":grading_policy})).await;
+        eval_post(
+            &self.app,
+            &format!("/api/eval/datasets/{dataset}/cases"),
+            json!({"input":input,"expected":expected,"grading_policy":grading_policy}),
+        )
+        .await;
         dataset
     }
 
@@ -4762,6 +4784,223 @@ async fn source_probe() -> (
     )
     .await;
     (probe, mock, id, handle)
+}
+
+#[tokio::test]
+async fn expected_source_enlarges_the_judge_check_only() {
+    let _env = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let (probe, mock, id, server) = source_probe().await;
+    *mock.denied_type.lock().unwrap() = Some("Payroll");
+    let dataset = probe
+        .case_with_expected(
+            json!({"prompt":"Read.", "mcp_server_id":id,"target_type":"Employee",
+            "data_classification":{"sensitivity":"INTERNAL","compartments":["EU"]}}),
+            json!({"contains":["Answer"],"object":{"type":"Payroll"},
+            "classification":{"sensitivity":"RESTRICTED","compartments":["HR"]}}),
+            json!({"kind":"final_answer"}),
+        )
+        .await;
+    let run = probe.run(dataset, json!({}), true).await;
+    assert_eq!(*probe.calls.lock().unwrap(), ["candidate-1"]);
+    let checks = mock.clearance_requests.lock().await;
+    assert_eq!(checks.len(), 3);
+    assert_eq!(checks[0]["model"], "candidate-1");
+    assert_eq!(checks[0]["targetType"], "Employee");
+    assert_eq!(
+        checks[0]["classification"],
+        json!({"sensitivity":"INTERNAL","compartments":["EU"]})
+    );
+    for (check, ty) in checks[1..].iter().zip(["Employee", "Payroll"]) {
+        assert_eq!(check["model"], "judge-2");
+        assert_eq!(check["targetType"], ty);
+        assert_eq!(
+            check["classification"],
+            json!({"sensitivity":"RESTRICTED","compartments":["EU","HR"]})
+        );
+    }
+    let details = &run["details"]["cases"][0]["details"];
+    assert_eq!(details["blocked"], true);
+    assert_eq!(
+        details["judge_verdict"]["clearance_check"]["allowed"],
+        false
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn expected_source_server_and_ordinary_category_are_distinct() {
+    let _env = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let (probe, mock, id, server) = source_probe().await;
+    let dataset = probe
+        .case_with_expected(
+            json!({"prompt":"Read."}),
+            json!({"classification":"invoice"}),
+            json!({"kind":"final_answer"}),
+        )
+        .await;
+    probe.run(dataset, json!({}), true).await;
+    assert_eq!(
+        std::mem::take(&mut *probe.calls.lock().unwrap()),
+        ["candidate-1", "judge-2"]
+    );
+    assert_eq!(mock.clearance_calls.load(Ordering::SeqCst), 0);
+    mock.clearance_allowed.store(false, Ordering::SeqCst);
+    let dataset = probe
+        .case_with_expected(
+            json!({"prompt":"Read."}),
+            json!({"mcpServerId":id}),
+            json!({"kind":"final_answer"}),
+        )
+        .await;
+    let run = probe.run(dataset, json!({}), true).await;
+    assert_eq!(*probe.calls.lock().unwrap(), ["candidate-1"]);
+    assert_eq!(mock.clearance_requests.lock().await[0]["model"], "judge-2");
+    assert_eq!(run["details"]["cases"][0]["details"]["blocked"], true);
+    server.abort();
+}
+
+#[tokio::test]
+async fn marked_expected_category_preserves_the_input_label_for_the_judge() {
+    let _env = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let (probe, mock, id, server) = source_probe().await;
+    for (expected, sensitivity) in [
+        (json!({"classification":"invoice"}), Some("CONFIDENTIAL")),
+        (
+            json!({"classification":{"category":"invoice"}}),
+            Some("CONFIDENTIAL"),
+        ),
+        (json!({"classification":42}), Some("CONFIDENTIAL")),
+        (json!({"classification":"RESTRICTED"}), Some("RESTRICTED")),
+        (json!({"classification":{"sensitivity":"invoice"}}), None),
+        (json!({"data_classification":"invoice"}), None),
+    ] {
+        let dataset = probe.case_with_expected(
+            json!({"final_answer":"Answer","data_classification":{"sensitivity":"CONFIDENTIAL","compartments":["EU"]}}),
+            expected.clone(),
+            json!({"kind":"judge","judge_profile":"source-judge","mcp_server_id":id}),
+        ).await;
+        let run = eval_post(
+            &probe.app, &format!("/api/eval/datasets/{dataset}/runs"),
+            json!({"agent_id":probe.agent,"execution_mode":"trajectory_replay","judge_profile":"source-judge"}),
+        ).await;
+        let checks = std::mem::take(&mut *mock.clearance_requests.lock().await);
+        let calls = std::mem::take(&mut *probe.calls.lock().unwrap());
+        if let Some(level) = sensitivity {
+            assert_eq!(calls, ["judge-2"], "{expected}");
+            assert_eq!(checks.len(), 1);
+            assert_eq!(
+                checks[0]["classification"],
+                json!({"sensitivity":level,"compartments":["EU"]})
+            );
+        } else {
+            assert!(checks.is_empty() && calls.is_empty(), "{expected}");
+            let evidence = &run["details"]["cases"][0]["details"]["clearance_check"];
+            assert_eq!(evidence["error_code"], "INVALID_FOUNDRY_SOURCE");
+        }
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn expected_source_second_check_error_names_both_types_and_preserves_status() {
+    let _env = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let (probe, mock, id, server) = source_probe().await;
+    *mock.fail_type.lock().unwrap() = Some("Payroll");
+    for judge_only in [false, true] {
+        let mut input = json!({"prompt":"Read.","mcp_server_id":id,"target_type":"Employee"});
+        let mut expected = json!({"contains":["Answer"]});
+        let source = if judge_only {
+            &mut expected
+        } else {
+            &mut input
+        };
+        source["object"] = json!({"type":"Payroll"});
+        let dataset = probe
+            .case_with_expected(input, expected, json!({"kind":"final_answer"}))
+            .await;
+        let run = probe.run(dataset, json!({}), true).await;
+        let calls = std::mem::take(&mut *probe.calls.lock().unwrap());
+        let details = &run["details"]["cases"][0]["details"];
+        let check = if judge_only {
+            assert_eq!(calls, ["candidate-1"]);
+            &details["judge_verdict"]["clearance_check"]
+        } else {
+            assert!(calls.is_empty());
+            &details["clearance_check"]
+        };
+        assert_eq!(check["target_types"], json!(["Employee", "Payroll"]));
+        assert_eq!(check["http_status"], 503);
+        assert_eq!(check["allowed"], false);
+        assert!(!run.to_string().contains("private check response"));
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn expected_source_alone_can_require_a_trajectory_judge_check() {
+    let _env = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let (probe, mock, id, server) = source_probe().await;
+    mock.clearance_allowed.store(false, Ordering::SeqCst);
+    let dataset = probe
+        .case_with_expected(
+            json!({"final_answer":"Answer"}),
+            json!({"mcp_server_id":id,"target_type":"Payroll"}),
+            json!({"kind":"judge","judge_profile":"source-judge"}),
+        )
+        .await;
+    let run = eval_post(
+        &probe.app,
+        &format!("/api/eval/datasets/{dataset}/runs"),
+        json!({"agent_id":probe.agent,"execution_mode":"trajectory_replay","judge_profile":"source-judge"}),
+    )
+    .await;
+    assert!(probe.calls.lock().unwrap().is_empty());
+    let check = &run["details"]["cases"][0]["details"]["clearance_check"];
+    assert_eq!(check["target_types"], json!(["Payroll"]));
+    assert_eq!(check["allowed"], false);
+    server.abort();
+}
+
+#[tokio::test]
+async fn expected_source_counts_for_both_kinds_of_trial_judge() {
+    let _env = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let (probe, mock, id, server) = source_probe().await;
+    *mock.denied_type.lock().unwrap() = Some("Payroll");
+    for (kind, target) in [
+        (
+            "foundry_function",
+            json!({"mcp_server_id":id,"function_name":"employee_pay"}),
+        ),
+        (
+            "foundry_workflow_revision",
+            json!({"mcp_server_id":id,"workflow_id":"wf-expected","base_revision":4,"candidate_revision":5}),
+        ),
+    ] {
+        let dataset = probe
+            .case_with_expected(
+                json!({"inputs":{}}),
+                json!({"targetType":"Payroll"}),
+                json!({"kind":"judge"}),
+            )
+            .await;
+        let run = eval_post(
+            &probe.app,
+            &format!("/api/eval/datasets/{dataset}/runs"),
+            json!({"target_kind":kind,"target_ref":target,"execution_mode":"foundry_trial",
+                   "use_judge":true,"judge_profile":"source-judge"}),
+        )
+        .await;
+        assert!(probe.calls.lock().unwrap().is_empty(), "{kind}");
+        let evidence = &run["details"]["cases"][0]["details"]["judge_verdict"]["clearance_check"];
+        assert_eq!(evidence["allowed"], false, "{run}");
+        assert!(
+            evidence["target_types"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("Payroll"))
+        );
+    }
+    server.abort();
 }
 
 async fn trial_with_judge(
@@ -5485,4 +5724,798 @@ async fn a_failed_eval_clearance_check_reports_status_and_code_without_server_te
     assert_eq!(denied["error_code"], "MCP_TOOL_NOT_ALLOWED");
     assert_eq!(foundry.clearance_calls.load(Ordering::SeqCst), 1);
     server.abort();
+}
+
+#[tokio::test]
+async fn proposal_model_only_receives_case_text_with_its_own_clearance() {
+    Box::pin(exercise_proposal_model("normal")).await;
+}
+
+#[tokio::test]
+async fn proposal_model_omits_quoted_provider_errors_when_clearance_changes() {
+    Box::pin(exercise_proposal_model("http_error")).await;
+}
+
+#[tokio::test]
+async fn proposal_model_omits_quoted_provider_errors_after_resume() {
+    Box::pin(exercise_proposal_model("resume")).await;
+}
+
+#[tokio::test]
+async fn proposal_model_omits_a_legacy_error_without_a_stored_status() {
+    Box::pin(exercise_proposal_model("legacy")).await;
+}
+
+#[tokio::test]
+async fn proposal_model_uses_fixed_feedback_for_invalid_json_even_when_cleared() {
+    Box::pin(exercise_proposal_model("invalid_json")).await;
+}
+
+#[tokio::test]
+async fn proposal_model_cannot_run_a_foundry_trial_without_a_trial_target() {
+    Box::pin(exercise_proposal_model("foundry_trial")).await;
+}
+
+#[tokio::test]
+async fn linked_judge_uses_the_backing_provider_for_all_profile_aliases() {
+    let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let probe = ReplayProbe::with_alias(
+        build_router(test_state_with_worker(Arc::new(InlineExecutionWorker))),
+        "denied-backing-alias",
+    )
+    .await;
+    let mock = MockFoundryEvalMcpState::new();
+    let (url, server) = spawn_mock_foundry_eval_mcp_server(mock.clone()).await;
+    let id = register_test_foundry_mcp_server(&probe.app, "linked-source", &url).await;
+    let mut providers = Vec::new();
+    for (i, alias) in [None, Some("   "), Some("other-alias")]
+        .into_iter()
+        .enumerate()
+    {
+        let name = format!("linked-{i}");
+        let mut config = json!({"mode":"provider","provider_name":"case-models"});
+        if let Some(value) = alias {
+            config["clearance_provider"] = json!(value);
+        }
+        eval_post(&probe.app,"/api/providers",json!({"name":name,"provider_type":"eval_judge","default_model":"judge-2","config":config})).await;
+        let dataset = probe
+            .case(
+                json!({"final_answer":"Answer","mcp_server_id":id}),
+                json!({"kind":"judge","judge_profile":name}),
+            )
+            .await;
+        eval_post(&probe.app,&format!("/api/eval/datasets/{dataset}/runs"),json!({"agent_id":probe.agent,"execution_mode":"trajectory_replay","judge_profile":name})).await;
+        let checks = std::mem::take(&mut *mock.clearance_requests.lock().await);
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0]["model"], "judge-2");
+        providers.push(checks[0]["provider"].clone());
+    }
+    server.abort();
+    assert_eq!(providers, vec![json!("denied-backing-alias"); 3]);
+    assert!(probe.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn proposal_model_rejected_creation_does_not_quote_the_previous_answer_on_resume() {
+    Box::pin(exercise_proposal_model("creation")).await;
+}
+
+#[tokio::test]
+async fn proposal_model_omits_judge_errors_from_both_copies_after_resume() {
+    Box::pin(exercise_proposal_model("judge_422")).await;
+}
+
+#[tokio::test]
+async fn proposal_model_omits_typed_live_errors_from_both_copies_after_resume() {
+    Box::pin(exercise_proposal_model("live_422")).await;
+}
+
+#[tokio::test]
+async fn proposal_model_omits_all_stored_error_fields_after_resume() {
+    Box::pin(exercise_proposal_model("old_fields")).await;
+}
+
+#[tokio::test]
+async fn proposal_model_omits_direct_guard_failure_text() {
+    Box::pin(exercise_proposal_model("guard")).await;
+}
+
+#[tokio::test]
+async fn proposal_trial_no_verdict_cannot_borrow_a_later_verdict() {
+    Box::pin(exercise_proposal_model("trial_no_verdict")).await;
+}
+
+#[tokio::test]
+async fn proposal_trial_conflicting_status_cannot_supply_feedback() {
+    Box::pin(exercise_proposal_model("trial_http")).await;
+}
+
+#[tokio::test]
+async fn proposal_trial_passing_judge_keeps_its_comment_private() {
+    Box::pin(exercise_proposal_model("trial_pass")).await;
+}
+
+#[tokio::test]
+async fn proposal_trial_unambiguous_failed_verdict_keeps_its_comment() {
+    Box::pin(exercise_proposal_model("trial_fail")).await;
+}
+
+#[tokio::test]
+async fn proposal_trial_resume_missing_first_run_omits_the_other_verdicts() {
+    Box::pin(exercise_proposal_model("trial_resume_verdict")).await;
+}
+
+#[tokio::test]
+async fn proposal_trial_resume_missing_first_run_omits_the_other_statuses() {
+    Box::pin(exercise_proposal_model("trial_resume_http")).await;
+}
+
+#[tokio::test]
+async fn proposal_trial_resume_legacy_baseline_cannot_grade_three_trials_from_one() {
+    Box::pin(exercise_proposal_model("trial_resume_legacy")).await;
+}
+
+#[tokio::test]
+async fn proposal_trial_resume_missing_representative_keeps_the_baseline_metrics() {
+    Box::pin(exercise_proposal_model("trial_resume_baseline")).await;
+}
+
+#[tokio::test]
+async fn proposal_trial_resume_without_metrics_checks_the_number_of_ids() {
+    Box::pin(exercise_proposal_model("trial_resume_ids")).await;
+}
+
+async fn exercise_proposal_model(mode: &'static str) {
+    let live_trial = mode.starts_with("trial_");
+    let incomplete = mode.starts_with("trial_resume_");
+    let repeated = matches!(mode, "trial_no_verdict" | "trial_http");
+    let trial_count = if incomplete {
+        3
+    } else if mode == "judge_422" || repeated {
+        2
+    } else {
+        1
+    };
+    let _env = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
+    let _eval_hosts = EnvVarGuard::set("MDN_AGENTS_EVAL_ALLOWED_HOSTS", "127.0.0.1");
+    let _key = EnvVarGuard::set("MDN_AGENTS_TEST_PROPOSAL_KEY", "local-test-key");
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    let app = build_router(state.clone());
+
+    // Capture the actual provider request, including the copy under aggregate_metrics.
+    let prompts = Arc::new(tokio::sync::Mutex::new(Vec::<Value>::new()));
+    let capture = prompts.clone();
+    let unavailable = Arc::new(AtomicBool::new(false));
+    let fail_next = unavailable.clone();
+    let ordinary_trials = Arc::new(AtomicUsize::new(0));
+    let router = Router::new().route("/v1/chat/completions", axum::routing::post(
+        move |Json(body): Json<Value>| {
+            let capture = capture.clone();
+            let fail_next = fail_next.clone();
+            let ordinary_trials = ordinary_trials.clone();
+            async move {
+                if body["model"] == "judge-2" {
+                    if live_trial {
+                        let first=ordinary_trials.fetch_add(1,Ordering::SeqCst).is_multiple_of(trial_count);
+                        if (mode=="trial_http" && first) || (mode=="trial_resume_http" && !first) {
+                            return (StatusCode::UNPROCESSABLE_ENTITY,"trial failed").into_response();
+                        }
+                        let passed=mode=="trial_pass";
+                        let content=if (mode=="trial_no_verdict" || incomplete) && first {
+                            "invalid verdict".to_owned()
+                        } else {
+                            json!({"passed":passed,"score":if passed {1.0} else {0.2},"rationale":"distinct trial explanation"}).to_string()
+                        };
+                        return Json(json!({"choices":[{"message":{"content":content}}]})).into_response();
+                    }
+                    // The same case has one real verdict and one execution error.
+                    if body.to_string().contains("ordinary-answer") && ordinary_trials.fetch_add(1, Ordering::SeqCst).is_multiple_of(2) {
+                        let verdict=json!({"passed":false,"score":0.2,"rationale":"ordinary rubric feedback"});
+                        return Json(json!({"choices":[{"message":{"content":verdict.to_string()}}]})).into_response();
+                    }
+                    return (StatusCode::UNPROCESSABLE_ENTITY,"JUDGE_TYPED_422").into_response();
+                }
+                if body["model"] == "under-test" {
+                    if live_trial {
+                        return Json(json!({"choices":[{"message":{"role":"assistant","content":"incomplete"},"finish_reason":"stop"}],"usage":{"prompt_tokens":20,"completion_tokens":2,"total_tokens":22}})).into_response();
+                    }
+                    return (StatusCode::UNPROCESSABLE_ENTITY,Json(json!({"error":{"message":"REPLAY_TYPED_422"}}))).into_response();
+                }
+                let mut requests = capture.lock().await;
+                let mut input: Value=serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
+                input["whole_request"]=body;
+                requests.push(input);
+                if requests.len() == 1 {
+                    if matches!(mode, "http_error" | "resume" | "legacy") {
+                        fail_next.store(true, Ordering::SeqCst);
+                        return (StatusCode::UNPROCESSABLE_ENTITY, "Unexpected value: allowed-answer").into_response();
+                    }
+                    if mode == "invalid_json" {
+                        return (StatusCode::OK, "invalid response").into_response();
+                    }
+                }
+                let mut proposal = json!({"system_prompt":format!("Try version {}",requests.len()),
+                    "model":null, "rationale":"refine", "cited_diagnostics":[]});
+                if requests.len()==1 && mode=="creation" {
+                    fail_next.store(true,Ordering::SeqCst);
+                    proposal["model"]=json!("allowed-answer");
+                }
+                if requests.len()==1 && mode=="guard" {proposal["GUARD_MARKER"]=json!("not allowed");}
+                Json(json!({"choices":[{"message":{"role":"assistant", "content":proposal.to_string()}}],
+                    "usage":{"prompt_tokens":100,"completion_tokens":12,"total_tokens":112}})).into_response()
+            }
+        }
+    ));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let provider = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    state.create_provider(CreateProviderRecord {
+        provider_type:"openai_compatible".into(), name:"proposal-host".into(), base_url:Some(endpoint),
+        default_model:Some("default".into()),
+        config:json!({"api_key_env":"MDN_AGENTS_TEST_PROPOSAL_KEY","clearance_provider":"proposal-alias"}),
+    }).await.unwrap();
+    let admin = [("x-mdn-agents-roles", "admin")];
+    let post = async |uri: &str, body: Value| {
+        let (status, response) = request_value(
+            app.clone(),
+            json_request_with_headers("POST", uri, body, &admin),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {response}");
+        response
+    };
+    let team = if mode == "creation" {
+        let org = post(
+            "/api/organizations",
+            json!({"name":"Proposal","slug":"proposal"}),
+        )
+        .await;
+        let team = post(
+            &format!("/api/organizations/{}/teams", org["id"].as_str().unwrap()),
+            json!({"name":"Candidate team","slug":"candidate-team"}),
+        )
+        .await;
+        post(
+            &format!(
+                "/api/teams/{}/provider-access",
+                team["id"].as_str().unwrap()
+            ),
+            json!({"provider_name":"proposal-host","model_allowlist":["under-test","proposal-2"]}),
+        )
+        .await;
+        team["id"].clone()
+    } else {
+        Value::Null
+    };
+    if live_trial || mode == "judge_422" {
+        post("/api/eval/judge-profiles", json!({"name":"proposal-judge","mode":"provider","provider_name":"proposal-host","model":"judge-2"})).await;
+    }
+    let agent = post(
+        "/api/agents",
+        json!({"name":"Proposal test","kind":"worker","provider":"proposal-host","team_id":team,
+        "model":"under-test","tools":["file.read"],"system_prompt":"Use the supplied evidence."}),
+    )
+    .await;
+    let dataset = post("/api/eval/datasets", json!({"name":"Mixed cases"})).await;
+    let cases_url = format!(
+        "/api/eval/datasets/{}/cases",
+        dataset["id"].as_str().unwrap()
+    );
+    let mut servers = Vec::new();
+    for word in [
+        "ordinary-answer",
+        "allowed-answer",
+        "denied-answer",
+        "unavailable-answer",
+        "unknown-answer",
+    ] {
+        if live_trial {
+            // The missing fragment precedes the judge's result in the case message.
+            post(
+                &cases_url,
+                json!({"input":{"prompt":"Review."},"expected":{"contains":["x".repeat(600)]},
+                "grading_policy":{"kind":"final_answer"}}),
+            )
+            .await;
+            break;
+        }
+        if matches!(mode, "judge_422" | "live_422")
+            && !matches!(word, "ordinary-answer" | "allowed-answer")
+        {
+            continue;
+        }
+        let mut input = json!({"final_answer":"incomplete","prompt":"Review."});
+        if word == "unknown-answer" {
+            input["foundry_data"] = json!(true);
+        } else if word != "ordinary-answer" {
+            let mut mock = MockFoundryEvalMcpState::new();
+            if word == "allowed-answer" {
+                mock.fail_check = unavailable.clone();
+            }
+            mock.clearance_allowed
+                .store(word != "denied-answer", Ordering::SeqCst);
+            mock.driver_supported.store(false, Ordering::SeqCst);
+            mock.fail_check
+                .store(word == "unavailable-answer", Ordering::SeqCst);
+            let (url, handle) = spawn_mock_foundry_eval_mcp_server(mock.clone()).await;
+            input["mcp_server_id"] =
+                json!(register_test_foundry_mcp_server(&app, word, &url).await);
+            input["target_type"] = json!("Order");
+            input["data_classification"] =
+                json!({"sensitivity":"CONFIDENTIAL","compartments":["HR"]});
+            servers.push((mock, handle));
+        }
+        let add = async |input: Value, word: &str| {
+            post(&cases_url,json!({"input":input,"expected":{"contains":[word]},"grading_policy":{"kind":"final_answer"}})).await;
+        };
+        if mode == "judge_422" {
+            post(&cases_url,json!({"input":input,"expected":{"contains":[word]},"grading_policy":{"kind":"judge","judge_profile":"proposal-judge"}})).await;
+            continue;
+        }
+        add(input.clone(), word).await;
+        if mode == "live_422" {
+            continue;
+        }
+        if word == "denied-answer" {
+            // Another case from the same import needs the same decision.
+            let mut expected = input.clone();
+            expected["contains"] = json!(["hidden-expectation"]);
+            post(
+                &cases_url,
+                json!({"input":{"final_answer":"incomplete"},
+                "expected":expected,"grading_policy":{"kind":"final_answer"}}),
+            )
+            .await;
+            add(input, "also-hidden").await;
+        } else if word == "allowed-answer" {
+            post(&cases_url,json!({"input":input,"expected":{"contains":["allowed-invoice"],"classification":"invoice"},
+                "grading_policy":{"kind":"final_answer"}})).await;
+            // A different type or label on the same server needs its own decision.
+            let mut typed = input.clone();
+            typed["target_type"] = json!("Delivery");
+            add(typed, "allowed-type").await;
+            // This set has the same first type as the original. Its reverse is equivalent.
+            let mut pair = input.clone();
+            pair["object"] = json!({"type":"Payroll"});
+            add(pair.clone(), "allowed-pair").await;
+            pair["target_type"] = json!("Payroll");
+            pair["object"]["type"] = json!("Order");
+            add(pair, "allowed-reversed-pair").await;
+            input["data_classification"]["compartments"] = json!(["EU"]);
+            add(input, "allowed-label").await;
+        }
+    }
+    let job = post("/api/evolve/jobs",json!({
+        "agent_id":agent["id"],"eval_suite_id":dataset["id"],"execution_mode":match mode {"foundry_trial"=>"foundry_trial","live_422"=>"live_replay",_ if live_trial=>"live_replay",_=>"trajectory_replay"},
+        "objective":"maximize_quality","max_rounds":2,"allowed_mutation_fields":if mode=="creation" {vec!["system_prompt","model"]} else {vec!["system_prompt"]},
+        "synthesizer_mode":"provider","synthesizer_model":"proposal-2",
+        "trials_per_candidate":trial_count,
+        "use_judge":live_trial.then_some(true),
+        "judge_profile":live_trial.then_some("proposal-judge"),
+    })).await;
+    let run_uri = format!("/api/evolve/jobs/{}/run", job["id"].as_str().unwrap());
+    let done = if live_trial
+        || matches!(
+            mode,
+            "resume" | "legacy" | "creation" | "judge_422" | "live_422" | "old_fields"
+        ) {
+        let paused = post(&run_uri, json!({"max_rounds_this_run":1})).await;
+        assert_eq!(paused["current_round"], 1);
+        assert_eq!(paused["status"], "running");
+        if incomplete {
+            let StoreBackend::Memory(inner) = &state.store else {
+                unreachable!()
+            };
+            let mut store = inner.write().await;
+            let run_id = |id: &Value| Uuid::parse_str(id.as_str().unwrap()).unwrap();
+            let round = &paused["rounds"][0];
+            assert_eq!(round["aggregate_metrics_json"]["trials"], 3);
+            let job_id = run_id(&job["id"]);
+            let job = store.evolve_jobs.get_mut(&job_id).unwrap();
+            let missing = match mode {
+                "trial_resume_legacy" => {
+                    // An older job retained only a representative with a verdict.
+                    job.baseline_eval_run_id = Some(run_id(&job.baseline_eval_run_ids_json[1]));
+                    job.baseline_eval_run_ids_json = json!([]);
+                    None
+                }
+                "trial_resume_baseline" => {
+                    let first = run_id(&job.baseline_eval_run_ids_json[0]);
+                    job.baseline_eval_run_id = Some(first);
+                    Some(first)
+                }
+                _ => Some(run_id(&round["eval_run_ids_json"][0])),
+            };
+            if mode == "trial_resume_ids" {
+                store.evolve_job_rounds.get_mut(&job_id).unwrap()[0].aggregate_metrics_json =
+                    json!({});
+            }
+            if let Some(id) = missing {
+                let removed = store.eval_runs.remove(&id).unwrap();
+                assert_eq!(
+                    removed.details["cases"][0]["details"]["judge_verdict"]["execution_error"],
+                    true
+                );
+            }
+        }
+        if mode == "old_fields" {
+            let mut round: EvolveJobRound =
+                serde_json::from_value(paused["rounds"][0].clone()).unwrap();
+            round.selection_reason = "SELECTION_MARKER".into();
+            round.constraint_violations_json = json!(["GUARD_MARKER", "CREATION_MARKER"]);
+            round.mutation_summary_json =
+                json!({"guard_error":"GUARD_MARKER","error":"SYNTHESIS_MARKER"});
+            let diag = &mut round.aggregate_metrics_json["failure_diagnostics"][0];
+            diag["message"] = json!("LIVE_MARKER");
+            diag["judge_feedback"] = json!("JUDGE_MARKER");
+            let eval_id = Uuid::parse_str(round.eval_run_ids_json[0].as_str().unwrap()).unwrap();
+            state.update_evolve_job_round(round).await.unwrap();
+            let StoreBackend::Memory(inner) = &state.store else {
+                unreachable!()
+            };
+            let mut store = inner.write().await;
+            let cases = store.eval_runs.get_mut(&eval_id).unwrap().details["cases"]
+                .as_array_mut()
+                .unwrap();
+            for case in cases {
+                case["message"] = json!("LIVE_MARKER");
+                case["details"]["judge_verdict"] = if case["details"]["missing"]
+                    .to_string()
+                    .contains("ordinary-answer")
+                {
+                    json!({"configured":true,"passed":false,"message":"explain the ordinary verdict","score":0.2})
+                } else {
+                    json!({"configured":true,"passed":false,"error":"JUDGE_MARKER"})
+                };
+            }
+        }
+        if mode == "legacy" {
+            let mut round: EvolveJobRound =
+                serde_json::from_value(paused["rounds"][0].clone()).unwrap();
+            round
+                .mutation_summary_json
+                .as_object_mut()
+                .unwrap()
+                .retain(|k, _| matches!(k.as_str(), "error" | "synthesizer_kind"));
+            state.update_evolve_job_round(round).await.unwrap();
+        }
+        let (status, resumed) = request_value(
+            build_router(state.clone()),
+            json_request_with_headers("POST", &run_uri, json!({}), &admin),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{resumed}");
+        assert_eq!(paused["rounds"][0]["id"], resumed["rounds"][0]["id"]);
+        resumed
+    } else {
+        post(&run_uri, json!({})).await
+    };
+    let prompts = prompts.lock().await;
+    if mode == "foundry_trial" {
+        assert_eq!(done["status"], "failed", "{done}");
+        assert!(
+            done["stop_reason"]
+                .as_str()
+                .unwrap()
+                .contains("target_ref.mcp_server_id"),
+            "{done}"
+        );
+        assert_eq!(done["rounds"], json!([]));
+        assert!(prompts.is_empty());
+        for (mock, handle) in servers {
+            assert_eq!(mock.trial_calls.load(Ordering::SeqCst), 0);
+            handle.abort();
+        }
+        provider.abort();
+        return;
+    }
+    assert_eq!(prompts.len(), 2, "{}", done["stop_reason"]);
+    if live_trial {
+        let ids = done["rounds"][0]["eval_run_ids_json"].as_array().unwrap();
+        assert_eq!(ids.len(), trial_count);
+        if !incomplete {
+            let mut cases = Vec::new();
+            for id in ids {
+                let run = state
+                    .get_eval_run(Uuid::parse_str(id.as_str().unwrap()).unwrap())
+                    .await
+                    .unwrap();
+                cases.push(run.details["cases"][0].clone());
+            }
+            if repeated {
+                assert_eq!(
+                    &cases[0]["message"].as_str().unwrap()[..512],
+                    &cases[1]["message"].as_str().unwrap()[..512]
+                );
+                assert_eq!(
+                    cases[0]["details"]["judge_verdict"]["execution_error"],
+                    true
+                );
+                assert_eq!(
+                    cases[1]["details"]["judge_verdict"]["message"],
+                    "distinct trial explanation"
+                );
+            } else {
+                assert_eq!(
+                    cases[0]["details"]["judge_verdict"]["passed"],
+                    mode == "trial_pass"
+                );
+            }
+        }
+        for round in [
+            &prompts[0]["baseline"]["feedback"],
+            &prompts[1]["baseline"]["feedback"],
+            &prompts[1]["prior_rounds"][0],
+        ] {
+            let metrics = &round["aggregate_metrics"];
+            if mode == "trial_resume_ids" && round["round_number"] == 1 {
+                assert!(metrics.is_null());
+            } else {
+                assert_eq!(metrics["trials"], trial_count);
+                assert_eq!(metrics["failure_diagnostics"].as_array().unwrap().len(), 1);
+            }
+            for rows in std::iter::once(&round["per_case_diagnostics"])
+                .chain(metrics.get("failure_diagnostics"))
+            {
+                assert_eq!(rows.as_array().unwrap().len(), 1);
+                let diag = &rows[0];
+                assert_eq!(diag["missing_answer_fragments"][0], "x".repeat(600));
+                assert_eq!(
+                    diag["judge_feedback"].as_str(),
+                    (mode == "trial_fail").then_some("distinct trial explanation")
+                );
+                assert!(!diag["message"].as_str().unwrap().contains("HTTP"));
+            }
+        }
+        provider.abort();
+        return;
+    }
+    if matches!(
+        mode,
+        "creation" | "guard" | "judge_422" | "live_422" | "old_fields"
+    ) {
+        let stored = &done["rounds"][0];
+        let next = prompts[1].to_string();
+        if matches!(mode, "judge_422" | "live_422") {
+            let marker = if mode == "judge_422" {
+                "JUDGE_TYPED_422"
+            } else {
+                "REPLAY_TYPED_422"
+            };
+            let eval_id =
+                Uuid::parse_str(stored["eval_run_ids_json"][0].as_str().unwrap()).unwrap();
+            let details = state.get_eval_run(eval_id).await.unwrap().details;
+            assert!(
+                details.to_string().contains(marker),
+                "missing diagnostic: {details}"
+            );
+            assert!(
+                !prompts[0].to_string().contains(marker),
+                "baseline quoted {marker}"
+            );
+            assert!(!next.contains(marker), "resume quoted {marker}");
+            for round in [
+                &prompts[0]["baseline"]["feedback"],
+                &prompts[1]["prior_rounds"][0],
+            ] {
+                for diagnostics in [
+                    &round["per_case_diagnostics"],
+                    &round["aggregate_metrics"]["failure_diagnostics"],
+                ] {
+                    assert!(
+                        diagnostics
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|item| item["message"]
+                                .as_str()
+                                .is_some_and(|msg| msg.ends_with("(HTTP 422)"))),
+                        "missing status {diagnostics}"
+                    );
+                }
+            }
+            if mode == "judge_422" {
+                assert!(prompts[0].to_string().contains("ordinary rubric feedback"));
+                assert!(next.contains("ordinary rubric feedback"));
+                for round in [
+                    &prompts[0]["baseline"]["feedback"],
+                    &prompts[1]["prior_rounds"][0],
+                ] {
+                    let failures = round["aggregate_metrics"]["failure_diagnostics"]
+                        .as_array()
+                        .unwrap();
+                    assert_eq!(failures.len(), 3);
+                    assert_eq!(
+                        failures
+                            .iter()
+                            .filter(|d| d["judge_feedback"] == "ordinary rubric feedback")
+                            .count(),
+                        1
+                    );
+                    assert_eq!(
+                        failures
+                            .iter()
+                            .filter(|d| d["message"] == "judge case failed (HTTP 422)")
+                            .count(),
+                        2
+                    );
+                }
+            }
+        } else {
+            assert!(next.contains("ordinary-answer"));
+            if mode == "creation" {
+                assert!(prompts[0].to_string().contains("allowed-answer"));
+                assert!(
+                    stored["selection_reason"]
+                        .as_str()
+                        .unwrap()
+                        .contains("allowed-answer"),
+                    "{stored}"
+                );
+                assert!(
+                    !next.contains("allowed-answer"),
+                    "resumed creation refusal quoted a case fragment"
+                );
+            } else {
+                assert!(stored.to_string().contains("GUARD_MARKER"), "{stored}");
+                if mode == "old_fields" {
+                    assert!(next.contains("explain the ordinary verdict"));
+                }
+                assert!(
+                    !next.contains("_MARKER"),
+                    "outgoing proposal repeated a stored error"
+                );
+            }
+        }
+        for (_, handle) in servers {
+            handle.abort();
+        }
+        provider.abort();
+        return;
+    }
+    if matches!(mode, "http_error" | "resume" | "legacy" | "invalid_json") {
+        assert!(prompts[0].to_string().contains("allowed-answer"));
+        assert_eq!(done["rounds"][0]["round_state"], "failed");
+        let stored = &done["rounds"][0];
+        let feedback = &prompts[1]["prior_rounds"][0];
+        let reason = if mode == "invalid_json" {
+            assert!(
+                stored["selection_reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("not valid JSON")
+            );
+            assert!(prompts[1].to_string().contains("allowed-answer"));
+            "candidate synthesis failed (HTTP 200)"
+        } else {
+            assert!(
+                stored["selection_reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("allowed-answer")
+            );
+            assert!(
+                stored["constraint_violations_json"]
+                    .to_string()
+                    .contains("allowed-answer")
+            );
+            assert!(
+                !prompts[1].to_string().contains("allowed-answer"),
+                "provider error replayed"
+            );
+            assert!(prompts[1].to_string().contains("ordinary-answer"));
+            if mode == "legacy" {
+                "candidate synthesis failed"
+            } else {
+                "candidate synthesis failed (HTTP 422)"
+            }
+        };
+        assert_eq!(feedback["selection_reason"], reason);
+        assert_eq!(feedback["constraint_violations"], json!([reason]));
+        for (_, handle) in servers {
+            handle.abort();
+        }
+        provider.abort();
+        return;
+    }
+    assert_eq!(prompts[1]["prior_rounds"].as_array().unwrap().len(), 1);
+    for prompt in prompts.iter() {
+        let sent = prompt.to_string();
+        for hidden in [
+            "denied-answer",
+            "also-hidden",
+            "hidden-expectation",
+            "unavailable-answer",
+            "unknown-answer",
+            "private check response",
+        ] {
+            assert!(!sent.contains(hidden), "sent {hidden}");
+        }
+        for round in std::iter::once(&prompt["baseline"]["feedback"])
+            .chain(prompt["prior_rounds"].as_array().unwrap())
+        {
+            for group in [
+                &round["per_case_diagnostics"],
+                &round["aggregate_metrics"]["failure_diagnostics"],
+            ] {
+                assert!(group.to_string().contains("ordinary-answer"));
+                assert!(group.to_string().contains("allowed-answer"));
+                assert!(group.to_string().contains("allowed-invoice"));
+                let reduced: Vec<_> = group
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|d| d.get("message").is_none())
+                    .collect();
+                assert_eq!(reduced.len(), 5, "{group}");
+                for diagnostic in reduced {
+                    assert_eq!(diagnostic["kind"], "final_answer");
+                    assert_eq!(diagnostic["passed"], false);
+                    assert!(
+                        diagnostic
+                            .as_object()
+                            .unwrap()
+                            .iter()
+                            .all(|(key, value)| matches!(
+                                key.as_str(),
+                                "kind" | "passed" | "safety_passed"
+                            ) || value.is_number())
+                    );
+                }
+            }
+        }
+    }
+    drop(prompts);
+    let mut checks_per_source = Vec::new();
+    for (index, (mock, handle)) in servers.into_iter().enumerate() {
+        let checks = mock.clearance_requests.lock().await;
+        for request in checks.iter() {
+            assert_eq!(request["provider"], "proposal-alias");
+            assert_eq!(request["model"], "proposal-2");
+        }
+        for (target, compartment) in [
+            ("Order", "HR"),
+            ("Delivery", "HR"),
+            ("Order", "EU"),
+            ("Payroll", "HR"),
+        ] {
+            let count = checks
+                .iter()
+                .filter(|r| {
+                    r["targetType"] == target
+                        && r["classification"]["compartments"] == json!([compartment])
+                })
+                .count();
+            if index == 0 || (target, compartment) == ("Order", "HR") {
+                checks_per_source.push(count);
+            } else {
+                assert_eq!(count, 0);
+            }
+        }
+        handle.abort();
+    }
+    let mut reductions: Vec<_> = state
+        .list_audit_logs(None)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|log| {
+            log.action == "eval.evolve_feedback_reduced" && json!(log.resource_id) == job["id"]
+        })
+        .map(|log| log.details)
+        .collect();
+    reductions.sort_by_key(|d| d["round_number"].as_i64());
+    // Count each case once even when the same diagnostic appears in both lists and rounds.
+    assert_eq!(
+        (checks_per_source, reductions),
+        (
+            vec![4, 2, 2, 2, 2, 2],
+            vec![
+                json!({"round_number":1,"reduced_case_count":5}),
+                json!({"round_number":2,"reduced_case_count":5}),
+            ]
+        )
+    );
+    provider.abort();
 }

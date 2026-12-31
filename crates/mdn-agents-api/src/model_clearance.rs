@@ -24,7 +24,7 @@ use crate::{
 /// The key of the label in `_meta` of an MCP result.
 pub(crate) const CLASSIFICATION_META_KEY: &str = "mdn.foundry/classification";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
 pub(crate) enum Sensitivity {
     Public,
@@ -34,7 +34,7 @@ pub(crate) enum Sensitivity {
 }
 
 /// How sensitive data is, or what a model may see.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Classification {
     sensitivity: Sensitivity,
