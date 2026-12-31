@@ -258,9 +258,17 @@ async fn mock_evolve_foundry_mcp(
                         .load(std::sync::atomic::Ordering::SeqCst)
                         && !(args["targetType"] == "Dependency" && mode == "related_denied")
                         && !(args["targetType"] == "Payroll"
-                            && matches!(mode.as_str(), "suite_marked_type" | "suite_object"))
+                            && matches!(
+                                mode.as_str(),
+                                "suite_marked_type" | "suite_object" | "suite_row_type"
+                            ))
                         && !(args["classification"]["sensitivity"] == "RESTRICTED"
-                            && mode == "deny_restricted_batch");
+                            && matches!(
+                                mode.as_str(),
+                                "deny_restricted_batch"
+                                    | "suite_readback_label"
+                                    | "suite_step_label"
+                            ));
                     let provider = args["provider"].as_str().unwrap_or("deepseek");
                     let model = args["model"].as_str().unwrap_or("deepseek-flash");
                     json!({
@@ -463,6 +471,32 @@ async fn mock_evolve_foundry_mcp(
                     // Both the immediate response and persisted copy contain the same
                     // error. Readback equality alone must never authorize scoring.
                     match mode.as_str() {
+                        "suite_readback_label" | "suite_step_label" | "suite_row_type" => {
+                            receipt["results"][0]["finalOutput"] = json!("OUTPUT_FROM_READBACK");
+                            if mode == "suite_row_type" {
+                                receipt["results"][0]["targetType"] = json!("Payroll");
+                            }
+                        }
+                        "suite_failed_row" => {
+                            let row = receipt["results"]
+                                .as_array_mut()
+                                .unwrap()
+                                .iter_mut()
+                                .find(|r| r["isBaseline"] == false)
+                                .unwrap();
+                            row["status"] = json!("failed");
+                            row["error"] = json!("ERROR_FROM_READBACK");
+                            row["validation"] = json!({"passed":false});
+                            row.as_object_mut().unwrap().remove("finalOutput");
+                            let candidate = receipt["variants"]
+                                .as_array_mut()
+                                .unwrap()
+                                .iter_mut()
+                                .find(|r| r["isBaseline"] == false)
+                                .unwrap();
+                            candidate["completedCases"] = json!(0);
+                            candidate["failedCases"] = json!(1);
+                        }
                         "duplicate_cell" => {
                             let first = receipt["results"][0].clone();
                             receipt["results"].as_array_mut().unwrap().push(first);
@@ -614,7 +648,10 @@ async fn mock_evolve_foundry_mcp(
                 }
             };
 
-            let meta = (tool_name == "ontology_evaluation_cases_from_set").then(|| {
+            let mode = state.trial_mode.lock().await.clone();
+            let meta = (tool_name == "ontology_evaluation_cases_from_set"
+                || (mode == "suite_readback_label" && tool_name == "ontology_get_trial_workflow_receipt")
+                || (mode == "suite_step_label" && tool_name == "ontology_trial_workflow_step")).then(|| {
                 json!({
                     "mdn.foundry/classification":{"sensitivity":"RESTRICTED","compartments":["HR"]}
                 })
@@ -3572,6 +3609,23 @@ async fn add_specialist_case(state: &AppState, dataset: Uuid, input: Value, poli
         .unwrap();
 }
 
+#[tokio::test]
+async fn receipt_source_readback_label_stops_the_evaluation_turn() {
+    Box::pin(exercise_fleet_model_turns("suite_readback_label")).await;
+}
+#[tokio::test]
+async fn receipt_source_step_label_stops_the_evaluation_turn() {
+    Box::pin(exercise_fleet_model_turns("suite_step_label")).await;
+}
+#[tokio::test]
+async fn receipt_source_result_type_stops_the_evaluation_turn() {
+    Box::pin(exercise_fleet_model_turns("suite_row_type")).await;
+}
+#[tokio::test]
+async fn receipt_source_error_stays_out_of_all_specialist_requests() {
+    Box::pin(exercise_fleet_model_turns("suite_failed_row")).await;
+}
+
 async fn exercise_fleet_model_turns(mode: &str) {
     let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
     let _hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
@@ -3597,7 +3651,11 @@ async fn exercise_fleet_model_turns(mode: &str) {
         let mut policy = json!({"assertions":[{"value":"Northwind-23"}]});
         match mode {
             "suite_invoice" => input["classification"] = json!("invoice"),
-            "suite_expected" => {}
+            "suite_expected"
+            | "suite_readback_label"
+            | "suite_step_label"
+            | "suite_row_type"
+            | "suite_failed_row" => {}
             "suite_expected_category" => policy["mcp_server_id"] = json!(server.id),
             "suite_confidential" => input["classification"] = json!("confidential"),
             "suite_object" => input["object"]["type"] = json!("Payroll"),
@@ -3735,7 +3793,52 @@ async fn exercise_fleet_model_turns(mode: &str) {
             .filter(|(tool, _)| tool == "ontology_check_model_clearance")
             .map(|(_, args)| args)
             .collect();
-        if mode == "suite_changed" {
+        if matches!(
+            mode,
+            "suite_readback_label" | "suite_step_label" | "suite_row_type"
+        ) {
+            assert_eq!(
+                status,
+                StatusCode::FORBIDDEN,
+                "specialist roles sent: {:?}",
+                inputs.iter().map(|i| &i["role"]).collect::<Vec<_>>()
+            );
+            assert_eq!(detail["error"], "specialist model failed Foundry clearance");
+            assert_eq!(inputs.len(), 4);
+            assert!(!json!(*inputs).to_string().contains("OUTPUT_FROM_READBACK"));
+            let denied = checks.last().unwrap();
+            assert_eq!(denied["provider"], "specialist-alias");
+            if mode == "suite_row_type" {
+                assert_eq!(denied["targetType"], "Payroll");
+            } else {
+                assert_eq!(
+                    denied["classification"],
+                    json!({"sensitivity":"RESTRICTED","compartments":["HR"]})
+                );
+            }
+        } else if mode == "suite_failed_row" {
+            assert_eq!(status, StatusCode::OK, "{detail}");
+            let eval = inputs.iter().find(|r| r["role"] == "evaluation").unwrap();
+            assert!(
+                eval["context"]["candidates"][0]["aggregate_metrics"]["failure_diagnostics"]
+                    .as_array()
+                    .is_some_and(|rows| !rows.is_empty())
+            );
+            assert!(!json!(*inputs).to_string().contains("ERROR_FROM_READBACK"));
+            assert!(
+                foundry
+                    .receipts
+                    .lock()
+                    .await
+                    .values()
+                    .any(|r| r.to_string().contains("ERROR_FROM_READBACK"))
+            );
+            assert!(
+                inputs[1]["context"]["case_assertions"]
+                    .to_string()
+                    .contains("Northwind-23")
+            );
+        } else if mode == "suite_changed" {
             assert!(status.is_client_error(), "{status}");
             assert!(
                 detail["error"].as_str().unwrap().contains("new-origin"),

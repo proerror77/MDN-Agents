@@ -138,6 +138,7 @@ async fn spawn_mock_foundry_eval_mcp_server(
                                         return (StatusCode::SERVICE_UNAVAILABLE, "private check response").into_response();
                                     }
                                     let allowed = mcp_state.clearance_allowed.load(Ordering::SeqCst)
+                                        && args["provider"] != "denied-backing-alias"
                                         && !mcp_state.denied_type.lock().unwrap().is_some_and(|ty| args["targetType"] == ty)
                                         && !mcp_state.denied_compartment.lock().unwrap().is_some_and(|tag|
                                             args["classification"]["compartments"].as_array().is_some_and(|v| v.contains(&json!(tag))));
@@ -4627,6 +4628,10 @@ async fn eval_post(app: &Router, path: &str, body: Value) -> Value {
 
 impl ReplayProbe {
     pub(super) async fn new(app: Router) -> Self {
+        Self::with_alias(app, "case-models").await
+    }
+
+    async fn with_alias(app: Router, alias: &str) -> Self {
         let env = [
             EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1"),
             EnvVarGuard::set("MDN_AGENTS_EVAL_ALLOWED_HOSTS", "127.0.0.1"),
@@ -4655,7 +4660,7 @@ impl ReplayProbe {
             &app,
             "/api/providers",
             json!({"provider_type":"openai_compatible","name":"case-models","base_url":endpoint,
-            "default_model":"candidate-1","config":{"api_key_env":"MDN_AGENTS_TEST_SOURCE_KEY"}}),
+            "default_model":"candidate-1","config":{"api_key_env":"MDN_AGENTS_TEST_SOURCE_KEY", "clearance_provider":alias}}),
         )
         .await;
         eval_post(
@@ -5751,6 +5756,70 @@ async fn proposal_model_cannot_run_a_foundry_trial_without_a_trial_target() {
     Box::pin(exercise_proposal_model("foundry_trial")).await;
 }
 
+#[tokio::test]
+async fn linked_judge_uses_the_backing_provider_for_all_profile_aliases() {
+    let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let probe = ReplayProbe::with_alias(
+        build_router(test_state_with_worker(Arc::new(InlineExecutionWorker))),
+        "denied-backing-alias",
+    )
+    .await;
+    let mock = MockFoundryEvalMcpState::new();
+    let (url, server) = spawn_mock_foundry_eval_mcp_server(mock.clone()).await;
+    let id = register_test_foundry_mcp_server(&probe.app, "linked-source", &url).await;
+    let mut providers = Vec::new();
+    for (i, alias) in [None, Some("   "), Some("other-alias")]
+        .into_iter()
+        .enumerate()
+    {
+        let name = format!("linked-{i}");
+        let mut config = json!({"mode":"provider","provider_name":"case-models"});
+        if let Some(value) = alias {
+            config["clearance_provider"] = json!(value);
+        }
+        eval_post(&probe.app,"/api/providers",json!({"name":name,"provider_type":"eval_judge","default_model":"judge-2","config":config})).await;
+        let dataset = probe
+            .case(
+                json!({"final_answer":"Answer","mcp_server_id":id}),
+                json!({"kind":"judge","judge_profile":name}),
+            )
+            .await;
+        eval_post(&probe.app,&format!("/api/eval/datasets/{dataset}/runs"),json!({"agent_id":probe.agent,"execution_mode":"trajectory_replay","judge_profile":name})).await;
+        let checks = std::mem::take(&mut *mock.clearance_requests.lock().await);
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0]["model"], "judge-2");
+        providers.push(checks[0]["provider"].clone());
+    }
+    server.abort();
+    assert_eq!(providers, vec![json!("denied-backing-alias"); 3]);
+    assert!(probe.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn proposal_model_rejected_creation_does_not_quote_the_previous_answer_on_resume() {
+    Box::pin(exercise_proposal_model("creation")).await;
+}
+
+#[tokio::test]
+async fn proposal_model_omits_judge_errors_from_both_copies_after_resume() {
+    Box::pin(exercise_proposal_model("judge_422")).await;
+}
+
+#[tokio::test]
+async fn proposal_model_omits_typed_live_errors_from_both_copies_after_resume() {
+    Box::pin(exercise_proposal_model("live_422")).await;
+}
+
+#[tokio::test]
+async fn proposal_model_omits_all_stored_error_fields_after_resume() {
+    Box::pin(exercise_proposal_model("old_fields")).await;
+}
+
+#[tokio::test]
+async fn proposal_model_omits_direct_guard_failure_text() {
+    Box::pin(exercise_proposal_model("guard")).await;
+}
+
 async fn exercise_proposal_model(mode: &'static str) {
     let _env = env_lock().lock().unwrap_or_else(|e| e.into_inner());
     let _hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
@@ -5769,6 +5838,12 @@ async fn exercise_proposal_model(mode: &'static str) {
             let capture = capture.clone();
             let fail_next = fail_next.clone();
             async move {
+                if body["model"] == "judge-2" {
+                    return (StatusCode::UNPROCESSABLE_ENTITY,"JUDGE_TYPED_422").into_response();
+                }
+                if body["model"] == "under-test" {
+                    return (StatusCode::UNPROCESSABLE_ENTITY,Json(json!({"error":{"message":"REPLAY_TYPED_422"}}))).into_response();
+                }
                 let mut requests = capture.lock().await;
                 requests.push(serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap());
                 if requests.len() == 1 {
@@ -5780,8 +5855,13 @@ async fn exercise_proposal_model(mode: &'static str) {
                         return (StatusCode::OK, "invalid response").into_response();
                     }
                 }
-                let proposal = json!({"system_prompt":format!("Try version {}",requests.len()),
+                let mut proposal = json!({"system_prompt":format!("Try version {}",requests.len()),
                     "model":null, "rationale":"refine", "cited_diagnostics":[]});
+                if requests.len()==1 && mode=="creation" {
+                    fail_next.store(true,Ordering::SeqCst);
+                    proposal["model"]=json!("allowed-answer");
+                }
+                if requests.len()==1 && mode=="guard" {proposal["GUARD_MARKER"]=json!("not allowed");}
                 Json(json!({"choices":[{"message":{"role":"assistant", "content":proposal.to_string()}}],
                     "usage":{"prompt_tokens":100,"completion_tokens":12,"total_tokens":112}})).into_response()
             }
@@ -5805,9 +5885,35 @@ async fn exercise_proposal_model(mode: &'static str) {
         assert_eq!(status, StatusCode::OK, "{uri}: {response}");
         response
     };
+    let team = if mode == "creation" {
+        let org = post(
+            "/api/organizations",
+            json!({"name":"Proposal","slug":"proposal"}),
+        )
+        .await;
+        let team = post(
+            &format!("/api/organizations/{}/teams", org["id"].as_str().unwrap()),
+            json!({"name":"Candidate team","slug":"candidate-team"}),
+        )
+        .await;
+        post(
+            &format!(
+                "/api/teams/{}/provider-access",
+                team["id"].as_str().unwrap()
+            ),
+            json!({"provider_name":"proposal-host","model_allowlist":["under-test","proposal-2"]}),
+        )
+        .await;
+        team["id"].clone()
+    } else {
+        Value::Null
+    };
+    if mode == "judge_422" {
+        post("/api/eval/judge-profiles", json!({"name":"proposal-judge","mode":"provider","provider_name":"proposal-host","model":"judge-2"})).await;
+    }
     let agent = post(
         "/api/agents",
-        json!({"name":"Proposal test","kind":"worker","provider":"proposal-host",
+        json!({"name":"Proposal test","kind":"worker","provider":"proposal-host","team_id":team,
         "model":"under-test","tools":["file.read"],"system_prompt":"Use the supplied evidence."}),
     )
     .await;
@@ -5824,7 +5930,12 @@ async fn exercise_proposal_model(mode: &'static str) {
         "unavailable-answer",
         "unknown-answer",
     ] {
-        let mut input = json!({"final_answer":"incomplete"});
+        if matches!(mode, "judge_422" | "live_422")
+            && !matches!(word, "ordinary-answer" | "allowed-answer")
+        {
+            continue;
+        }
+        let mut input = json!({"final_answer":"incomplete","prompt":"Review."});
         if word == "unknown-answer" {
             input["foundry_data"] = json!(true);
         } else if word != "ordinary-answer" {
@@ -5848,7 +5959,14 @@ async fn exercise_proposal_model(mode: &'static str) {
         let add = async |input: Value, word: &str| {
             post(&cases_url,json!({"input":input,"expected":{"contains":[word]},"grading_policy":{"kind":"final_answer"}})).await;
         };
+        if mode == "judge_422" {
+            post(&cases_url,json!({"input":input,"expected":{"contains":[word]},"grading_policy":{"kind":"judge","judge_profile":"proposal-judge"}})).await;
+            continue;
+        }
         add(input.clone(), word).await;
+        if mode == "live_422" {
+            continue;
+        }
         if word == "denied-answer" {
             // Another case from the same import needs the same decision.
             let mut expected = input.clone();
@@ -5879,15 +5997,38 @@ async fn exercise_proposal_model(mode: &'static str) {
         }
     }
     let job = post("/api/evolve/jobs",json!({
-        "agent_id":agent["id"],"eval_suite_id":dataset["id"],"execution_mode":if mode == "foundry_trial" {"foundry_trial"} else {"trajectory_replay"},
-        "objective":"maximize_quality","max_rounds":2,"allowed_mutation_fields":["system_prompt"],
+        "agent_id":agent["id"],"eval_suite_id":dataset["id"],"execution_mode":match mode {"foundry_trial"=>"foundry_trial","live_422"=>"live_replay",_=>"trajectory_replay"},
+        "objective":"maximize_quality","max_rounds":2,"allowed_mutation_fields":if mode=="creation" {vec!["system_prompt","model"]} else {vec!["system_prompt"]},
         "synthesizer_mode":"provider","synthesizer_model":"proposal-2"
     })).await;
     let run_uri = format!("/api/evolve/jobs/{}/run", job["id"].as_str().unwrap());
-    let done = if matches!(mode, "resume" | "legacy") {
+    let done = if matches!(
+        mode,
+        "resume" | "legacy" | "creation" | "judge_422" | "live_422" | "old_fields"
+    ) {
         let paused = post(&run_uri, json!({"max_rounds_this_run":1})).await;
         assert_eq!(paused["current_round"], 1);
         assert_eq!(paused["status"], "running");
+        if mode == "old_fields" {
+            let mut round: EvolveJobRound =
+                serde_json::from_value(paused["rounds"][0].clone()).unwrap();
+            round.selection_reason = "SELECTION_MARKER".into();
+            round.constraint_violations_json = json!(["GUARD_MARKER", "CREATION_MARKER"]);
+            round.mutation_summary_json =
+                json!({"guard_error":"GUARD_MARKER","error":"SYNTHESIS_MARKER"});
+            let diag = &mut round.aggregate_metrics_json["failure_diagnostics"][0];
+            diag["message"] = json!("LIVE_MARKER");
+            diag["judge_feedback"] = json!("JUDGE_MARKER");
+            let eval_id = Uuid::parse_str(round.eval_run_ids_json[0].as_str().unwrap()).unwrap();
+            state.update_evolve_job_round(round).await.unwrap();
+            let StoreBackend::Memory(inner) = &state.store else {
+                unreachable!()
+            };
+            let mut store = inner.write().await;
+            let case = &mut store.eval_runs.get_mut(&eval_id).unwrap().details["cases"][0];
+            case["message"] = json!("LIVE_MARKER");
+            case["details"]["judge_verdict"] = json!({"passed":false,"error":"JUDGE_MARKER"});
+        }
         if mode == "legacy" {
             let mut round: EvolveJobRound =
                 serde_json::from_value(paused["rounds"][0].clone()).unwrap();
@@ -5929,6 +6070,59 @@ async fn exercise_proposal_model(mode: &'static str) {
         return;
     }
     assert_eq!(prompts.len(), 2, "{}", done["stop_reason"]);
+    if matches!(
+        mode,
+        "creation" | "guard" | "judge_422" | "live_422" | "old_fields"
+    ) {
+        let stored = &done["rounds"][0];
+        let next = prompts[1].to_string();
+        if matches!(mode, "judge_422" | "live_422") {
+            let marker = if mode == "judge_422" {
+                "JUDGE_TYPED_422"
+            } else {
+                "REPLAY_TYPED_422"
+            };
+            let eval_id =
+                Uuid::parse_str(stored["eval_run_ids_json"][0].as_str().unwrap()).unwrap();
+            let details = state.get_eval_run(eval_id).await.unwrap().details;
+            assert!(
+                details.to_string().contains(marker),
+                "missing diagnostic: {details}"
+            );
+            assert!(
+                !prompts[0].to_string().contains(marker),
+                "baseline quoted {marker}"
+            );
+            assert!(!next.contains(marker), "resume quoted {marker}");
+        } else {
+            assert!(next.contains("ordinary-answer"));
+            if mode == "creation" {
+                assert!(prompts[0].to_string().contains("allowed-answer"));
+                assert!(
+                    stored["selection_reason"]
+                        .as_str()
+                        .unwrap()
+                        .contains("allowed-answer"),
+                    "{stored}"
+                );
+                assert!(
+                    !next.contains("allowed-answer"),
+                    "resumed creation refusal quoted a case fragment"
+                );
+            } else {
+                assert!(stored.to_string().contains("GUARD_MARKER"), "{stored}");
+                assert!(
+                    !next.contains("_MARKER"),
+                    "outgoing proposal repeated a stored error"
+                );
+            }
+        }
+        for (_, handle) in servers {
+            handle.abort();
+        }
+        provider.abort();
+        return;
+    }
     if matches!(mode, "http_error" | "resume" | "legacy" | "invalid_json") {
         assert!(prompts[0].to_string().contains("allowed-answer"));
         assert_eq!(done["rounds"][0]["round_state"], "failed");
