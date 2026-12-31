@@ -256,6 +256,7 @@ async fn mock_evolve_foundry_mcp(
                     let allowed = state
                         .clearance_allowed
                         .load(std::sync::atomic::Ordering::SeqCst)
+                        && args["model"] != "excluded-choice"
                         && !(args["targetType"] == "Dependency" && mode == "related_denied")
                         && !(args["targetType"] == "Payroll"
                             && matches!(
@@ -280,7 +281,7 @@ async fn mock_evolve_foundry_mcp(
                         "cleared": allowed,
                         "driverSupported": allowed,
                         "allowed": allowed,
-                        "reason": if allowed { Value::Null } else { json!("model_clearance_denied") },
+                        "reason": if allowed { Value::Null } else if args["model"] == "excluded-choice" {json!("LIMIT_MARKER")} else { json!("model_clearance_denied") },
                         "policyDigest": "1111111111111111111111111111111111111111111111111111111111111111",
                         "allowedModels": if allowed { json!([{ "provider": provider, "model": model }]) } else { json!([]) }
                     })
@@ -3768,11 +3769,15 @@ async fn exercise_fleet_model_turns(mode: &str) {
     }),&headers)).await;
     assert_eq!(status, StatusCode::OK, "{provider}");
     let model = json!({"provider":"deepseek","name":"deepseek-flash"});
+    let mut choices = vec![model.clone()];
+    if save_checkpoint {
+        choices.push(json!({"provider":"deepseek","name":"excluded-choice"}));
+    }
     let (status,run)=request_value(app.clone(),json_request_with_headers("POST","/api/evolve/runs",json!({
         "target":{"mcp_server_id":server.id,"workflow_id":Uuid::new_v4(),"base_revision":3},
         "goal":{"kind":"reduce_cost","text":"Reduce cost"},
         "validation":validation,
-        "limits":{"specialist_model":model,"allowed_models":[model],"allowed_prompt_fields":["systemPrompt"],"max_iterations":1,"max_cases":10,"max_spend_usd":5.0},
+        "limits":{"specialist_model":model,"allowed_models":choices,"allowed_prompt_fields":["systemPrompt"],"max_iterations":1,"max_cases":10,"max_spend_usd":5.0},
         "data_classification":if suite {"internal"} else {"confidential"}
     }),&headers)).await;
     if matches!(mode, "suite_other_server" | "suite_invalid") {
@@ -3806,6 +3811,7 @@ async fn exercise_fleet_model_turns(mode: &str) {
     .await;
     if mode == "suite_checkpoint" {
         assert_eq!(status, StatusCode::OK, "{detail}");
+        assert!(detail.to_string().contains("LIMIT_MARKER"));
         // Restore the last durable state before proposal writing. Old scoring
         // records kept the full reason and both copies of each diagnostic.
         let (mut interrupted, artifacts) = checkpoint.lock().await.take().unwrap();
@@ -3908,6 +3914,7 @@ async fn exercise_fleet_model_turns(mode: &str) {
                     .as_array()
                     .is_some_and(|rows| !rows.is_empty())
             );
+            assert!(detail.to_string().contains("ERROR_FROM_READBACK"));
             assert!(!json!(*inputs).to_string().contains("ERROR_FROM_READBACK"));
             assert!(
                 foundry
