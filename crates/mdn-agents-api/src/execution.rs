@@ -700,6 +700,17 @@ pub(crate) async fn run_claimed_execution_job(
                 if let Some(retry_after_ms) = err.retry_after_ms {
                     details["retry_after_ms"] = json!(retry_after_ms);
                 }
+                // A retryable attempt can finish without a tool.error event. Keep only
+                // the local binding and label for recovery of its final failure.
+                if let Some(record) = &err.structured_details
+                    && record.get("pinned_ontology").is_some()
+                {
+                    details["mcp_binding"] = json!({
+                        "pinned_ontology": record["pinned_ontology"],
+                        "pinned_organization_id": record["pinned_organization_id"],
+                        "classification": record["classification"],
+                    });
+                }
                 details
             }
             if let Some(executing) = commit.started() {
@@ -1248,11 +1259,40 @@ async fn execute_approved_mcp_call(
         .mcp_server_for_session_tool(approval.session_id, &request.server, &request.tool)
         .await?;
 
+    execute_bound_mcp_call(
+        state,
+        approval,
+        tool_call,
+        commit,
+        request,
+        scoped_server.as_ref(),
+    )
+    .await
+    .map_err(|mut error| {
+        // Keep the binding that applied to this attempt, even on a pre-dispatch error.
+        let details = error.structured_details.get_or_insert_with(|| json!({}));
+        for key in ["pinned_ontology", "pinned_organization_id"] {
+            details[key] = scoped_server
+                .as_ref()
+                .map_or(Value::Null, |server| server.config[key].clone());
+        }
+        error
+    })
+}
+
+async fn execute_bound_mcp_call(
+    state: &AppState,
+    approval: &Approval,
+    tool_call: &ToolCall,
+    commit: &mut ExecutionCommit<'_>,
+    request: McpCallRequest,
+    scoped_server: Option<&crate::McpServerRecord>,
+) -> Result<(), AppError> {
     let current_policy = state.policy_for_session(approval.session_id).await?;
     let current_oag = current_policy.effective_oag_policy();
     let fail_closed_write = current_oag.mode == crate::policy::OagMode::Strict
         && current_oag.fail_closed_write_classification;
-    let discovered_annotations = scoped_server.as_ref().and_then(|server| {
+    let discovered_annotations = scoped_server.and_then(|server| {
         crate::mcp_gateway::discovered_tool_annotations_from_server(server, &request.tool)
     });
     if crate::mcp_gateway::is_ontology_mutating_mcp_tool(
@@ -1279,7 +1319,7 @@ async fn execute_approved_mcp_call(
                 agent_version.as_ref(),
                 task_grant.as_ref(),
                 Some(approval),
-                scoped_server.as_ref(),
+                scoped_server,
                 &request,
             )
             .await?
@@ -1313,9 +1353,8 @@ async fn execute_approved_mcp_call(
         }
     }
 
-    if let Some(server) = scoped_server
-        .as_ref()
-        .filter(|server| is_streamable_http_transport(&server.transport))
+    if let Some(server) =
+        scoped_server.filter(|server| is_streamable_http_transport(&server.transport))
     {
         let clearance = match ModelClearance::for_call(
             state,
@@ -1429,7 +1468,7 @@ async fn execute_approved_mcp_call(
         .mcp_gateway_config
         .as_ref()
         .ok_or_else(|| AppError::bad_request("MCP gateway is not configured"))?;
-    let secret_refs_resolved = if let Some(server) = scoped_server.as_ref() {
+    let secret_refs_resolved = if let Some(server) = scoped_server {
         resolve_mcp_runtime_secret_refs(state, server).await?
     } else {
         0
@@ -1895,13 +1934,12 @@ async fn record_execution_failure_tail(
             .await?;
     }
     if !queued && state.get_tool_call(job.tool_call_id).await?.status != "failed" {
+        let mut error = json!({"error": error_message});
+        if let Some(binding) = job.finalization_details.get("mcp_binding") {
+            error["details"] = binding.clone();
+        }
         state
-            .update_tool_call_status(
-                job.tool_call_id,
-                "failed",
-                None,
-                Some(json!({"error": error_message})),
-            )
+            .update_tool_call_status(job.tool_call_id, "failed", None, Some(error))
             .await?;
     }
     Ok(())

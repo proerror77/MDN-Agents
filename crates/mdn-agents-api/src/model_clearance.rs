@@ -321,38 +321,11 @@ pub(crate) async fn recheck_stored_results(
         if !failed && content["result"].is_null() && content["withheld"].is_string() {
             continue;
         }
-        let label = Classification::from_label(&content["classification"]);
-        let pinned = content["pinned_ontology"].as_str();
-        let marked = pinned.is_some() || !content["classification"].is_null();
-        let reason = match stored_server(state, session_id, event).await {
-            Ok(None) if !marked => continue, // Static gateway
-            Ok(Some(server)) if is_foundry_pinned_mcp_server(&server) => {
-                let config = &server.config;
-                if pinned.is_some_and(|name| config["pinned_ontology"] != name)
-                    || (!failed
-                        && content["pinned_organization_id"] != config["pinned_organization_id"])
-                {
-                    "the original Foundry binding changed"
-                } else {
-                    let clearance = match clearances.entry(server.id) {
-                        Entry::Occupied(entry) => entry.into_mut(),
-                        Entry::Vacant(entry) => {
-                            entry.insert(current_clearance(state, session_id, server.id).await)
-                        }
-                    };
-                    match (clearance, label.as_ref()) {
-                        (Ok(grant), Some(data)) if grant.covers(data) => continue,
-                        (Err(error), _) if error.status == axum::http::StatusCode::FORBIDDEN => {
-                            "the current model has no confirmed clearance"
-                        }
-                        (Err(_), _) => "the model clearance check failed",
-                        (_, None) => "the stored result has no valid classification label",
-                        _ => "the classification exceeds the current model clearance",
-                    }
-                }
-            }
-            Ok(Some(_)) if !marked => continue, // Other MCP server
-            _ => "the original MCP server or tool is unavailable",
+        let Some(reason) = stored_result_objection(state, session_id, event, &mut clearances)
+            .await
+            .unwrap_or(Some("the original MCP server or tool is unavailable"))
+        else {
+            continue;
         };
         if failed {
             let notice =
@@ -376,6 +349,7 @@ pub(crate) async fn recheck_stored_results(
             }
         } else {
             // Preserve the receipt so a model knows an approved action already ran.
+            let label = Classification::from_label(&content["classification"]);
             let mut receipt = json!({
                 "classification": label, "result": null, "withheld": withheld_result_notice(reason),
             });
@@ -395,11 +369,12 @@ pub(crate) async fn recheck_stored_results(
     }
 }
 
-async fn stored_server(
+async fn stored_result_objection(
     state: &AppState,
     session_id: Uuid,
     event: &SessionEvent,
-) -> Result<Option<McpServerRecord>, AppError> {
+    clearances: &mut HashMap<Uuid, Result<Classification, AppError>>,
+) -> Result<Option<&'static str>, AppError> {
     let call_id = event.payload["tool_call_id"]
         .as_str()
         .and_then(|id| Uuid::parse_str(id).ok())
@@ -411,10 +386,65 @@ async fn stored_server(
             "stored MCP call does not match its session",
         ));
     }
+    let failed = event.event_type == "execution.failed";
+    if !failed && call.status == "denied" {
+        // Rejection and expiry are local decisions. No tool ran.
+        return Ok(None);
+    }
+    let record = if failed {
+        // The execution.failed projection only has the error text. The tool call
+        // retains the original server binding and the label of the error.
+        &call.error.as_ref().unwrap_or(&Value::Null)["details"]
+    } else {
+        &event.payload["content"]
+    };
     let request: McpCallRequest = serde_json::from_value(call.args)?;
-    state
+    let server = state
         .mcp_server_for_session_tool(session_id, &request.server, &request.tool)
-        .await
+        .await?;
+    // Static gateway successes do not use a streamable transport or a Foundry binding.
+    if !failed
+        && record.get("transport").is_none()
+        && record.get("pinned_ontology").is_none()
+        && record.get("pinned_organization_id").is_none()
+        && record["classification"].is_null()
+        && server
+            .as_ref()
+            .is_none_or(|s| !crate::mcp_gateway::is_streamable_http_transport(&s.transport))
+    {
+        return Ok(None);
+    }
+    // A missing field means unknown provenance. An explicit null records no pin.
+    let config = server.as_ref().map(|s| &s.config).unwrap_or(&Value::Null);
+    if ["pinned_ontology", "pinned_organization_id"]
+        .iter()
+        .any(|key| record.get(*key) != Some(&config[*key]))
+    {
+        return Ok(Some(
+            "the original Foundry binding changed or was not recorded",
+        ));
+    }
+    let Some(server) = server.filter(is_foundry_pinned_mcp_server) else {
+        return Ok(
+            (!record["classification"].is_null() || !record["pinned_ontology"].is_null())
+                .then_some("the original MCP server or tool is unavailable"),
+        );
+    };
+    let Some(label) = Classification::from_label(&record["classification"]) else {
+        return Ok(Some("the stored result has no valid classification label"));
+    };
+    let clearance = match clearances.entry(server.id) {
+        Entry::Occupied(entry) => entry.into_mut(),
+        Entry::Vacant(entry) => entry.insert(current_clearance(state, session_id, server.id).await),
+    };
+    Ok(match clearance {
+        Ok(grant) if grant.covers(&label) => None,
+        Ok(_) => Some("the classification exceeds the current model clearance"),
+        Err(error) if error.status == axum::http::StatusCode::FORBIDDEN => {
+            Some("the current model has no confirmed clearance")
+        }
+        Err(_) => Some("the model clearance check failed"),
+    })
 }
 
 async fn current_clearance(
