@@ -51,7 +51,7 @@ pub(crate) struct EvalJudgeResponse {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct FoundryJudgeClearanceContext {
+pub(crate) struct FoundryClearanceContext {
     pub(crate) mcp_server_id: Option<Uuid>,
     pub(crate) classification: Option<Value>,
     pub(crate) target_type: Option<String>,
@@ -627,13 +627,71 @@ async fn resolve_builtin_provider_judge_runtime(
     })
 }
 
+/// The candidate and the judge receive the same case. Each model needs its own decision.
+pub(crate) async fn check_eval_model_clearance(
+    state: &AppState,
+    ctx: &FoundryClearanceContext,
+    provider: &str,
+    model: &str,
+) -> Result<Value, (String, Value)> {
+    let Some(server_id) = ctx.mcp_server_id else {
+        return Err((
+            format!(
+                "clearance_denied: Foundry data ({}) requires mcp_server_id",
+                ctx.trigger_reason
+            ),
+            Value::Null,
+        ));
+    };
+    let decision = check_foundry_model_clearance(
+        state,
+        server_id,
+        provider,
+        model,
+        ctx.classification.clone(),
+        ctx.target_type.clone(),
+    )
+    .await
+    .map_err(|_| {
+        (
+            format!("clearance_check_failed for provider='{provider}' model='{model}'"),
+            Value::Null,
+        )
+    })?;
+    let mut evidence = json!({
+        "checked": true,
+        "allowed": decision.allowed,
+        "cleared": decision.cleared,
+        "driver_supported": decision.driver_supported,
+        "provider": decision.provider,
+        "model": decision.model,
+        "policy_digest": decision.policy_digest,
+        "ontology": decision.ontology,
+        "release": decision.release,
+        "trigger_reason": ctx.trigger_reason,
+    });
+    if decision.allowed {
+        return Ok(evidence);
+    }
+    evidence["reason"] = json!(
+        decision
+            .reason
+            .as_deref()
+            .unwrap_or("model_clearance_denied")
+    );
+    Err((
+        format!("clearance_denied for provider='{provider}' model='{model}'"),
+        evidence,
+    ))
+}
+
 pub(crate) async fn grade_with_governed_judge(
     state: &AppState,
     case: &EvalCase,
     profile_override: Option<&str>,
     max_timeout_seconds: u64,
     mut request: EvalJudgeRequest,
-    clearance_ctx: Option<&FoundryJudgeClearanceContext>,
+    clearance_ctx: Option<&FoundryClearanceContext>,
     extra_secrets: &[String],
 ) -> GovernedJudgeOutcome {
     let runtime = match resolve_eval_judge_runtime(state, case, profile_override).await {
@@ -655,64 +713,18 @@ pub(crate) async fn grade_with_governed_judge(
     let mut all_secrets: Vec<String> = extra_secrets.to_vec();
     all_secrets.extend(runtime.secrets_to_redact.iter().cloned());
 
-    // Mandatory Foundry model clearance gate (fail-closed!) before sending Foundry data to ANY judge.
-    let mut clearance_evidence = Value::Null;
-    if let Some(ctx) = clearance_ctx {
-        let Some(mcp_server_id) = ctx.mcp_server_id else {
-            let reason = format!(
-                "clearance_denied: Foundry data ({}) requires mcp_server_id to verify judge model clearance before calling LLM judge",
-                ctx.trigger_reason
-            );
-            return GovernedJudgeOutcome::Blocked {
-                reason: reason.clone(),
-                verdict_json: json!({
-                    "configured": true,
-                    "passed": false,
-                    "blocked": true,
-                    "clearance_denied": true,
-                    "clearance_checked": true,
-                    "clearance_allowed": false,
-                    "blocked_reason": reason,
-                    "judge": runtime.evidence,
-                }),
-            };
-        };
-
-        match check_foundry_model_clearance(
+    let clearance_evidence = if let Some(ctx) = clearance_ctx {
+        match check_eval_model_clearance(
             state,
-            mcp_server_id,
+            ctx,
             &runtime.clearance_provider,
             &runtime.clearance_model,
-            ctx.classification.clone(),
-            ctx.target_type.clone(),
         )
         .await
         {
-            Ok(decision) if decision.allowed => {
-                clearance_evidence = json!({
-                    "checked": true,
-                    "allowed": true,
-                    "cleared": decision.cleared,
-                    "driver_supported": decision.driver_supported,
-                    "provider": decision.provider,
-                    "model": decision.model,
-                    "policy_digest": decision.policy_digest,
-                    "ontology": decision.ontology,
-                    "release": decision.release,
-                    "trigger_reason": ctx.trigger_reason,
-                });
-            }
-            Ok(decision) => {
-                let deny_reason = decision
-                    .reason
-                    .clone()
-                    .unwrap_or_else(|| "model_clearance_denied".to_string());
-                let full_reason = format!(
-                    "clearance_denied ({deny_reason}) for judge provider='{}' model='{}'",
-                    decision.provider, decision.model
-                );
+            Ok(evidence) => evidence,
+            Err((reason, evidence)) => {
                 return GovernedJudgeOutcome::Blocked {
-                    reason: full_reason.clone(),
                     verdict_json: json!({
                         "configured": true,
                         "passed": false,
@@ -720,44 +732,17 @@ pub(crate) async fn grade_with_governed_judge(
                         "clearance_denied": true,
                         "clearance_checked": true,
                         "clearance_allowed": false,
-                        "blocked_reason": full_reason,
-                        "clearance_check": {
-                            "checked": true,
-                            "allowed": false,
-                            "cleared": decision.cleared,
-                            "driver_supported": decision.driver_supported,
-                            "provider": decision.provider,
-                            "model": decision.model,
-                            "reason": deny_reason,
-                            "policy_digest": decision.policy_digest,
-                            "trigger_reason": ctx.trigger_reason,
-                        },
+                        "blocked_reason": reason,
+                        "clearance_check": evidence,
                         "judge": runtime.evidence,
                     }),
-                };
-            }
-            Err(error) => {
-                let redacted = redact_eval_secret_text(&error.message, &all_secrets, 512);
-                let full_reason = format!(
-                    "clearance_check_failed (fail-closed) for judge provider='{}' model='{}': {redacted}",
-                    runtime.clearance_provider, runtime.clearance_model
-                );
-                return GovernedJudgeOutcome::Blocked {
-                    reason: full_reason.clone(),
-                    verdict_json: json!({
-                        "configured": true,
-                        "passed": false,
-                        "blocked": true,
-                        "clearance_denied": true,
-                        "clearance_checked": true,
-                        "clearance_allowed": false,
-                        "blocked_reason": full_reason,
-                        "judge": runtime.evidence,
-                    }),
+                    reason,
                 };
             }
         }
-    }
+    } else {
+        Value::Null
+    };
 
     request.grading_policy =
         redact_eval_secret_value(&runtime.grading_policy, &all_secrets, 4096, 0);

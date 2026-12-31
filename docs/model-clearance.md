@@ -4,6 +4,15 @@ Foundry decides which model may see which data. MDN-Agents asks Foundry for that
 
 Everything in a session can reach the model of its agent. So MDN-Agents checks a Foundry result before it enters the session. This covers direct calls of `mcp.call`, approved calls and calls through the runtime bridge.
 
+## Agent Evals
+
+A live replay that identifies Foundry data checks the model under test before it sends the case.
+This applies to single-turn, stateful and multi-turn sandbox cases, even with no judge.
+If a judge runs, it needs a separate decision for its own provider and model.
+Both checks use the case's Foundry server, classification and target type.
+A missing server, unavailable decision or refusal blocks the case.
+These checks apply independently of the session policy.
+
 ## Modes
 
 Set `oag_policy.model_clearance` in the policy. The default is `off`.
@@ -50,5 +59,4 @@ An older MDN-Agents refuses a policy with `model_clearance`. Before a rollback, 
 - Only an MCP server with `config.pinned_ontology` counts as Foundry. A result without a label from another server enters the session. `mode: strict` with `require_foundry_pinned_mcp: true` allows only pinned servers.
 - The check uses the provider and model of the agent version. MDN-Agents does not know which model an external runtime, such as a coding CLI, really uses.
 - Foundry objects that the semantic source sync stores have no label.
-- Agent Evals check the clearance of the judge model, but not of the model under test.
 - Text that a model writes has no label, for example a handoff to an agent with another model.

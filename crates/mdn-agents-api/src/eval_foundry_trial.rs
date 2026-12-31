@@ -6,9 +6,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::canonical_json::jcs_string;
-use crate::eval_judge::{
-    FoundryJudgeClearanceContext, GovernedJudgeOutcome, grade_with_governed_judge,
-};
+use crate::eval_judge::{FoundryClearanceContext, GovernedJudgeOutcome, grade_with_governed_judge};
 use crate::eval_live_replay::{EvalExecutionMode, LiveReplayConfig};
 use crate::eval_runtime::{redact_eval_secret_text, redact_eval_secret_value};
 use crate::foundry_bridge::validate_governed_foundry_server;
@@ -497,7 +495,7 @@ pub(crate) fn detect_foundry_clearance_context(
     case: &EvalCase,
     target_ref: &Value,
     execution_mode: EvalExecutionMode,
-) -> Option<FoundryJudgeClearanceContext> {
+) -> Option<FoundryClearanceContext> {
     let extract_uuid = |val: &Value, keys: &[&str]| -> Option<Uuid> {
         for key in keys {
             if let Some(id) = val
@@ -570,7 +568,7 @@ pub(crate) fn detect_foundry_clearance_context(
         "foundry_case_data"
     };
 
-    Some(FoundryJudgeClearanceContext {
+    Some(FoundryClearanceContext {
         mcp_server_id,
         classification,
         target_type,
@@ -4113,7 +4111,7 @@ async fn grade_foundry_trial_case_result(
             failures.push(budget_msg.to_string());
         } else {
             judge_checked = true;
-            let clearance_ctx = Some(FoundryJudgeClearanceContext {
+            let clearance_ctx = Some(FoundryClearanceContext {
                 mcp_server_id: Some(target.mcp_server_id),
                 classification: target.data_classification.clone().or_else(|| {
                     normalize_classification_input(
@@ -4547,7 +4545,7 @@ async fn execute_standalone_foundry_function_cases(
                         failures.push(msg);
                     } else {
                         judge_checked = true;
-                        let clearance_ctx = Some(FoundryJudgeClearanceContext {
+                        let clearance_ctx = Some(FoundryClearanceContext {
                             mcp_server_id: Some(target.mcp_server_id),
                             classification: target.data_classification.clone(),
                             target_type: target.target_type.clone(),

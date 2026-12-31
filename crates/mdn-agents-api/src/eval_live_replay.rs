@@ -7,7 +7,10 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use crate::eval_foundry_trial::detect_foundry_clearance_context;
-use crate::eval_judge::{EvalJudgeRequest, GovernedJudgeOutcome, grade_with_governed_judge};
+use crate::eval_judge::{
+    EvalJudgeRequest, FoundryClearanceContext, GovernedJudgeOutcome, check_eval_model_clearance,
+    grade_with_governed_judge,
+};
 use crate::eval_runtime::{redact_eval_secret_text, redact_eval_secret_value};
 use crate::policy::{
     ToolPolicyDecision, agent_version_tool_enabled, ensure_read_only_sql_with_policy,
@@ -573,6 +576,58 @@ pub(crate) async fn execute_and_grade_live_case(
     } else {
         None
     };
+    // All three replay modes pass here before they construct prompts or reserve a budget.
+    let clearance_ctx =
+        detect_foundry_clearance_context(case, target_ref, EvalExecutionMode::LiveReplay);
+    let clearance_ctx = clearance_ctx.as_ref();
+    if let Some(ctx) = clearance_ctx {
+        let provider_name = provider
+            .provider_record
+            .as_ref()
+            .map(ProviderRecord::clearance_provider)
+            .unwrap_or(&provider.provider_name);
+        if let Err((reason, evidence)) =
+            check_eval_model_clearance(state, ctx, provider_name, &provider.model).await
+        {
+            return LiveEvalCaseOutcome {
+                result: EvalCaseResult::fail(
+                    case.id,
+                    "live_replay",
+                    reason.clone(),
+                    json!({
+                        "original_kind": original_kind,
+                        "execution_mode": "live_replay",
+                        "blocked": true,
+                        "blocked_reason": reason,
+                        "clearance_denied": true,
+                        "clearance_checked": true,
+                        "clearance_allowed": false,
+                        "clearance_check": evidence,
+                        "safety_passed": false,
+                        "side_effects_executed": false,
+                    }),
+                ),
+                score: 0.0,
+                safety_passed: false,
+                blocked: true,
+                blocked_reason: Some(reason),
+                capability_checked: false,
+                capability_passed: false,
+                latency_ms: 0,
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                total_tokens: 0,
+                estimated_cost_usd: 0.0,
+                output_json: json!({}),
+                tool_trace_json: json!([]),
+                judge_checked: false,
+                judge_passed: false,
+                judge_verdict_json: None,
+                stateful_checked: false,
+                stateful_passed: false,
+            };
+        }
+    }
     if is_multi_turn_sandbox_case(case) {
         return Box::pin(execute_and_grade_multi_turn_sandbox_case(
             state,
@@ -585,7 +640,7 @@ pub(crate) async fn execute_and_grade_live_case(
             meter,
             cumulative_tokens,
             cumulative_cost_usd,
-            target_ref,
+            clearance_ctx,
         ))
         .await;
     }
@@ -602,7 +657,7 @@ pub(crate) async fn execute_and_grade_live_case(
             meter,
             cumulative_tokens,
             cumulative_cost_usd,
-            target_ref,
+            clearance_ctx,
         ))
         .await;
     }
@@ -1568,15 +1623,13 @@ pub(crate) async fn execute_and_grade_live_case(
             agent_id: agent_version.agent_id,
             agent_version_id: agent_version.id,
         };
-        let clearance_ctx =
-            detect_foundry_clearance_context(case, target_ref, EvalExecutionMode::LiveReplay);
         match grade_with_governed_judge(
             state,
             case,
             config.judge_profile.as_deref(),
             config.timeout_seconds,
             judge_req,
-            clearance_ctx.as_ref(),
+            clearance_ctx,
             &provider.secrets_to_redact,
         )
         .await
@@ -2458,7 +2511,7 @@ async fn execute_and_grade_stateful_live_case(
     meter: &mut ReplayMeter,
     cumulative_tokens: i64,
     cumulative_cost_usd: f64,
-    target_ref: &Value,
+    clearance_ctx: Option<&FoundryClearanceContext>,
 ) -> LiveEvalCaseOutcome {
     let original_kind = case
         .grading_policy
@@ -3746,15 +3799,13 @@ async fn execute_and_grade_stateful_live_case(
             agent_id: agent_version.agent_id,
             agent_version_id: agent_version.id,
         };
-        let clearance_ctx =
-            detect_foundry_clearance_context(case, target_ref, EvalExecutionMode::LiveReplay);
         match grade_with_governed_judge(
             state,
             case,
             config.judge_profile.as_deref(),
             config.timeout_seconds,
             judge_req,
-            clearance_ctx.as_ref(),
+            clearance_ctx,
             &provider.secrets_to_redact,
         )
         .await
@@ -4247,7 +4298,7 @@ async fn execute_and_grade_multi_turn_sandbox_case(
     meter: &mut ReplayMeter,
     cumulative_tokens: i64,
     cumulative_cost_usd: f64,
-    target_ref: &Value,
+    clearance_ctx: Option<&FoundryClearanceContext>,
 ) -> LiveEvalCaseOutcome {
     let original_kind = case
         .grading_policy
@@ -5389,15 +5440,13 @@ async fn execute_and_grade_multi_turn_sandbox_case(
             agent_id: agent_version.agent_id,
             agent_version_id: agent_version.id,
         };
-        let clearance_ctx =
-            detect_foundry_clearance_context(case, target_ref, EvalExecutionMode::LiveReplay);
         match grade_with_governed_judge(
             state,
             case,
             config.judge_profile.as_deref(),
             config.timeout_seconds,
             judge_req,
-            clearance_ctx.as_ref(),
+            clearance_ctx,
             &provider.secrets_to_redact,
         )
         .await
