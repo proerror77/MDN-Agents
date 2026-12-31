@@ -1352,7 +1352,14 @@ impl ExecutionQueueBackend for MemoryExecutionQueue {
         } else {
             "completion_pending"
         };
-        job.finalization_details = json!({"stage": stage});
+        // A new claim must be able to republish the same failure with its binding.
+        // Initialization failures can have no durable tool.error of their own.
+        job.finalization_details = match job.finalization_details.get("mcp_binding") {
+            Some(binding) if job.last_error.is_some() => {
+                json!({"stage":stage,"mcp_binding":binding})
+            }
+            _ => json!({"stage":stage}),
+        };
         #[cfg(test)]
         if stage == "failure_pending"
             && self
