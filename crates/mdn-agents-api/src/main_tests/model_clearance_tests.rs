@@ -1515,10 +1515,8 @@ async fn recovery_uses_the_label_from_the_error_event_when_the_row_write_stopped
     ))
     .await
     .unwrap_err();
-    assert!(
-        err.message.contains("interrupted error projection"),
-        "{err:?}"
-    );
+    assert_eq!(err.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(store.read().await.interrupt_error_projection, None);
     let job = state.execution_queue.get(id).await.unwrap();
     assert_eq!(job.status, ExecutionJobStatus::Executing);
     assert_eq!(job.attempt_count, 2);
