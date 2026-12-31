@@ -1580,6 +1580,7 @@ async fn cancellation_attempts_all_unfinished_sessions_even_if_cleanup_fails() {
 async fn check_other_end(pg: bool, interrupt_request: bool) {
     let (state, app, agent) = fixture(pg).await;
     let id = session(&app, &agent).await;
+    let queued = enqueue(&state, &app, id).await;
     let pending = manual_approval(&state, id).await;
     let thread = ensure_primary_session_thread(&state, id).await.unwrap();
     state
@@ -1605,16 +1606,35 @@ async fn check_other_end(pg: bool, interrupt_request: bool) {
         "rejected"
     );
     assert!(
-        !state
-            .list_events(id)
+        state
+            .execution_queue
+            .list_for_session(id)
             .await
             .unwrap()
             .iter()
-            .any(|e| matches!(
-                e.event_type.as_str(),
-                "user.interrupt" | "session.status_terminated"
-            ))
+            .any(|job| job.id == queued.id && job.status == ExecutionJobStatus::Canceled)
     );
+    let events = state.list_events(id).await.unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e.event_type == "session.status_failed")
+            .count(),
+        1
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e.event_type == "thread.status_changed"
+                && e.actor_id == Some(thread.id)
+                && e.payload["status"] == "failed")
+            .count(),
+        1
+    );
+    assert!(!events.iter().any(|e| matches!(
+        e.event_type.as_str(),
+        "user.interrupt" | "session.status_terminated"
+    )));
 }
 
 #[tokio::test]
