@@ -916,7 +916,10 @@ pub(crate) async fn set_managed_session_status(
     status: SessionStatus,
     reason: &str,
 ) -> Result<Session, AppError> {
-    set_managed_session_status_with_event(state, session_id, status, reason, None).await
+    Box::pin(set_managed_session_status_with_event(
+        state, session_id, status, reason, None,
+    ))
+    .await
 }
 
 pub(crate) async fn set_managed_session_status_with_event(

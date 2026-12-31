@@ -1050,7 +1050,7 @@ async fn fail_workflow_initialization(
         state
             .close_active_task_grants_for_workflow_run(ended.id, "cancelled")
             .await?;
-        crate::set_managed_session_status_with_event(
+        Box::pin(crate::set_managed_session_status_with_event(
             state,
             ended.primary_session_id,
             SessionStatus::Failed,
@@ -1060,7 +1060,7 @@ async fn fail_workflow_initialization(
                 "workflow-start-session-ended",
                 &[],
             )),
-        )
+        ))
         .await?;
     }
     Ok((ended, changed))
