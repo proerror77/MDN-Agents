@@ -215,12 +215,13 @@ async function runNodeTestZeroSkip({ label, cwd, testFile, env }) {
   };
 }
 
-export async function runApolloTests({ apolloDir, runScenario }) {
+export async function runApolloTests({ apolloDir, apolloDbUrl, runScenario }) {
   const run = (file) => runNodeTestZeroSkip({
     label: `MDN-Apollo ${file}`,
     cwd: apolloDir,
     testFile: join(apolloDir, file),
     env: {
+      APOLLO_TEST_DATABASE_URL: apolloDbUrl,
       MDN_AGENTS_REPO: AGENTS_ROOT,
       MDN_AGENTS_DIR: AGENTS_ROOT,
     },
