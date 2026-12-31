@@ -1770,7 +1770,7 @@ async fn postgres_approval_request_result_takes_event_before_tool() {
     rejection.rollback().await.unwrap();
     result.await.unwrap().unwrap();
     lock.expect("the waiting result must not hold rejection's tool row");
-    let (decision, _) = state
+    let (decision, _, _) = state
         .decline_approval_and_tool_call(approval.id, "rejected", "user")
         .await
         .unwrap();
