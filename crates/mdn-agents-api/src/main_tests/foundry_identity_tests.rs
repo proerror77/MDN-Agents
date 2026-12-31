@@ -270,6 +270,22 @@ async fn approval_does_not_replace_the_requester_with_the_approver() {
     let tool = session.approve("query_ontology", query()).await;
     assert_eq!(tool.status, "completed");
     let stored = session.stored().await;
+    let events = session.state.list_events(session.id).await.unwrap();
+    let audits = session
+        .state
+        .list_audit_logs(Some(session.id))
+        .await
+        .unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| e.event_type == "mcp.identity.selected"
+                && e.payload["acts_for"] == "staff-admin"
+                && e.actor_id == Some(tool.id))
+    );
+    assert!(audits.iter().any(|a| a.action == "mcp.identity.selected"
+        && a.details["acts_for"] == "staff-admin"
+        && a.resource_id == Some(tool.id)));
     assert!(!stored.contains("PRIVATE KEY"));
     assert!(!stored.contains("eyJhbGciOi"));
     let requests = session.foundry.identity.requests.lock().unwrap();
@@ -338,4 +354,57 @@ async fn delegation_refusals_keep_their_codes_and_do_not_open_the_circuit() {
         session.call("query_ontology", query()).await.0,
         StatusCode::OK
     );
+}
+
+#[tokio::test]
+async fn a_detached_session_remains_unowned_and_records_the_refusal() {
+    let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _vault = vault().await;
+    let session = StaffSession::start(Setup {
+        on_behalf_of: Some("refuse"),
+        model_clearance: "off",
+        ..Setup::default()
+    })
+    .await;
+    let (status, body) = call(&session, session.id, "second-admin").await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["code"], "on_behalf_of_person_required");
+    assert!(
+        body["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("lost") && e.contains("new session"))
+    );
+    assert_eq!(
+        session.call("query_ontology", query()).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert!(session.foundry.identity.requests.lock().unwrap().is_empty());
+    let events = session.state.list_events(session.id).await.unwrap();
+    let audits = session
+        .state
+        .list_audit_logs(Some(session.id))
+        .await
+        .unwrap();
+    assert!(events.iter().any(|e| e.event_type == "mcp.identity.refused"
+        && e.payload["code"] == "on_behalf_of_person_required"));
+    assert!(audits.iter().any(|a| a.action == "mcp.identity.refused"
+        && a.details["code"] == "on_behalf_of_person_required"));
+}
+
+#[tokio::test]
+async fn signed_calls_require_a_bounded_subject() {
+    let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _vault = vault().await;
+    let session = StaffSession::start(Setup {
+        on_behalf_of: Some("refuse"),
+        model_clearance: "off",
+        ..Setup::default()
+    })
+    .await;
+    let long = "p".repeat(201);
+    let id = same_agent(&session, Some(&long)).await;
+    let (status, body) = call(&session, id, &long).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(body["error"].as_str().is_some_and(|e| e.contains("200")));
+    assert!(session.foundry.identity.requests.lock().unwrap().is_empty());
 }
