@@ -1706,6 +1706,13 @@ impl AppState {
         match &self.store {
             StoreBackend::Memory(inner) => {
                 let mut store = inner.write().await;
+                if store
+                    .sessions
+                    .get(&session_id)
+                    .is_none_or(|session| session.status.is_terminal())
+                {
+                    return Ok(None);
+                }
                 let Some(stored_step) = store.workflow_step_runs.get_mut(&step.id) else {
                     return Ok(None);
                 };
@@ -1737,6 +1744,19 @@ impl AppState {
             }
             StoreBackend::Postgres(pool) => {
                 let mut tx = pool.begin().await?;
+                // Serialize the last rearm check with the session's terminal write.
+                let status = sqlx::query_scalar::<_, String>(
+                    "SELECT status FROM sessions WHERE tenant_id = $1 AND id = $2 FOR SHARE",
+                )
+                .bind(tenant_id)
+                .bind(session_id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(|| AppError::not_found("session not found"))?;
+                if crate::SessionStatus::try_from(status.as_str())?.is_terminal() {
+                    tx.commit().await?;
+                    return Ok(None);
+                }
                 let sql = format!(
                     "UPDATE workflow_step_runs
                      SET status = 'queued',
@@ -2629,17 +2649,21 @@ impl AppState {
                                     .is_none_or(|expires_at| expires_at <= now))
                     })
                     .ok_or_else(|| AppError::not_found("workflow step run not found"))?;
-                if let Some(run) = store.workflow_runs.get(&step.workflow_run_id) {
-                    respect_run_cancellation(&mut step, &run.status, now);
-                }
+                let run = store
+                    .workflow_runs
+                    .get(&step.workflow_run_id)
+                    .ok_or_else(|| AppError::not_found("workflow run not found"))?;
+                respect_run_cancellation(&mut step, &run.status, now);
                 store.workflow_step_runs.insert(step.id, step.clone());
                 Ok(step)
             }
             StoreBackend::Postgres(pool) => {
-                // Serialize with request_workflow_run_cancellation, run before step.
+                // Cancellation takes FOR UPDATE. KEY SHARE waits for it but allows
+                // the bridge, trigger and rearm to update non-key fields of the
+                // run while holding the step that this worker needs next.
                 let mut tx = pool.begin().await?;
                 let status = sqlx::query_scalar::<_, String>(
-                    "SELECT status FROM workflow_runs WHERE tenant_id = $1 AND id = $2 FOR UPDATE",
+                    "SELECT status FROM workflow_runs WHERE tenant_id = $1 AND id = $2 FOR KEY SHARE",
                 )
                 .bind(self.current_tenant_id())
                 .bind(step.workflow_run_id)

@@ -3458,7 +3458,10 @@ pub(crate) async fn record_agent_inbox_claimed(
 }
 
 pub(crate) fn workflow_step_status_terminal(status: &str) -> bool {
-    matches!(status, "completed" | "failed" | "canceled" | "skipped")
+    matches!(
+        status,
+        "completed" | "failed" | "canceled" | "cancelled" | "skipped"
+    )
 }
 
 pub(crate) fn workflow_step_status_successful(status: &str) -> bool {
