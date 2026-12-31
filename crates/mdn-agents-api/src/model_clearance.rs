@@ -392,8 +392,17 @@ async fn stored_result_objection(
         return Ok(None);
     }
     let record = if failed {
-        // The execution.failed projection only has the error text. The tool call
-        // retains the original server binding and the label of the error.
+        // A retry replaces the tool row. Only the final failed attempt can use
+        // its binding and label, even if earlier events remain in the session.
+        let job_id = event
+            .actor_id
+            .ok_or_else(|| AppError::not_found("missing execution job"))?;
+        let job = state.execution_queue.get(job_id).await?;
+        if !crate::execution_failure_event_matches_job(event, &job) {
+            return Ok(Some(
+                "the failure does not match the last execution attempt",
+            ));
+        }
         &call.error.as_ref().unwrap_or(&Value::Null)["details"]
     } else {
         &event.payload["content"]

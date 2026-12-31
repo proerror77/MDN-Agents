@@ -1472,6 +1472,14 @@ async fn postgres_an_approved_failure_keeps_its_binding_after_a_pin_change() {
     let StoreBackend::Postgres(pool) = &state.store else {
         unreachable!()
     };
+    // Keep this policy revision separate from the other PostgreSQL tests.
+    state.tenant_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO tenants (id, name, slug) VALUES ($1, 'Staff', $2)")
+        .bind(state.tenant_id)
+        .bind(format!("staff-{}", state.tenant_id.simple()))
+        .execute(pool)
+        .await
+        .unwrap();
     state.execution_queue = ExecutionQueue::postgres(pool.clone(), state.tenant_id);
     let session = StaffSession::with_state(
         Setup {
@@ -1489,13 +1497,43 @@ async fn postgres_an_approved_failure_keeps_its_binding_after_a_pin_change() {
     let error = call.error.as_ref().unwrap();
     assert_eq!(error["details"]["pinned_ontology"], "Staff");
     assert_eq!(error["details"]["classification"], label("INTERNAL", &[]));
-    session.enable_strict().await;
+    assert_eq!(session.foundry.calls("ontology_check_model_clearance"), 0);
+    let mut policy = serde_json::to_value(PolicyConfig::default()).unwrap();
+    policy["oag_policy"]["model_clearance"] = json!("strict");
+    let revision = create(
+        &session.app,
+        "/api/policy/revisions",
+        json!({"name":"strict-replay","body":policy}),
+    )
+    .await;
+    let id = revision["id"].as_str().unwrap();
+    for action in ["gate", "activate"] {
+        create(
+            &session.app,
+            &format!("/api/policy/revisions/{id}/{action}"),
+            json!({}),
+        )
+        .await;
+    }
+    assert_eq!(
+        session
+            .state
+            .policy_for_session(session.id)
+            .await
+            .unwrap()
+            .effective_oag_policy()
+            .model_clearance,
+        crate::policy::OagMode::Strict
+    );
     for output in session.failed_call_outputs(&call).await {
         assert!(output.contains(SALARY));
     }
+    // One check for the session turn, another for workflow resume.
+    assert_eq!(session.foundry.calls("ontology_check_model_clearance"), 2);
     session.change_pin(Some("Benefits")).await;
     for output in session.failed_call_outputs(&call).await {
         assert!(!output.contains(SALARY));
         assert!(output.contains("withheld"));
     }
+    assert_eq!(session.foundry.calls("ontology_check_model_clearance"), 2);
 }
