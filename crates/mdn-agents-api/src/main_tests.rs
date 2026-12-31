@@ -2793,13 +2793,14 @@ async fn session_loop_job_lease_renewal_is_owner_fenced() {
 async fn workflow_step_lease_renewal_is_owner_fenced() {
     let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
     let now = Utc::now();
-    let mut step = test_workflow_step_run(
+    let run = workflow_store_postgres_tests::postgres_workflow_run(
         Uuid::new_v4(),
-        "lease-renewal",
+        Uuid::new_v4(),
         "running",
-        empty_json_object(),
         now,
     );
+    let mut step =
+        test_workflow_step_run(run.id, "lease-renewal", "running", empty_json_object(), now);
     step.claimed_by_worker = Some("worker-a".to_string());
     step.claim_owner_version = WORKFLOW_STEP_CLAIM_OWNER_VERSION;
     step.lease_expires_at = Some(now + chrono::Duration::seconds(60));
@@ -2807,6 +2808,7 @@ async fn workflow_step_lease_renewal_is_owner_fenced() {
     let StoreBackend::Memory(inner) = &state.store else {
         panic!("test state must use memory store");
     };
+    inner.write().await.workflow_runs.insert(run.id, run);
     inner
         .write()
         .await
@@ -2843,8 +2845,14 @@ async fn workflow_step_lease_renewal_is_owner_fenced() {
 async fn workflow_step_requires_action_can_resume_on_new_worker() {
     let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
     let now = Utc::now();
-    let mut step = test_workflow_step_run(
+    let run = workflow_store_postgres_tests::postgres_workflow_run(
         Uuid::new_v4(),
+        Uuid::new_v4(),
+        "running",
+        now,
+    );
+    let mut step = test_workflow_step_run(
+        run.id,
         "approval-resume",
         "requires_action",
         empty_json_object(),
@@ -2856,6 +2864,7 @@ async fn workflow_step_requires_action_can_resume_on_new_worker() {
     let StoreBackend::Memory(inner) = &state.store else {
         panic!("test state must use memory store");
     };
+    inner.write().await.workflow_runs.insert(run.id, run);
     inner
         .write()
         .await

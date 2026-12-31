@@ -554,6 +554,7 @@ async fn check_waiting_child(pg: bool) {
     let (state, app, run, mut step) = run_with_child(pg).await;
     let child = step.session_id.unwrap();
     let approval = manual_approval(&state, child).await;
+    let step_id = step.id;
     step.status = "requires_action".into();
     step.approval_ids = vec![approval.id];
     step.lease_expires_at = None;
@@ -571,6 +572,21 @@ async fn check_waiting_child(pg: bool) {
     assert_eq!(
         state.get_approval(approval.id).await.unwrap().status,
         "rejected"
+    );
+    let (status, body) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "PATCH",
+            &format!("/api/workflow-step-runs/{step_id}"),
+            json!({"status":"queued"}),
+            ADMIN,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(
+        state.get_workflow_step_run(step_id).await.unwrap().status,
+        "cancelled"
     );
     assert_eq!(
         request_value(app, approve(approval.id)).await.0,
@@ -801,7 +817,20 @@ async fn assigned_worker(
     RemoteComputerLease,
     RemoteComputerJobAssignment,
 ) {
-    let (state, app, agent) = fixture(false).await;
+    assigned_worker_in(false, executing).await
+}
+
+async fn assigned_worker_in(
+    pg: bool,
+    executing: bool,
+) -> (
+    AppState,
+    Router,
+    execution_queue::ExecutionJob,
+    RemoteComputerLease,
+    RemoteComputerJobAssignment,
+) {
+    let (state, app, agent) = fixture(pg).await;
     let id = session(&app, &agent).await;
     let job = enqueue(&state, &app, id).await;
     let job = state.execution_queue.start(job.id, "worker").await.unwrap();
@@ -1164,6 +1193,14 @@ async fn check_parked_end(pg: bool) {
                 .unwrap()
                 .status,
             "denied"
+        );
+        // The worker performs this final check after parking, even if the session has since ended.
+        assert!(
+            state
+                .rearm_delegated_step_after_resolution(id)
+                .await
+                .unwrap()
+                .is_none()
         );
         assert_eq!(
             state.get_workflow_step_run(step.id).await.unwrap().status,
@@ -1583,11 +1620,19 @@ async fn postgres_session_interrupt_skips_dependents_and_closes_the_root_grant()
 
 #[tokio::test]
 async fn cancellation_attempts_all_unfinished_sessions_even_if_cleanup_fails() {
+    // Cover primary and child errors independently and in either HashSet order.
+    for failed in [Some(0), Some(1), None] {
+        check_all_ends(failed).await;
+    }
+}
+async fn check_all_ends(failed: Option<usize>) {
     let (state, app, run, step) = run_with_child(false).await;
     let sessions = [run.primary_session_id, step.session_id.unwrap()];
-    // Both sessions fail in cleanup, regardless of which is visited first.
-    for id in sessions {
+    for (i, id) in sessions.into_iter().enumerate() {
         let held = manual_approval(&state, id).await;
+        if failed.is_some_and(|n| n != i) {
+            continue;
+        }
         let StoreBackend::Memory(inner) = &state.store else {
             unreachable!()
         };
@@ -1685,4 +1730,291 @@ async fn postgres_other_terminal_status_and_interrupt_finish_cleanup() {
     for interrupt_request in [false, true] {
         check_other_end(true, interrupt_request).await;
     }
+}
+
+// A late result must queue behind rejection's event lock without holding its tool.
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_approval_request_result_takes_event_before_tool() {
+    let (state, app, agent) = fixture(true).await;
+    let id = session(&app, &agent).await;
+    let approval = pending(&state, &app, id).await;
+    let tool = approval.tool_call_id.unwrap();
+    let StoreBackend::Postgres(pool) = &state.store else {
+        unreachable!()
+    };
+    let tenant = state.current_tenant_id();
+    sqlx::query("UPDATE tool_calls SET tool_name='approval.request',status='running',completed_at=NULL WHERE tenant_id=$1 AND id=$2")
+        .bind(tenant).bind(tool).execute(pool).await.unwrap();
+    let mut rejection = pool.begin().await.unwrap();
+    let pid=sqlx::query_scalar::<_,i32>("SELECT pg_backend_pid() FROM pg_advisory_xact_lock(hashtextextended($1::uuid::text || ':' || $2::uuid::text, 0))")
+        .bind(tenant).bind(id).fetch_one(&mut *rejection).await.unwrap();
+    let writer = state.clone();
+    let result = tokio::spawn(async move {
+        writer
+            .commit_tool_invocation_result(
+                tool,
+                "completed",
+                json!({"status":"approval_requested","approval_id":approval.id}),
+                "manual",
+            )
+            .await
+    });
+    waiter(pool, &[pid], 0).await;
+    let lock =
+        sqlx::query("SELECT id FROM tool_calls WHERE tenant_id=$1 AND id=$2 FOR UPDATE NOWAIT")
+            .bind(tenant)
+            .bind(tool)
+            .fetch_one(&mut *rejection)
+            .await;
+    rejection.rollback().await.unwrap();
+    result.await.unwrap().unwrap();
+    lock.expect("the waiting result must not hold rejection's tool row");
+    let (decision, _) = state
+        .decline_approval_and_tool_call(approval.id, "rejected", "user")
+        .await
+        .unwrap();
+    assert_eq!(decision.status, "rejected");
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_bridge_can_publish_approval_while_worker_saves_a_step() {
+    let (state, _, run, _) = run_with_child(true).await;
+    let mut step = claimed_step(&state, &run).await;
+    let tenant = state.current_tenant_id();
+    let StoreBackend::Postgres(pool) = &state.store else {
+        unreachable!()
+    };
+    let mut bridge = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL lock_timeout = '500ms'")
+        .execute(&mut *bridge)
+        .await
+        .unwrap();
+    let pid=sqlx::query_scalar::<_,i32>("UPDATE workflow_step_runs SET status='waiting_approval',claimed_by_worker=NULL,claim_owner_version=0,lease_expires_at=NULL WHERE tenant_id=$1 AND id=$2 RETURNING pg_backend_pid()")
+        .bind(tenant).bind(step.id).fetch_one(&mut *bridge).await.unwrap();
+    let writer = state.clone();
+    step.status = "completed".into();
+    let save =
+        tokio::spawn(async move { writer.update_claimed_workflow_step_run(step, "claim").await });
+    waiter(pool, &[pid], 0).await;
+    let update=sqlx::query("UPDATE workflow_runs SET delegation_status='waiting_approval' WHERE tenant_id=$1 AND id=$2")
+        .bind(tenant).bind(run.id).execute(&mut *bridge).await;
+    bridge.commit().await.unwrap();
+    let saved = save.await.unwrap();
+    update.expect("the worker must allow a non-key update of the run");
+    assert_eq!(saved.unwrap_err().status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        state
+            .get_workflow_run(run.id)
+            .await
+            .unwrap()
+            .delegation_status
+            .as_deref(),
+        Some("waiting_approval")
+    );
+}
+
+async fn check_recovered_cancellation(pg: bool, recover: bool) {
+    let (state, app, agent) = fixture(pg).await;
+    let id = session(&app, &agent).await;
+    let job = enqueue(&state, &app, id).await;
+    commit_end(&state, id).await;
+    state
+        .execution_queue
+        .cancel_if_queued(job.id)
+        .await
+        .unwrap();
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert("x-mdn-agents-worker-id", "cancel-owner".parse().unwrap());
+    headers.insert("x-mdn-agents-subject", "worker".parse().unwrap());
+    headers.insert("x-mdn-agents-roles", "worker".parse().unwrap());
+    let settled = if recover {
+        crate::handlers::execution_jobs::worker_recover_execution_cancellation(
+            &state, job.id, &headers,
+        )
+        .await
+        .unwrap()
+    } else {
+        state
+            .execution_queue
+            .claim_cancellation(job.id, "cancel-owner")
+            .await
+            .unwrap();
+        set_managed_session_status(&state, id, SessionStatus::Terminated, "retry")
+            .await
+            .unwrap();
+        assert_eq!(
+            state.get_tool_call(job.tool_call_id).await.unwrap().status,
+            "waiting_approval"
+        );
+        crate::handlers::execution_jobs::worker_run_execution_job(&state, job.id, &headers)
+            .await
+            .unwrap()
+    };
+    assert_eq!(settled.status, ExecutionJobStatus::Canceled);
+    assert_eq!(
+        state.get_tool_call(job.tool_call_id).await.unwrap().status,
+        "denied"
+    );
+}
+
+async fn check_unknown_outcome(pg: bool) {
+    let (state, app, job, lease, assignment) = assigned_worker_in(pg, true).await;
+    let _: Value = request_json(app, interrupt(job.session_id)).await;
+    let before = state.get_tool_call(job.tool_call_id).await.unwrap();
+    let recovering = state
+        .execution_queue
+        .begin_finalizing_started(
+            job.id,
+            "worker",
+            job.claim_generation,
+            None,
+            json!({"stage":"outcome_reconciliation"}),
+        )
+        .await
+        .unwrap();
+    let done = Box::pin(run_claimed_execution_job(&state, &recovering, "worker"))
+        .await
+        .unwrap();
+    assert_eq!(done.status, ExecutionJobStatus::OutcomeUnknown);
+    assert_eq!(
+        state.get_tool_call(job.tool_call_id).await.unwrap().status,
+        before.status
+    );
+    let stored = state
+        .list_remote_computer_job_assignments()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|a| a.id == assignment.id)
+        .unwrap();
+    assert_eq!(stored.status, "released");
+    assert_eq!(
+        state
+            .list_remote_computer_leases()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|l| l.id == lease.id)
+            .unwrap()
+            .status,
+        "released"
+    );
+}
+
+async fn check_stale_graph(pg: bool, status: &str) {
+    let (state, app, run, mut step) = run_with_child(pg).await;
+    let definition = state
+        .get_workflow_definition(run.workflow_definition_id)
+        .await
+        .unwrap();
+    step.status = status.into();
+    step.completed_at = Some(Utc::now());
+    let saved = state.update_workflow_step_run(step).await.unwrap();
+    let ended: WorkflowRun = request_json(app, cancel(&run)).await;
+    assert_eq!(ended.status, "cancelled");
+    let before = state.list_workflow_transitions(run.id).await.unwrap().len();
+    let events = state
+        .list_events(run.primary_session_id)
+        .await
+        .unwrap()
+        .len();
+    let logs = state
+        .list_audit_logs(Some(run.primary_session_id))
+        .await
+        .unwrap()
+        .len();
+    Box::pin(finalize_workflow_graph_after_transition_policy(
+        &state,
+        &definition,
+        &run,
+        &saved,
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        state.get_workflow_run(run.id).await.unwrap().status,
+        "cancelled"
+    );
+    assert_eq!(
+        state.list_workflow_transitions(run.id).await.unwrap().len(),
+        before
+    );
+    assert_eq!(
+        state
+            .list_events(run.primary_session_id)
+            .await
+            .unwrap()
+            .len(),
+        events
+    );
+    assert_eq!(
+        state
+            .list_audit_logs(Some(run.primary_session_id))
+            .await
+            .unwrap()
+            .len(),
+        logs
+    );
+}
+
+#[tokio::test]
+
+async fn unknown_outcome_releases_the_lease() {
+    Box::pin(check_unknown_outcome(false)).await;
+}
+
+#[tokio::test]
+
+async fn worker_run_settles_the_call_after_cancellation() {
+    Box::pin(check_recovered_cancellation(false, false)).await;
+}
+
+#[tokio::test]
+
+async fn worker_recovery_settles_the_call_after_cancellation() {
+    Box::pin(check_recovered_cancellation(false, true)).await;
+}
+
+#[tokio::test]
+
+async fn late_completion_cannot_publish_a_transition() {
+    Box::pin(check_stale_graph(false, "completed")).await;
+}
+
+#[tokio::test]
+
+async fn late_failure_cannot_publish_a_transition() {
+    Box::pin(check_stale_graph(false, "failed")).await;
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_unknown_outcome_releases_the_lease() {
+    Box::pin(check_unknown_outcome(true)).await;
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_worker_run_settles_the_call_after_cancellation() {
+    Box::pin(check_recovered_cancellation(true, false)).await;
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_worker_recovery_settles_the_call_after_cancellation() {
+    Box::pin(check_recovered_cancellation(true, true)).await;
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_late_completion_cannot_publish_a_transition() {
+    Box::pin(check_stale_graph(true, "completed")).await;
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_late_failure_cannot_publish_a_transition() {
+    Box::pin(check_stale_graph(true, "failed")).await;
 }
