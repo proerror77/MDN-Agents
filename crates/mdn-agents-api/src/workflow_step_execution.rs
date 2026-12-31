@@ -2219,7 +2219,7 @@ async fn delegated_interaction_context(
     ))
 }
 
-async fn collect_inbound_delta_events(
+pub(crate) async fn collect_inbound_delta_events(
     state: &AppState,
     session_id: Uuid,
     after_seq: i64,
