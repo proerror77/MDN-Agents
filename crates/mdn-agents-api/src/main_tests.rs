@@ -96,6 +96,8 @@ mod oag_enforcement_tests;
 mod policy_runtime_tests;
 #[path = "main_tests/session_creator_tests.rs"]
 mod session_creator_tests;
+#[path = "main_tests/session_end_tests.rs"]
+mod session_end_tests;
 #[path = "main_tests/session_interaction_tests.rs"]
 mod session_interaction_tests;
 

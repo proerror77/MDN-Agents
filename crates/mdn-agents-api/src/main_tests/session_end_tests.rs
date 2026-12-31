@@ -1,0 +1,340 @@
+use super::*;
+
+const ADMIN: &[(&str, &str)] = &[
+    ("x-mdn-agents-subject", "admin-1"),
+    ("x-mdn-agents-roles", "admin"),
+];
+
+fn post(path: &str, body: Value) -> Request<Body> {
+    json_request_with_headers("POST", path, body, ADMIN)
+}
+
+async fn fixture(pg: bool) -> (AppState, Router, Agent) {
+    let mut state = if pg {
+        workflow_store_postgres_tests::postgres_workflow_store_state().await
+    } else {
+        test_state_with_worker(Arc::new(QueueBackedExecutionWorker))
+    };
+    if let StoreBackend::Postgres(pool) = &state.store {
+        state.execution_queue = ExecutionQueue::postgres(pool.clone(), state.tenant_id);
+        state.execution_worker = Arc::new(QueueBackedExecutionWorker);
+    }
+    let app = build_router(state.clone());
+    let agent = request_json(
+        app.clone(),
+        post(
+            "/api/agents",
+            json!({
+                "name": format!("Session end {}", Uuid::new_v4()), "provider": "mock",
+                "tools": ["file.write", "approval.request"]
+            }),
+        ),
+    )
+    .await;
+    (state, app, agent)
+}
+
+async fn session(app: &Router, agent: &Agent) -> Uuid {
+    let session: Session = request_json(
+        app.clone(),
+        post(
+            "/api/sessions",
+            json!({"agent_id":agent.id, "title":"End a session"}),
+        ),
+    )
+    .await;
+    session.id
+}
+
+async fn pending(state: &AppState, app: &Router, session_id: Uuid) -> Approval {
+    let result: Value = request_json(
+        app.clone(),
+        post(
+            "/api/tools/file.write/execute",
+            json!({
+                "session_id":session_id,
+                "args":{"path":format!("{}.txt", Uuid::new_v4()),"content":"held"}
+            }),
+        ),
+    )
+    .await;
+    state
+        .get_approval(serde_json::from_value(result["approval_id"].clone()).expect("approval id"))
+        .await
+        .unwrap()
+}
+
+fn approve(id: Uuid) -> Request<Body> {
+    approve_request(format!("/api/approvals/{id}/approve"))
+}
+
+async fn enqueue(state: &AppState, app: &Router, id: Uuid) -> execution_queue::ExecutionJob {
+    let approval = pending(state, app, id).await;
+    let _: Approval = request_json(app.clone(), approve(approval.id)).await;
+    state
+        .execution_queue
+        .list_for_session(id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|j| j.approval_id == approval.id)
+        .unwrap()
+}
+
+fn interrupt(id: Uuid) -> Request<Body> {
+    post(
+        &format!("/api/sessions/{id}/events"),
+        json!({"events":[{"type":"user.interrupt","payload":{"reason":"finished"}}]}),
+    )
+}
+
+async fn check_interruption(pg: bool) {
+    let (state, app, agent) = fixture(pg).await;
+    let id = session(&app, &agent).await;
+    let other = session(&app, &agent).await;
+    let untouched = pending(&state, &app, other).await;
+    let running = enqueue(&state, &app, id).await;
+    let queue = &state.execution_queue;
+    let running = queue.start(running.id, "worker").await.unwrap();
+    let queued = enqueue(&state, &app, id).await;
+    let waiting = pending(&state, &app, id).await;
+    let _: Value = request_json(app, interrupt(id)).await;
+    assert_eq!(
+        state.get_session(id).await.unwrap().status,
+        SessionStatus::Terminated
+    );
+    let closed = state.get_approval(waiting.id).await.unwrap();
+    assert_eq!(closed.status, "rejected");
+    assert_eq!(closed.decision_payload["reason"], "session ended");
+    let denied = state
+        .get_tool_call(waiting.tool_call_id.unwrap())
+        .await
+        .unwrap();
+    assert_eq!(denied.status, "denied");
+    assert_eq!(denied.result.unwrap()["reason"], "session ended");
+    assert!(
+        state
+            .list_approvals_for_sessions(&[id])
+            .await
+            .unwrap()
+            .iter()
+            .all(|a| a.status != "pending")
+    );
+    assert_eq!(
+        state.get_approval(untouched.id).await.unwrap().status,
+        "pending"
+    );
+    assert_eq!(
+        queue.get(queued.id).await.unwrap().status,
+        ExecutionJobStatus::Canceled
+    );
+    let events = state.list_events(id).await.unwrap();
+    for kind in [
+        "approval.rejected",
+        "execution.canceled",
+        "session.interrupted",
+    ] {
+        assert_eq!(
+            events.iter().filter(|e| e.event_type == kind).count(),
+            1,
+            "{kind}"
+        );
+    }
+    assert_eq!(
+        queue.get(running.id).await.unwrap().status,
+        ExecutionJobStatus::Running
+    );
+    // The worker that already owns the claim can still record its result.
+    state
+        .update_tool_call_status(
+            running.tool_call_id,
+            "completed",
+            Some(json!({"written":true})),
+            None,
+        )
+        .await
+        .unwrap();
+    queue
+        .begin_finalizing_started(
+            running.id,
+            "worker",
+            running.claim_generation,
+            None,
+            json!({}),
+        )
+        .await
+        .unwrap();
+    let done = queue
+        .finish_finalizing_started(running.id, "worker", running.claim_generation, false)
+        .await
+        .unwrap();
+    assert_eq!(done.status, ExecutionJobStatus::Completed);
+    assert_eq!(
+        state
+            .get_tool_call(done.tool_call_id)
+            .await
+            .unwrap()
+            .result
+            .unwrap()["written"],
+        true
+    );
+    assert_eq!(
+        state.get_session(id).await.unwrap().status,
+        SessionStatus::Terminated
+    );
+}
+
+async fn check_decisions(pg: bool) {
+    let (state, app, agent) = fixture(pg).await;
+    let id = session(&app, &agent).await;
+    let approval = pending(&state, &app, id).await;
+    set_managed_session_status(&state, id, SessionStatus::Failed, "failed")
+        .await
+        .unwrap();
+    let before = state.get_approval(approval.id).await.unwrap();
+    let events = state.list_events(id).await.unwrap().len();
+    let args = state
+        .get_tool_call(approval.tool_call_id.unwrap())
+        .await
+        .unwrap()
+        .args;
+    let modify = post(
+        &format!("/api/approvals/{}/modify", approval.id),
+        json!({"args":{"path":"other.txt","content":"altered"}}),
+    );
+    for request in [modify, approve(approval.id)] {
+        let (status, body) = request_value(app.clone(), request).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(body["error"].as_str().unwrap().contains("session ended"));
+    }
+    assert_eq!(before.status, "rejected");
+    assert_eq!(
+        json!(state.get_approval(approval.id).await.unwrap()),
+        json!(before)
+    );
+    assert_eq!(
+        state
+            .get_tool_call(approval.tool_call_id.unwrap())
+            .await
+            .unwrap()
+            .args,
+        args
+    );
+    assert_eq!(state.list_events(id).await.unwrap().len(), events);
+    assert!(
+        state
+            .approval_commit_token_for_approval(approval.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        state
+            .execution_queue
+            .list_for_session(id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+async fn check_race(pg: bool) {
+    let (state, app, agent) = fixture(pg).await;
+    let id = session(&app, &agent).await;
+    let waiting = pending(&state, &app, id).await;
+    let ((approved, reply), (ended, body)) = tokio::join!(
+        request_value(app.clone(), approve(waiting.id)),
+        request_value(app, interrupt(id))
+    );
+    assert_eq!(ended, StatusCode::OK, "{body}");
+    assert!(
+        matches!(approved, StatusCode::OK | StatusCode::CONFLICT),
+        "{approved} {reply}"
+    );
+    let status = state.get_approval(waiting.id).await.unwrap().status;
+    assert!(matches!(status.as_str(), "approved" | "rejected"));
+    let jobs = state.execution_queue.list_for_session(id).await.unwrap();
+    assert!(
+        jobs.iter()
+            .all(|job| job.status == ExecutionJobStatus::Canceled)
+    );
+    if status == "rejected" {
+        assert!(jobs.is_empty());
+        assert!(
+            state
+                .approval_commit_token_for_approval(waiting.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    assert_eq!(
+        state.get_session(id).await.unwrap().status,
+        SessionStatus::Terminated
+    );
+}
+
+#[tokio::test]
+async fn interrupt_closes_only_pending_and_queued_work() {
+    check_interruption(false).await;
+}
+
+#[tokio::test]
+async fn failed_session_refuses_late_decisions_without_writes() {
+    check_decisions(false).await;
+}
+
+#[tokio::test]
+async fn approval_and_interrupt_do_not_leave_work_queued() {
+    check_race(false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_session_end() {
+    check_interruption(true).await;
+    check_decisions(true).await;
+    check_race(true).await;
+}
+
+#[tokio::test]
+async fn cancel_workflow_closes_its_session_approval() {
+    let (state, app, agent) = fixture(false).await;
+    let definition: Value = request_json(
+        app.clone(),
+        post(
+            "/api/workflow-definitions",
+            json!({
+                "name":"End workflow", "entrypoint":"end-workflow", "release_state":"released",
+                "default_agent_id":agent.id
+            }),
+        ),
+    )
+    .await;
+    let run: WorkflowRun = request_json(
+        app.clone(),
+        post(
+            "/api/workflow-runs",
+            json!({"workflow_definition_id":definition["id"]}),
+        ),
+    )
+    .await;
+    let approval = pending(&state, &app, run.primary_session_id).await;
+    let _: Value = request_json(
+        app,
+        post(&format!("/api/workflow-runs/{}/cancel", run.id), json!({})),
+    )
+    .await;
+    assert_eq!(
+        state
+            .get_session(run.primary_session_id)
+            .await
+            .unwrap()
+            .status,
+        SessionStatus::Terminated
+    );
+    assert_eq!(
+        state.get_approval(approval.id).await.unwrap().status,
+        "rejected"
+    );
+}

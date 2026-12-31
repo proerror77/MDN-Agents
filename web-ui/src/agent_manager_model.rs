@@ -134,6 +134,14 @@ pub(crate) fn build_session_message_body(message: &str) -> Result<Value, String>
     Ok(json!({ "message": trimmed }))
 }
 
+pub(crate) fn end_session_action(
+    _status: &str,
+    _at_seq: Option<i64>,
+    _reason: &str,
+) -> Option<Value> {
+    None
+}
+
 pub(crate) fn build_session_event_body(
     event_type: &str,
     payload_raw: &str,
@@ -278,6 +286,24 @@ mod tests {
         assert_eq!(
             session_interaction_path("sess-7", Some(12)),
             "/api/sessions/sess-7/interaction?at_seq=12"
+        );
+    }
+
+    #[test]
+    fn end_session_action_only_interrupts_a_live_nonterminal_session() {
+        for status in ["failed", "terminated"] {
+            assert_eq!(end_session_action(status, None, ""), None);
+        }
+        for status in ["idle", "running", "requires_action", "rescheduling"] {
+            assert_eq!(end_session_action(status, Some(7), ""), None);
+            assert_eq!(
+                end_session_action(status, None, "   "),
+                Some(json!({"events":[{"type":"user.interrupt","payload":{}}]}))
+            );
+        }
+        assert_eq!(
+            end_session_action("requires_action", None, "  done  "),
+            Some(json!({"events":[{"type":"user.interrupt","payload":{"reason":"done"}}]}))
         );
     }
 
