@@ -431,7 +431,7 @@ pub(crate) struct VerifiedFoundryTrialReceipt {
     pub(crate) canonical_receipt: Value,
     // MCP response metadata is not part of the signed receipt.
     #[serde(skip)]
-    readback_classification: Option<Classification>,
+    pub(crate) readback_classification: Option<Classification>,
 }
 
 #[derive(Debug, Clone)]
@@ -585,6 +585,39 @@ pub(crate) fn fleet_case_source(
     }
 }
 
+/// Include both responses that carry trial output. An absent label never
+/// cancels a known restriction. Judges and Fleet accept the same type fields.
+pub(crate) fn join_trial_sources<'a>(
+    mut classification: Option<Classification>,
+    response_labels: &[Option<&Classification>],
+    sources: impl IntoIterator<Item = &'a Value>,
+) -> Result<(Option<Classification>, BTreeSet<String>), &'static str> {
+    for &label in response_labels.iter().flatten() {
+        classification = Some(match classification {
+            None => label.clone(),
+            Some(current) => current.join(label.clone()).ok_or("classification")?,
+        });
+    }
+    let mut target_types = BTreeSet::new();
+    for source in sources {
+        for (field, value) in [
+            ("target_type", &source["target_type"]),
+            ("targetType", &source["targetType"]),
+            ("object.type", &source["object"]["type"]),
+            ("targetObject.type", &source["targetObject"]["type"]),
+        ] {
+            if !present(value) {
+                continue;
+            }
+            let Some(name) = value.as_str() else {
+                return Err(field);
+            };
+            target_types.insert(name.trim().to_owned());
+        }
+    }
+    Ok((classification, target_types))
+}
+
 fn resolve_foundry_clearance_context(
     case: &EvalCase,
     target_ref: &Value,
@@ -642,7 +675,7 @@ fn resolve_foundry_clearance_context(
             case.grading_policy["kind"].as_str(),
             Some("foundry_eval_function" | "ontology_edits" | "foundry_trial_fixture")
         );
-    let mut classification = if marked {
+    let classification = if marked {
         match join_source_labels(None, sources, expected) {
             Ok(label) => label,
             Err(field) => return Some(Invalid(field)),
@@ -653,34 +686,14 @@ fn resolve_foundry_clearance_context(
     } else {
         return None;
     };
-    // A workflow judge reads verified results from both the step and its receipt.
-    // Missing labels do not erase restrictions supplied by the other sources.
-    for &label in response_labels.iter().flatten() {
-        classification = match classification {
-            None => Some(label.clone()),
-            Some(current) => match current.join(label.clone()) {
-                Some(joined) => Some(joined),
-                None => return Some(Invalid("classification")),
-            },
-        };
-    }
-    let mut target_types = BTreeSet::new();
-    for source in all_sources().chain(result_item) {
-        for (field, value) in [
-            ("target_type", &source["target_type"]),
-            ("targetType", &source["targetType"]),
-            ("object.type", &source["object"]["type"]),
-            ("targetObject.type", &source["targetObject"]["type"]),
-        ] {
-            if !present(value) {
-                continue;
-            }
-            let Some(name) = value.as_str() else {
-                return Some(Invalid(field));
-            };
-            target_types.insert(name.trim().to_owned());
-        }
-    }
+    let (classification, target_types) = match join_trial_sources(
+        classification,
+        response_labels,
+        all_sources().chain(result_item),
+    ) {
+        Ok(joined) => joined,
+        Err(field) => return Some(Invalid(field)),
+    };
     let Some(mcp_server_id) = server.or(fleet_server) else {
         return Some(MissingServer);
     };

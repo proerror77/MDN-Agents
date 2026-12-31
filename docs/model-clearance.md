@@ -9,6 +9,7 @@ Everything in a session can reach the model of its agent. So MDN-Agents checks a
 A live replay that identifies Foundry data checks the model under test before it sends the case.
 This applies to single-turn, stateful and multi-turn sandbox cases, even with no judge.
 If a judge runs, it needs a separate decision for its own provider and model.
+A linked judge uses the backing provider's clearance alias or name, ignoring the alias on the judge profile.
 Agents runs these models, so it requires `cleared: true`. Foundry driver support is informational.
 The model under test uses the case input, grading policy and run target. It never receives the expected answer.
 Judges also receive `case.expected`. Its server, classification and types count for the judge.
@@ -47,8 +48,9 @@ The next proposal checks again. Agent-behavior jobs supply no Foundry trial targ
 Selecting `foundry_trial` fails at baseline evaluation before any proposal request.
 If the model lacks clearance, the check fails or the case is unavailable, only the case kind, pass state and numeric measures remain.
 The job continues. Stored diagnostics stay intact.
-After a proposal fails, later model requests carry a fixed failure reason and the provider HTTP status when available.
-The stored round keeps the original diagnostic for operators. This also applies when a job resumes.
+Proposals and Fleet specialists receive scores, graded facts and fixed failure reasons.
+Synthesis, live replay and judge failures include the HTTP status when recorded. Only a recorded judge verdict can supply judge text.
+Operators retain the original errors. Resumed jobs rebuild feedback from the same facts, including for older stored rounds.
 When feedback is reduced, `eval.evolve_feedback_reduced` records the round and the number of distinct affected cases without case text.
 
 Evolve Fleet tries the suite on the workflow server. A case naming another server stops preparation and identifies the case.
@@ -56,6 +58,9 @@ Before each specialist turn, Fleet rereads the dataset and validates each source
 It combines the run label with the labels of marked Foundry cases. A malformed label on a marked case stops the turn.
 An ordinary text category such as `"invoice"` or `"confidential"` adds no restriction.
 Each distinct workflow, related and case type needs clearance for the combined label, including object types on ordinary cases.
+After verification, the workflow step and receipt readback labels join the source for evaluation and all later specialist turns.
+Each result row contributes its types. Fleet saves these restrictions with the specialist decisions and restores them on resume.
+Missing response labels, including those absent from older decisions, add no restrictions. The other sources still apply.
 Specialist checks use the registered provider's clearance alias. Checks for models run by Foundry use the workflow's provider.
 
 ## Modes

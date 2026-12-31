@@ -463,14 +463,8 @@ pub(crate) async fn resolve_eval_judge_runtime(
     let Some(config) = state.eval_judge_config.as_ref() else {
         return Err(AppError::bad_request("eval judge is not configured"));
     };
-    let clearance_provider = case
-        .grading_policy
-        .get("judge_provider")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("external_eval_judge")
-        .to_string();
+    // A named judge_provider already resolved to a registered profile above.
+    let clearance_provider = "external_eval_judge".to_owned();
     let clearance_model = case
         .grading_policy
         .get("judge_model")
@@ -595,15 +589,7 @@ async fn resolve_builtin_provider_judge_runtime(
         );
     }
 
-    let clearance_provider = profile_record
-        .config
-        .get("clearance_provider")
-        .or_else(|| backing_provider.config.get("clearance_provider"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| backing_provider.name.clone());
+    let clearance_provider = backing_provider.clearance_provider().to_owned();
 
     Ok(ResolvedEvalJudgeRuntime {
         mode: ResolvedEvalJudgeMode::BuiltInProvider(BuiltInProviderJudgeConfig {

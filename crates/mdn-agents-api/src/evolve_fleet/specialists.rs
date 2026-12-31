@@ -1,5 +1,6 @@
 use super::*;
 use crate::budget_ledger_runtime::{InternalBudgetReservation, estimate_provider_cost_microusd};
+use crate::eval_foundry_trial::join_trial_sources;
 use crate::eval_live_replay::{EVAL_ALLOWED_HOSTS_ENV, authorize_live_eval_provider_api_key};
 use crate::eval_runtime::redact_eval_secret_value;
 use crate::model_clearance::Classification;
@@ -203,16 +204,21 @@ pub(super) fn suite_sources(
     Ok((label, types))
 }
 
-/// A turn can quote any case, including cases added after the first turn.
+/// A turn can quote any case and any earlier verified trial (also via upstream).
 async fn specialist_sources(
     state: &AppState,
     run: &EvolveFleetRun,
+    receipts: &ReceiptSources,
 ) -> Result<(Option<String>, BTreeSet<String>), AppError> {
-    let Some(dataset_id) = run.eval_dataset_id else {
-        return Ok((run.data_classification.clone(), BTreeSet::new()));
+    let (label, mut types) = if let Some(dataset_id) = run.eval_dataset_id {
+        let cases = state.list_eval_cases(dataset_id).await?;
+        suite_sources(&cases, run.target.mcp_server_id)?
+    } else {
+        (None, BTreeSet::new())
     };
-    let cases = state.list_eval_cases(dataset_id).await?;
-    let (label, types) = suite_sources(&cases, run.target.mcp_server_id)?;
+    types.extend(receipts.types.iter().cloned());
+    let (label, _) = join_trial_sources(label, &[receipts.label.as_ref()], [])
+        .map_err(|_| AppError::forbidden("invalid specialist classification"))?;
     let Some(mut label) = label else {
         return Ok((run.data_classification.clone(), types));
     };
@@ -225,12 +231,33 @@ async fn specialist_sources(
     Ok((Some(serde_json::to_string(&label)?), types))
 }
 
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct ReceiptSources {
+    label: Option<Classification>,
+    types: BTreeSet<String>,
+}
+
+impl ReceiptSources {
+    fn include(
+        &mut self,
+        label: Option<Classification>,
+        types: BTreeSet<String>,
+    ) -> Result<(), AppError> {
+        let (joined, _) = join_trial_sources(self.label.take(), &[label.as_ref()], [])
+            .map_err(|_| AppError::forbidden("invalid specialist classification"))?;
+        self.label = joined;
+        self.types.extend(types);
+        Ok(())
+    }
+}
+
 // Keep only the latest result from each role, not raw customer inputs or model reasoning.
 // All decisions are advisory until independently checked by the deterministic coordinator.
 #[derive(Default)]
 pub(super) struct Collaboration {
     turns: BTreeMap<String, Value>,
     related_type: Option<String>,
+    receipts: ReceiptSources,
 }
 
 impl Collaboration {
@@ -239,6 +266,23 @@ impl Collaboration {
             related_type: Some(related_type.to_owned()),
             ..Self::default()
         }
+    }
+
+    pub(super) fn include_trial(
+        &mut self,
+        step_label: Option<&Classification>,
+        receipt: &VerifiedFoundryTrialReceipt,
+    ) -> Result<(), AppError> {
+        let rows = receipt.canonical_receipt["results"]
+            .as_array()
+            .ok_or_else(|| AppError::forbidden("missing trial results"))?;
+        let (label, types) = join_trial_sources(
+            None,
+            &[step_label, receipt.readback_classification.as_ref()],
+            rows,
+        )
+        .map_err(|field| AppError::forbidden(format!("invalid trial result {field}")))?;
+        self.receipts.include(label, types)
     }
 
     pub(super) async fn turn(
@@ -278,7 +322,8 @@ impl Collaboration {
         if relation && (target_type.is_none() || self.related_type.is_none()) {
             return Err(AppError::forbidden("missing relation clearance scope"));
         }
-        let (classification, mut case_types) = specialist_sources(state, run).await?;
+        let (classification, mut case_types) =
+            specialist_sources(state, run, &self.receipts).await?;
         // Keep target and related checks first, including the untyped workflow check.
         let related = self
             .related_type
@@ -495,6 +540,12 @@ impl Collaboration {
                 "sensitive specialist output rejected",
             ));
         }
+        // On a proposal-only resume, the workflow snapshot is no longer in memory.
+        if role == "evaluation"
+            && let Some(name) = target_type
+        {
+            self.receipts.types.insert(name.to_owned());
+        }
         let upstream_digests: Vec<_> = self.turns.values().map(|v| &v["digest"]).collect();
         let payload = json!({
             "role": role,
@@ -504,6 +555,7 @@ impl Collaboration {
             "model": model.name,
             "input_digest": compute_artifact_digest(&request),
             "upstream_digests": upstream_digests,
+            "receipt_sources": self.receipts,
             "result": result,
             "usage": {
                 "prompt_tokens": prompt,
@@ -555,6 +607,10 @@ impl Collaboration {
                 return Err(AppError::conflict("specialist artifact digest mismatch"));
             }
             validate_output(role, &item.payload["result"])?;
+            if let Some(sources) = item.payload.get("receipt_sources") {
+                let saved: ReceiptSources = serde_json::from_value(sources.clone())?;
+                self.receipts.include(saved.label, saved.types)?;
+            }
             self.turns.insert(
                 role.into(),
                 json!({"digest":item.digest,"result":item.payload["result"]}),

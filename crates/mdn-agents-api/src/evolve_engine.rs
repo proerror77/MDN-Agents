@@ -30,6 +30,8 @@ use crate::{
     EvolveObjective, ObserveEvolveJobLiveRequest, ProviderRecord, new_audit_log,
 };
 
+pub(crate) mod model_feedback;
+
 pub(crate) const ALLOWED_EVOLVE_MUTATION_FIELDS_V1: [&str; 2] = ["system_prompt", "model"];
 const FLOAT_EPS: f64 = 1e-9;
 const MAX_MUTATED_SYSTEM_PROMPT_BYTES: usize = 65_536;
@@ -47,6 +49,8 @@ pub(crate) struct EvolveRoundDiagnosticFeedback {
     pub(crate) objective_delta_vs_baseline: Option<f64>,
     pub(crate) selection_reason: String,
     pub(crate) per_case_diagnostics: Vec<EvolveCaseDiagnostic>,
+    #[serde(skip)]
+    grades: model_feedback::Grades,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1730,14 +1734,14 @@ STRICT RULES:\n\
             "baseline": {
                 "model": ctx.baseline_model,
                 "system_prompt": ctx.baseline_system_prompt,
-                "feedback": ctx.baseline_feedback,
+                "feedback": model_feedback::round(&ctx.baseline_feedback,ctx),
             },
             "parent": {
                 "model": ctx.parent_model,
                 "system_prompt": ctx.parent_system_prompt,
             },
             "available_models": ctx.available_models,
-            "prior_rounds": ctx.prior_rounds,
+            "prior_rounds": ctx.prior_rounds.iter().map(|round| model_feedback::round(round,ctx)).collect::<Vec<_>>(),
             "remaining_token_budget": ctx.remaining_token_budget,
         });
         let reduced = Self::limit_diagnostics(
@@ -2188,13 +2192,48 @@ fn round_feedback_reasons(round: &EvolveJobRound) -> (Vec<String>, String) {
         };
         return (vec![reason.clone()], reason);
     }
+    if round.candidate_version_id.is_none() {
+        let reason = if round.mutation_summary_json.get("guard_error").is_some()
+            || round.mutation_summary_json["rejected"] == true
+        {
+            "candidate rejected by mutation field guard"
+        } else if round.candidate_digest.is_some() {
+            "duplicate candidate skipped"
+        } else {
+            "candidate version creation rejected"
+        }
+        .to_owned();
+        return (vec![reason.clone()], reason);
+    }
+    // The deterministic synthesizer reads the stored constraint reasons.
+    // Model feedback recomputes them from scores and configured limits.
     let violations =
         serde_json::from_value(round.constraint_violations_json.clone()).unwrap_or_default();
-    (violations, round.selection_reason.clone())
+    (violations, "candidate evaluation unavailable".to_owned())
 }
 
 fn parse_eval_run_ids(value: &Value) -> Vec<Uuid> {
     serde_json::from_value(value.clone()).unwrap_or_default()
+}
+
+// Keep the stored trial order. The representative baseline need not be
+// the first trial, and distinct failures can come from any of the others.
+async fn feedback_trials(
+    state: &AppState,
+    ids: &Value,
+    mut baseline: Option<EvalRun>,
+) -> Vec<EvalRun> {
+    let mut trials = Vec::new();
+    for id in parse_eval_run_ids(ids) {
+        if baseline.as_ref().is_some_and(|run| run.id == id) {
+            trials.extend(baseline.take());
+        } else if let Ok(run) = state.get_eval_run(id).await {
+            trials.push(run);
+        }
+    }
+    // Older jobs can have only the representative baseline ID.
+    trials.extend(baseline);
+    trials
 }
 
 async fn build_feedback_from_persisted_round(
@@ -2217,16 +2256,17 @@ async fn build_feedback_from_persisted_round(
         },
     };
     let aggregate_metrics = parse_round_metrics(round);
-    let mut per_case_diagnostics = Vec::new();
-    if let Some(first_run_id) = parse_eval_run_ids(&round.eval_run_ids_json)
+    let trials = feedback_trials(state, &round.eval_run_ids_json, None).await;
+    let grades = model_feedback::grades(&trials);
+    let per_case_diagnostics = trials
         .first()
-        .copied()
-        && let Ok(run) = state.get_eval_run(first_run_id).await
-    {
-        per_case_diagnostics = extract_eval_case_diagnostics(&run);
-    } else if let Some(ref metrics) = aggregate_metrics {
-        per_case_diagnostics = metrics.failure_diagnostics.clone();
-    }
+        .map(extract_eval_case_diagnostics)
+        .or_else(|| {
+            aggregate_metrics
+                .as_ref()
+                .map(|metrics| metrics.failure_diagnostics.clone())
+        })
+        .unwrap_or_default();
     let (constraint_violations, selection_reason) = round_feedback_reasons(round);
     EvolveRoundDiagnosticFeedback {
         round_number: round.round_number,
@@ -2239,6 +2279,7 @@ async fn build_feedback_from_persisted_round(
         objective_delta_vs_baseline: round.objective_delta_vs_baseline,
         selection_reason,
         per_case_diagnostics,
+        grades,
     }
 }
 
@@ -2520,19 +2561,23 @@ async fn execute_agent_behavior_evolve_job(
     };
 
     // Step 1: Crash-recoverable baseline evaluation (skipped if already persisted).
-    let (baseline_metrics, baseline_per_case_diagnostics) =
+    let (baseline_metrics, baseline_per_case_diagnostics, baseline_grades) =
         if let Some(baseline_run_id) = job.baseline_eval_run_id {
             let metrics = job
                 .baseline_aggregate_metrics_json
                 .as_ref()
                 .and_then(|val| serde_json::from_value::<EvolveAggregateMetrics>(val.clone()).ok());
             let baseline_run = state.get_eval_run(baseline_run_id).await?;
-            let per_case = extract_eval_case_diagnostics(&baseline_run);
-            let resolved_metrics = match metrics {
-                Some(m) => m,
-                None => aggregate_trial_eval_runs(&[baseline_run], provider_record.as_ref()),
-            };
-            (resolved_metrics, per_case)
+            let trials =
+                feedback_trials(state, &job.baseline_eval_run_ids_json, Some(baseline_run)).await;
+            let per_case = trials
+                .first()
+                .map(extract_eval_case_diagnostics)
+                .unwrap_or_default();
+            let grades = model_feedback::grades(&trials);
+            let resolved_metrics = metrics
+                .unwrap_or_else(|| aggregate_trial_eval_runs(&trials, provider_record.as_ref()));
+            (resolved_metrics, per_case, grades)
         } else {
             if let Some(reason) = check_budget_exhausted(&job) {
                 job.status = "budget_exhausted".to_string();
@@ -2580,7 +2625,7 @@ async fn execute_agent_behavior_evolve_job(
                 .saturating_add(metrics.total_tokens_across_trials);
             job.updated_at = Utc::now();
             job = state.update_evolve_job(job).await?;
-            (metrics, per_case)
+            (metrics, per_case, model_feedback::grades(&baseline_runs))
         };
 
     let baseline_feedback = EvolveRoundDiagnosticFeedback {
@@ -2594,6 +2639,7 @@ async fn execute_agent_behavior_evolve_job(
         objective_delta_vs_baseline: Some(0.0),
         selection_reason: "baseline".to_string(),
         per_case_diagnostics: baseline_per_case_diagnostics,
+        grades: baseline_grades,
     };
 
     // Load already-persisted rounds for crash recovery.
@@ -3130,6 +3176,7 @@ async fn execute_agent_behavior_evolve_job(
             objective_delta_vs_baseline: Some(objective_delta),
             selection_reason,
             per_case_diagnostics,
+            grades: model_feedback::grades(&trial_runs),
         });
         persisted_rounds.push(saved_round);
 
