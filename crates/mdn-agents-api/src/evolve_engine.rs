@@ -1425,11 +1425,11 @@ impl ProviderEvolveCandidateSynthesizer {
                             context @ FoundryClearanceContext::Source {
                                 mcp_server_id,
                                 classification,
-                                target_type,
+                                target_types,
                                 ..
                             },
                         )) => {
-                            let key = (mcp_server_id, classification, target_type);
+                            let key = (mcp_server_id, classification, target_types);
                             match decisions.entry(key) {
                                 std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
                                 std::collections::hash_map::Entry::Vacant(entry) => {
@@ -1910,6 +1910,10 @@ STRICT RULES:\n\
         }
 
         let status = response.status();
+        // Keep the actual response status separate from operator-only error text.
+        let response_error = |error: AppError| {
+            error.with_structured_details(json!({"provider_http_status": status.as_u16()}))
+        };
         let mut bytes = Vec::new();
         loop {
             match response.chunk().await {
@@ -1918,9 +1922,9 @@ STRICT RULES:\n\
                         let _ = budget_reservation
                             .settle_error(state, false, Some("response_too_large".to_string()))
                             .await;
-                        return Err(AppError::bad_request(
+                        return Err(response_error(AppError::bad_request(
                             "evolve synthesizer response exceeded 2 MiB limit",
-                        ));
+                        )));
                     }
                     bytes.extend_from_slice(&chunk);
                 }
@@ -1929,7 +1933,7 @@ STRICT RULES:\n\
                     let _ = budget_reservation
                         .settle_error(state, false, Some("response_stream_error".to_string()))
                         .await;
-                    return Err(error.into());
+                    return Err(response_error(error.into()));
                 }
             }
         }
@@ -1944,7 +1948,7 @@ STRICT RULES:\n\
             let _ = budget_reservation
                 .settle_error(state, unbilled, Some(status.as_u16().to_string()))
                 .await;
-            return Err(app_err);
+            return Err(response_error(app_err));
         }
 
         let envelope: Value = match serde_json::from_slice(&bytes) {
@@ -1953,10 +1957,10 @@ STRICT RULES:\n\
                 let _ = budget_reservation
                     .settle_error(state, false, Some("invalid_json".to_string()))
                     .await;
-                return Err(AppError::bad_request(format!(
+                return Err(response_error(AppError::bad_request(format!(
                     "evolve synthesizer HTTP response was not valid JSON: {}",
                     redact_eval_secret_text(&error.to_string(), &secrets_to_redact, 512)
-                )));
+                ))));
             }
         };
         let prompt_tokens = envelope
@@ -2002,9 +2006,11 @@ STRICT RULES:\n\
                 AppError::bad_request(
                     "evolve synthesizer response missing choices[0].message.content",
                 )
-            })?;
+            })
+            .map_err(response_error)?;
 
         parse_provider_evolve_json_response(content, tokens_used, &secrets_to_redact)
+            .map_err(response_error)
     }
 }
 
@@ -2172,8 +2178,19 @@ fn parse_round_metrics(round: &EvolveJobRound) -> Option<EvolveAggregateMetrics>
     serde_json::from_value(round.aggregate_metrics_json.clone()).ok()
 }
 
-fn parse_round_violations(round: &EvolveJobRound) -> Vec<String> {
-    serde_json::from_value(round.constraint_violations_json.clone()).unwrap_or_default()
+fn round_feedback_reasons(round: &EvolveJobRound) -> (Vec<String>, String) {
+    // Both stored fields can quote provider output. The synthesis error field
+    // also identifies older failed rounds that have no separate HTTP status.
+    if round.mutation_summary_json.get("error").is_some() {
+        let reason = match round.mutation_summary_json["provider_http_status"].as_u64() {
+            Some(status @ 100..=599) => format!("candidate synthesis failed (HTTP {status})"),
+            _ => "candidate synthesis failed".to_string(),
+        };
+        return (vec![reason.clone()], reason);
+    }
+    let violations =
+        serde_json::from_value(round.constraint_violations_json.clone()).unwrap_or_default();
+    (violations, round.selection_reason.clone())
 }
 
 fn parse_eval_run_ids(value: &Value) -> Vec<Uuid> {
@@ -2210,6 +2227,7 @@ async fn build_feedback_from_persisted_round(
     } else if let Some(ref metrics) = aggregate_metrics {
         per_case_diagnostics = metrics.failure_diagnostics.clone();
     }
+    let (constraint_violations, selection_reason) = round_feedback_reasons(round);
     EvolveRoundDiagnosticFeedback {
         round_number: round.round_number,
         candidate_version_id: round.candidate_version_id,
@@ -2217,9 +2235,9 @@ async fn build_feedback_from_persisted_round(
         system_prompt: version.system_prompt,
         aggregate_metrics,
         constraints_passed: round.constraints_passed,
-        constraint_violations: parse_round_violations(round),
+        constraint_violations,
         objective_delta_vs_baseline: round.objective_delta_vs_baseline,
-        selection_reason: round.selection_reason.clone(),
+        selection_reason,
         per_case_diagnostics,
     }
 }
@@ -2699,6 +2717,8 @@ async fn execute_agent_behavior_evolve_job(
                     mutation_summary_json: json!({
                         "synthesizer_kind": synthesizer.kind(),
                         "error": reason,
+                        "provider_http_status": error.structured_details.as_ref()
+                            .and_then(|details| details["provider_http_status"].as_u64()),
                     }),
                     eval_run_ids_json: json!([]),
                     aggregate_metrics_json: json!({}),

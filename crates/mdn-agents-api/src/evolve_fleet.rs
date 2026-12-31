@@ -593,6 +593,7 @@ pub(crate) async fn create_evolve_fleet_run(
                 "validation.dataset_id must reference an eval dataset with at least 1 case",
             ));
         }
+        specialists::suite_sources(&cases, target.mcp_server_id)?;
     }
 
     let data_classification = input
@@ -2947,13 +2948,16 @@ fn synthesize_prompt_variants(
     variants
 }
 
-fn eval_case_to_trial_fixture(case: &crate::EvalCase, idx: usize) -> Value {
-    let name = case
-        .input
+fn trial_case_name(case: &crate::EvalCase, idx: usize) -> String {
+    case.input
         .get("name")
         .and_then(Value::as_str)
         .map(ToString::to_string)
-        .unwrap_or_else(|| format!("case-{}-{}", idx + 1, &case.id.to_string()[..8]));
+        .unwrap_or_else(|| format!("case-{}-{}", idx + 1, &case.id.to_string()[..8]))
+}
+
+fn eval_case_to_trial_fixture(case: &crate::EvalCase, idx: usize) -> Value {
+    let name = trial_case_name(case, idx);
     let mut fixture = Map::new();
     fixture.insert("name".to_string(), json!(name));
     if let Some(obj) = case.input.get("object") {
@@ -3971,6 +3975,7 @@ async fn execute_evolve_fleet_run_body(
                 })?;
             state.ensure_eval_dataset_exists(dataset_id).await?;
             let cases = state.list_eval_cases(dataset_id).await?;
+            specialists::suite_sources(&cases, run.target.mcp_server_id)?;
             for (idx, c) in cases.iter().take(desired_case_count).enumerate() {
                 let fx = eval_case_to_trial_fixture(c, idx);
                 fixture_case_entries.push(register_trial_fixture(&mut case_id_by_name, c.id, fx)?);

@@ -38,14 +38,21 @@ If the check fails, the evidence records its status and error code without serve
 These checks apply independently of the session policy.
 
 AIP Evolve checks the proposal model separately before sending case diagnostics.
-A proposal checks each combination of server, label and target type once, across all cases and rounds.
+Within one proposal, cases and rounds share a decision only for the same server, full label and set of types.
+The next proposal checks again. Agent-behavior jobs supply no Foundry trial target.
+Selecting `foundry_trial` fails at baseline evaluation before any proposal request.
 If the model lacks clearance, the check fails or the case is unavailable, only the case kind, pass state and numeric measures remain.
 The job continues. Stored diagnostics stay intact.
+After a proposal fails, later model requests carry a fixed failure reason and the provider HTTP status when available.
+The stored round keeps the original diagnostic for operators. This also applies when a job resumes.
 When feedback is reduced, `eval.evolve_feedback_reduced` records the round and the number of distinct affected cases without case text.
 
-Before each specialist turn, Evolve Fleet combines the run label with all case labels in its dataset.
-It checks the highest sensitivity and the union of compartments alongside the target type.
-An invalid label stops the turn. Without case labels, the existing run and type checks still apply.
+Evolve Fleet tries the suite on the workflow server. A case naming another server stops preparation and identifies the case.
+Before each specialist turn, Fleet rereads the dataset and validates each source again.
+It combines the run label with the labels of marked Foundry cases. A malformed label on a marked case stops the turn.
+An ordinary text category such as `"invoice"` or `"confidential"` adds no restriction.
+Each distinct workflow, related and case type needs clearance for the combined label, including object types on ordinary cases.
+Specialist checks use the registered provider's clearance alias. Checks for models run by Foundry use the workflow's provider.
 
 ## Modes
 

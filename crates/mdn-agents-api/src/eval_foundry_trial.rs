@@ -499,7 +499,7 @@ fn present(value: &Value) -> bool {
 
 pub(crate) const EVAL_LABEL_FORMAT: &str = "Use PUBLIC, INTERNAL, CONFIDENTIAL or RESTRICTED as a string, or an object with sensitivity and optional compartments (up to 100 names).";
 
-pub(crate) fn join_source_labels<'a>(
+fn join_source_labels<'a>(
     mut label: Option<Classification>,
     sources: impl IntoIterator<Item = &'a Value>,
 ) -> Result<Option<Classification>, &'static str> {
@@ -524,13 +524,49 @@ pub(crate) fn detect_foundry_clearance_context(
     target_ref: &Value,
     execution_mode: EvalExecutionMode,
 ) -> Option<FoundryClearanceContext> {
-    resolve_foundry_clearance_context(case, target_ref, execution_mode, &[], None)
+    resolve_foundry_clearance_context(
+        case,
+        target_ref,
+        SourceScope::Eval(execution_mode),
+        &[],
+        None,
+    )
+}
+
+enum SourceScope {
+    Eval(EvalExecutionMode),
+    Fleet(Uuid),
+}
+
+/// Fleet runs the case on the workflow server. Its presence alone must not
+/// turn an ordinary case category into a classification.
+pub(crate) fn fleet_case_source(
+    case: &EvalCase,
+    server_id: Uuid,
+) -> Result<(Option<Classification>, BTreeSet<String>), &'static str> {
+    use FoundryClearanceContext::{ConflictingServers, Invalid, Source};
+    match resolve_foundry_clearance_context(
+        case,
+        &Value::Null,
+        SourceScope::Fleet(server_id),
+        &[],
+        None,
+    ) {
+        Some(Source {
+            mcp_server_id,
+            classification,
+            target_types,
+            ..
+        }) if mcp_server_id == server_id => Ok((classification, target_types)),
+        Some(Invalid(field) | ConflictingServers(field)) => Err(field),
+        _ => Err("mcp_server_id"),
+    }
 }
 
 fn resolve_foundry_clearance_context(
     case: &EvalCase,
     target_ref: &Value,
-    execution_mode: EvalExecutionMode,
+    scope: SourceScope,
     response_labels: &[Option<&Classification>],
     result_item: Option<&Value>,
 ) -> Option<FoundryClearanceContext> {
@@ -552,7 +588,10 @@ fn resolve_foundry_clearance_context(
         }
     }
 
-    let trial = execution_mode == EvalExecutionMode::FoundryTrial;
+    let (trial, fleet_server) = match scope {
+        SourceScope::Eval(mode) => (mode == EvalExecutionMode::FoundryTrial, None),
+        SourceScope::Fleet(id) => (false, Some(id)),
+    };
     let marked = trial
         || server.is_some()
         || sources.iter().any(|s| {
@@ -575,12 +614,16 @@ fn resolve_foundry_clearance_context(
             case.grading_policy["kind"].as_str(),
             Some("foundry_eval_function" | "ontology_edits" | "foundry_trial_fixture")
         );
-    if !marked {
+    let mut classification = if marked {
+        match join_source_labels(None, sources) {
+            Ok(label) => label,
+            Err(field) => return Some(Invalid(field)),
+        }
+    } else if fleet_server.is_some() {
+        // Fleet still tries the object, even when the case has no Foundry markers.
+        None
+    } else {
         return None;
-    }
-    let mut classification = match join_source_labels(None, sources) {
-        Ok(label) => label,
-        Err(field) => return Some(Invalid(field)),
     };
     // A workflow judge reads verified results from both the step and its receipt.
     // Missing labels do not erase restrictions supplied by the other sources.
@@ -610,7 +653,7 @@ fn resolve_foundry_clearance_context(
             target_types.insert(name.trim().to_owned());
         }
     }
-    let Some(mcp_server_id) = server else {
+    let Some(mcp_server_id) = server.or(fleet_server) else {
         return Some(MissingServer);
     };
     let trigger_reason = if trial {
@@ -3672,7 +3715,7 @@ pub(crate) async fn execute_foundry_trial_batch(
             let clearance_ctx = resolve_foundry_clearance_context(
                 case,
                 target_ref,
-                EvalExecutionMode::FoundryTrial,
+                SourceScope::Eval(EvalExecutionMode::FoundryTrial),
                 &[
                     step_resp.classification.as_ref(),
                     verified.readback_classification.as_ref(),
@@ -4597,7 +4640,7 @@ async fn execute_standalone_foundry_function_cases(
                         let clearance_ctx = resolve_foundry_clearance_context(
                             case,
                             target_ref,
-                            EvalExecutionMode::FoundryTrial,
+                            SourceScope::Eval(EvalExecutionMode::FoundryTrial),
                             &[resp.classification.as_ref()],
                             None,
                         );

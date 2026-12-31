@@ -2,6 +2,7 @@ use super::*;
 use crate::budget_ledger_runtime::{InternalBudgetReservation, estimate_provider_cost_microusd};
 use crate::eval_live_replay::{EVAL_ALLOWED_HOSTS_ENV, authorize_live_eval_provider_api_key};
 use crate::eval_runtime::redact_eval_secret_value;
+use crate::model_clearance::Classification;
 use std::time::Duration;
 
 const OUTPUT_LIMIT: i64 = 4096;
@@ -174,32 +175,54 @@ async fn call_model(
     Ok((envelope, prompt, completion))
 }
 
-/// A turn can quote any case in the dataset, including prior diagnostics.
-/// Test Creation can add the dataset after the first turn.
-async fn specialist_classification(
+pub(super) fn suite_sources(
+    cases: &[crate::EvalCase],
+    server_id: Uuid,
+) -> Result<(Option<Classification>, BTreeSet<String>), AppError> {
+    let mut label: Option<Classification> = None;
+    let mut types = BTreeSet::new();
+    for (index, case) in cases.iter().enumerate() {
+        let invalid = |field| {
+            AppError::bad_request(format!(
+                "validation case '{}' has an invalid or conflicting {field}",
+                trial_case_name(case, index),
+            ))
+        };
+        let (case_label, case_types) =
+            crate::eval_foundry_trial::fleet_case_source(case, server_id).map_err(invalid)?;
+        types.extend(case_types);
+        if let Some(next) = case_label {
+            label = Some(match label {
+                None => next,
+                Some(current) => current
+                    .join(next)
+                    .ok_or_else(|| invalid("classification"))?,
+            });
+        }
+    }
+    Ok((label, types))
+}
+
+/// A turn can quote any case, including cases added after the first turn.
+async fn specialist_sources(
     state: &AppState,
     run: &EvolveFleetRun,
-) -> Result<Option<String>, AppError> {
+) -> Result<(Option<String>, BTreeSet<String>), AppError> {
     let Some(dataset_id) = run.eval_dataset_id else {
-        return Ok(run.data_classification.clone());
+        return Ok((run.data_classification.clone(), BTreeSet::new()));
     };
     let cases = state.list_eval_cases(dataset_id).await?;
-    let sources = cases
-        .iter()
-        .flat_map(|case| [&case.input, &case.grading_policy]);
-    let invalid = || AppError::forbidden("invalid specialist case classification");
-    let Some(mut label) =
-        crate::eval_foundry_trial::join_source_labels(None, sources).map_err(|_| invalid())?
-    else {
-        return Ok(run.data_classification.clone());
+    let (label, types) = suite_sources(&cases, run.target.mcp_server_id)?;
+    let Some(mut label) = label else {
+        return Ok((run.data_classification.clone(), types));
     };
     if let Some(raw) = run.data_classification.as_deref() {
         let value = serde_json::from_str(raw).unwrap_or_else(|_| json!(raw));
-        label = crate::model_clearance::Classification::from_eval_input(&value)
+        label = Classification::from_eval_input(&value)
             .and_then(|run_label| run_label.join(label))
-            .ok_or_else(invalid)?;
+            .ok_or_else(|| AppError::forbidden("invalid specialist classification"))?;
     }
-    Ok(Some(serde_json::to_string(&label)?))
+    Ok((Some(serde_json::to_string(&label)?), types))
 }
 
 // Keep only the latest result from each role, not raw customer inputs or model reasoning.
@@ -255,13 +278,23 @@ impl Collaboration {
         if relation && (target_type.is_none() || self.related_type.is_none()) {
             return Err(AppError::forbidden("missing relation clearance scope"));
         }
-        let classification = specialist_classification(state, run).await?;
-        // Preserve the existing untyped clearance check for ordinary runs.
-        for scope in std::iter::once(target_type).chain(self.related_type.as_deref().map(Some)) {
+        let (classification, mut case_types) = specialist_sources(state, run).await?;
+        // Keep target and related checks first, including the untyped workflow check.
+        let related = self
+            .related_type
+            .as_deref()
+            .filter(|t| Some(*t) != target_type);
+        for name in target_type.into_iter().chain(related) {
+            case_types.remove(name);
+        }
+        let scopes = std::iter::once(target_type)
+            .chain(related.map(Some))
+            .chain(case_types.iter().map(|t| Some(t.as_str())));
+        for scope in scopes {
             let clearance = check_foundry_model_clearance(
                 state,
                 server,
-                &model.provider,
+                provider.clearance_provider(),
                 &model.name,
                 classification.as_deref(),
                 scope,
