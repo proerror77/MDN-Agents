@@ -227,9 +227,7 @@ impl ModelClearance {
             .await
         {
             response.result = Value::Null;
-            response.withheld = Some(format!(
-                "The call ran, but its result is withheld: {reason}"
-            ));
+            response.withheld = Some(withheld_result_notice(&reason));
         }
         Ok(response)
     }
@@ -292,6 +290,10 @@ impl Check {
     }
 }
 
+fn withheld_result_notice(reason: &str) -> String {
+    format!("The call ran, but its result is withheld: {reason}")
+}
+
 /// Recheck copies of durable events before they enter a model request. A session may have
 /// changed policy or lost clearance since the call. Never reuse an answer on the next turn.
 pub(crate) async fn recheck_stored_results(
@@ -335,22 +337,26 @@ pub(crate) async fn recheck_stored_results(
                     let clearance = match clearances.entry(server.id) {
                         Entry::Occupied(entry) => entry.into_mut(),
                         Entry::Vacant(entry) => {
-                            entry.insert(current_clearance(state, session_id, server.id).await.ok())
+                            entry.insert(current_clearance(state, session_id, server.id).await)
                         }
                     };
                     match (clearance, label.as_ref()) {
-                        (Some(grant), Some(data)) if grant.covers(data) => continue,
-                        (None, _) => "the current model has no confirmed clearance",
+                        (Ok(grant), Some(data)) if grant.covers(data) => continue,
+                        (Err(error), _) if error.status == axum::http::StatusCode::FORBIDDEN => {
+                            "the current model has no confirmed clearance"
+                        }
+                        (Err(_), _) => "the model clearance check failed",
                         (_, None) => "the stored result has no valid classification label",
                         _ => "the classification exceeds the current model clearance",
                     }
                 }
             }
             Ok(Some(_)) if !marked => continue, // Other MCP server
-            _ => "the original Foundry server is unavailable",
+            _ => "the original MCP server or tool is unavailable",
         };
-        let notice = format!("Stored MCP result withheld: {reason}");
         if failed {
+            let notice =
+                format!("MCP call failed, and the text of the error is withheld: {reason}");
             // A worker can copy the error into several fields. Preserve only job identity
             // and state for execution_failure_event_matches_job and the resume adapter.
             if let Some(payload) = event.payload.as_object_mut() {
@@ -369,9 +375,22 @@ pub(crate) async fn recheck_stored_results(
                 payload.insert("last_error".into(), json!(notice));
             }
         } else {
-            event.payload["content"] = json!({
-                "classification": label, "result": null, "withheld": notice,
+            // Preserve the receipt so a model knows an approved action already ran.
+            let mut receipt = json!({
+                "classification": label, "result": null, "withheld": withheld_result_notice(reason),
             });
+            for field in [
+                "status",
+                "approval",
+                "transport",
+                "pinned_ontology",
+                "pinned_organization_id",
+            ] {
+                if let Some(value) = content.get(field) {
+                    receipt[field] = value.clone();
+                }
+            }
+            event.payload["content"] = receipt;
         }
     }
 }

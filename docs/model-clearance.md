@@ -46,6 +46,7 @@ An older MDN-Agents refuses a policy with `model_clearance`. Before a rollback, 
 In `strict` mode, each model request and workflow resume rechecks stored MCP results against the current policy and model clearance.
 The check asks each Foundry server once per request. It also applies to calls that ran before strict mode or after approval.
 If the label or clearance is missing, or the clearance no longer covers the data, the model receives the label and a reason.
+The notice preserves the call status and approval so the model knows a completed action already ran.
 The session keeps the original event. A later turn can use the result again if clearance returns.
 A result withheld when it first arrived has no stored data to recover.
 Neither `off` nor `audit` changes the stored results sent to the model.
@@ -54,6 +55,8 @@ Neither `off` nor `audit` changes the stored results sent to the model.
 
 - Foundry does not label the results of actions, tasks and workflow history. In `strict` mode the agent learns only that such a call ran.
 - A transport error has no label, so `strict` withholds its text.
+- An approved call's `execution.failed` event has no classification. Strict mode withholds its error text on later turns even if the initial check allowed it.
+- Foundry change events (`foundry.ontology_changes`, `foundry.machinery_replanned` and `foundry.bridge.event`) reach the model without a classification label.
 - Only an MCP server with `config.pinned_ontology` counts as Foundry. A result without a label from another server enters the session. `mode: strict` with `require_foundry_pinned_mcp: true` allows only pinned servers.
 - The check uses the provider and model of the agent version. MDN-Agents does not know which model an external runtime, such as a coding CLI, really uses.
 - Foundry objects that the semantic source sync stores have no label.
