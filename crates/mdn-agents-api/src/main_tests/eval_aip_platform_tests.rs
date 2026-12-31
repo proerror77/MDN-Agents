@@ -7,8 +7,10 @@ struct MockFoundryEvalMcpState {
     clearance_allowed: Arc<AtomicBool>,
     driver_supported: Arc<AtomicBool>,
     fail_check: Arc<AtomicBool>,
-    deny_last_compartment: Arc<AtomicBool>,
+    denied_compartment: Arc<Mutex<Option<&'static str>>>,
+    denied_type: Arc<Mutex<Option<&'static str>>>,
     batch_label: Arc<Mutex<Option<Value>>>,
+    receipt_label: Arc<Mutex<Option<Value>>>,
     clearance_calls: Arc<AtomicUsize>,
     clearance_requests: Arc<tokio::sync::Mutex<Vec<Value>>>,
     trial_calls: Arc<AtomicUsize>,
@@ -31,8 +33,10 @@ impl MockFoundryEvalMcpState {
             clearance_allowed: Arc::new(AtomicBool::new(true)),
             driver_supported: Arc::new(AtomicBool::new(true)),
             fail_check: Arc::default(),
-            deny_last_compartment: Arc::default(),
+            denied_compartment: Arc::default(),
+            denied_type: Arc::default(),
             batch_label: Arc::default(),
+            receipt_label: Arc::default(),
             clearance_calls: Arc::new(AtomicUsize::new(0)),
             clearance_requests: Arc::default(),
             trial_calls: Arc::new(AtomicUsize::new(0)),
@@ -131,8 +135,9 @@ async fn spawn_mock_foundry_eval_mcp_server(
                                         return (StatusCode::SERVICE_UNAVAILABLE, "private check response").into_response();
                                     }
                                     let allowed = mcp_state.clearance_allowed.load(Ordering::SeqCst)
-                                        && !(mcp_state.deny_last_compartment.load(Ordering::SeqCst)
-                                            && args["classification"]["compartments"].as_array().is_some_and(|v| v.contains(&json!("c065"))));
+                                        && !mcp_state.denied_type.lock().unwrap().is_some_and(|ty| args["targetType"] == ty)
+                                        && !mcp_state.denied_compartment.lock().unwrap().is_some_and(|tag|
+                                            args["classification"]["compartments"].as_array().is_some_and(|v| v.contains(&json!(tag))));
                                     let driver = mcp_state.driver_supported.load(Ordering::SeqCst);
                                     let provider = args
                                         .get("provider")
@@ -537,6 +542,7 @@ async fn spawn_mock_foundry_eval_mcp_server(
                                         "jsonrpc": "2.0",
                                         "id": id,
                                         "result": {
+                                            "_meta":{"mdn.foundry/classification": *mcp_state.batch_label.lock().unwrap()},
                                             "content": [{ "type": "text", "text": receipt.to_string() }]
                                         }
                                     }))
@@ -572,6 +578,7 @@ async fn spawn_mock_foundry_eval_mcp_server(
                                         "jsonrpc": "2.0",
                                         "id": id,
                                         "result": {
+                                            "_meta":{"mdn.foundry/classification": *mcp_state.receipt_label.lock().unwrap()},
                                             "content": [{ "type": "text", "text": receipt.to_string() }]
                                         }
                                     }))
@@ -610,6 +617,7 @@ async fn spawn_mock_foundry_eval_mcp_server(
                                         "jsonrpc": "2.0",
                                         "id": id,
                                         "result": {
+                                            "_meta":{"mdn.foundry/classification": *mcp_state.batch_label.lock().unwrap()},
                                             "content": [{ "type": "text", "text": payload.to_string() }]
                                         }
                                     }))
@@ -4744,6 +4752,9 @@ async fn source_probe() -> (
         "case-source",
         &url,
         &[
+            "evaluate_ontology",
+            "ontology_trial_workflow_step",
+            "ontology_get_trial_workflow_receipt",
             "ontology_check_model_clearance",
             "ontology_evaluation_cases_from_set",
             "query_ontology",
@@ -4751,6 +4762,242 @@ async fn source_probe() -> (
     )
     .await;
     (probe, mock, id, handle)
+}
+
+async fn trial_with_judge(
+    probe: &ReplayProbe,
+    server_id: Uuid,
+    input: Value,
+    mut target: Value,
+) -> Value {
+    let workflow = target.get("workflow_id").is_some();
+    let kind = if workflow {
+        "foundry_workflow_revision"
+    } else {
+        "foundry_function"
+    };
+    if !workflow {
+        target["function_name"] = json!("employee_pay");
+    }
+    target["mcp_server_id"] = json!(server_id);
+    let dataset = probe
+        .case(
+            input,
+            json!({"kind":if workflow {"foundry_trial"} else {"foundry_eval_function"}}),
+        )
+        .await;
+    let run = eval_post(
+        &probe.app,
+        &format!("/api/eval/datasets/{dataset}/runs"),
+        json!({"target_kind":kind,"target_ref":target,"execution_mode":"foundry_trial",
+               "use_judge":true,"judge_profile":"source-judge"}),
+    )
+    .await;
+    let evidence = &run["details"]["cases"][0]["details"]["judge_verdict"]["clearance_check"];
+    assert!(evidence.is_object(), "{run}");
+    evidence.clone()
+}
+
+#[tokio::test]
+async fn trial_clearance_checks_the_case_and_the_function_target_before_judging() {
+    let _env = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let (probe, mock, id, server) = source_probe().await;
+    *mock.denied_type.lock().unwrap() = Some("Payroll");
+    let evidence = trial_with_judge(
+        &probe,
+        id,
+        json!({"object":{"type":"Employee","id":"e1"},"inputs":{"employee":"e1"}}),
+        json!({"target_type":"Payroll"}),
+    )
+    .await;
+    assert_eq!(probe.calls.lock().unwrap().len(), 0);
+    let checks = mock.clearance_requests.lock().await;
+    assert_eq!(checks.len(), 2);
+    assert_eq!(checks[0]["targetType"], "Employee");
+    assert_eq!(checks[1]["targetType"], "Payroll");
+    assert_eq!(evidence["target_types"], json!(["Employee", "Payroll"]));
+    assert_eq!(evidence["allowed"], false);
+    server.abort();
+}
+
+#[tokio::test]
+async fn trial_clearance_joins_function_output_with_the_case_and_target() {
+    let _env = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let (probe, mock, id, server) = source_probe().await;
+    *mock.batch_label.lock().unwrap() =
+        Some(json!({"sensitivity":"RESTRICTED","compartments":["HR"]}));
+    *mock.denied_compartment.lock().unwrap() = Some("HR");
+    let evidence = trial_with_judge(
+        &probe,
+        id,
+        json!({"inputs":{},"data_classification":{"sensitivity":"INTERNAL","compartments":["EU"]}}),
+        json!({"classification":{"sensitivity":"INTERNAL","compartments":["Finance"]}}),
+    )
+    .await;
+    let checks = mock.clearance_requests.lock().await;
+    assert_eq!(checks.len(), 1);
+    assert!(checks[0].get("targetType").is_none());
+    assert_eq!(
+        checks[0]["classification"],
+        json!({"sensitivity":"RESTRICTED","compartments":["EU","Finance","HR"]})
+    );
+    assert_eq!(evidence["allowed"], false);
+    assert_eq!(evidence["classification_known"], true);
+    assert!(probe.calls.lock().unwrap().is_empty());
+    server.abort();
+}
+
+#[tokio::test]
+async fn trial_clearance_without_a_response_label_keeps_known_restrictions_but_marks_unknown() {
+    let _env = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let (probe, mock, id, server) = source_probe().await;
+    let evidence = trial_with_judge(
+        &probe,
+        id,
+        json!({"inputs":{},"classification":"CONFIDENTIAL"}),
+        json!({"target_type":null,"targetType":"  "}),
+    )
+    .await;
+    let checks = mock.clearance_requests.lock().await;
+    assert_eq!(checks.len(), 1);
+    assert!(checks[0].get("targetType").is_none());
+    assert_eq!(checks[0]["classification"]["sensitivity"], "CONFIDENTIAL");
+    assert_eq!(evidence["classification_known"], false);
+    assert_eq!(*probe.calls.lock().unwrap(), ["judge-2"]);
+    server.abort();
+}
+
+#[tokio::test]
+async fn trial_clearance_validates_both_type_aliases_even_with_a_case_type() {
+    let _env = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let (probe, mock, id, server) = source_probe().await;
+    for key in ["target_type", "targetType"] {
+        let evidence = trial_with_judge(
+            &probe,
+            id,
+            json!({"object":{"type":"Employee","id":"e1"}}),
+            json!({(key):17}),
+        )
+        .await;
+        assert_eq!(evidence["field"], key);
+        assert_eq!(evidence["checked"], false);
+        assert_eq!(evidence["allowed"], false);
+    }
+    assert!(mock.clearance_requests.lock().await.is_empty());
+    assert!(probe.calls.lock().unwrap().is_empty());
+    server.abort();
+}
+
+#[tokio::test]
+async fn trial_clearance_checks_the_workflow_result_type_and_its_response_label() {
+    let _env = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let (probe, mock, id, server) = source_probe().await;
+    *mock.denied_type.lock().unwrap() = Some("Order");
+    let target = json!({"workflow_id":"wf-clearance","base_revision":4,"candidate_revision":5});
+    let input = json!({"target_type":"Employee","data_classification":"INTERNAL","inputs":{}});
+    for labelled in [false, true] {
+        *mock.batch_label.lock().unwrap() =
+            labelled.then(|| json!({"sensitivity":"RESTRICTED","compartments":["HR"]}));
+        *mock.receipt_label.lock().unwrap() =
+            labelled.then(|| json!({"sensitivity":"INTERNAL","compartments":["Finance"]}));
+        let evidence = trial_with_judge(&probe, id, input.clone(), target.clone()).await;
+        let checks = std::mem::take(&mut *mock.clearance_requests.lock().await);
+        assert_eq!(checks.len(), 2, "{checks:?}");
+        assert_eq!(checks[0]["targetType"], "Employee");
+        assert_eq!(checks[1]["targetType"], "Order");
+        assert_eq!(evidence["target_types"], json!(["Employee", "Order"]));
+        assert_eq!(evidence["allowed"], false);
+        assert_eq!(evidence["classification_known"], labelled);
+        for check in checks {
+            if labelled {
+                assert_eq!(
+                    check["classification"]["compartments"],
+                    json!(["Finance", "HR"])
+                );
+            }
+            assert_eq!(
+                check["classification"]["sensitivity"],
+                if labelled { "RESTRICTED" } else { "INTERNAL" }
+            );
+        }
+    }
+    assert!(probe.calls.lock().unwrap().is_empty());
+    server.abort();
+}
+
+#[tokio::test]
+async fn trial_clearance_retains_a_stricter_receipt_label_when_the_step_is_unlabelled() {
+    let _env = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let (probe, mock, id, server) = source_probe().await;
+    *mock.receipt_label.lock().unwrap() =
+        Some(json!({"sensitivity":"RESTRICTED","compartments":["HR"]}));
+    *mock.denied_compartment.lock().unwrap() = Some("HR");
+    let evidence = trial_with_judge(
+        &probe,
+        id,
+        json!({"inputs":{},"classification":"INTERNAL"}),
+        json!({"workflow_id":"wf-readback","base_revision":4,"candidate_revision":5}),
+    )
+    .await;
+    assert_eq!(
+        mock.clearance_requests.lock().await[0]["classification"]["sensitivity"],
+        "RESTRICTED"
+    );
+    assert_eq!(evidence["classification_known"], false);
+    assert_eq!(evidence["allowed"], false);
+    assert!(probe.calls.lock().unwrap().is_empty());
+    server.abort();
+}
+
+#[tokio::test]
+async fn trial_clearance_replay_checks_each_distinct_type_until_the_first_refusal() {
+    let _env = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let (probe, mock, id, server) = source_probe().await;
+    let dataset = probe
+        .case(
+            json!({
+                "prompt": "Read.", "mcp_server_id": id,
+                "target_type": "Case", "targetType": " Case ", "object": {"type":"Line"}
+            }),
+            json!({"kind":"final_answer","targetType":"Policy"}),
+        )
+        .await;
+    let target = json!({"target_type":"Run","targetType":"RunAlias"});
+    probe.run(dataset, target.clone(), true).await;
+    let checks = std::mem::take(&mut *mock.clearance_requests.lock().await);
+    for model in ["candidate-1", "judge-2"] {
+        let types = checks
+            .iter()
+            .filter(|c| c["model"] == model)
+            .map(|c| c["targetType"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(types, ["Case", "Line", "Policy", "Run", "RunAlias"]);
+    }
+    probe.calls.lock().unwrap().clear();
+    *mock.denied_type.lock().unwrap() = Some("Policy");
+    let run = probe.run(dataset, target, true).await;
+    let evidence = &run["details"]["cases"][0]["details"]["clearance_check"];
+    assert_eq!(evidence["target_types"], json!(["Case", "Line", "Policy"]));
+    assert_eq!(mock.clearance_requests.lock().await.len(), 3);
+    assert!(probe.calls.lock().unwrap().is_empty());
+    server.abort();
+}
+
+#[test]
+fn trial_clearance_preserves_nested_target_types_past_the_display_limit() {
+    let mut target = json!({});
+    let mut object = json!({});
+    for i in 0..65 {
+        target[format!("extra{i}")] = json!(i);
+        object[format!("extra{i}")] = json!(i);
+    }
+    object["type"] = json!("Payroll");
+    target["object"] = object;
+    target["targetObject"] = json!({"type": 17});
+    let redacted = crate::eval_runtime::redact_eval_target(&target, 8192);
+    assert_eq!(redacted["object"]["type"], "Payroll");
+    assert_eq!(redacted["targetObject"]["type"], 17);
+    assert!(redacted.as_object().unwrap().len() <= 66);
 }
 
 #[tokio::test]
@@ -4960,7 +5207,7 @@ async fn replay_keeps_the_last_compartment_of_the_run_target() {
             json!({"kind":"final_answer"}),
         )
         .await;
-    mock.deny_last_compartment.store(true, Ordering::SeqCst);
+    *mock.denied_compartment.lock().unwrap() = Some("c065");
     let run = probe
         .run(dataset, json!({"data_classification":full_label()}), true)
         .await;
@@ -4994,7 +5241,7 @@ async fn both_foundry_imports_keep_the_full_response_label_on_persisted_cases() 
         .await;
         let count = generated["created_cases"].as_array().unwrap().len();
         assert!(count > 0);
-        mock.deny_last_compartment.store(true, Ordering::SeqCst);
+        *mock.denied_compartment.lock().unwrap() = Some("c065");
         probe.run(dataset, json!({}), true).await;
         assert_eq!(probe.calls.lock().unwrap().len(), 0, "{typ}");
         let denied = std::mem::take(&mut *mock.clearance_requests.lock().await);
@@ -5004,7 +5251,7 @@ async fn both_foundry_imports_keep_the_full_response_label_on_persisted_cases() 
         assert_eq!(saved["mcp_server_id"], json!(id));
         assert_eq!(saved["data_classification"], full_label());
         assert_eq!(saved["target_type"], typ);
-        mock.deny_last_compartment.store(false, Ordering::SeqCst);
+        *mock.denied_compartment.lock().unwrap() = None;
         probe.run(dataset, json!({}), true).await;
         assert_eq!(
             std::mem::take(&mut *probe.calls.lock().unwrap()),
@@ -5205,7 +5452,7 @@ async fn a_failed_eval_clearance_check_reports_status_and_code_without_server_te
                 mcp_server_id,
                 classification: None,
                 classification_known: false,
-                target_type: None,
+                target_types: Default::default(),
                 trigger_reason: "foundry_case_data",
             },
         };

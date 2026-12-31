@@ -9,10 +9,19 @@ Everything in a session can reach the model of its agent. So MDN-Agents checks a
 A live replay that identifies Foundry data checks the model under test before it sends the case.
 This applies to single-turn, stateful and multi-turn sandbox cases, even with no judge.
 If a judge runs, it needs a separate decision for its own provider and model.
-Both checks use the case's Foundry server, classification and target type.
 Agents runs these models, so it requires `cleared: true`. Foundry driver support is informational.
 The source combines the case input, grading policy and run target. It uses the highest sensitivity and the union of all compartments.
-A malformed label, conflicting server IDs, a missing server, an unavailable decision or a refusal blocks the case.
+Every distinct type in `target_type`, `targetType`, `object.type` or `targetObject.type` counts.
+Null and blank types are absent. Other non-string types block the model call.
+Agents asks Foundry once per type, or once without a type if there are none.
+All decisions must allow the model. The first refusal or failed check stops dispatch.
+The evidence lists the types checked in `target_types`.
+A malformed label, conflicting server IDs or a missing server also blocks dispatch.
+
+For a standalone Function trial, the judge check includes the response label from `evaluate_ontology`.
+A workflow trial adds the result item's type and the response labels from `trial_workflow_step` and its verified receipt readback.
+If any response lacks a valid label, Agents checks the available labels and records `classification_known: false`, even for a labelled case.
+
 Use `data_classification` for a sensitivity string or an object with `sensitivity` and optional `compartments`.
 Case labels accept any compartment order. Foundry response labels still require the full canonical form.
 A `classification` object with a `sensitivity` key identifies Foundry data, even without compartments. An invalid value blocks the case.
@@ -24,7 +33,7 @@ Both object-set import tools and Evolve Test Creation store the server, type and
 Reimport older cases to record the response label. Earlier imports may have only the item label.
 An item label can add restrictions. An older Foundry server can omit the response label.
 In that case, generation warns and the evidence records `classification_known: false`.
-The check still uses the ontology, the available type and any item label. It cannot account for restrictions absent from those inputs.
+The check still uses the ontology, all available types and any item label. It cannot account for restrictions absent from those inputs.
 If the check fails, the evidence records its status and error code without server text.
 These checks apply independently of the session policy.
 

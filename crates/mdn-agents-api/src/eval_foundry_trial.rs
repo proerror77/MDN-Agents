@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -429,6 +429,9 @@ pub(crate) struct VerifiedFoundryTrialReceipt {
     pub(crate) blocked_counts_total: usize,
     pub(crate) verified_variants: Vec<VerifiedFoundryTrialVariant>,
     pub(crate) canonical_receipt: Value,
+    // MCP response metadata is not part of the signed receipt.
+    #[serde(skip)]
+    readback_classification: Option<Classification>,
 }
 
 #[derive(Debug, Clone)]
@@ -451,7 +454,6 @@ pub(crate) struct ResolvedFoundryTrialTarget {
     pub(crate) variant_name: String,
     pub(crate) llm_override: Option<Value>,
     pub(crate) goal_override: Option<String>,
-    clearance_target: Value,
     pub(crate) provider_label: String,
     pub(crate) model_label: String,
 }
@@ -522,6 +524,16 @@ pub(crate) fn detect_foundry_clearance_context(
     target_ref: &Value,
     execution_mode: EvalExecutionMode,
 ) -> Option<FoundryClearanceContext> {
+    resolve_foundry_clearance_context(case, target_ref, execution_mode, &[], None)
+}
+
+fn resolve_foundry_clearance_context(
+    case: &EvalCase,
+    target_ref: &Value,
+    execution_mode: EvalExecutionMode,
+    response_labels: &[Option<&Classification>],
+    result_item: Option<&Value>,
+) -> Option<FoundryClearanceContext> {
     use FoundryClearanceContext::{Invalid, MissingServer, Source};
     let sources = [&case.input, &case.grading_policy, target_ref];
     let mut server = None;
@@ -566,27 +578,40 @@ pub(crate) fn detect_foundry_clearance_context(
     if !marked {
         return None;
     }
-    let classification = match join_source_labels(None, sources) {
+    let mut classification = match join_source_labels(None, sources) {
         Ok(label) => label,
         Err(field) => return Some(Invalid(field)),
     };
+    // A workflow judge reads verified results from both the step and its receipt.
+    // Missing labels do not erase restrictions supplied by the other sources.
+    for &label in response_labels.iter().flatten() {
+        classification = match classification {
+            None => Some(label.clone()),
+            Some(current) => match current.join(label.clone()) {
+                Some(joined) => Some(joined),
+                None => return Some(Invalid("classification")),
+            },
+        };
+    }
+    let mut target_types = BTreeSet::new();
+    for source in sources.into_iter().chain(result_item) {
+        for (field, value) in [
+            ("target_type", &source["target_type"]),
+            ("targetType", &source["targetType"]),
+            ("object.type", &source["object"]["type"]),
+            ("targetObject.type", &source["targetObject"]["type"]),
+        ] {
+            if !present(value) {
+                continue;
+            }
+            let Some(name) = value.as_str() else {
+                return Some(Invalid(field));
+            };
+            target_types.insert(name.trim().to_owned());
+        }
+    }
     let Some(mcp_server_id) = server else {
         return Some(MissingServer);
-    };
-    let target_type = sources
-        .into_iter()
-        .flat_map(|s| {
-            [
-                ("target_type", &s["target_type"]),
-                ("targetType", &s["targetType"]),
-                ("object.type", &s["object"]["type"]),
-            ]
-        })
-        .find(|(_, value)| present(value));
-    let target_type = match target_type {
-        Some((_, Value::String(text))) => Some(text.trim().to_owned()),
-        Some((field, _)) => return Some(Invalid(field)),
-        None => None,
     };
     let trigger_reason = if trial {
         "execution_mode=foundry_trial"
@@ -598,9 +623,10 @@ pub(crate) fn detect_foundry_clearance_context(
     Some(Source {
         mcp_server_id,
         classification_known: classification.is_some()
+            && response_labels.iter().all(Option::is_some)
             && case.input["foundry_classification_unknown"] != true,
         classification,
-        target_type,
+        target_types,
         trigger_reason,
     })
 }
@@ -1125,16 +1151,6 @@ pub(crate) async fn resolve_foundry_trial_target(
         function_name.as_deref(),
     );
 
-    let target_type = get_non_null_alias(
-        ref_obj,
-        &["target_type", "targetType"],
-        "target_ref.target_type",
-    )?
-    .and_then(Value::as_str)
-    .map(str::trim)
-    .filter(|s| !s.is_empty())
-    .map(str::to_string);
-
     Ok(ResolvedFoundryTrialTarget {
         mcp_server_id,
         mcp_server: server,
@@ -1154,11 +1170,6 @@ pub(crate) async fn resolve_foundry_trial_target(
         variant_name,
         llm_override,
         goal_override,
-        clearance_target: json!({
-            "mcp_server_id":mcp_server_id, "target_type":target_type,
-            "data_classification":target_ref["data_classification"],
-            "classification":target_ref["classification"],
-        }),
         provider_label,
         model_label,
     })
@@ -2844,6 +2855,7 @@ pub(crate) fn verify_foundry_trial_receipt_payloads(
         blocked_counts_total,
         verified_variants,
         canonical_receipt: canonical_receipt.clone(),
+        readback_classification: None,
     })
 }
 
@@ -2930,7 +2942,7 @@ pub(crate) async fn verify_foundry_trial_receipt(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "Foundry trial receipt missing non-empty receiptId".to_string())?;
 
-    let readback_payload = if expectation.require_server_readback {
+    let (readback_payload, readback_classification) = if expectation.require_server_readback {
         let get_receipt_tool = resolve_foundry_tool_alias(
             mcp_server,
             FOUNDRY_TOOL_GET_TRIAL_WORKFLOW_RECEIPT,
@@ -2984,17 +2996,18 @@ pub(crate) async fn verify_foundry_trial_receipt(
                 redact_eval_secret_text(&error.message, &all_secrets, 512)
             )
         })?;
-        Some(resp.result)
+        (Some(resp.result), resp.classification)
     } else {
-        None
+        (None, None)
     };
 
-    let verified = verify_foundry_trial_receipt_payloads(
+    let mut verified = verify_foundry_trial_receipt_payloads(
         inline_receipt,
         readback_payload.as_ref(),
         expectation,
     )?;
     verify_live_trial_accounting(&verified)?;
+    verified.readback_classification = readback_classification;
     Ok(verified)
 }
 
@@ -3151,6 +3164,7 @@ fn mark_outcome_budget_blocked(
 pub(crate) async fn execute_foundry_trial_batch(
     state: &AppState,
     target: &ResolvedFoundryTrialTarget,
+    target_ref: &Value,
     cases: &[EvalCase],
     agent_version: Option<&AgentVersion>,
     config: &LiveReplayConfig,
@@ -3161,6 +3175,7 @@ pub(crate) async fn execute_foundry_trial_batch(
         return Box::pin(execute_standalone_foundry_function_cases(
             state,
             target,
+            target_ref,
             cases,
             agent_version,
             config,
@@ -3654,10 +3669,21 @@ pub(crate) async fn execute_foundry_trial_batch(
                 }
             });
 
+            let clearance_ctx = resolve_foundry_clearance_context(
+                case,
+                target_ref,
+                EvalExecutionMode::FoundryTrial,
+                &[
+                    step_resp.classification.as_ref(),
+                    verified.readback_classification.as_ref(),
+                ],
+                Some(result_item),
+            );
             let mut outcome = Box::pin(grade_foundry_trial_case_result(
                 state,
                 case,
                 target,
+                clearance_ctx.as_ref(),
                 result_item,
                 baseline_item,
                 has_candidate_override,
@@ -3904,6 +3930,7 @@ async fn grade_foundry_trial_case_result(
     state: &AppState,
     case: &EvalCase,
     target: &ResolvedFoundryTrialTarget,
+    clearance_ctx: Option<&FoundryClearanceContext>,
     result_item: &Value,
     baseline_item: Option<&Value>,
     has_candidate_override: bool,
@@ -4148,12 +4175,6 @@ async fn grade_foundry_trial_case_result(
             failures.push(budget_msg.to_string());
         } else {
             judge_checked = true;
-            let mut source = target.clearance_target.clone();
-            if source["target_type"].is_null() {
-                source["target_type"] = result_item["targetObject"]["type"].clone();
-            }
-            let clearance_ctx =
-                detect_foundry_clearance_context(case, &source, EvalExecutionMode::FoundryTrial);
             let judge_input = json!({
                 "case_input": redact_eval_secret_value(&case.input, exact_secrets, MAX_FOUNDRY_TRANSCRIPT_BYTES, 0),
                 "foundry_trial_output": {
@@ -4181,7 +4202,7 @@ async fn grade_foundry_trial_case_result(
                 config.judge_profile.as_deref(),
                 config.timeout_seconds,
                 judge_req,
-                clearance_ctx.as_ref(),
+                clearance_ctx,
                 exact_secrets,
             )
             .await;
@@ -4455,9 +4476,11 @@ async fn grade_foundry_trial_case_result(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_standalone_foundry_function_cases(
     state: &AppState,
     target: &ResolvedFoundryTrialTarget,
+    target_ref: &Value,
     cases: &[EvalCase],
     agent_version: Option<&AgentVersion>,
     config: &LiveReplayConfig,
@@ -4571,10 +4594,12 @@ async fn execute_standalone_foundry_function_cases(
                         failures.push(msg);
                     } else {
                         judge_checked = true;
-                        let clearance_ctx = detect_foundry_clearance_context(
+                        let clearance_ctx = resolve_foundry_clearance_context(
                             case,
-                            &target.clearance_target,
+                            target_ref,
                             EvalExecutionMode::FoundryTrial,
+                            &[resp.classification.as_ref()],
+                            None,
                         );
                         let redacted_fn_input = redact_eval_secret_value(
                             &fn_input,

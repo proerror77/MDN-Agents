@@ -1577,6 +1577,12 @@ pub(crate) fn redact_eval_target(value: &Value, max_bytes: usize) -> Value {
             target[key] = redact_eval_secret_value_with_limits(field, &[], max_bytes, 1, 8, limit);
         }
     }
+    // Preserve the nested source fields even if either object was truncated.
+    for key in ["object", "targetObject"] {
+        if let Some(field) = value[key].get("type") {
+            target[key]["type"] = redact_eval_secret_value(field, &[], max_bytes, 2);
+        }
+    }
     target
 }
 
