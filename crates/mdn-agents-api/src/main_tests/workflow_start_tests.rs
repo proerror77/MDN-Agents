@@ -323,7 +323,7 @@ async fn retry_finishes_interrupted_initialization_cleanup_once() {
 
 async fn assert_late_start(state: &AppState, cancel: bool, graph: Value) {
     use super::workflow_store_postgres_tests::postgres_workflow_run;
-    use crate::handlers::workflows::{initialize_saved_workflow_run, workflow_start_key};
+    use crate::handlers::workflows::{start_granted_workflow_run, workflow_start_key};
     let app = build_router(state.clone());
     let agent = create_agent(&app, json!({})).await;
     let body = definition(&app, &agent, json!({"step_graph":graph})).await;
@@ -375,6 +375,10 @@ async fn assert_late_start(state: &AppState, cancel: bool, graph: Value) {
         .await
         .unwrap()
         .unwrap();
+    // The grant write checks the locked run. Only the subsequent link can be late.
+    let root = issue_root_task_grant_for_workflow_run(state, &saved, &definition, &session)
+        .await
+        .unwrap();
     let (status, terminal) = if cancel {
         send(
             &app,
@@ -391,7 +395,7 @@ async fn assert_late_start(state: &AppState, cancel: bool, graph: Value) {
     let expected = if cancel { "cancelled" } else { "failed" };
     assert_eq!(terminal["status"], expected);
     // The first request resumes after the retry or cancellation has finished.
-    let result = initialize_saved_workflow_run(state, saved.clone(), &definition, &session).await;
+    let result = start_granted_workflow_run(state, &saved, &definition, &session, &root).await;
     let stored = state.get_workflow_run(saved.id).await.unwrap();
     assert_eq!(stored.status, expected);
     assert_eq!(result.unwrap_err().status, StatusCode::CONFLICT);
@@ -425,14 +429,14 @@ async fn assert_late_start(state: &AppState, cancel: bool, graph: Value) {
             .count(),
         usize::from(!cancel)
     );
-    // If the late starter itself crashes just after issuing a grant, a retry repairs it.
-    let late = issue_root_task_grant_for_workflow_run(state, &saved, &definition, &session)
-        .await
-        .unwrap();
-    assert_eq!(keyed(&app, &body, &key).await.1["status"], expected);
     assert_eq!(
-        state.get_task_grant(late.id).await.unwrap().status,
+        state.get_task_grant(root.id).await.unwrap().status,
         "cancelled"
+    );
+    assert!(
+        issue_root_task_grant_for_workflow_run(state, &saved, &definition, &session)
+            .await
+            .is_err()
     );
     let before = counts(state, saved.id).await;
     assert_eq!(keyed(&app, &body, &key).await.1["status"], expected);
