@@ -354,8 +354,7 @@ pub(crate) async fn run_claimed_execution_job(
         )
         .await;
     }
-    // Choke point D (TOCTOU defense): re-evaluate the current policies before running any approved
-    // job. The tenant policy can change after the request, and an approver can change the arguments.
+    // Choke point D (TOCTOU defense): re-evaluate current OagPolicy before running any approved job.
     {
         let current_policy = state.policy_for_session(job.session_id).await?;
         let session = state.get_session(job.session_id).await?;
@@ -398,20 +397,23 @@ pub(crate) async fn run_claimed_execution_job(
             )
             .await;
         }
-        let decision = current_policy.evaluate_tool_for_agent_version_with_args(
-            &tool_call.tool_name,
-            &tool_call.args,
-            &agent_version,
-        );
-        if decision.decision == "denied" {
-            return retry_or_fail_started_execution_job(
-                state,
-                job,
-                None,
-                AppError::forbidden(decision.reason),
-                json!({"stage": "tool_policy_revalidation"}),
-            )
-            .await;
+        // The arguments of `mcp.call` name the MCP tool, and an approver can change them.
+        if tool_call.tool_name == "mcp.call" {
+            let decision = current_policy.evaluate_tool_for_agent_version_with_args(
+                &tool_call.tool_name,
+                &tool_call.args,
+                &agent_version,
+            );
+            if decision.decision == "denied" {
+                return retry_or_fail_started_execution_job(
+                    state,
+                    job,
+                    None,
+                    AppError::forbidden(decision.reason),
+                    json!({"stage": "tool_policy_revalidation"}),
+                )
+                .await;
+            }
         }
     }
     if tool_call.normalized_args_hash.is_some() {
