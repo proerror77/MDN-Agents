@@ -862,6 +862,168 @@ async fn a_malformed_grant_is_a_terminal_refusal_after_approval() {
 }
 
 #[tokio::test]
+async fn recovering_a_prepared_failure_does_not_repeat_the_approved_read() {
+    let _env = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
+    let _attempts = EnvVarGuard::set("MDN_AGENTS_EXECUTION_JOB_MAX_ATTEMPTS", "3");
+    let mut session = StaffSession::start(Setup {
+        model_clearance: "off",
+        approval_required: &["query_ontology"],
+        ..Setup::default()
+    })
+    .await;
+    session.state.execution_queue = ExecutionQueue::memory_expiring_first_failure_tail();
+    session.app = build_router(session.state.clone());
+
+    let call = session
+        .approve("query_ontology", failing_read(label("RESTRICTED", &[])))
+        .await;
+    assert_eq!(call.status, "failed");
+    assert_eq!(session.foundry.calls("query_ontology"), 1);
+    let jobs = session
+        .state
+        .execution_queue
+        .list_for_session(session.id)
+        .await
+        .unwrap();
+    let [job] = jobs.as_slice() else {
+        panic!("expected one job")
+    };
+    assert_eq!(job.status, ExecutionJobStatus::Finalizing);
+    assert_eq!(job.finalization_details["stage"], "failure_pending");
+    assert!(job.attempt_count < job.max_attempts);
+    assert!(
+        job.lease_expires_at
+            .is_some_and(|lease| lease <= Utc::now())
+    );
+
+    let recovered = Box::pin(crate::execution::run_execution_job(
+        &session.state,
+        job.id,
+        "recovery-worker",
+    ))
+    .await
+    .unwrap();
+    assert_eq!(recovered.status, ExecutionJobStatus::Failed);
+    assert_eq!(recovered.attempt_count, 1);
+    assert!(recovered.claim_generation > job.claim_generation);
+    let current = session.state.execution_queue.get(job.id).await.unwrap();
+    assert_eq!(current.finalization_details["stage"], "failure_published");
+    let events = session.state.list_events(session.id).await.unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| execution_failure_event_matches_job(e, &current))
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| e.event_type == "execution.retry_queued")
+    );
+    assert_eq!(session.foundry.calls("query_ontology"), 1);
+    // The expired and the new claims each left a failure. Only the new one
+    // can use the tool outcome, even if the outcome precedes the cursor.
+    let outcome = events
+        .iter()
+        .find(|e| e.event_type == "tool.error")
+        .unwrap();
+    let failures: Vec<_> = events
+        .iter()
+        .filter(|e| e.event_type == "execution.failed")
+        .collect();
+    assert_eq!(failures.len(), 2);
+    assert!(outcome.seq < failures[0].seq && failures[0].seq < failures[1].seq);
+    assert!(!execution_failure_event_matches_job(failures[0], &current));
+    assert!(execution_failure_event_matches_job(failures[1], &current));
+    session.enable_strict().await;
+    *session.foundry.clearance_answer.lock().unwrap() =
+        Some(grant("mock-1", label("RESTRICTED", &[])));
+    let whole = session.resume_prompt().await;
+    assert!(
+        whole.contains("withheld") && whole.contains(SALARY),
+        "{whole}"
+    );
+    let next = session.resume_prompt_after(failures[0].seq).await;
+    assert!(
+        next.contains(SALARY) && !next.contains("withheld"),
+        "{next}"
+    );
+    assert_eq!(session.foundry.calls("ontology_check_model_clearance"), 2);
+}
+
+#[tokio::test]
+async fn recovering_a_prepared_initialization_failure_keeps_its_unpinned_binding() {
+    let _env = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
+    let _attempts = EnvVarGuard::set("MDN_AGENTS_EXECUTION_JOB_MAX_ATTEMPTS", "1");
+    let mut session = StaffSession::start(Setup {
+        model_clearance: "off",
+        pinned_ontology: None,
+        approval_required: &["query_ontology"],
+        ..Setup::default()
+    })
+    .await;
+    session.state.execution_queue = ExecutionQueue::memory_expiring_first_failure_tail();
+    session.app = build_router(session.state.clone());
+    session
+        .foundry
+        .fail_initialize
+        .store(true, Ordering::SeqCst);
+    let call = session
+        .approve("query_ontology", read(label("INTERNAL", &[])))
+        .await;
+    assert_eq!(call.status, "failed");
+    let queue = &session.state.execution_queue;
+    let job = queue.list_for_session(session.id).await.unwrap().remove(0);
+    assert_eq!(job.finalization_details["stage"], "failure_pending");
+    let recovered = Box::pin(crate::execution::run_execution_job(
+        &session.state,
+        job.id,
+        "second-worker",
+    ))
+    .await
+    .unwrap();
+    assert_eq!(recovered.status, ExecutionJobStatus::Failed);
+    assert!(recovered.claim_generation > job.claim_generation);
+    assert_eq!(session.foundry.calls("query_ontology"), 0);
+    let events = session.state.list_events(session.id).await.unwrap();
+    assert!(!events.iter().any(|e| e.event_type == "tool.error"));
+    let failure = events
+        .iter()
+        .find(|e| execution_failure_event_matches_job(e, &recovered))
+        .unwrap();
+    assert_eq!(
+        failure.payload["mcp_binding"].get("pinned_ontology"),
+        Some(&Value::Null)
+    );
+    assert_eq!(
+        failure.payload["mcp_binding"].get("pinned_organization_id"),
+        Some(&Value::Null)
+    );
+    session.enable_strict().await;
+    let context = build_harness_context(
+        &session.state,
+        session.id,
+        Some(failure.seq),
+        Some(failure.seq),
+    )
+    .await
+    .unwrap();
+    assert!(
+        json!(context.recent_execution_failed)
+            .to_string()
+            .contains(SALARY)
+    );
+    assert!(
+        session
+            .resume_prompt_after(failure.seq - 1)
+            .await
+            .contains(SALARY)
+    );
+    assert_eq!(session.foundry.calls("ontology_check_model_clearance"), 0);
+}
+
+#[tokio::test]
 async fn retry_the_clearance_check_before_dispatching_an_approved_call_once() {
     let _env = env_lock().lock().unwrap_or_else(|e| e.into_inner());
     let _hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
@@ -959,7 +1121,11 @@ impl StaffSession {
     }
 
     async fn resume_prompt(&self) -> String {
-        let events = collect_inbound_delta_events(&self.state, self.id, 0, None)
+        self.resume_prompt_after(0).await
+    }
+
+    async fn resume_prompt_after(&self, after_seq: i64) -> String {
+        let events = collect_inbound_delta_events(&self.state, self.id, after_seq, None)
             .await
             .expect("resume events");
         format_resume_delta_prompt(&events)
@@ -1676,6 +1842,21 @@ async fn postgres_a_failure_without_a_tool_error_uses_the_finalizing_jobs_bindin
         .find(|e| execution_failure_event_matches_job(e, job))
         .unwrap();
     assert!(failure.payload.get("mcp_binding").is_none());
+    // Overwrite the shared projection only after real PostgreSQL finalization.
+    // Its stale pin would reverse both decisions if replay relied on that row.
+    let stale = json!({"error":"earlier error","details":{
+        "pinned_ontology":"Staff","pinned_organization_id":null,
+        "classification":label("INTERNAL",&[])
+    }});
+    session
+        .state
+        .update_tool_call_status(call.id, "failed", None, Some(stale.clone()))
+        .await
+        .unwrap();
+    assert_eq!(
+        session.state.get_tool_call(call.id).await.unwrap().error,
+        Some(stale)
+    );
     activate_postgres_strict(&session).await;
     for output in session.failed_call_outputs(&call).await {
         assert!(output.contains(SALARY));
