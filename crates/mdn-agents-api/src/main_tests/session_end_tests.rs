@@ -396,7 +396,9 @@ async fn delayed_approval_cannot_enqueue_after_interrupt() {
     check_delayed_enqueue(false).await;
 }
 
-async fn assigned_worker() -> (
+async fn assigned_worker(
+    executing: bool,
+) -> (
     AppState,
     Router,
     execution_queue::ExecutionJob,
@@ -425,17 +427,56 @@ async fn assigned_worker() -> (
         ),
     )
     .await;
-    let job = state
-        .execution_queue
-        .begin_executing_started(job.id, "worker", job.claim_generation)
-        .await
-        .unwrap();
+    let job = if executing {
+        state
+            .execution_queue
+            .begin_executing_started(job.id, "worker", job.claim_generation)
+            .await
+            .unwrap()
+    } else {
+        job
+    };
     (state, app, job, lease, assignment)
 }
 
 #[tokio::test]
+async fn session_end_before_dispatch_releases_an_attached_worker_lease() {
+    let (state, app, job, lease, assignment) = assigned_worker(false).await;
+    assert_eq!(job.status, ExecutionJobStatus::Running);
+    let _: Value = request_json(app, interrupt(job.session_id)).await;
+    let lease_status = || async {
+        state
+            .list_remote_computer_leases()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|l| l.id == lease.id)
+            .unwrap()
+            .status
+    };
+    assert_eq!(lease_status().await, "leased");
+    let error = run_claimed_execution_job(&state, &job, "worker")
+        .await
+        .unwrap_err();
+    assert!(error.message.contains("no longer active"), "{error:?}");
+    assert_eq!(
+        state.execution_queue.get(job.id).await.unwrap().status,
+        ExecutionJobStatus::Failed
+    );
+    let assigned = state
+        .list_remote_computer_job_assignments()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|a| a.id == assignment.id)
+        .unwrap();
+    assert_eq!(assigned.status, "failed");
+    assert_eq!(lease_status().await, "released");
+}
+
+#[tokio::test]
 async fn session_end_during_retry_publication_does_not_rewrite_a_released_assignment() {
-    let (state, app, job, _, assignment) = assigned_worker().await;
+    let (state, app, job, _, assignment) = assigned_worker(true).await;
     assert!(job.attempt_count < job.max_attempts);
     let job = state
         .execution_queue
@@ -531,7 +572,7 @@ async fn session_end_preserves_a_retry_event_without_a_remote_assignment() {
 
 #[tokio::test]
 async fn running_worker_keeps_its_lease_until_the_result_is_recorded() {
-    let (state, app, job, lease, _) = assigned_worker().await;
+    let (state, app, job, lease, _) = assigned_worker(true).await;
     let id = job.session_id;
     let _: Value = request_json(app, interrupt(id)).await;
     let lease_status = || async {
