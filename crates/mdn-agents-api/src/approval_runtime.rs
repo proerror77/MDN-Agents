@@ -35,9 +35,6 @@ pub(crate) async fn decide_approval(
         return Ok(Json(updated));
     }
     let updated = state.decide_approval(approval_id, status).await?;
-    if status == "approved" {
-        maybe_issue_approval_commit_token(&state, &updated, decider_subject.as_deref()).await?;
-    }
     let decision_event = state
         .append_event(
             "user",
@@ -47,38 +44,6 @@ pub(crate) async fn decide_approval(
             json!({"approval_id": approval_id, "decision": status}),
         )
         .await?;
-    if status == "approved" {
-        let outcome = state
-            .execution_worker
-            .execute_approved_tool(&state, &updated)
-            .await?;
-        match outcome {
-            ExecutionWorkerOutcome::NoTool => {
-                project_session_event_to_loop(&state, &decision_event).await?;
-            }
-            ExecutionWorkerOutcome::Job(ExecutionJobStatus::Queued) => {
-                // An interrupt may have canceled the accepted job before this status write.
-                if let Err(error) = set_managed_session_status(
-                    &state,
-                    updated.session_id,
-                    SessionStatus::Running,
-                    "approved execution queued for worker",
-                )
-                .await
-                    && (error.status != axum::http::StatusCode::BAD_REQUEST
-                        || !state
-                            .get_session(updated.session_id)
-                            .await?
-                            .status
-                            .is_terminal())
-                {
-                    return Err(error);
-                }
-            }
-            // Execution events own continuation and reconciliation after a worker handles the job.
-            ExecutionWorkerOutcome::Job(_) => {}
-        }
-    }
     state
         .append_audit_log(new_audit_log(
             Some(updated.session_id),
@@ -93,7 +58,70 @@ pub(crate) async fn decide_approval(
             }),
         ))
         .await?;
+    if status == "approved" {
+        // Persist the decision before either operation can lose to session end.
+        let outcome = async {
+            maybe_issue_approval_commit_token(&state, &updated, decider_subject.as_deref()).await?;
+            state
+                .execution_worker
+                .execute_approved_tool(&state, &updated)
+                .await
+        }
+        .await;
+        let outcome = match outcome {
+            Err(error) if error.status == axum::http::StatusCode::CONFLICT => {
+                check_session_after_decision(&state, updated.session_id).await?;
+                return Err(error);
+            }
+            result => result?,
+        };
+        match outcome {
+            ExecutionWorkerOutcome::NoTool => {
+                project_session_event_to_loop(&state, &decision_event).await?;
+            }
+            ExecutionWorkerOutcome::Job(ExecutionJobStatus::Queued) => {
+                // An interrupt may have canceled the accepted job before this status write.
+                if let Err(error) = set_managed_session_status(
+                    &state,
+                    updated.session_id,
+                    SessionStatus::Running,
+                    "approved execution queued for worker",
+                )
+                .await
+                {
+                    if error.status != axum::http::StatusCode::BAD_REQUEST
+                        || !state
+                            .get_session(updated.session_id)
+                            .await?
+                            .status
+                            .is_terminal()
+                    {
+                        return Err(error);
+                    }
+                    Box::pin(close_session_work(
+                        &state,
+                        updated.session_id,
+                        "session ended",
+                    ))
+                    .await?;
+                }
+            }
+            // Execution events own continuation and reconciliation after a worker handles the job.
+            ExecutionWorkerOutcome::Job(_) => {}
+        }
+    }
     Ok(Json(updated))
+}
+
+pub(crate) async fn check_session_after_decision(
+    state: &AppState,
+    id: Uuid,
+) -> Result<(), AppError> {
+    if state.get_session(id).await?.status.is_terminal() {
+        Box::pin(close_session_work(state, id, "session ended")).await?;
+        return Err(AppError::conflict("session ended"));
+    }
+    Ok(())
 }
 
 async fn maybe_issue_approval_commit_token(

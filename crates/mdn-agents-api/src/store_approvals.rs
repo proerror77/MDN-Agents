@@ -564,14 +564,35 @@ impl AppState {
                     .await?;
             }
         }
-        // The tool can be waiting before the approval exists. The session
-        // lock now excludes new approvals. Leave approved executions alone.
+        Ok(())
+    }
+
+    // Once the session ends no approval or job can be added. A worker
+    // finishing an active job runs the same sweep after it settles.
+    pub(crate) async fn deny_waiting_session_calls(
+        &self,
+        session_id: Uuid,
+    ) -> Result<(), AppError> {
         let result = serde_json::json!({"status":"denied", "reason":"session ended"});
         match &self.store {
             StoreBackend::Memory(inner) => {
-                let linked: std::collections::HashSet<_> =
-                    approvals.iter().filter_map(|a| a.tool_call_id).collect();
+                use crate::ExecutionJobStatus::{Canceled, Completed, Failed};
+                let mut linked: std::collections::HashSet<_> = self
+                    .execution_queue
+                    .list_for_session(session_id)
+                    .await?
+                    .into_iter()
+                    .filter(|job| !matches!(job.status, Completed | Failed | Canceled))
+                    .map(|job| job.tool_call_id)
+                    .collect();
                 let mut store = inner.write().await;
+                linked.extend(
+                    store
+                        .approvals
+                        .values()
+                        .filter(|a| a.session_id == session_id && a.status == "pending")
+                        .filter_map(|a| a.tool_call_id),
+                );
                 for call in store.tool_calls.values_mut().filter(|call| {
                     call.session_id == session_id
                         && call.status == "waiting_approval"
@@ -589,7 +610,11 @@ impl AppState {
                      SET status = 'denied', result = $3, error = NULL, completed_at = now()
                      WHERE t.tenant_id = $1 AND t.session_id = $2 AND t.status = 'waiting_approval'
                        AND NOT EXISTS (SELECT 1 FROM approvals a WHERE a.tenant_id = t.tenant_id
-                                       AND a.session_id = t.session_id AND a.tool_call_id = t.id)",
+                                       AND a.session_id = t.session_id AND a.tool_call_id = t.id
+                                       AND a.status = 'pending')
+                       AND NOT EXISTS (SELECT 1 FROM execution_jobs j WHERE j.tenant_id = t.tenant_id
+                                       AND j.session_id = t.session_id AND j.tool_call_id = t.id
+                                       AND j.status NOT IN ('completed', 'failed', 'canceled'))",
                 )
                 .bind(self.current_tenant_id())
                 .bind(session_id)
@@ -773,15 +798,30 @@ impl AppState {
             }
             StoreBackend::Postgres(pool) => {
                 let tenant_id = self.current_tenant_id();
+                // Match tool starts: event sequence, session, approval, then tool call.
+                let session_id = self.get_approval(approval_id).await?.session_id;
                 let mut tx = pool.begin().await?;
+                sqlx::query(
+                    "SELECT pg_advisory_xact_lock(hashtextextended($1::uuid::text || ':' || $2::uuid::text, 0))",
+                )
+                .bind(tenant_id)
+                .bind(session_id)
+                .execute(&mut *tx)
+                .await?;
+                sqlx::query("SELECT id FROM sessions WHERE tenant_id = $1 AND id = $2 FOR SHARE")
+                    .bind(tenant_id)
+                    .bind(session_id)
+                    .fetch_one(&mut *tx)
+                    .await?;
                 let approval_row = sqlx::query(
                     "SELECT id, session_id, tool_call_id, action, risk_level, reason, evidence, decision_payload, status, expires_at, created_at, decided_at
                      FROM approvals
-                     WHERE tenant_id = $1 AND id = $2
+                     WHERE tenant_id = $1 AND id = $2 AND session_id = $3
                      FOR UPDATE",
                 )
                 .bind(tenant_id)
                 .bind(approval_id)
+                .bind(session_id)
                 .fetch_optional(&mut *tx)
                 .await?
                 .ok_or_else(|| AppError::not_found("approval not found"))?;
@@ -858,13 +898,6 @@ impl AppState {
                     }
                     _ => None,
                 };
-                sqlx::query(
-                    "SELECT pg_advisory_xact_lock(hashtextextended($1::uuid::text || ':' || $2::uuid::text, 0))",
-                )
-                .bind(tenant_id)
-                .bind(approval.session_id)
-                .execute(&mut *tx)
-                .await?;
                 let mut next_seq = sqlx::query_scalar::<_, i64>(
                     "SELECT COALESCE(MAX(seq), 0) + 1
                      FROM session_events

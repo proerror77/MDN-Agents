@@ -145,6 +145,7 @@ pub(crate) async fn finish_modified_approval(
             }),
         ))
         .await?;
+    crate::check_session_after_decision(state, updated.session_id).await?;
     Ok(Json(updated))
 }
 

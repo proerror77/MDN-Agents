@@ -253,6 +253,26 @@ pub(crate) async fn run_claimed_execution_job(
         .await;
     }
     if !crate::session_accepts_worker_execution(state, job.session_id).await? {
+        if state
+            .get_session(job.session_id)
+            .await?
+            .status
+            .is_terminal()
+        {
+            // Keep the original claim fence even if the lease changed owners.
+            state.execution_queue.cancel(job.id).await?;
+            let settled = Box::pin(
+                crate::handlers::execution_jobs::finalize_execution_cancellation(state, job),
+            )
+            .await?;
+            Box::pin(crate::close_session_work(
+                state,
+                job.session_id,
+                "session ended",
+            ))
+            .await?;
+            return Ok(settled);
+        }
         return retry_or_fail_started_execution_job(
             state,
             job,
@@ -1565,7 +1585,7 @@ async fn finish_finalizing_execution_job(
             .await?
             .status
             .is_terminal();
-    let published_retry = ended
+    let published_retry = candidate
         && state
             .has_session_event(
                 job.session_id,
@@ -1617,29 +1637,19 @@ async fn finish_finalizing_execution_job(
         }
         _ => {}
     }
-    if (assignment.is_some() || finished.status == crate::ExecutionJobStatus::Queued)
-        && state
-            .get_session(job.session_id)
-            .await?
-            .status
-            .is_terminal()
+    if state
+        .get_session(job.session_id)
+        .await?
+        .status
+        .is_terminal()
     {
-        // An interrupt can finish while a worker is publishing a retry.
-        if finished.status == crate::ExecutionJobStatus::Queued {
-            Box::pin(crate::handlers::execution_jobs::cancel_queued_session_jobs(
-                state,
-                job.session_id,
-            ))
-            .await?;
-        }
-        if assignment.is_some() {
-            Box::pin(crate::cleanup_remote_computer_session_runtimes(
-                state,
-                job.session_id,
-                "session ended",
-            ))
-            .await?;
-        }
+        // A session can end while a worker is publishing a retry.
+        Box::pin(crate::close_session_work(
+            state,
+            job.session_id,
+            "session ended",
+        ))
+        .await?;
         return state.execution_queue.get(job.id).await;
     }
     Ok(finished)

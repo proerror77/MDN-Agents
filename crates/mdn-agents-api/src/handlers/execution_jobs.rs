@@ -470,7 +470,7 @@ pub(crate) async fn worker_record_execution_outcome_unknown(
     recover_expired_execution_with_durable_outcome(state, &job, &worker_id).await
 }
 
-async fn finalize_execution_cancellation(
+pub(crate) async fn finalize_execution_cancellation(
     state: &AppState,
     job: &crate::execution_queue::ExecutionJob,
 ) -> Result<crate::execution_queue::ExecutionJob, AppError> {
@@ -864,12 +864,15 @@ pub(crate) async fn cancel_queued_session_jobs(
     session_id: Uuid,
 ) -> Result<(), AppError> {
     for job in state.execution_queue.list_for_session(session_id).await? {
-        if job.status == ExecutionJobStatus::Queued {
-            // The worker can acquire the job between the list and the write.
-            let updated = state.execution_queue.cancel_if_queued(job.id).await?;
-            if updated.status == ExecutionJobStatus::CancelRequested {
-                finish_queued_cancellation(state, updated.id).await?;
-            }
+        // A worker can claim the job between the list and the write. Recovery
+        // can only claim a cancellation that has no live worker.
+        let current = if job.status == ExecutionJobStatus::Queued {
+            state.execution_queue.cancel_if_queued(job.id).await?
+        } else {
+            job
+        };
+        if current.status == ExecutionJobStatus::CancelRequested {
+            finish_queued_cancellation(state, current.id).await?;
         }
     }
     Ok(())

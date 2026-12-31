@@ -954,6 +954,18 @@ pub(crate) async fn set_managed_session_status(
     status: SessionStatus,
     reason: &str,
 ) -> Result<Session, AppError> {
+    Box::pin(set_managed_session_status_inner(
+        state, session_id, status, reason,
+    ))
+    .await
+}
+
+async fn set_managed_session_status_inner(
+    state: &AppState,
+    session_id: Uuid,
+    status: SessionStatus,
+    reason: &str,
+) -> Result<Session, AppError> {
     let terminal = status.is_terminal();
     let requested = status.as_str();
     let thread = ensure_primary_session_thread(state, session_id).await?;
@@ -1010,17 +1022,19 @@ pub(crate) async fn set_managed_session_status(
     Ok(session)
 }
 
-async fn close_session_work(
+pub(crate) async fn close_session_work(
     state: &AppState,
     session_id: Uuid,
     reason: &str,
 ) -> Result<(), AppError> {
-    // Attempt all three even when one fails.
+    // Attempt each step even if an earlier one failed. A retry finishes the rest.
     let approvals = state.close_session_approvals(session_id).await;
     let jobs = crate::handlers::execution_jobs::cancel_queued_session_jobs(state, session_id).await;
+    let calls = state.deny_waiting_session_calls(session_id).await;
     let runtimes = cleanup_remote_computer_session_runtimes(state, session_id, reason).await;
     approvals?;
     jobs?;
+    calls?;
     runtimes?;
     Ok(())
 }
