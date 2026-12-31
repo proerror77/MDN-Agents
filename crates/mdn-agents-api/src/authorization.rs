@@ -100,7 +100,8 @@ impl Authorizer for RoleBasedAuthorizer {
 }
 
 /// A direct session is private to the operator who created it. Any other role of the principal
-/// that has the permission keeps access to every session of the team.
+/// that has the permission keeps access to every session of the team. The wake policy, not the
+/// creator, decides who can deliver a Foundry change wake.
 pub(crate) fn session_open_to(
     principal: &Principal,
     session: &Session,
@@ -111,6 +112,7 @@ pub(crate) fn session_open_to(
         .as_deref()
         .is_none_or(|creator| creator == principal.subject_id);
     is_creator_or_shared
+        || permission == Permission::DeliverBoundWake
         || principal
             .roles
             .iter()

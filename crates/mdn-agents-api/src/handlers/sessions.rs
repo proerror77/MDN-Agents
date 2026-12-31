@@ -530,7 +530,16 @@ async fn send_session_events(
     headers: HeaderMap,
     Json(raw_body): Json<Value>,
 ) -> Result<Json<Vec<SessionEvent>>, AppError> {
-    let principal = crate::session_event_principal(&state, &headers, id).await?;
+    let only_foundry_wakes = raw_body["events"].as_array().is_some_and(|events| {
+        !events.is_empty()
+            && events.iter().all(|event| {
+                event["type"]
+                    .as_str()
+                    .is_some_and(is_foundry_change_wake_event)
+            })
+    });
+    let principal =
+        crate::session_event_principal(&state, &headers, id, only_foundry_wakes).await?;
     let header_idempotency_key = extract_idempotency_key_header(&headers)?;
     let body_obj = raw_body
         .as_object()

@@ -3135,6 +3135,7 @@ pub(crate) async fn session_event_principal(
     state: &AppState,
     headers: &HeaderMap,
     id: Uuid,
+    only_foundry_wakes: bool,
 ) -> Result<Principal, AppError> {
     let principal = authenticated_principal(state, headers).await?;
     let permission = if principal.roles.contains(&Role::ReadonlyWake) {
@@ -3151,13 +3152,18 @@ pub(crate) async fn session_event_principal(
     } else {
         Permission::SessionsWrite
     };
-    let request = AuthorizationRequest {
+    let mut request = AuthorizationRequest {
         tenant_id: state.current_tenant_id(),
         permission,
         resource_type: "session".to_string(),
         resource_id: Some(id),
     };
     state.authorizer.authorize(&principal, &request).await?;
+    if only_foundry_wakes {
+        // The sender is an allowed service. It is never the creator of a direct session.
+        crate::authorize_foundry_change_wake_ingress(&principal)?;
+        request.permission = Permission::DeliverBoundWake;
+    }
     enforce_resource_scope(state, &principal, &request).await?;
     Ok(principal)
 }
