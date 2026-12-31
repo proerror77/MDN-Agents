@@ -222,7 +222,7 @@ async fn list_semantic_source_objects(
     Path(id): Path<Uuid>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<SemanticObject>>, AppError> {
-    authorize_request(
+    let principal = crate::authorized_resource_principal(
         &state,
         &headers,
         Permission::AgentsRead,
@@ -230,7 +230,18 @@ async fn list_semantic_source_objects(
         Some(id),
     )
     .await?;
-    Ok(Json(state.list_semantic_objects_for_source(id).await?))
+    let mut objects = state.list_semantic_objects_for_source(id).await?;
+    // This listing is scoped by its source. Only explicit session ownership narrows it further.
+    let session_id = |object: &SemanticObject| {
+        crate::uuid_from_semantic_scope(&object.semantic_scopes, "session_id")
+    };
+    if !principal.roles.contains(&crate::Role::Admin)
+        && objects.iter().any(|object| session_id(object).is_some())
+    {
+        let visible = visible_session_ids_for_principal(&state, &principal).await?;
+        objects.retain(|object| session_id(object).is_none_or(|id| visible.contains(&id)));
+    }
+    Ok(Json(objects))
 }
 
 async fn sync_semantic_source_from_foundry_handler(

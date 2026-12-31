@@ -2439,6 +2439,7 @@ async fn dispatch_specialist_node(
         status: SessionStatus::Running,
         origin,
         origin_ref,
+        created_by: None,
         mode: Some("evolve".to_string()),
         mcp_server_id: Some(run.target.mcp_server_id),
         target_ontology: run.target.target_ontology.clone(),

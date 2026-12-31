@@ -16,6 +16,8 @@ pub struct Agent {
     pub id: String,
     pub name: String,
     #[serde(default)]
+    pub team_id: Option<String>,
+    #[serde(default)]
     pub kind: String,
     #[serde(default)]
     pub agent_role: String,
@@ -1556,6 +1558,9 @@ pub struct McpServerInfo {
     pub config: Value,
     #[serde(default)]
     pub tool_allowlist: Vec<String>,
+    /// Tools of the allowlist that can change data.
+    #[serde(default)]
+    pub write_tools: Vec<String>,
     #[serde(default)]
     pub status: String,
     #[serde(default)]

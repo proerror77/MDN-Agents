@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::AppError;
+use crate::{AppError, Session};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[allow(dead_code)]
@@ -97,6 +97,26 @@ impl Authorizer for RoleBasedAuthorizer {
             principal.subject_id, request.permission, request.resource_type
         )))
     }
+}
+
+/// A direct session is private to the operator who created it. Any other role of the principal
+/// that has the permission keeps access to every session of the team. The wake policy, not the
+/// creator, decides who can deliver a Foundry change wake.
+pub(crate) fn session_open_to(
+    principal: &Principal,
+    session: &Session,
+    permission: Permission,
+) -> bool {
+    let is_creator_or_shared = session
+        .created_by
+        .as_deref()
+        .is_none_or(|creator| creator == principal.subject_id);
+    is_creator_or_shared
+        || permission == Permission::DeliverBoundWake
+        || principal
+            .roles
+            .iter()
+            .any(|role| *role != Role::Operator && role_allows_permission(*role, permission))
 }
 
 #[allow(dead_code)]

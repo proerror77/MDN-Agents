@@ -7,6 +7,8 @@ use axum::{
 use serde_json::json;
 use uuid::Uuid;
 
+use crate::agent_definition::{AgentDefinition, refuse_unused_settings};
+use crate::store_entities::validate_agent_version_json;
 use crate::{
     Agent, AgentRuntimeProfile, AgentRuntimeProfileReleaseGate, AgentVersion, AppError, AppState,
     AuthorizationRequest, CreateAgent, CreateAgentRuntimeProfile, CreateAgentVersion,
@@ -78,6 +80,27 @@ async fn create_agent(
 ) -> Result<Json<Agent>, AppError> {
     authorize_request(&state, &headers, Permission::AgentsWrite, "agents", None).await?;
     let principal = principal_from_request(&state, &headers).await?;
+    for (field, value) in [
+        ("runtime_config", &input.runtime_config),
+        ("tool_policy", &input.tool_policy),
+        ("remote_computer_profile", &input.remote_computer_profile),
+        ("semantic_scopes", &input.semantic_scopes),
+    ] {
+        validate_agent_version_json(value, field)?;
+    }
+    refuse_unused_settings(
+        &state,
+        AgentDefinition {
+            team_id: input.team_id,
+            tools: &input.tools,
+            mcp_server_ids: &input.mcp_server_ids,
+            runtime_config: &input.runtime_config,
+            policy_field: "tool_policy",
+            policy: &input.tool_policy,
+        },
+        None,
+    )
+    .await?;
     let fde_profile = input.fde_profile.clone();
     let agent = state.create_agent(input).await?;
     state
@@ -118,6 +141,21 @@ async fn create_agent_version(
 ) -> Result<Json<AgentVersion>, AppError> {
     authorize_request(&state, &headers, Permission::AgentsWrite, "agent", Some(id)).await?;
     let principal = principal_from_request(&state, &headers).await?;
+    let agent = state.get_agent(id).await?;
+    let current = state.current_agent_version(id).await?;
+    refuse_unused_settings(
+        &state,
+        AgentDefinition {
+            team_id: agent.team_id,
+            tools: &input.tools,
+            mcp_server_ids: &input.mcp_server_ids,
+            runtime_config: &input.runtime_config,
+            policy_field: "approval_policy",
+            policy: &input.approval_policy,
+        },
+        Some(&current),
+    )
+    .await?;
     let version = state.create_agent_version(id, input).await?;
     state
         .append_audit_log(new_audit_log(

@@ -215,6 +215,23 @@ async function runNodeTestZeroSkip({ label, cwd, testFile, env }) {
   };
 }
 
+export async function runApolloTests({ apolloDir, apolloDbUrl, runScenario }) {
+  const run = (file) => runNodeTestZeroSkip({
+    label: `MDN-Apollo ${file}`,
+    cwd: apolloDir,
+    testFile: join(apolloDir, file),
+    env: {
+      APOLLO_TEST_DATABASE_URL: apolloDbUrl,
+      MDN_AGENTS_REPO: AGENTS_ROOT,
+      MDN_AGENTS_DIR: AGENTS_ROOT,
+    },
+  });
+  await runScenario("2.2_apollo_real_agents_artifacts_vm_and_k8s_zero_skip", () =>
+    run("tests/apollo-v08-real-agents-artifacts.test.mjs"));
+  await runScenario("2.3_apollo_step1_correctness_suite_zero_skip", () =>
+    run("tests/apollo-v08-step1-correctness.test.mjs"));
+}
+
 function extractMcpToolPayload(toolResultContent) {
   const inner = toolResultContent?.result ?? toolResultContent;
   if (inner?.structuredContent && typeof inner.structuredContent === "object") {
@@ -657,6 +674,8 @@ async function main() {
   const agentsDbName = `mdn_agents_gate_${runSuffix}`;
   const foundryDbName = `mdn_foundry_gate_${runSuffix}`;
   const evolveDbName = `mdn_agents_evolve_gate_${runSuffix}`;
+  const apolloDbName = `mdn_apollo_gate_${runSuffix}`;
+  const databases = [agentsDbName, foundryDbName, evolveDbName, apolloDbName];
 
   let pgContainerName = "";
   let vaultContainerName = "";
@@ -747,7 +766,7 @@ async function main() {
       try {
         const pg = new PgClient({ connectionString: adminPgUrl });
         await pg.connect();
-        for (const dbName of [agentsDbName, foundryDbName, evolveDbName]) {
+        for (const dbName of databases) {
           await pg.query(
             `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()`,
             [dbName],
@@ -825,9 +844,9 @@ async function main() {
       try {
         await pg.connect();
         await pg.query("SELECT 1");
-        await pg.query(`CREATE DATABASE "${agentsDbName}"`);
-        await pg.query(`CREATE DATABASE "${foundryDbName}"`);
-        await pg.query(`CREATE DATABASE "${evolveDbName}"`);
+        for (const dbName of databases) {
+          await pg.query(`CREATE DATABASE "${dbName}"`);
+        }
         await pg.end();
         pgReady = true;
         break;
@@ -839,6 +858,7 @@ async function main() {
     assert.ok(pgReady, "Timed out waiting for isolated Postgres 17");
 
     const pgBase = new URL(adminPgUrl);
+    const apolloDbUrl = new URL(`/${apolloDbName}`, pgBase).href;
     const agentsDbUrl = `postgres://${pgBase.username}:${pgBase.password}@${pgBase.hostname}:${pgBase.port}/${agentsDbName}`;
     const foundryDbUrl = `postgres://${pgBase.username}:${pgBase.password}@${pgBase.hostname}:${pgBase.port}/${foundryDbName}`;
     const evolveDbUrl = `postgres://${pgBase.username}:${pgBase.password}@${pgBase.hostname}:${pgBase.port}/${evolveDbName}`;
@@ -1610,38 +1630,12 @@ async function main() {
         label: "MDN-Agents scripts/pack-apollo-release.test.mjs",
         cwd: AGENTS_ROOT,
         testFile: resolve(AGENTS_ROOT, manifest.repos.mdnAgents.packerTestScript),
-        env: { MDN_APOLLO_DIR: opts.apolloDir },
+        env: { MDN_APOLLO_DIR: opts.apolloDir, MDN_PACKER_POSTGRES_URL: apolloDbUrl },
       });
       return res;
     });
 
-    // Scenario 2.2: MDN-Apollo real MDN-Agents artifacts test (ZERO SKIPS!)
-    await runScenario("2.2_apollo_real_agents_artifacts_vm_and_k8s_zero_skip", async () => {
-      const res = await runNodeTestZeroSkip({
-        label: "MDN-Apollo tests/apollo-v08-real-agents-artifacts.test.mjs",
-        cwd: opts.apolloDir,
-        testFile: join(opts.apolloDir, "tests/apollo-v08-real-agents-artifacts.test.mjs"),
-        env: {
-          MDN_AGENTS_REPO: AGENTS_ROOT,
-          MDN_AGENTS_DIR: AGENTS_ROOT,
-        },
-      });
-      return res;
-    });
-
-    // Scenario 2.3: MDN-Apollo Step 1 correctness suite (MDN-Apollo #6 verification, ZERO SKIPS!)
-    await runScenario("2.3_apollo_step1_correctness_suite_zero_skip", async () => {
-      const res = await runNodeTestZeroSkip({
-        label: "MDN-Apollo tests/apollo-v08-step1-correctness.test.mjs",
-        cwd: opts.apolloDir,
-        testFile: join(opts.apolloDir, "tests/apollo-v08-step1-correctness.test.mjs"),
-        env: {
-          MDN_AGENTS_REPO: AGENTS_ROOT,
-          MDN_AGENTS_DIR: AGENTS_ROOT,
-        },
-      });
-      return res;
-    });
+    await runApolloTests({ apolloDir: opts.apolloDir, apolloDbUrl, runScenario });
 
     // Scenario 2.4: Live real packer -> Hub -> Spoke -> VM adapter:
     //   install signed agent + agent-pack, verify on-disk pack digests,
@@ -1727,13 +1721,15 @@ async function main() {
       const hubArtifactDir = join(apolloDirWork, "hub-artifacts");
       mkdirSync(hubArtifactDir, { recursive: true });
       apolloHub = createApolloHubServer({
-        dbPath: join(apolloDirWork, "hub.sqlite"),
+        databaseUrl: apolloDbUrl,
+        pgSchema: "rollout",
         artifactDir: hubArtifactDir,
         operatorToken: adminToken,
         publisherPublicKeys: { "gate-pub-2026": publisher.pub },
         requireSignature: true,
       });
       const { port: hubPort } = await apolloHub.start(0, "127.0.0.1");
+      assert.equal(apolloHub.storageBackend, "postgresql", "apolloHub storage");
       const hubUrl = `http://127.0.0.1:${hubPort}`;
 
       const hubFetch = async (path, init = {}) => {
@@ -2095,6 +2091,7 @@ fi
       assert.equal(vmVerifyPartialPack.installation.components["mdn-agents-packs"].archiveDigest, packsV1.archiveDigest);
 
       report.rollbackProof = {
+        hubStorage: apolloHub.storageBackend,
         packIntegrityChecks: {
           tamperedPackRejected: true,
           missingPackDirRejected: true,
@@ -2281,13 +2278,15 @@ fi
       const hubArtifactDir = join(evolveWorkDir, "hub-artifacts");
       mkdirSync(hubArtifactDir, { recursive: true });
       evolveApolloHub = createApolloHubServer({
-        dbPath: join(evolveWorkDir, "hub.sqlite"),
+        databaseUrl: apolloDbUrl,
+        pgSchema: "evolve",
         artifactDir: hubArtifactDir,
         operatorToken: evolveHubToken,
         publisherPublicKeys: { "evolve-pub-2026": publisher.pub },
         requireSignature: true,
       });
       const { port: evolveHubPort } = await evolveApolloHub.start(0, "127.0.0.1");
+      assert.equal(evolveApolloHub.storageBackend, "postgresql", "evolveApolloHub storage");
       const evolveHubUrl = `http://127.0.0.1:${evolveHubPort}`;
       const hubFetch = async (path, init = {}) => {
         const res = await fetch(`${evolveHubUrl}${path}`, {
@@ -3059,6 +3058,7 @@ fi
         assert.equal(latestObs?.recommendation, "healthy_keep_promoted");
 
         return {
+          hubStorage: evolveApolloHub.storageBackend,
           evolveJobId: jobId,
           roundsExecuted: jobDetail.rounds.length,
           baselineCostUsd: baselineCost,
@@ -3126,12 +3126,14 @@ fi
   }
 }
 
-main()
-  .then(() => {
-    process.stdout.write("\n[GATE] ALL 3-REPO LIVE INTEGRATION SCENARIOS PASSED (0 failures, 0 skips).\n");
-    process.exit(0);
-  })
-  .catch((error) => {
-    process.stderr.write(`\n[GATE] 3-REPO LIVE INTEGRATION GATE FAILED:\n${error?.stack || error}\n`);
-    process.exit(1);
-  });
+if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main()
+    .then(() => {
+      process.stdout.write("\n[GATE] ALL 3-REPO LIVE INTEGRATION SCENARIOS PASSED (0 failures, 0 skips).\n");
+      process.exit(0);
+    })
+    .catch((error) => {
+      process.stderr.write(`\n[GATE] 3-REPO LIVE INTEGRATION GATE FAILED:\n${error?.stack || error}\n`);
+      process.exit(1);
+    });
+}

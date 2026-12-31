@@ -692,6 +692,18 @@ async fn spawn_mock_foundry_eval_mcp_server(
 }
 
 async fn register_test_foundry_mcp_server(app: &Router, name: &str, url: &str) -> Uuid {
+    let tools = [
+        "ontology_check_model_clearance",
+        "ontology_list_cleared_models",
+        "ontology_trial_workflow_step",
+        "ontology_get_trial_workflow_receipt",
+        "ontology_evaluation_cases_from_set",
+        "evaluate_ontology",
+    ];
+    register_test_mcp_server(app, name, url, &tools).await
+}
+
+async fn register_test_mcp_server(app: &Router, name: &str, url: &str, tools: &[&str]) -> Uuid {
     let org_slug = format!("eval-org-{}", Uuid::new_v4().simple());
     let (org_st, org_body) = request_value(
         app.clone(),
@@ -734,14 +746,7 @@ async fn register_test_foundry_mcp_server(app: &Router, name: &str, url: &str) -
             json!({
                 "name": name,
                 "transport": "streamable_http",
-                "tool_allowlist": [
-                    "ontology_check_model_clearance",
-                    "ontology_list_cleared_models",
-                    "ontology_trial_workflow_step",
-                    "ontology_get_trial_workflow_receipt",
-                    "ontology_evaluation_cases_from_set",
-                    "evaluate_ontology"
-                ],
+                "tool_allowlist": tools,
                 "config": {
                     "endpoint": url,
                     "pinned_ontology": "SupplyChain"
@@ -1115,7 +1120,8 @@ async fn eval_foundry_function_standalone_multi_target_compare_and_metrics_histo
                 "kind": "worker",
                 "provider": "mock",
                 "model": "deepseek-chat",
-                "tools": ["query_ontology"],
+                "tools": ["ontology_trial_workflow_step"],
+                "mcp_server_ids": [mcp_server_id],
                 "system_prompt": "Governed ontology assistant"
             }),
             &[("x-mdn-agents-roles", "admin")],
@@ -1827,6 +1833,14 @@ async fn eval_multi_turn_sandbox_live_replay_multi_trial_variance_and_cost_cap()
     .await;
     assert_eq!(st_p, StatusCode::OK, "create provider failed: {p_body}");
 
+    let quote_tools = ["inventory.check", "quote.create"];
+    let quote_server = register_test_mcp_server(
+        &app,
+        "quote-desk",
+        "https://quotes.example/mcp",
+        &quote_tools,
+    )
+    .await;
     let agent: Agent = request_json(
         app.clone(),
         json_request_with_headers(
@@ -1837,7 +1851,8 @@ async fn eval_multi_turn_sandbox_live_replay_multi_trial_variance_and_cost_cap()
                 "kind": "worker",
                 "provider": "sandbox-llm",
                 "model": "flaky-sandbox-model",
-                "tools": ["inventory.check", "quote.create"],
+                "tools": quote_tools,
+                "mcp_server_ids": [quote_server],
                 "system_prompt": "Always check inventory before drafting a quote."
             }),
             &[("x-mdn-agents-roles", "admin")],

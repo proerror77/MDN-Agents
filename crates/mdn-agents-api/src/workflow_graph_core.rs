@@ -1142,7 +1142,7 @@ pub(crate) async fn materialize_workflow_graph_step_with_policy_context(
         agent_id,
         session.agent_id,
     )?;
-    if isolated_handoff_context && risk_level == "high" && !approval_required {
+    if isolated_handoff_context && is_high_risk(&risk_level) && !approval_required {
         return Err(AppError::bad_request(
             "high-risk workflow handoffs must require approval",
         ));

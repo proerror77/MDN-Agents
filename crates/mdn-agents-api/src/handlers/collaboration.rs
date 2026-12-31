@@ -15,7 +15,7 @@ use crate::{
     authorize_collection_request, authorize_request, capability_failure_modes,
     capability_primary_action, capability_sample_tasks, new_audit_log, principal_from_request,
     project_work_item_semantic_object, validate_work_item_semantic_scopes,
-    visible_work_items_for_principal,
+    visible_session_ids_for_principal, visible_work_items_for_principal,
 };
 
 pub(crate) fn router() -> Router<AppState> {
@@ -407,7 +407,7 @@ async fn list_work_item_activity(
     Path(id): Path<Uuid>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<WorkItemActivityEntry>>, AppError> {
-    authorize_request(
+    let principal = crate::request_auth::authorized_resource_principal(
         &state,
         &headers,
         Permission::SessionsRead,
@@ -415,7 +415,42 @@ async fn list_work_item_activity(
         Some(id),
     )
     .await?;
-    Ok(Json(state.list_work_item_activity(id).await?))
+    let visible = visible_session_ids_for_principal(&state, &principal).await?;
+    let mut entries = Vec::new();
+    for entry in state.list_work_item_activity(id).await? {
+        if let Some(value) = entry.metadata.get("session_id") {
+            let Some(id) = value.as_str().and_then(|s| Uuid::parse_str(s).ok()) else {
+                continue;
+            };
+            if !visible.contains(&id) {
+                continue;
+            }
+        } else if entry.event_type == "agent_inbox.claimed" {
+            // Older claims identify only the step. It may run in a direct session.
+            let Some(step_id) = entry.subject_id else {
+                continue;
+            };
+            let step = match state.get_workflow_step_run(step_id).await {
+                Ok(step) => step,
+                Err(err) if err.status == axum::http::StatusCode::NOT_FOUND => continue,
+                Err(err) => return Err(err),
+            };
+            let session_id = match step.session_id {
+                Some(id) => id,
+                None => {
+                    state
+                        .get_workflow_run(step.workflow_run_id)
+                        .await?
+                        .primary_session_id
+                }
+            };
+            if !visible.contains(&session_id) {
+                continue;
+            }
+        }
+        entries.push(entry);
+    }
+    Ok(Json(entries))
 }
 
 async fn get_capability_discovery(

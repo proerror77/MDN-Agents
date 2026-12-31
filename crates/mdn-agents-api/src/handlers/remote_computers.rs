@@ -37,7 +37,7 @@ use crate::{
     record_remote_computer_state_lock_event, remote_computer_runner_request_is_exec,
     remote_computer_runner_response_for_audit, remote_computer_state_sync_base_issues,
     remote_computer_state_sync_controller_configured,
-    remote_computer_state_sync_controller_required, visible_session_ids_for_principal,
+    remote_computer_state_sync_controller_required,
 };
 
 pub(crate) fn router() -> Router<AppState> {
@@ -308,17 +308,16 @@ async fn authorize_remote_computer_artifact_access(
     )
     .await?;
 
-    let principal = principal_from_request(state, headers).await?;
+    let principal = crate::authorized_resource_principal(
+        state,
+        headers,
+        Permission::SessionsRun,
+        "session",
+        Some(session_id),
+    )
+    .await?;
     if principal.roles.contains(&Role::Admin) {
         return Ok(());
-    }
-
-    let visible_session_ids = visible_session_ids_for_principal(state, &principal).await?;
-    if !visible_session_ids.contains(&session_id) {
-        return Err(AppError::forbidden(format!(
-            "principal {} cannot {} Remote Computer artifacts for session {}",
-            principal.subject_id, operation, session_id
-        )));
     }
 
     let leases = state.list_remote_computer_leases().await?;

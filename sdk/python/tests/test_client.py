@@ -4,7 +4,6 @@ import unittest
 
 from mdn_agent_sdk import (
     AgentSpec,
-    ContextItemSpec,
     LocalMockMdnServer,
     MdnAgentClient,
     MdnAgentError,
@@ -32,29 +31,26 @@ class ClientEndToEndTestCase(unittest.TestCase):
             )
 
             # 1. Agent Registry & Versioning
-            adj = ContextItemSpec(
-                name="adjustment",
-                schema={
-                    "type": "object",
-                    "required": ["amount", "reason"],
-                    "properties": {
-                        "amount": {"type": "number", "exclusiveMinimum": 0},
-                        "reason": {"type": "string", "minLength": 1},
-                    },
-                    "additionalProperties": False,
-                },
-            )
             spec = AgentSpec(
                 name="py-consultation-agent",
                 provider="deepseek",
                 model="deepseek-flash",
                 system_prompt="Governed consultation assistant.",
-                context_items=[adj],
                 tools=["semantic_object.fetch"],
                 session_interaction=SessionInteractionSpec(
                     states=["waiting", "review"],
                     initial_state="waiting",
-                    context_types={"adjustment": adj.schema},
+                    context_types={
+                        "adjustment": {
+                            "type": "object",
+                            "required": ["amount", "reason"],
+                            "properties": {
+                                "amount": {"type": "number", "exclusiveMinimum": 0},
+                                "reason": {"type": "string", "minLength": 1},
+                            },
+                            "additionalProperties": False,
+                        }
+                    },
                     events={
                         "quote.adjust": {
                             "from": ["waiting"],
@@ -84,6 +80,12 @@ class ClientEndToEndTestCase(unittest.TestCase):
             )
             self.assertEqual(len(listed), 1)
             self.assertEqual(listed[0]["id"], session["id"])
+
+            # The creator is the subject of the request. The filter finds the sessions of one person.
+            self.assertEqual(session["created_by"], "alice-requester")
+            own = requester.list_sessions(created_by="alice-requester")
+            self.assertEqual([row["id"] for row in own], [session["id"]])
+            self.assertEqual(requester.list_sessions(created_by="bob-approver"), [])
 
             ev2 = requester.send_event(
                 session["id"], event_type="user.message", payload={"message": "Check margin"}

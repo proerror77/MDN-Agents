@@ -22,19 +22,27 @@ on:
       - "db/migrations/**"
       - "Cargo.toml"
       - "Cargo.lock"
+  schedule:
+    # Every day: main of all three repositories.
+    - cron: "17 19 * * *"
   workflow_dispatch:
+    inputs:
+      foundry_sha:
+        description: "Foundry commit to test (full SHA). Empty: the pin."
+      apollo_sha:
+        description: "Apollo commit to test (full SHA). Empty: the pin."
 
 concurrency:
-  group: three-repo-live-gate-${{ github.ref }}
+  group: three-repo-live-gate-${{ github.event_name }}-${{ github.ref }}-${{ inputs.foundry_sha }}-${{ inputs.apollo_sha }}
   cancel-in-progress: true
 
 permissions:
   contents: read
 
 env:
-  # QA candidate pins are independent from the released siblings.
-  MDN_CANDIDATE_APOLLO_SHA: "cf2f47a923007b28f522ec0f375e94a5723df622"
-  MDN_EVENT_PAGE_FOUNDRY_SHA: "f09218cbb1778a3db3427bfea28ba45163cd163b"
+  # The candidate for pull requests and pushes: main of both siblings on 2026-12-31.
+  PINNED_FOUNDRY_SHA: "30458cc168c642f8a96fb2bc0cb89f35bfcd507a"
+  PINNED_APOLLO_SHA: "4c91200ceeec7133f1d646f5409907063e92f185"
   CARGO_INCREMENTAL: "0"
   CARGO_TERM_COLOR: always
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
@@ -74,6 +82,29 @@ jobs:
     steps:
       - name: Checkout MDN-Agents
         uses: actions/checkout@v6
+
+      - name: Choose the candidate siblings
+        env:
+          REQUESTED_FOUNDRY_SHA: ${{ inputs.foundry_sha }}
+          REQUESTED_APOLLO_SHA: ${{ inputs.apollo_sha }}
+        run: |
+          foundry="${REQUESTED_FOUNDRY_SHA:-$PINNED_FOUNDRY_SHA}"
+          apollo="${REQUESTED_APOLLO_SHA:-$PINNED_APOLLO_SHA}"
+          if [ "$GITHUB_EVENT_NAME" = schedule ]; then
+            foundry="$(git ls-remote https://github.com/proerror77/MDN-Foundry refs/heads/main | cut -f1)"
+            apollo="$(git ls-remote https://github.com/proerror77/MDN-Apollo refs/heads/main | cut -f1)"
+          fi
+          for sha in "$foundry" "$apollo"; do
+            if ! [[ "$sha" =~ ^[a-f0-9]{40}$ ]]; then
+              echo "::error::The candidate needs a full commit SHA"
+              exit 1
+            fi
+          done
+          {
+            echo "MDN_EVENT_PAGE_FOUNDRY_SHA=$foundry"
+            echo "MDN_CANDIDATE_APOLLO_SHA=$apollo"
+          } >> "$GITHUB_ENV"
+          echo "Candidate: Agents $GITHUB_SHA, Foundry $foundry, Apollo $apollo" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Setup Node.js 22
         uses: actions/setup-node@v6

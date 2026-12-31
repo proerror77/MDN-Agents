@@ -63,7 +63,7 @@ data:
             headers={
                 "content-type": "application/json",
                 "x-mdn-agents-subject": "remote-computer-artifact-sidecar",
-                "x-mdn-agents-roles": "operator",
+                "x-mdn-agents-roles": "worker",
             },
             method="POST",
         )
@@ -113,7 +113,7 @@ data:
             headers={
                 "content-type": "application/json",
                 "x-mdn-agents-subject": "remote-computer-artifact-sidecar",
-                "x-mdn-agents-roles": "operator",
+                "x-mdn-agents-roles": "worker",
             },
             method="POST",
         )

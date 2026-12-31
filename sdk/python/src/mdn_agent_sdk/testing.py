@@ -7,11 +7,13 @@ import re
 import threading
 import urllib.parse
 import uuid
-from typing import Any
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from typing import Any, NoReturn
 
 from .client import ALLOWED_BRIDGE_TOOLS, MdnAgentClient
 from .errors import MdnBridgePolicyError, MdnValidationError
-from .primitives import AgentSpec
+from .primitives import AgentSpec, validate_json_schema
 
 _ALLOWED_BRIDGE_TOOL_SET = frozenset(ALLOWED_BRIDGE_TOOLS)
 _DEFAULT_TENANT_ID = "11111111-1111-4111-8111-111111111111"
@@ -336,6 +338,7 @@ class LocalMockMdnServer:
                     "target_ontology": inp.get("target_ontology"),
                     "origin": "api",
                     "origin_ref": None,
+                    "created_by": subject,
                     "created_at": _now_iso(),
                     "updated_at": _now_iso(),
                 }
@@ -379,6 +382,8 @@ class LocalMockMdnServer:
                     rows = [r for r in rows if r["agent_version_id"] == query["agent_version_id"]]
                 if "origin" in query:
                     rows = [r for r in rows if r["origin"] == query["origin"]]
+                if "created_by" in query:
+                    rows = [r for r in rows if r["created_by"] == query["created_by"]]
                 if "limit" in query:
                     rows = rows[: int(query["limit"])]
                 return self._send_json(handler, 200, rows)
@@ -1261,65 +1266,115 @@ class LocalMockMdnServer:
             return self._send_json(handler, 404, {"error": f"mock route not found: {method} {pathname}"})
 
 
+@dataclass(frozen=True)
+class LocalTool:
+    """
+    Stands in for a server tool during a local test. The handler never runs on MDN Agents.
+    A stand-in for `mcp.call` receives `{"server", "tool", "args"}`.
+    """
+
+    name: str
+    input_schema: dict[str, Any]
+    handler: Callable[[dict[str, Any]], Any]
+
+
+# Tools that the server runs itself. Any other tool name in a rule is an MCP tool.
+BUILT_IN_TOOLS = frozenset(
+    {
+        "agent_cli.exec",
+        "approval.request",
+        "artifact.create",
+        "codex.exec",
+        "complete_task",
+        "file.read",
+        "file.write",
+        "mcp.call",
+        "native.connector.call",
+        "semantic_link.expand",
+        "semantic_object.fetch",
+        "semantic_object.search",
+        "shell.exec",
+        "sql.get_schema",
+        "sql.query",
+    }
+)
+
+
 class AgentTestHarness:
-    """Deterministic local test harness for Python `AgentSpec` definitions."""
+    """
+    Runs the tool calls of an agent against local stand-ins, under the tool list and the tool rules
+    that the definition publishes. The server also applies tenant policy, TaskGrants and MCP server
+    allowlists. Those are outside this harness.
+    """
 
-    def __init__(self, agent: AgentSpec) -> None:
+    def __init__(self, agent: AgentSpec, stand_ins: Sequence[LocalTool] = ()) -> None:
+        for stand_in in stand_ins:
+            if stand_in.name not in agent.tools:
+                raise MdnValidationError(
+                    f"Stand-in '{stand_in.name}' is not a tool of agent '{agent.name}'"
+                )
         self.agent = agent
-        self.context_values: dict[str, Any] = {
-            item.name: item.default_value
-            for item in agent.all_context_items().values()
-            if item.default_value is not None
-        }
-        self._approved: set[str] = set()
         self.invocations: list[dict[str, Any]] = []
+        self._stand_ins = {stand_in.name: stand_in for stand_in in stand_ins}
+        self._approved: set[str] = set()
 
-    def set_context_item(self, name: str, value: Any) -> None:
-        items = self.agent.all_context_items()
-        if name not in items:
-            raise MdnValidationError(f"Context item '{name}' is not declared on '{self.agent.name}'")
-        items[name].validate_value(value)
-        self.context_values[name] = value
-
-    def validate_agent_inputs(self, inputs: dict[str, Any]) -> None:
-        self.agent.validate_inputs(inputs)
-        for item in self.agent.all_context_items().values():
-            if item.required and item.name not in self.context_values:
-                raise MdnValidationError(f"Required context item '{item.name}' is missing")
+    def validate_interaction(self, event_name: str, payload: Any) -> None:
+        """Checks the input of a `user.interaction` event against the declared context type."""
+        contract = self.agent.interaction_contract() or {"events": {}, "context_types": {}}
+        event = contract["events"].get(event_name)
+        schema = contract["context_types"].get(event["context_type"]) if event else None
+        if schema is None:
+            raise MdnValidationError(
+                f"Event '{event_name}' is not declared on agent '{self.agent.name}'"
+            )
+        issues = validate_json_schema(schema, payload, event_name)
+        if issues:
+            raise MdnValidationError(f"Invalid input for event '{event_name}'", issues)
 
     def grant_approval_for(self, name: str) -> None:
+        """Approves later calls of a tool, or of an MCP tool that the agent calls through `mcp.call`."""
         self._approved.add(name)
 
     def invoke_tool(self, tool_name: str, payload: dict[str, Any]) -> dict[str, Any]:
-        blocked = self.agent.normalized_approval_policy().get("blocked_tools", [])
-        if tool_name in blocked:
-            raise MdnBridgePolicyError("tool is blocked by agent approval_policy", tool_name=tool_name)
-        tool_spec = self.agent.tool_specs().get(tool_name)
-        if tool_spec is None:
-            raise MdnBridgePolicyError("tool is not registered on agent", tool_name=tool_name)
-        tool_spec.validate_input(payload)
-        if tool_spec.requires_approval and tool_name not in self._approved:
-            rec = {"name": tool_name, "kind": "tool", "status": "approval_required"}
-            self.invocations.append(rec)
-            return rec
-        out = tool_spec.execute(payload)
-        rec = {"name": tool_name, "kind": "tool", "status": "completed", "output": out}
-        self.invocations.append(rec)
-        return rec
+        mcp_tool = payload.get("tool") if tool_name == "mcp.call" else None
+        names = [tool_name, mcp_tool] if isinstance(mcp_tool, str) else [tool_name]
+        policy = self.agent.published_policy()
 
-    def invoke_effect(self, effect_name: str, payload: dict[str, Any]) -> dict[str, Any]:
-        eff = self.agent.effect_specs().get(effect_name)
-        if eff is None:
-            raise MdnBridgePolicyError("effect is not registered on agent", tool_name=effect_name)
-        eff.validate_input(payload)
-        if eff.requires_approval and effect_name not in self._approved:
-            rec = {"name": effect_name, "kind": "effect", "status": "approval_required"}
-            self.invocations.append(rec)
-            return rec
-        out = eff.handler(**payload) if eff.handler is not None else {"executed": True}
-        rec = {"name": effect_name, "kind": "effect", "status": "completed", "output": out}
-        self.invocations.append(rec)
-        return rec
+        if any(name in policy["blocked_tools"] for name in names):
+            self._deny(tool_name, "tool is blocked by agent approval_policy")
+        if tool_name not in self.agent.tools:
+            self._deny(tool_name, "tool is not listed on agent")
+        allowed = policy.get("allowed_tools")
+        if allowed is not None:
+            # The list narrows `mcp.call` only if it names an MCP tool.
+            narrowed = any(name not in BUILT_IN_TOOLS for name in allowed)
+            if any(name not in allowed for name in (names if narrowed else names[:1])):
+                self._deny(tool_name, "tool is not allowed by agent approval_policy")
+
+        stand_in = self._stand_ins.get(tool_name)
+        if stand_in is None:
+            raise MdnValidationError(f"Tool '{tool_name}' has no stand-in in this harness")
+        issues = validate_json_schema(stand_in.input_schema, payload, f"tool({tool_name}).input")
+        if issues:
+            raise MdnValidationError(f"Invalid input for tool '{tool_name}'", issues)
+
+        gated = {
+            rule if isinstance(rule, str) else rule["tool"] for rule in policy["approval_required"]
+        }
+        # The server selects one approval rule. An MCP tool rule takes precedence.
+        waiting = next((name for name in reversed(names) if name in gated), None)
+        if waiting is not None and waiting not in self._approved:
+            return self._record({"name": tool_name, "status": "approval_required"})
+        output = stand_in.handler(payload)
+        return self._record({"name": tool_name, "status": "completed", "output": output})
+
+    def _deny(self, tool_name: str, reason: str) -> NoReturn:
+        self._record({"name": tool_name, "status": "denied", "reason": reason})
+        raise MdnBridgePolicyError(reason, tool_name=tool_name)
+
+    def _record(self, invocation: dict[str, Any]) -> dict[str, Any]:
+        self.invocations.append(invocation)
+        return invocation
 
     @staticmethod
     def client_for_server(
