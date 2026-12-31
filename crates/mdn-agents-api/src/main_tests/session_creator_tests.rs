@@ -153,6 +153,18 @@ async fn postgres_a_direct_session_is_private_to_the_operator_who_created_it() {
     assert_direct_sessions_are_private(state).await;
 }
 
+/// The Foundry AI FDE proxy creates sessions with a shared token and names no person.
+#[tokio::test]
+async fn a_request_that_names_no_person_creates_a_session_without_a_creator() {
+    let app = test_app().await;
+    let agent = create_agent(&app, json!({})).await;
+    let body = json!({"agent_id": agent["id"], "title": "Shared client"});
+    let shared_client = [("x-mdn-agents-roles", "operator")];
+    let session = created(&app, "/api/sessions", body, &shared_client).await;
+    assert_eq!(session["created_by"], Value::Null);
+    assert!(can_read(&app, &session["id"], BOB).await);
+}
+
 #[tokio::test]
 async fn a_workflow_session_stays_visible_to_every_operator() {
     let app = test_app().await;
@@ -172,7 +184,7 @@ async fn a_workflow_session_stays_visible_to_every_operator() {
 #[tokio::test]
 async fn a_handoff_session_has_the_creator_of_its_source_session() {
     let app = test_app().await;
-    let target = create_agent(&app, json!({})).await;
+    let target = create_agent(&app, json!({"agent_role": "specialist"})).await;
     let rule = json!({
         "target_agent_id": target["id"],
         "intents": ["review"],
@@ -180,17 +192,37 @@ async fn a_handoff_session_has_the_creator_of_its_source_session() {
         "risk_levels": ["low"],
         "approval_required": false
     });
-    let runtime_config = json!({"handoffs": {"allowed_targets": [rule]}});
-    let source = create_agent(&app, json!({"runtime_config": runtime_config})).await;
+    let source = json!({
+        "agent_role": "manager",
+        "runtime_config": {"handoffs": {"allowed_targets": [rule]}}
+    });
+    let source = create_agent(&app, source).await;
     let body = json!({"agent_id": source["id"], "title": "Alice delegates"});
     let session = created(&app, "/api/sessions", body, ALICE).await;
 
     let path = format!(
-        "/api/sessions/{}/agent-handoffs",
+        "/api/sessions/{}",
         session["id"].as_str().expect("session id")
     );
     let body = json!({
+        "specialist_agent_id": target["id"],
+        "task_intake": {"goal": "Review a quote"},
+        "decomposition": {"steps": ["review"]},
+        "specialist_selection": {"selected_agent_id": target["id"]},
+        "risk_classification": "low"
+    });
+    let plan = created(&app, &format!("{path}/manager-plans"), body, ALICE).await;
+    let review = format!(
+        "/api/manager-plans/{}/review",
+        plan["id"].as_str().expect("plan id")
+    );
+    let body = json!({"status": "approved", "review": {"status": "approved"}});
+    created(&app, &review, body, ALICE).await;
+
+    let path = format!("{path}/agent-handoffs");
+    let body = json!({
         "target_agent_id": target["id"],
+        "manager_plan_id": plan["id"],
         "intent": "review",
         "payload": {},
         "schema_version": "handoff.v1",
