@@ -4,7 +4,6 @@ import unittest
 
 from mdn_agent_sdk import (
     AgentSpec,
-    ContextItemSpec,
     LocalMockMdnServer,
     MdnAgentClient,
     MdnAgentError,
@@ -32,29 +31,26 @@ class ClientEndToEndTestCase(unittest.TestCase):
             )
 
             # 1. Agent Registry & Versioning
-            adj = ContextItemSpec(
-                name="adjustment",
-                schema={
-                    "type": "object",
-                    "required": ["amount", "reason"],
-                    "properties": {
-                        "amount": {"type": "number", "exclusiveMinimum": 0},
-                        "reason": {"type": "string", "minLength": 1},
-                    },
-                    "additionalProperties": False,
-                },
-            )
             spec = AgentSpec(
                 name="py-consultation-agent",
                 provider="deepseek",
                 model="deepseek-flash",
                 system_prompt="Governed consultation assistant.",
-                context_items=[adj],
                 tools=["semantic_object.fetch"],
                 session_interaction=SessionInteractionSpec(
                     states=["waiting", "review"],
                     initial_state="waiting",
-                    context_types={"adjustment": adj.schema},
+                    context_types={
+                        "adjustment": {
+                            "type": "object",
+                            "required": ["amount", "reason"],
+                            "properties": {
+                                "amount": {"type": "number", "exclusiveMinimum": 0},
+                                "reason": {"type": "string", "minLength": 1},
+                            },
+                            "additionalProperties": False,
+                        }
+                    },
                     events={
                         "quote.adjust": {
                             "from": ["waiting"],

@@ -118,6 +118,14 @@ jobs:
         with:
           node-version: "22"
       - run: node --test scripts/verify-three-repo-live-gate.test.mjs
+      - name: Check and test the TypeScript SDK
+        working-directory: sdk/typescript
+        run: |
+          npx --yes --package typescript@5.9.3 tsc --noEmit -p tsconfig.json
+          node --test test/*.test.ts
+      - name: Test the Python SDK
+        working-directory: sdk/python
+        run: PYTHONPATH=src python3 -m unittest discover -s tests
       - name: Read Apollo pin for packer tests
         id: apollo
         run: node -e 'console.log("sha=" + require("./release/three-repo-manifest.json").repos.mdnApollo.sha)' >> "$GITHUB_OUTPUT"

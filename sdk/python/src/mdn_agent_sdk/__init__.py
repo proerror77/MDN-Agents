@@ -15,16 +15,11 @@ from .client import ALLOWED_BRIDGE_TOOLS, MdnAgentClient, MdnRuntimeBridgeClient
 from .errors import MdnAgentError, MdnBridgePolicyError, MdnValidationError
 from .primitives import (
     AgentSpec,
-    ContextItemSpec,
-    EffectSpec,
     SessionInteractionSpec,
-    ToolSpec,
-    effect,
-    tool,
     validate_json_schema,
 )
 from .sse import SseFrame, parse_sse_lines
-from .testing import AgentTestHarness, LocalMockMdnServer
+from .testing import AgentTestHarness, LocalMockMdnServer, LocalTool
 
 __all__ = [
     "ALLOWED_BRIDGE_TOOLS",
@@ -33,13 +28,12 @@ __all__ = [
     "AgentSpec",
     "AgentTestHarness",
     "ClaudeAgentSdkAdapter",
-    "ContextItemSpec",
-    "EffectSpec",
     "GoogleAdkAdapter",
     "GovernedApprovalSuspended",
     "GovernedThirdPartyBridgeCore",
     "GovernedToolOutcome",
     "LocalMockMdnServer",
+    "LocalTool",
     "MdnAgentClient",
     "MdnAgentError",
     "MdnBridgePolicyError",
@@ -48,10 +42,7 @@ __all__ = [
     "OpenAiAgentsSdkAdapter",
     "SessionInteractionSpec",
     "SseFrame",
-    "ToolSpec",
-    "effect",
     "parse_sse_lines",
     "sanitize_tool_args",
-    "tool",
     "validate_json_schema",
 ]

@@ -7,22 +7,11 @@ export {
 
 export {
   defineAgent,
-  defineContextItem,
-  defineEffect,
-  defineTool,
   validateJsonSchema,
   type AgentDefinition,
   type ApprovalPolicyConfig,
-  type ContextItemDefinition,
-  type ContextItemSource,
+  type ApprovalRule,
   type DefineAgentOptions,
-  type DefineContextItemOptions,
-  type DefineEffectOptions,
-  type DefineToolOptions,
-  type EffectDefinition,
-  type EffectTargetKind,
-  type ToolDefinition,
-  type ToolExecutionContext,
 } from "./primitives.ts";
 
 export {
@@ -81,6 +70,7 @@ export {
   type HarnessToolInvocation,
   type LocalMockServer,
   type LocalMockServerOptions,
+  type LocalTool,
   type RecordedHttpRequest,
 } from "./testing/index.ts";
 

@@ -7,7 +7,6 @@ import {
   MdnBridgePolicyError,
   MdnValidationError,
   defineAgent,
-  defineTool,
 } from "../src/index.ts";
 
 describe("Error handling, abort signals, drift, and harness server helper", () => {
@@ -16,15 +15,7 @@ describe("Error handling, abort signals, drift, and harness server helper", () =
       name: "edge-case-agent",
       model: "deepseek-flash",
       systemPrompt: "Edge-case testing agent",
-      tools: [
-        defineTool({
-          name: "file.read",
-          description: "Read file",
-          riskLevel: "low",
-          inputSchema: { type: "object", required: ["path"], properties: { path: { type: "string" } } },
-          handler: ({ path }) => ({ path, content: "ok" }),
-        }),
-      ],
+      tools: ["file.read"],
     });
 
     const { server, client, close } = await AgentTestHarness.withLocalServer(agent, {

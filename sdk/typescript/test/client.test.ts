@@ -7,8 +7,6 @@ import {
   MdnValidationError,
   createLocalMockServer,
   defineAgent,
-  defineContextItem,
-  defineTool,
 } from "../src/index.ts";
 
 describe("MdnAgentClient end-to-end against loopback MDN Agents mock server", () => {
@@ -34,39 +32,27 @@ describe("MdnAgentClient end-to-end against loopback MDN Agents mock server", ()
       });
 
       // 1. Agent Registry & Versioning
-      const adjustmentItem = defineContextItem({
-        name: "adjustment",
-        schema: {
-          type: "object",
-          required: ["amount", "reason"],
-          properties: {
-            amount: { type: "number", exclusiveMinimum: 0 },
-            reason: { type: "string", minLength: 1 },
-          },
-          additionalProperties: false,
-        },
-      });
-
       const spec = defineAgent({
         name: "crm-consultation-agent",
         role: "specialist",
         provider: "deepseek",
         model: "deepseek-flash",
         systemPrompt: "Provide governed CRM consultation proposals.",
-        tools: [
-          defineTool({
-            name: "semantic_object.fetch",
-            description: "Fetch semantic object",
-            riskLevel: "low",
-            inputSchema: { type: "object" },
-            handler: () => ({}),
-          }),
-        ],
-        contextItems: [adjustmentItem],
+        tools: ["semantic_object.fetch"],
         sessionInteraction: {
           states: ["waiting", "review"],
           initial_state: "waiting",
-          context_types: { adjustment: adjustmentItem.schema },
+          context_types: {
+            adjustment: {
+              type: "object",
+              required: ["amount", "reason"],
+              properties: {
+                amount: { type: "number", exclusiveMinimum: 0 },
+                reason: { type: "string", minLength: 1 },
+              },
+              additionalProperties: false,
+            },
+          },
           events: {
             "quote.adjust": { from: ["waiting"], to: "review", context_type: "adjustment" },
           },
