@@ -1,19 +1,19 @@
 use super::*;
 
-const ADMIN: &[(&str, &str)] = &[
+pub(super) const ADMIN: &[(&str, &str)] = &[
     ("x-mdn-agents-subject", "admin-1"),
     ("x-mdn-agents-roles", "admin"),
 ];
-const ALICE: &[(&str, &str)] = &[
+pub(super) const ALICE: &[(&str, &str)] = &[
     ("x-mdn-agents-subject", "alice"),
     ("x-mdn-agents-roles", "operator"),
 ];
-const BOB: &[(&str, &str)] = &[
+pub(super) const BOB: &[(&str, &str)] = &[
     ("x-mdn-agents-subject", "bob"),
     ("x-mdn-agents-roles", "operator"),
 ];
 
-async fn send(
+pub(super) async fn send(
     app: &Router,
     method: &str,
     path: &str,
@@ -27,13 +27,18 @@ async fn send(
     .await
 }
 
-async fn created(app: &Router, path: &str, body: Value, headers: &[(&str, &str)]) -> Value {
+pub(super) async fn created(
+    app: &Router,
+    path: &str,
+    body: Value,
+    headers: &[(&str, &str)],
+) -> Value {
     let (status, created) = send(app, "POST", path, body, headers).await;
     assert_eq!(status, StatusCode::OK, "{path}: {created}");
     created
 }
 
-async fn create_agent(app: &Router, overrides: Value) -> Value {
+pub(super) async fn create_agent(app: &Router, overrides: Value) -> Value {
     let mut body = json!({
         "name": format!("Session desk {}", Uuid::new_v4()),
         "provider": "mock",
@@ -281,7 +286,7 @@ async fn a_handoff_session_has_the_creator_of_its_source_session() {
     assert!(!can_read(&app, specialist, BOB).await);
 }
 
-async fn team_for_alice(app: &Router) -> (String, Value) {
+pub(super) async fn team_for_alice(app: &Router) -> (String, Value) {
     let slug = || format!("session-creator-{}", Uuid::new_v4());
     let body = json!({"name": "Session Org", "slug": slug()});
     let organization = created(app, "/api/organizations", body, ADMIN).await;
@@ -500,7 +505,7 @@ async fn a_semantic_link_checks_the_session_at_either_end() {
 
 // Axum exposes no route iterator. Exercise every literal handler route with GET,
 // including routes added after this test. POST-only routes return 405.
-fn handler_paths() -> std::collections::BTreeSet<String> {
+pub(super) fn handler_paths() -> std::collections::BTreeSet<String> {
     let mut paths = std::collections::BTreeSet::new();
     let handlers = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/handlers");
     for entry in fs::read_dir(handlers).unwrap() {

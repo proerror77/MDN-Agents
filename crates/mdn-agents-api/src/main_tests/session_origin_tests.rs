@@ -558,6 +558,18 @@ async fn assert_session_origin_upgrade(
     verify_migrations_applied(&restarted, TenantRuntimeMode::SingleRuntimeTenant).await?;
     run_migrations(&restarted).await?;
     assert_eq!(ledger(restarted.clone()).await?, applied);
+    let unkeyed: bool = sqlx::query_scalar(
+        "SELECT idempotency_key IS NULL AND idempotency_subject IS NULL AND idempotency_digest IS NULL
+         FROM workflow_runs WHERE tenant_id = $1 AND primary_session_id = $2",
+    )
+    .bind(tenant)
+    .bind(legacy)
+    .fetch_one(&restarted)
+    .await?;
+    assert!(
+        unkeyed,
+        "upgrading must leave existing workflow runs unkeyed"
+    );
     for (id, kind, reference, mode) in [
         (
             legacy,
