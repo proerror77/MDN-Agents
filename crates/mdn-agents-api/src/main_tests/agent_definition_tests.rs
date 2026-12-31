@@ -286,6 +286,55 @@ async fn a_definition_may_name_tools_of_the_mcp_servers_that_the_agent_can_use()
     );
 }
 
+/// An agent without a team reaches MCP tools through the static gateway. The gateway has no tool
+/// list, so the server cannot tell which names in a rule are wrong.
+#[tokio::test]
+async fn a_rule_may_name_any_tool_when_the_agent_uses_the_static_mcp_gateway() {
+    let mut state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    state.mcp_gateway_config = Some(McpGatewayConfig {
+        endpoint: "http://mcp.test".to_string(),
+        timeout_seconds: 5,
+        allowed_servers: vec!["crm".to_string()],
+    });
+    let app = build_router(state);
+    let (team_id, server_id) = team_mcp_server(&app, json!(["query_ontology"])).await;
+    let definition = |overrides: Value| {
+        let mut body = json!({
+            "name": "CRM reader",
+            "provider": "mock",
+            "model": "mock-1",
+            "tools": ["mcp.call"],
+            "tool_policy": {"blocked_tools": ["apply_ontology_action"]}
+        });
+        for (key, value) in overrides.as_object().expect("overrides object") {
+            body[key] = value.clone();
+        }
+        body
+    };
+
+    let (status, body) = create_agent(&app, definition(json!({}))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // The runtime does not read the names of MCP tools in `tools`.
+    let unknown_tool = json!({"tools": ["mcp.call", "lookup_order"]});
+    let (status, body) = create_agent(&app, definition(unknown_tool)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(unused(&body), entries(&[("tools", "lookup_order")]));
+
+    // These agents do not use the static gateway.
+    for overrides in [
+        json!({"team_id": team_id}),
+        json!({"mcp_server_ids": [server_id]}),
+    ] {
+        let (status, body) = create_agent(&app, definition(overrides)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(
+            unused(&body),
+            entries(&[("tool_policy.blocked_tools", "apply_ontology_action")])
+        );
+    }
+}
+
 #[tokio::test]
 async fn labels_written_by_the_server_are_accepted_only_unchanged() {
     let state = test_state_with_worker(Arc::new(InlineExecutionWorker));

@@ -4314,7 +4314,12 @@ async fn live_replay_denies_an_mcp_tool_that_the_agent_policy_blocks() {
         let _ = axum::serve(listener, router).await;
     });
 
-    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    let mut state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    state.mcp_gateway_config = Some(McpGatewayConfig {
+        endpoint: "http://mcp.test".to_string(),
+        timeout_seconds: 5,
+        allowed_servers: vec!["crm".to_string()],
+    });
     state
         .create_provider(CreateProviderRecord {
             provider_type: "openai_compatible".to_string(),
