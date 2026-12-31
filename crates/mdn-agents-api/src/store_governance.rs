@@ -1858,7 +1858,7 @@ impl AppState {
                 .await?;
         }
         let role = membership_role_from_str(&input.role)?;
-        if role == Role::ReadonlyWake {
+        if matches!(role, Role::ReadonlyWake | Role::RunStarter) {
             return Err(AppError::bad_request(
                 "service memberships cannot be invited",
             ));
@@ -3407,6 +3407,7 @@ fn membership_role_from_str(role: &str) -> Result<Role, AppError> {
         "approver" => Ok(Role::Approver),
         "viewer" => Ok(Role::Viewer),
         "readonly_wake" => Ok(Role::ReadonlyWake),
+        "run_starter" => Ok(Role::RunStarter),
         other => Err(AppError::bad_request(format!(
             "unsupported membership role value: {other}"
         ))),
@@ -3421,5 +3422,6 @@ fn membership_role_name(role: Role) -> &'static str {
         Role::Approver => "approver",
         Role::Viewer => "viewer",
         Role::ReadonlyWake => "readonly_wake",
+        Role::RunStarter => "run_starter",
     }
 }

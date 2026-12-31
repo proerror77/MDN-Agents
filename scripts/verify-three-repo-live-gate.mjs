@@ -1204,13 +1204,19 @@ async function main() {
     assert.equal(wfDefRes.status, 200, `create workflow def failed: ${wfDefRes.raw}`);
     const wfDefId = wfDefRes.json.id;
 
-    const wfRunRes = await apiReq(
-      "POST",
-      "/api/workflow-runs",
-      { workflow_definition_id: wfDefId },
-      { subject: "requester-alice", roles: "operator" },
+    const startOptions = {
+      subject: "requester-alice", roles: "operator",
+      headers: { "Idempotency-Key": randomUUID() },
+    };
+    const startRun = () => apiReq(
+      "POST", "/api/workflow-runs", { workflow_definition_id: wfDefId }, startOptions,
     );
+    const wfRunRes = await startRun();
     assert.equal(wfRunRes.status, 200, `create workflow run failed: ${wfRunRes.raw}`);
+    const retry = await startRun();
+    assert.equal(retry.status, 200, 'retry workflow start');
+    assert.ok(wfRunRes.json.id);
+    assert.equal(retry.json.id, wfRunRes.json.id, 'retry must return the original workflow run');
     const sessionId = wfRunRes.json.primary_session_id;
     assert.ok(sessionId, "Expected primary_session_id on workflow run");
 

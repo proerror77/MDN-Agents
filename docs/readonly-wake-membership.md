@@ -22,3 +22,5 @@ credentials and remove the subject bindings from both roles. Remove the
 dedicated memberships by their exact IDs and confirm removal before launching
 a binary without this role. Older binaries reject the unknown membership
 value when loading roles. Never replace it with an operator or administrator.
+
+For new workflow runs, use a separate [run starter membership](run-starter-membership.md).

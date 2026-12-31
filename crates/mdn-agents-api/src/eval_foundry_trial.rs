@@ -431,7 +431,7 @@ pub(crate) struct VerifiedFoundryTrialReceipt {
     pub(crate) canonical_receipt: Value,
     // MCP response metadata is not part of the signed receipt.
     #[serde(skip)]
-    readback_classification: Option<Classification>,
+    pub(crate) readback_classification: Option<Classification>,
 }
 
 #[derive(Debug, Clone)]
@@ -502,42 +502,143 @@ pub(crate) const EVAL_LABEL_FORMAT: &str = "Use PUBLIC, INTERNAL, CONFIDENTIAL o
 fn join_source_labels<'a>(
     mut label: Option<Classification>,
     sources: impl IntoIterator<Item = &'a Value>,
+    expected: Option<&'a Value>,
 ) -> Result<Option<Classification>, &'static str> {
-    for source in sources {
+    let fields = sources
+        .into_iter()
+        .map(|s| (s, false))
+        .chain(expected.map(|s| (s, true)));
+    for (source, is_answer) in fields {
         for key in ["data_classification", "classification"] {
             let value = &source[key];
-            if present(value) {
-                let next = Classification::from_eval_input(value).ok_or(key)?;
-                label = Some(match label {
-                    Some(existing) => existing.join(next).ok_or(key)?,
-                    None => next,
-                });
+            if !present(value) {
+                continue;
             }
+            let Some(next) = Classification::from_eval_input(value) else {
+                // A classifier can return an ordinary category as its answer.
+                if is_answer && key == "classification" && value.get("sensitivity").is_none() {
+                    continue;
+                }
+                return Err(key);
+            };
+            label = Some(match label {
+                Some(existing) => existing.join(next).ok_or(key)?,
+                None => next,
+            });
         }
     }
     Ok(label)
 }
 
+/// A replay candidate receives the input but never the expected answer.
+pub(crate) fn candidate_clearance_context(
+    case: &EvalCase,
+    target_ref: &Value,
+) -> Option<FoundryClearanceContext> {
+    resolve_foundry_clearance_context(case, target_ref, SourceScope::Candidate, &[], None)
+}
+
+/// Judges receive the expected answer. Proposal feedback can quote it.
 /// None means ordinary case data. A malformed source is a refusal, never a fallback.
 pub(crate) fn detect_foundry_clearance_context(
     case: &EvalCase,
     target_ref: &Value,
     execution_mode: EvalExecutionMode,
 ) -> Option<FoundryClearanceContext> {
-    resolve_foundry_clearance_context(case, target_ref, execution_mode, &[], None)
+    resolve_foundry_clearance_context(
+        case,
+        target_ref,
+        SourceScope::Eval(execution_mode),
+        &[],
+        None,
+    )
+}
+
+enum SourceScope {
+    Candidate,
+    Eval(EvalExecutionMode),
+    Fleet(Uuid),
+}
+
+/// Fleet runs the case on the workflow server. Its presence alone must not
+/// turn an ordinary case category into a classification.
+pub(crate) fn fleet_case_source(
+    case: &EvalCase,
+    server_id: Uuid,
+) -> Result<(Option<Classification>, BTreeSet<String>), &'static str> {
+    use FoundryClearanceContext::{ConflictingServers, Invalid, Source};
+    match resolve_foundry_clearance_context(
+        case,
+        &Value::Null,
+        SourceScope::Fleet(server_id),
+        &[],
+        None,
+    ) {
+        Some(Source {
+            mcp_server_id,
+            classification,
+            target_types,
+            ..
+        }) if mcp_server_id == server_id => Ok((classification, target_types)),
+        Some(Invalid(field) | ConflictingServers(field)) => Err(field),
+        _ => Err("mcp_server_id"),
+    }
+}
+
+/// Include both responses that carry trial output. An absent label never
+/// cancels a known restriction. Judges and Fleet accept the same type fields.
+pub(crate) fn join_trial_sources<'a>(
+    mut classification: Option<Classification>,
+    response_labels: &[Option<&Classification>],
+    sources: impl IntoIterator<Item = &'a Value>,
+) -> Result<(Option<Classification>, BTreeSet<String>), &'static str> {
+    for &label in response_labels.iter().flatten() {
+        classification = Some(match classification {
+            None => label.clone(),
+            Some(current) => current.join(label.clone()).ok_or("classification")?,
+        });
+    }
+    let mut target_types = BTreeSet::new();
+    for source in sources {
+        for (field, value) in [
+            ("target_type", &source["target_type"]),
+            ("targetType", &source["targetType"]),
+            ("object.type", &source["object"]["type"]),
+            ("targetObject.type", &source["targetObject"]["type"]),
+        ] {
+            if !present(value) {
+                continue;
+            }
+            let Some(name) = value.as_str() else {
+                return Err(field);
+            };
+            target_types.insert(name.trim().to_owned());
+        }
+    }
+    Ok((classification, target_types))
 }
 
 fn resolve_foundry_clearance_context(
     case: &EvalCase,
     target_ref: &Value,
-    execution_mode: EvalExecutionMode,
+    scope: SourceScope,
     response_labels: &[Option<&Classification>],
     result_item: Option<&Value>,
 ) -> Option<FoundryClearanceContext> {
     use FoundryClearanceContext::{Invalid, MissingServer, Source};
+    let (trial, fleet_server, expected) = match scope {
+        SourceScope::Candidate => (false, None, None),
+        SourceScope::Eval(mode) => (
+            mode == EvalExecutionMode::FoundryTrial,
+            None,
+            case.expected.as_ref(),
+        ),
+        SourceScope::Fleet(id) => (false, Some(id), case.expected.as_ref()),
+    };
     let sources = [&case.input, &case.grading_policy, target_ref];
+    let all_sources = || sources.into_iter().chain(expected);
     let mut server = None;
-    for source in sources {
+    for source in all_sources() {
         for key in ["mcp_server_id", "foundry_mcp_server_id", "mcpServerId"] {
             let value = &source[key];
             if !present(value) {
@@ -552,10 +653,9 @@ fn resolve_foundry_clearance_context(
         }
     }
 
-    let trial = execution_mode == EvalExecutionMode::FoundryTrial;
     let marked = trial
         || server.is_some()
-        || sources.iter().any(|s| {
+        || all_sources().any(|s| {
             present(&s["data_classification"])
                 || s["classification"].get("sensitivity").is_some()
                 || s["foundry_data"] == true
@@ -575,42 +675,26 @@ fn resolve_foundry_clearance_context(
             case.grading_policy["kind"].as_str(),
             Some("foundry_eval_function" | "ontology_edits" | "foundry_trial_fixture")
         );
-    if !marked {
+    let classification = if marked {
+        match join_source_labels(None, sources, expected) {
+            Ok(label) => label,
+            Err(field) => return Some(Invalid(field)),
+        }
+    } else if fleet_server.is_some() {
+        // Fleet still tries the object, even when the case has no Foundry markers.
+        None
+    } else {
         return None;
-    }
-    let mut classification = match join_source_labels(None, sources) {
-        Ok(label) => label,
+    };
+    let (classification, target_types) = match join_trial_sources(
+        classification,
+        response_labels,
+        all_sources().chain(result_item),
+    ) {
+        Ok(joined) => joined,
         Err(field) => return Some(Invalid(field)),
     };
-    // A workflow judge reads verified results from both the step and its receipt.
-    // Missing labels do not erase restrictions supplied by the other sources.
-    for &label in response_labels.iter().flatten() {
-        classification = match classification {
-            None => Some(label.clone()),
-            Some(current) => match current.join(label.clone()) {
-                Some(joined) => Some(joined),
-                None => return Some(Invalid("classification")),
-            },
-        };
-    }
-    let mut target_types = BTreeSet::new();
-    for source in sources.into_iter().chain(result_item) {
-        for (field, value) in [
-            ("target_type", &source["target_type"]),
-            ("targetType", &source["targetType"]),
-            ("object.type", &source["object"]["type"]),
-            ("targetObject.type", &source["targetObject"]["type"]),
-        ] {
-            if !present(value) {
-                continue;
-            }
-            let Some(name) = value.as_str() else {
-                return Some(Invalid(field));
-            };
-            target_types.insert(name.trim().to_owned());
-        }
-    }
-    let Some(mcp_server_id) = server else {
+    let Some(mcp_server_id) = server.or(fleet_server) else {
         return Some(MissingServer);
     };
     let trigger_reason = if trial {
@@ -3672,7 +3756,7 @@ pub(crate) async fn execute_foundry_trial_batch(
             let clearance_ctx = resolve_foundry_clearance_context(
                 case,
                 target_ref,
-                EvalExecutionMode::FoundryTrial,
+                SourceScope::Eval(EvalExecutionMode::FoundryTrial),
                 &[
                     step_resp.classification.as_ref(),
                     verified.readback_classification.as_ref(),
@@ -4597,7 +4681,7 @@ async fn execute_standalone_foundry_function_cases(
                         let clearance_ctx = resolve_foundry_clearance_context(
                             case,
                             target_ref,
-                            EvalExecutionMode::FoundryTrial,
+                            SourceScope::Eval(EvalExecutionMode::FoundryTrial),
                             &[resp.classification.as_ref()],
                             None,
                         );
@@ -5414,7 +5498,7 @@ pub(crate) fn record_foundry_case_source(
     item: &Value,
     fallback_type: Option<&str>,
 ) -> Result<(), AppError> {
-    let label = join_source_labels(batch_label.cloned(), [item]).map_err(|field| {
+    let label = join_source_labels(batch_label.cloned(), [item], None).map_err(|field| {
         AppError::bad_gateway(format!("invalid Foundry case {field}. {EVAL_LABEL_FORMAT}"))
     })?;
     input["mcp_server_id"] = json!(server);

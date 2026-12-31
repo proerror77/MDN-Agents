@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use axum::{
     Json, Router,
-    extract::{Path, Query, State},
+    extract::{FromRequest, Path, Query, Request, State},
     http::HeaderMap,
     routing::{get, patch, post},
 };
@@ -10,6 +10,7 @@ use chrono::Utc;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use crate::store_workflows::WorkflowStartKey;
 use crate::{
     AgentInboxSnapshot, AppError, AppState, AuthorizationRequest, CancelWorkflowRun,
     ClaimWorkflowStepRun, ClaimWorkflowStepRunResponse, CreateSession, CreateTaskGrant,
@@ -1009,30 +1010,197 @@ async fn cancel_workflow_run(
     Ok(Json(updated))
 }
 
+pub(crate) fn workflow_start_key(
+    headers: &HeaderMap,
+    principal: &Principal,
+    input: &CreateWorkflowRun,
+) -> Result<Option<WorkflowStartKey>, AppError> {
+    use sha2::{Digest, Sha256};
+    let mut values = headers.get_all("idempotency-key").iter();
+    let Some(value) = values.next() else {
+        if principal.roles.contains(&Role::RunStarter) {
+            return Err(AppError::bad_request(
+                "run_starter requires Idempotency-Key",
+            ));
+        }
+        return Ok(None);
+    };
+    if values.next().is_some()
+        || !(1..=200).contains(&value.len())
+        || !value.as_bytes().iter().all(u8::is_ascii_graphic)
+    {
+        return Err(AppError::bad_request(
+            "supply one Idempotency-Key with 1 to 200 visible ASCII characters",
+        ));
+    }
+    // Value maps are sorted. Keep the parsed integers intact and let future
+    // optional fields default to null without changing an existing key.
+    let mut request = serde_json::to_value(input)?;
+    if let Value::Object(fields) = &mut request {
+        fields.retain(|_, value| !value.is_null());
+    }
+    let canonical = serde_json::to_vec(&request)?;
+    Ok(Some(WorkflowStartKey {
+        subject: principal.subject_id.clone(),
+        key: value
+            .to_str()
+            .map_err(|_| AppError::bad_request("invalid Idempotency-Key"))?
+            .to_owned(),
+        digest: format!("{:x}", Sha256::digest(canonical)),
+    }))
+}
+
+async fn fail_workflow_initialization(
+    state: &AppState,
+    run: &WorkflowRun,
+    reason: &str,
+) -> Result<(WorkflowRun, bool), AppError> {
+    let (ended, changed) = match state
+        .finish_workflow_initialization(run, Err(reason))
+        .await?
+    {
+        Some(failed) => (failed, true),
+        None => (state.get_workflow_run(run.id).await?, false),
+    };
+    // Only failed starts own this cleanup. A cancelled run can still have
+    // a leased step even when the run itself has no start time.
+    if ended.status == "failed" && ended.started_at.is_none() {
+        state
+            .close_active_task_grants_for_workflow_run(ended.id, "cancelled")
+            .await?;
+        set_managed_session_status(
+            state,
+            ended.primary_session_id,
+            SessionStatus::Failed,
+            "workflow run initialization failed",
+        )
+        .await?;
+    }
+    Ok((ended, changed))
+}
+
+async fn authorize_start_agent(
+    state: &AppState,
+    principal: &Principal,
+    id: Uuid,
+) -> Result<(), AppError> {
+    let request = AuthorizationRequest {
+        tenant_id: state.current_tenant_id(),
+        permission: if principal.roles.contains(&Role::RunStarter) {
+            Permission::StartWorkflowRun
+        } else {
+            Permission::AgentsRead
+        },
+        resource_type: "agent".into(),
+        resource_id: Some(id),
+    };
+    state.authorizer.authorize(principal, &request).await?;
+    crate::enforce_resource_scope(state, principal, &request).await
+}
+
+async fn replay_workflow_start(
+    state: &AppState,
+    principal: &Principal,
+    key: Option<&WorkflowStartKey>,
+) -> Result<Option<Json<WorkflowRun>>, AppError> {
+    let Some(key) = key else {
+        return Ok(None);
+    };
+    let Some((mut run, digest)) = state.workflow_run_for_key(key).await? else {
+        return Ok(None);
+    };
+    // The definition can now point to another agent. A replay reads the
+    // original run and may also finish its cleanup.
+    let session = state.get_session(run.primary_session_id).await?;
+    authorize_start_agent(state, principal, session.agent_id).await?;
+    if digest != key.digest {
+        return Err(AppError::conflict(
+            "Idempotency-Key already used with a different workflow request",
+        )
+        .with_error_code("idempotency_key_reused"));
+    }
+    let stale =
+        run.status == "initializing" && run.created_at < Utc::now() - chrono::Duration::minutes(5);
+    let interrupted = run.started_at.is_none() && run.status == "failed";
+    if stale || interrupted {
+        (run, _) =
+            fail_workflow_initialization(state, &run, "workflow initialization timed out").await?;
+    }
+    Ok(Some(Json(run)))
+}
+
+pub(crate) async fn start_granted_workflow_run(
+    state: &AppState,
+    run: &WorkflowRun,
+    definition: &WorkflowDefinition,
+    session: &crate::Session,
+    root_grant: &crate::TaskGrant,
+) -> Result<WorkflowRun, AppError> {
+    let linked_run = state
+        .update_workflow_run_root_task_grant(run.id, root_grant.id)
+        .await?;
+    if linked_run.status != "initializing" {
+        return Err(AppError::conflict(
+            "workflow initialization has already ended",
+        ));
+    }
+    materialize_workflow_graph_start_steps(state, definition, &linked_run, session, root_grant)
+        .await
+}
+
 async fn create_workflow_run(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(input): Json<CreateWorkflowRun>,
+    request: Request,
+) -> axum::response::Result<Json<WorkflowRun>> {
+    let principal = crate::workflow_start_principal(&state, &headers).await?;
+    let input = if principal.roles.contains(&Role::RunStarter) {
+        // Inspect the original keys, including unknown fields and explicit nulls.
+        let Json(raw) = Json::<Value>::from_request(request, &state).await?;
+        let fields = raw
+            .as_object()
+            .ok_or_else(|| AppError::bad_request("run_starter requires a JSON object"))?;
+        if let Some(field) = fields.keys().find(|key| {
+            !matches!(
+                key.as_str(),
+                "workflow_definition_id" | "title" | "input_payload"
+            )
+        }) {
+            return Err(AppError::bad_request(format!("run_starter cannot set {field}")).into());
+        }
+        serde_json::from_value(raw).map_err(|e| AppError::bad_request(e.to_string()))?
+    } else {
+        Json::<CreateWorkflowRun>::from_request(request, &state)
+            .await?
+            .0
+    };
+    Ok(start_workflow_run(state, headers, principal, input).await?)
+}
+
+async fn start_workflow_run(
+    state: AppState,
+    headers: HeaderMap,
+    principal: Principal,
+    input: CreateWorkflowRun,
 ) -> Result<Json<WorkflowRun>, AppError> {
-    authorize_request(
-        &state,
-        &headers,
-        Permission::SessionsWrite,
-        "workflow_runs",
-        None,
-    )
-    .await?;
     let definition = state
-        .get_workflow_definition(input.workflow_definition_id)
+        .workflow_definition_for_start(
+            input.workflow_definition_id,
+            headers.contains_key("idempotency-key"),
+        )
         .await?;
-    authorize_request(
-        &state,
-        &headers,
-        Permission::AgentsRead,
-        "agent",
-        Some(definition.default_agent_id),
-    )
-    .await?;
+    let starter = principal.roles.contains(&Role::RunStarter);
+    authorize_start_agent(&state, &principal, definition.default_agent_id).await?;
+    let key = workflow_start_key(&headers, &principal, &input)?;
+    if let Some(existing) = replay_workflow_start(&state, &principal, key.as_ref()).await? {
+        return Ok(existing);
+    }
+    if definition.archived_at.is_some() {
+        return Err(AppError::not_found("workflow definition not found"));
+    }
+    if starter && definition.trigger_type != "api" {
+        return Err(AppError::forbidden("run_starter requires an api trigger"));
+    }
     if definition.release_state != "released" {
         return Err(AppError::bad_request(
             "workflow run requires a released workflow definition",
@@ -1110,101 +1278,108 @@ async fn create_workflow_run(
     }
     let now = Utc::now();
     let run = match state
-        .create_workflow_run(WorkflowRun {
-            id: Uuid::new_v4(),
-            workflow_definition_id: definition.id,
-            pack_installation_id: definition.pack_installation_id,
-            source_event_id: input.source_event_id,
-            source_work_item_id: input.source_work_item_id,
-            source_schedule_id: input.source_schedule_id,
-            status: "initializing".to_string(),
-            primary_session_id: session.id,
-            root_task_grant_id: None,
-            input_payload: input.input_payload,
-            input_digest,
-            execution_strategy,
-            runtime_adapter,
-            runtime_mode,
-            delegation_status,
-            external_run_ref,
-            runtime_event_cursor,
-            runtime_envelope,
-            started_at: None,
-            completed_at: None,
-            audit_trace_id: None,
-            created_at: now,
-            updated_at: now,
-        })
+        .insert_workflow_run(
+            WorkflowRun {
+                id: Uuid::new_v4(),
+                workflow_definition_id: definition.id,
+                pack_installation_id: definition.pack_installation_id,
+                source_event_id: input.source_event_id,
+                source_work_item_id: input.source_work_item_id,
+                source_schedule_id: input.source_schedule_id,
+                status: "initializing".to_string(),
+                primary_session_id: session.id,
+                root_task_grant_id: None,
+                input_payload: input.input_payload,
+                input_digest,
+                execution_strategy,
+                runtime_adapter,
+                runtime_mode,
+                delegation_status,
+                external_run_ref,
+                runtime_event_cursor,
+                runtime_envelope,
+                started_at: None,
+                completed_at: None,
+                audit_trace_id: None,
+                created_at: now,
+                updated_at: now,
+            },
+            key.as_ref(),
+        )
         .await
     {
-        Ok(run) => run,
-        Err(error) => {
-            let _ = set_managed_session_status(
+        Ok(Some(run)) => run,
+        result => {
+            let closed = set_managed_session_status(
                 &state,
                 session.id,
                 SessionStatus::Failed,
                 "workflow run persistence failed",
             )
             .await;
-            return Err(error);
+            let _ = result?;
+            closed?;
+            return replay_workflow_start(&state, &principal, key.as_ref())
+                .await?
+                .ok_or_else(|| AppError::internal("workflow start winner is missing"));
         }
     };
-    let initialized = async {
-        let root_grant =
-            issue_root_task_grant_for_workflow_run(&state, &run, &definition, &session).await?;
-        let linked_run = state
-            .update_workflow_run_root_task_grant(run.id, root_grant.id)
-            .await?;
-        materialize_workflow_graph_start_steps(
-            &state,
-            &definition,
-            &linked_run,
-            &session,
-            &root_grant,
-        )
-        .await
-    }
-    .await;
+    let grant = issue_root_task_grant_for_workflow_run(&state, &run, &definition, &session).await;
+    let issued_root = grant.as_ref().ok().map(|grant| grant.id);
+    let initialized = match grant {
+        Ok(root) => start_granted_workflow_run(&state, &run, &definition, &session, &root).await,
+        Err(error) => Err(error),
+    };
+    finish_workflow_start(&state, &run, issued_root, initialized).await
+}
+
+pub(crate) async fn finish_workflow_start(
+    state: &AppState,
+    run: &WorkflowRun,
+    issued_root: Option<Uuid>,
+    initialized: Result<WorkflowRun, AppError>,
+) -> Result<Json<WorkflowRun>, AppError> {
     let run = match initialized {
         Ok(run) => run,
         Err(error) => {
-            let failed_at = Utc::now();
-            let _ = state
-                .update_workflow_run_status(run.id, "failed".to_string(), None, Some(failed_at))
-                .await;
-            let _ = state
-                .close_active_task_grants_for_workflow_run(run.id, "cancelled")
-                .await;
-            let _ = set_managed_session_status(
-                &state,
-                session.id,
-                SessionStatus::Failed,
-                "workflow run initialization failed",
-            )
-            .await;
-            let _ = state
-                .append_audit_log(new_audit_log(
-                    Some(session.id),
-                    "system",
-                    Some(run.id),
-                    "workflow_run.initialization_failed",
-                    "workflow_run",
-                    Some(run.id),
-                    json!({
-                        "workflow_definition_id": definition.id,
-                        "primary_session_id": session.id,
-                        "error": error.message
-                    }),
-                ))
-                .await;
-            return Err(error);
+            let (stored, changed) =
+                fail_workflow_initialization(state, run, &error.message).await?;
+            if changed {
+                return Err(error);
+            }
+            // The operator owns cancellation. Only retire the root we issued
+            // and its initial graph grants. A replay never takes this path.
+            if matches!(stored.status.as_str(), "cancelled" | "canceled")
+                && let Some(root) = issued_root
+            {
+                for grant in state.list_task_grants_for_workflow_run(stored.id).await? {
+                    if grant.status == "active"
+                        && (grant.id == root
+                            || (grant.parent_grant_id == Some(root)
+                                && grant.workflow_step_run_id.is_some()
+                                && grant.source_handoff_id.is_none()
+                                && grant.issuer_subject == "system"))
+                    {
+                        state
+                            .update_task_grant_status(grant.id, "cancelled")
+                            .await?;
+                    }
+                }
+            }
+            if matches!(stored.status.as_str(), "failed" | "cancelled" | "canceled") {
+                return Err(AppError::conflict(
+                    "workflow initialization has already ended",
+                ));
+            }
+            // A step advanced the run, or the final commit lost its response.
+            stored
         }
     };
     state
         .append_event(
             "system",
             Some(run.id),
-            session.id,
+            run.primary_session_id,
             "workflow.run.created",
             json!({
                 "workflow_run_id": run.id,
@@ -1223,7 +1398,7 @@ async fn create_workflow_run(
         .await?;
     state
         .append_audit_log(new_audit_log(
-            Some(session.id),
+            Some(run.primary_session_id),
             "system",
             Some(run.id),
             "workflow_run.created",
