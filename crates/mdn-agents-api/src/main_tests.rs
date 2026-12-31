@@ -37289,7 +37289,7 @@ async fn high_risk_tools_fail_closed_on_stale_or_untrusted_semantic_context() {
     .await;
     let session: Session = request_json(
         app.clone(),
-        json_request_with_headers(
+        json_request(
             "POST",
             "/api/sessions",
             json!({
@@ -37297,10 +37297,6 @@ async fn high_risk_tools_fail_closed_on_stale_or_untrusted_semantic_context() {
                 "title": "semantic context gate",
                 "message": "Run a high-risk command only if context is trusted."
             }),
-            &[
-                ("x-mdn-agents-subject", "admin-1"),
-                ("x-mdn-agents-roles", "admin"),
-            ],
         ),
     )
     .await;
