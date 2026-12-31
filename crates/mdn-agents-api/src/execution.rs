@@ -7740,6 +7740,44 @@ mod tests {
 
     static ENV_VAR_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+    async fn check_session_end_unknown_started(pg: bool) {
+        let (state, _, job, lease, _) =
+            crate::tests::session_end_tests::assigned_worker_in(pg, true).await;
+        crate::set_managed_session_status(
+            &state,
+            job.session_id,
+            crate::SessionStatus::Terminated,
+            "interrupt",
+        )
+        .await
+        .unwrap();
+        let settled = record_execution_outcome_unknown_started(
+            &state,
+            &job,
+            "worker",
+            AppError::internal("lost outcome"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(settled.status, crate::ExecutionJobStatus::OutcomeUnknown);
+        let leases = state.list_remote_computer_leases().await.unwrap();
+        assert_eq!(
+            leases.iter().find(|l| l.id == lease.id).unwrap().status,
+            "released"
+        );
+    }
+
+    #[tokio::test]
+    async fn session_end_releases_the_lease_after_unknown_started() {
+        Box::pin(check_session_end_unknown_started(false)).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+    async fn postgres_session_end_releases_the_lease_after_unknown_started() {
+        Box::pin(check_session_end_unknown_started(true)).await;
+    }
+
     #[test]
     fn remote_codex_output_splits_jsonl_from_final_message() {
         let output = split_remote_codex_output(&format!(

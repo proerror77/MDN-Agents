@@ -820,7 +820,7 @@ async fn assigned_worker(
     assigned_worker_in(false, executing).await
 }
 
-async fn assigned_worker_in(
+pub(crate) async fn assigned_worker_in(
     pg: bool,
     executing: bool,
 ) -> (
@@ -835,7 +835,7 @@ async fn assigned_worker_in(
     let job = enqueue(&state, &app, id).await;
     let job = state.execution_queue.start(job.id, "worker").await.unwrap();
     let computer: RemoteComputer = request_json(app.clone(),post("/api/remote-computers",
-        json!({"name":"worker-on-session-end","profile":"workspace-write","pod_name":"test-end"}))).await;
+        json!({"name":"worker-on-session-end","profile":"workspace-write","pod_name":format!("test-end-{id}")}))).await;
     let lease: RemoteComputerLease = request_json(
         app.clone(),
         post(
@@ -1859,6 +1859,135 @@ async fn check_recovered_cancellation(pg: bool, recover: bool) {
     );
 }
 
+async fn run_canceling_worker(app: &Router, id: Uuid, worker: &str) {
+    let job: execution_queue::ExecutionJob = request_json(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri(format!("/api/execution-jobs/{id}/run"))
+            .header("x-mdn-agents-worker-id", worker)
+            .header("x-mdn-agents-subject", "worker")
+            .header("x-mdn-agents-roles", "worker")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(job.status, ExecutionJobStatus::Canceled);
+}
+
+async fn hold_session_events(
+    state: &AppState,
+    session_id: Uuid,
+) -> (
+    &sqlx::PgPool,
+    sqlx::Transaction<'static, sqlx::Postgres>,
+    i32,
+) {
+    let StoreBackend::Postgres(pool) = &state.store else {
+        unreachable!()
+    };
+    let mut tx = pool.begin().await.unwrap();
+    let pid = sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid() FROM pg_advisory_xact_lock(hashtextextended($1::uuid::text || ':' || $2::uuid::text, 0))")
+        .bind(state.current_tenant_id()).bind(session_id).fetch_one(&mut *tx).await.unwrap();
+    (pool, tx, pid)
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_run_canceled_after_step_save_skips_compensation() {
+    let cleanup = json!({"key":"cleanup","type":"rollback_adapter","on_failure_of":["child"],
+        "adapter":{"kind":"internal_compensation"}});
+    let (state, _, run, _) = child_workflow(true, Some(cleanup)).await;
+    let step = claimed_step(&state, &run).await;
+    let id = step.session_id.unwrap();
+    let job = state
+        .enqueue_session_loop_job(id, None, "user.message")
+        .await
+        .unwrap();
+    let turn = state.start_session_loop_job(job.id, "claim").await.unwrap();
+    commit_end(&state, id).await;
+    let session = state.get_session(id).await.unwrap();
+    let job = state
+        .complete_session_loop_job(turn.id, "claim", turn.attempt_count)
+        .await
+        .unwrap();
+
+    // Publication of the step event follows the save and precedes the second run read.
+    let (pool, barrier, pid) = hold_session_events(&state, run.primary_session_id).await;
+    let save = Box::pin(update_workflow_step_after_worker_session(
+        &state,
+        &run,
+        &step,
+        &session,
+        &job,
+        "claim",
+        Default::default(),
+        None,
+        false,
+    ));
+    let (result, ()) = tokio::join!(save, async {
+        waiter(pool, &[pid], 0).await;
+        assert_eq!(
+            state.get_workflow_step_run(step.id).await.unwrap().status,
+            "canceled"
+        );
+        let canceled = state
+            .update_workflow_run_status(
+                run.id,
+                "cancelled".into(),
+                run.started_at,
+                Some(Utc::now()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(canceled.status, "cancelled");
+        barrier.commit().await.unwrap();
+    });
+    assert_eq!(result.unwrap().status, "canceled");
+    assert!(
+        !state
+            .list_workflow_step_runs(run.id)
+            .await
+            .unwrap()
+            .iter()
+            .any(|s| s.step_key == "cleanup")
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_cancel_during_worker_run_settles_the_call() {
+    let (state, app, job, _, _) = assigned_worker_in(true, false).await;
+    // Pause at the handoff event, after /run checked the job and before tool dispatch.
+    let (pool, barrier, pid) = hold_session_events(&state, job.session_id).await;
+    // The fixture starts a direct runner. Hand its live claim back to /run.
+    let token = sqlx::query_scalar(
+        "SELECT active_runner_token FROM execution_jobs WHERE tenant_id=$1 AND id=$2",
+    )
+    .bind(state.current_tenant_id())
+    .bind(job.id)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    state
+        .execution_queue
+        .release_claimed_runner(job.id, token)
+        .await
+        .unwrap();
+    let run = run_canceling_worker(&app, job.id, "worker");
+    tokio::join!(run, async {
+        waiter(pool, &[pid], 0).await;
+        let canceled = state.execution_queue.cancel(job.id).await.unwrap();
+        assert_eq!(canceled.status, ExecutionJobStatus::CancelRequested);
+        commit_end(&state, job.session_id).await;
+        barrier.commit().await.unwrap();
+    });
+    assert_eq!(
+        state.get_tool_call(job.tool_call_id).await.unwrap().status,
+        "denied"
+    );
+}
+
 enum Sweep {
     Worker,
     SessionEnd,
@@ -1910,26 +2039,12 @@ async fn check_canceling_computer(pg: bool, sweep: Sweep, claim_lease: bool) {
         None
     };
 
-    if matches!(sweep, Sweep::SessionEnd) {
-        let _: Value = request_json(app.clone(), interrupt(b.session_id)).await;
+    match sweep {
+        Sweep::Worker => run_canceling_worker(&app, a.id, "sibling").await,
+        Sweep::SessionEnd => {
+            let _: Value = request_json(app.clone(), interrupt(b.session_id)).await;
+        }
     }
-    let run = |id, worker| {
-        request_json::<execution_queue::ExecutionJob>(
-            app.clone(),
-            Request::builder()
-                .method("POST")
-                .uri(format!("/api/execution-jobs/{id}/run"))
-                .header("x-mdn-agents-worker-id", worker)
-                .header("x-mdn-agents-subject", "worker")
-                .header("x-mdn-agents-roles", "worker")
-                .body(Body::empty())
-                .unwrap(),
-        )
-    };
-    assert_eq!(
-        run(a.id, "sibling").await.status,
-        ExecutionJobStatus::Canceled
-    );
     if let Some(mut claimed) = claimed {
         // Let B resume the same intent through /run without waiting for claim expiry.
         claimed
@@ -1942,10 +2057,10 @@ async fn check_canceling_computer(pg: bool, sweep: Sweep, claim_lease: bool) {
             .await
             .unwrap();
     }
-    assert_eq!(
-        run(b.id, "worker").await.status,
-        ExecutionJobStatus::Canceled
-    );
+    run_canceling_worker(&app, b.id, "worker").await;
+    if matches!(sweep, Sweep::SessionEnd) {
+        run_canceling_worker(&app, a.id, "sibling").await;
+    }
     for id in [a.id, b.id] {
         assert_eq!(
             queue.get(id).await.unwrap().status,
