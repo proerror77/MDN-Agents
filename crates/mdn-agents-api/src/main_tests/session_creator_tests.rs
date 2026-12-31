@@ -76,6 +76,7 @@ async fn assert_direct_sessions_are_private(state: AppState) {
     let body = json!({"agent_id": agent["id"], "title": "Alice asks", "created_by": "bob"});
     let session = created(&app, "/api/sessions", body, ALICE).await;
     assert_eq!(session["created_by"], "alice");
+    assert_eq!(session["acts_for"], "alice");
     let id = &session["id"];
     let base = format!("/api/sessions/{}", id.as_str().expect("session id"));
     let body = json!({"session_id": id, "args": {"action": "manual.review"}});
@@ -167,6 +168,7 @@ async fn a_request_that_names_no_person_creates_a_session_without_a_creator() {
     let shared_client = [("x-mdn-agents-roles", "operator")];
     let session = created(&app, "/api/sessions", body, &shared_client).await;
     assert_eq!(session["created_by"], Value::Null);
+    assert_eq!(session["acts_for"], Value::Null);
     assert!(can_read(&app, &session["id"], BOB).await);
 }
 
@@ -282,6 +284,9 @@ async fn a_handoff_session_has_the_creator_of_its_source_session() {
     let assignment = created(&app, &format!("{base}/assignment"), json!({}), ALICE).await;
 
     let specialist = &assignment["specialist_session_id"];
+    let path = format!("/api/sessions/{}", specialist.as_str().unwrap());
+    let (_, assigned) = send(&app, "GET", &path, Value::Null, ALICE).await;
+    assert_eq!(assigned["acts_for"], "alice");
     assert!(can_read(&app, specialist, ALICE).await);
     assert!(!can_read(&app, specialist, BOB).await);
 }
