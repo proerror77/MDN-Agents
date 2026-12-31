@@ -5,14 +5,16 @@
 //! agent. So MDN-Agents compares the two before a result enters the session. See
 //! `docs/model-clearance.md`.
 
+use std::collections::{HashMap, hash_map::Entry};
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::{
-    AgentVersion, AppError, AppState, McpServerRecord, ProviderRecord,
+    AgentVersion, AppError, AppState, McpServerRecord, ProviderRecord, SessionEvent,
     eval_foundry_trial::check_foundry_model_clearance,
-    mcp_gateway::McpCallResponse,
+    mcp_gateway::{McpCallRequest, McpCallResponse},
     oag_policy::{
         OagViolation, execution_lane_for_agent, is_foundry_pinned_mcp_server, record_violation,
     },
@@ -253,9 +255,7 @@ impl ModelClearance {
             .await
         {
             response.result = Value::Null;
-            response.withheld = Some(format!(
-                "The call ran, but its result is withheld: {reason}"
-            ));
+            response.withheld = Some(withheld_result_notice(&reason));
         }
         Ok(response)
     }
@@ -316,6 +316,230 @@ impl Check {
         )
         .await;
     }
+}
+
+fn withheld_result_notice(reason: &str) -> String {
+    format!("The call ran, but its result is withheld: {reason}")
+}
+
+/// Recheck copies of durable events before they enter a model request. A session may have
+/// changed policy or lost clearance since the call. Never reuse an answer on the next turn.
+/// A resume passes the full history and its cursor. A turn passes a bounded window.
+pub(crate) async fn recheck_stored_results(
+    state: &AppState,
+    session_id: Uuid,
+    mode: OagMode,
+    events: &mut [SessionEvent],
+    resume_after: Option<i64>,
+) {
+    if mode != OagMode::Strict {
+        return;
+    }
+
+    // A tool.error may precede the cursor or be outside the harness window.
+    // Read history at most once. An unavailable history cannot prove a binding.
+    let full_history;
+    let history = if resume_after.is_some() {
+        Some(&*events)
+    } else if events
+        .iter()
+        .any(|e| e.event_type == "execution.failed" && e.payload["tool"] == "mcp.call")
+    {
+        full_history = state.list_events(session_id).await.ok();
+        full_history.as_deref()
+    } else {
+        None
+    };
+    let mut clearances = HashMap::new();
+    let mut withheld = Vec::new();
+    for (index, event) in events.iter().enumerate() {
+        if resume_after.is_some_and(|seq| event.seq <= seq)
+            || !matches!(
+                event.event_type.as_str(),
+                "tool.result" | "execution.failed"
+            )
+            || event.payload["tool"] != "mcp.call"
+        {
+            continue;
+        }
+
+        let failed = event.event_type == "execution.failed";
+        let content = &event.payload["content"];
+        if !failed && content["result"].is_null() && content["withheld"].is_string() {
+            continue;
+        }
+        if let Some(reason) =
+            stored_result_objection(state, session_id, event, history, &mut clearances)
+                .await
+                .unwrap_or(Some("the original MCP server or tool is unavailable"))
+        {
+            withheld.push((index, reason));
+        }
+    }
+    for (index, reason) in withheld {
+        let event = &mut events[index];
+        if event.event_type == "execution.failed" {
+            let notice =
+                format!("MCP call failed, and the text of the error is withheld: {reason}");
+            // A worker can copy the error into several fields. Preserve only job identity
+            // and state for execution_failure_event_matches_job and the resume adapter.
+            if let Some(payload) = event.payload.as_object_mut() {
+                payload.retain(|key, _| {
+                    matches!(
+                        key.as_str(),
+                        "execution_job_id"
+                            | "tool_call_id"
+                            | "approval_id"
+                            | "tool"
+                            | "status"
+                            | "attempt_count"
+                            | "claim_generation"
+                    )
+                });
+                payload.insert("last_error".into(), json!(notice));
+            }
+        } else {
+            // Preserve the receipt so a model knows an approved action already ran.
+            let content = &event.payload["content"];
+            let label = Classification::from_label(&content["classification"]);
+            let mut receipt = json!({
+                "classification": label, "result": null, "withheld": withheld_result_notice(reason),
+            });
+            for field in [
+                "status",
+                "approval",
+                "transport",
+                "pinned_ontology",
+                "pinned_organization_id",
+            ] {
+                if let Some(value) = content.get(field) {
+                    receipt[field] = value.clone();
+                }
+            }
+            event.payload["content"] = receipt;
+        }
+    }
+}
+
+async fn stored_result_objection(
+    state: &AppState,
+    session_id: Uuid,
+    event: &SessionEvent,
+    history: Option<&[SessionEvent]>,
+    clearances: &mut HashMap<Uuid, Result<Classification, AppError>>,
+) -> Result<Option<&'static str>, AppError> {
+    let call_id = event.payload["tool_call_id"]
+        .as_str()
+        .and_then(|id| Uuid::parse_str(id).ok())
+        .or(event.actor_id)
+        .ok_or_else(|| AppError::not_found("missing stored MCP call"))?;
+    let call = state.get_tool_call(call_id).await?;
+    if call.session_id != session_id || call.tool_name != "mcp.call" {
+        return Err(AppError::forbidden(
+            "stored MCP call does not match its session",
+        ));
+    }
+    let failed = event.event_type == "execution.failed";
+    if !failed && call.status == "denied" {
+        // Rejection and expiry are local decisions. No tool ran.
+        return Ok(None);
+    }
+    let job;
+    let record = if failed {
+        // The shared tool row may still describe a previous attempt.
+        let job_id = event
+            .actor_id
+            .ok_or_else(|| AppError::not_found("missing execution job"))?;
+        job = state.execution_queue.get(job_id).await?;
+        if !crate::execution_failure_event_matches_job(event, &job) {
+            return Ok(Some(
+                "the failure does not match the last execution attempt",
+            ));
+        }
+        let Some(history) = history else {
+            return Ok(Some("the original tool history is unavailable"));
+        };
+        match crate::execution::durable_tool_outcome_for_attempt(history, &job) {
+            Some(outcome) if outcome.event_type == "tool.error" => {
+                &outcome.payload["content"]["details"]
+            }
+            Some(_) => return Ok(Some("the stored outcome does not match the failure")),
+            // Before dispatch there is no tool.error. Each backend records the
+            // binding alongside the terminal error, on the job or the event.
+            None if state.execution_queue.backend_kind() == "postgres" => {
+                &job.finalization_details["mcp_binding"]
+            }
+            None => &event.payload["mcp_binding"],
+        }
+    } else {
+        &event.payload["content"]
+    };
+    let request: McpCallRequest = serde_json::from_value(call.args)?;
+    let server = state
+        .mcp_server_for_session_tool(session_id, &request.server, &request.tool)
+        .await?;
+    // Static gateway successes do not use a streamable transport or a Foundry binding.
+    if !failed
+        && record.get("transport").is_none()
+        && record.get("pinned_ontology").is_none()
+        && record.get("pinned_organization_id").is_none()
+        && record["classification"].is_null()
+        && server
+            .as_ref()
+            .is_none_or(|s| !crate::mcp_gateway::is_streamable_http_transport(&s.transport))
+    {
+        return Ok(None);
+    }
+    // A missing field means unknown provenance. An explicit null records no pin.
+    let config = server.as_ref().map(|s| &s.config).unwrap_or(&Value::Null);
+    if ["pinned_ontology", "pinned_organization_id"]
+        .iter()
+        .any(|key| record.get(*key) != Some(&config[*key]))
+    {
+        return Ok(Some(
+            "the original Foundry binding changed or was not recorded",
+        ));
+    }
+    let Some(server) = server.filter(is_foundry_pinned_mcp_server) else {
+        return Ok(
+            (!record["classification"].is_null() || !record["pinned_ontology"].is_null())
+                .then_some("the original MCP server or tool is unavailable"),
+        );
+    };
+    let Some(label) = Classification::from_label(&record["classification"]) else {
+        return Ok(Some("the stored result has no valid classification label"));
+    };
+    let clearance = match clearances.entry(server.id) {
+        Entry::Occupied(entry) => entry.into_mut(),
+        Entry::Vacant(entry) => entry.insert(current_clearance(state, session_id, server.id).await),
+    };
+    Ok(match clearance {
+        Ok(grant) if grant.covers(&label) => None,
+        Ok(_) => Some("the classification exceeds the current model clearance"),
+        Err(error) if error.status == axum::http::StatusCode::FORBIDDEN => {
+            Some("the current model has no confirmed clearance")
+        }
+        Err(_) => Some("the model clearance check failed"),
+    })
+}
+
+async fn current_clearance(
+    state: &AppState,
+    session_id: Uuid,
+    server_id: Uuid,
+) -> Result<Classification, AppError> {
+    let version = state.agent_version_for_session(session_id).await?;
+    let provider = state
+        .provider_by_name(&version.provider)
+        .await?
+        .ok_or_else(|| AppError::forbidden("unregistered provider"))?;
+    foundry_clearance(
+        state,
+        server_id,
+        provider.clearance_provider(),
+        model_name(&provider, &version),
+    )
+    .await
 }
 
 fn model_name<'a>(provider: &'a ProviderRecord, version: &'a AgentVersion) -> &'a str {
