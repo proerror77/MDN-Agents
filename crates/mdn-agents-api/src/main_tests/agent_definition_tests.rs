@@ -534,3 +534,62 @@ async fn the_mcp_server_list_names_the_tools_that_can_change_data() {
         json!(["apply_ontology_action", "future_tool"])
     );
 }
+
+#[tokio::test]
+async fn published_ontology_settings_select_sessions_without_an_explicit_ontology() {
+    let app = build_router(test_state_with_worker(Arc::new(InlineExecutionWorker)));
+    for key in ["target_ontology", "ontology", "pinned_ontology"] {
+        let config = json!({(key): "Orders"});
+        let (status, agent) = create_agent(
+            &app,
+            json!({
+                "name": format!("Orders via {key}"), "provider": "mock", "model": "mock-1",
+                "runtime_config": config
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{key}: {agent}");
+        let agent_id = agent["id"].as_str().unwrap();
+        let (status, version) = request_value(
+            app.clone(),
+            json_request_with_headers(
+                "POST",
+                &format!("/api/agents/{agent_id}/versions"),
+                version_body(json!({"runtime_config": config})),
+                ADMIN,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{key}: {version}");
+        assert_eq!(version["runtime_config"], config);
+
+        let session: Session = request_json(
+            app.clone(),
+            json_request_with_headers(
+                "POST",
+                "/api/sessions",
+                json!({"agent_id":agent_id, "title":key}),
+                ADMIN,
+            ),
+        )
+        .await;
+        assert!(session.target_ontology.is_none());
+        for (filter, expected) in [("Orders", true), ("Inventory", false)] {
+            let sessions: Vec<Session> = request_json(
+                app.clone(),
+                json_request_with_headers(
+                    "GET",
+                    &format!("/api/sessions?target_ontology={filter}"),
+                    Value::Null,
+                    ADMIN,
+                ),
+            )
+            .await;
+            assert_eq!(
+                sessions.iter().any(|row| row.id == session.id),
+                expected,
+                "{key} with {filter}"
+            );
+        }
+    }
+}
