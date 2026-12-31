@@ -165,6 +165,46 @@ async fn a_request_that_names_no_person_creates_a_session_without_a_creator() {
     assert!(can_read(&app, &session["id"], BOB).await);
 }
 
+/// The sender of a Foundry change wake is an allowed service, never the creator of the session.
+#[tokio::test]
+async fn a_foundry_wake_reaches_a_direct_session_but_gives_its_sender_no_other_access() {
+    let _env_guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _allowed = EnvVarGuard::set(FOUNDRY_WAKE_ALLOWED_SUBJECTS_ENV, "foundry-bridge");
+    let bridge = [
+        ("x-mdn-agents-subject", "foundry-bridge"),
+        ("x-mdn-agents-roles", "operator"),
+    ];
+    let app = test_app().await;
+    let agent = create_agent(&app, json!({})).await;
+    let body = json!({"agent_id": agent["id"], "title": "Alice watches orders"});
+    let session = created(&app, "/api/sessions", body, ALICE).await;
+    let path = format!(
+        "/api/sessions/{}/events",
+        session["id"].as_str().expect("session id")
+    );
+
+    let subscription = Uuid::new_v4();
+    let (_, wake) = provider_harness_tests::sample_foundry_ontology_changes_event(
+        subscription,
+        "orders",
+        "1",
+        "2",
+        &format!("subscription:{subscription}:1"),
+        None,
+    );
+    let message = json!({"type": "user.message", "payload": {"message": "Continue"}});
+    for (sender, events, expected) in [
+        (BOB, json!([wake]), StatusCode::FORBIDDEN),
+        (&bridge[..], json!([message]), StatusCode::FORBIDDEN),
+        (&bridge[..], json!([wake, message]), StatusCode::FORBIDDEN),
+        (&bridge[..], json!([wake]), StatusCode::OK),
+    ] {
+        let (status, body) = send(&app, "POST", &path, json!({"events": events}), sender).await;
+        assert_eq!(status, expected, "{events}: {body}");
+    }
+    assert!(!can_read(&app, &session["id"], &bridge).await);
+}
+
 #[tokio::test]
 async fn a_workflow_session_stays_visible_to_every_operator() {
     let app = test_app().await;

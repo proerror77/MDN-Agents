@@ -5,12 +5,14 @@ use chrono::Utc;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use crate::authorization::session_open_to;
 use crate::store_backend::StoreBackend;
 use crate::store_rows::{agent_from_row, agent_version_from_row, session_from_row};
 use crate::types::session::{SessionOrigin, SessionOriginKind};
 use crate::{
     Agent, AgentRuntimeProfile, AgentVersion, AppError, AppState, CreateAgent, CreateAgentVersion,
-    CreateSession, Environment, Principal, Role, Session, SessionListFilter, SessionStatus,
+    CreateSession, Environment, Permission, Principal, Role, Session, SessionListFilter,
+    SessionStatus,
 };
 
 pub(super) async fn insert_session_row<'e>(
@@ -19,8 +21,8 @@ pub(super) async fn insert_session_row<'e>(
     session: &Session,
 ) -> Result<(), AppError> {
     sqlx::query(
-        "INSERT INTO sessions (id, tenant_id, agent_id, agent_version_id, environment_id, title, status, fde_mode, mcp_server_id, target_ontology, origin, origin_ref, created_at, updated_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
+        "INSERT INTO sessions (id, tenant_id, agent_id, agent_version_id, environment_id, title, status, fde_mode, mcp_server_id, target_ontology, origin, origin_ref, created_by, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
     )
     .bind(session.id)
     .bind(tenant_id)
@@ -34,6 +36,7 @@ pub(super) async fn insert_session_row<'e>(
     .bind(&session.target_ontology)
     .bind(session.origin.as_str())
     .bind(&session.origin_ref)
+    .bind(&session.created_by)
     .bind(session.created_at)
     .bind(session.updated_at)
     .execute(executor)
@@ -1047,7 +1050,7 @@ impl AppState {
             }
             StoreBackend::Postgres(pool) => {
                 let rows = sqlx::query(
-                    "SELECT id, agent_id, agent_version_id, environment_id, title, status, fde_mode, mcp_server_id, target_ontology, origin, origin_ref, created_at, updated_at
+                    "SELECT id, agent_id, agent_version_id, environment_id, title, status, fde_mode, mcp_server_id, target_ontology, origin, origin_ref, created_by, created_at, updated_at
                      FROM sessions
                      WHERE tenant_id = $1
                      ORDER BY created_at DESC, id DESC",
@@ -1064,10 +1067,11 @@ impl AppState {
         &self,
         principal: &Principal,
     ) -> Result<Vec<Session>, AppError> {
-        let sessions = self.list_sessions().await?;
+        let mut sessions = self.list_sessions().await?;
         if principal.roles.contains(&Role::Admin) {
             return Ok(sessions);
         }
+        sessions.retain(|session| session_open_to(principal, session, Permission::SessionsRead));
         let agents_by_id: HashMap<Uuid, Agent> = self
             .list_agents()
             .await?
@@ -1184,6 +1188,10 @@ impl AppState {
                     .origin_ref
                     .as_deref()
                     .is_some_and(|reference| session.origin_ref.as_deref() != Some(reference))
+                || filter
+                    .created_by
+                    .as_deref()
+                    .is_some_and(|creator| session.created_by.as_deref() != Some(creator))
             {
                 continue;
             }
@@ -1492,7 +1500,7 @@ impl AppState {
                     "UPDATE sessions
                      SET fde_mode = $1, updated_at = $2
                      WHERE tenant_id = $3 AND id = $4
-                     RETURNING id, agent_id, agent_version_id, environment_id, title, status, fde_mode, mcp_server_id, target_ontology, origin, origin_ref, created_at, updated_at",
+                     RETURNING id, agent_id, agent_version_id, environment_id, title, status, fde_mode, mcp_server_id, target_ontology, origin, origin_ref, created_by, created_at, updated_at",
                 )
                 .bind(&profile.id)
                 .bind(updated_at)
@@ -1552,6 +1560,7 @@ impl AppState {
         target_ontology: Option<String>,
         origin: SessionOrigin,
     ) -> Result<Session, AppError> {
+        let created_by = origin.created_by.clone();
         let (origin_kind, origin_ref) = origin.into_parts();
         let target_ontology = crate::readonly_wake::target(
             self.current_tenant_id(),
@@ -1569,6 +1578,7 @@ impl AppState {
             status: SessionStatus::Idle,
             origin: origin_kind,
             origin_ref,
+            created_by,
             mode: mode.clone(),
             mcp_server_id,
             target_ontology,
@@ -1771,7 +1781,7 @@ impl AppState {
                 .ok_or_else(|| AppError::not_found("session not found")),
             StoreBackend::Postgres(pool) => {
                 let row = sqlx::query(
-                    "SELECT id, agent_id, agent_version_id, environment_id, title, status, fde_mode, mcp_server_id, target_ontology, origin, origin_ref, created_at, updated_at
+                    "SELECT id, agent_id, agent_version_id, environment_id, title, status, fde_mode, mcp_server_id, target_ontology, origin, origin_ref, created_by, created_at, updated_at
                      FROM sessions
                      WHERE tenant_id = $1 AND id = $2",
                 )

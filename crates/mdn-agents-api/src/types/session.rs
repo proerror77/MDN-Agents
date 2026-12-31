@@ -17,6 +17,9 @@ pub(crate) struct Session {
     pub(crate) origin: SessionOriginKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) origin_ref: Option<String>,
+    /// The person who created the session directly. Workflow, Evolve and older sessions have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) created_by: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -64,13 +67,22 @@ impl SessionOriginKind {
 pub(crate) struct SessionOrigin {
     kind: SessionOriginKind,
     reference: Option<String>,
+    pub(crate) created_by: Option<String>,
 }
 
 impl SessionOrigin {
     pub(crate) fn api() -> Self {
         Self {
             kind: SessionOriginKind::Api,
-            reference: None,
+            ..Self::default()
+        }
+    }
+
+    /// A session from `POST /api/sessions`. `created_by` is the person whom the request names.
+    pub(crate) fn direct(created_by: Option<String>) -> Self {
+        Self {
+            created_by,
+            ..Self::api()
         }
     }
 
@@ -78,6 +90,7 @@ impl SessionOrigin {
         Self {
             kind: SessionOriginKind::Workflow,
             reference: Some(definition_id.to_string()),
+            ..Self::default()
         }
     }
 
@@ -85,6 +98,7 @@ impl SessionOrigin {
         Self {
             kind: SessionOriginKind::Handoff,
             reference: Some(source_session_id.to_string()),
+            ..Self::default()
         }
     }
 
@@ -162,6 +176,7 @@ pub(crate) struct SessionListFilter {
     pub(crate) agent_version_id: Option<Uuid>,
     pub(crate) origin: Option<String>,
     pub(crate) origin_ref: Option<String>,
+    pub(crate) created_by: Option<String>,
     pub(crate) limit: Option<i64>,
     #[serde(default)]
     pub(crate) agent_id: Option<Uuid>,

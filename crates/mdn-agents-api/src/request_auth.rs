@@ -8,6 +8,7 @@ use axum::{
 };
 use uuid::Uuid;
 
+use crate::authorization::session_open_to;
 use crate::*;
 
 #[derive(Clone)]
@@ -651,46 +652,67 @@ pub(crate) async fn scope_visible_to_principal(
     principal: &Principal,
     scope: ResourceScope,
 ) -> Result<bool, AppError> {
-    scope_visible_to_principal_with_sessions(state, principal, scope, None).await
+    scope_open_to_principal(state, principal, scope, Permission::SessionsRead).await
 }
 
+/// For lists. The caller already knows which sessions are visible.
 async fn scope_visible_to_principal_with_sessions(
     state: &AppState,
     principal: &Principal,
     scope: ResourceScope,
-    visible_session_ids: Option<&HashSet<Uuid>>,
+    visible_session_ids: &HashSet<Uuid>,
+) -> Result<bool, AppError> {
+    if let ResourceScope::Session(session_id) = scope {
+        return Ok(
+            principal.roles.contains(&Role::Admin) || visible_session_ids.contains(&session_id)
+        );
+    }
+    scope_visible_to_principal(state, principal, scope).await
+}
+
+/// `permission` matters only for the session of another person.
+async fn scope_open_to_principal(
+    state: &AppState,
+    principal: &Principal,
+    scope: ResourceScope,
+    permission: Permission,
 ) -> Result<bool, AppError> {
     if principal.roles.contains(&Role::Admin) {
         return Ok(true);
     }
-    match scope {
-        ResourceScope::Tenant => Ok(true),
-        ResourceScope::ScopedUnknown => Ok(false),
+    let (team_id, project_id) = match scope {
+        ResourceScope::Tenant => return Ok(true),
+        ResourceScope::ScopedUnknown => return Ok(false),
         ResourceScope::Session(session_id) => {
-            if let Some(visible_session_ids) = visible_session_ids {
-                Ok(visible_session_ids.contains(&session_id))
-            } else {
-                let visible = visible_session_ids_for_principal(state, principal).await?;
-                Ok(visible.contains(&session_id))
+            let session = match state.get_session(session_id).await {
+                Ok(session) => session,
+                Err(error) if error.status == axum::http::StatusCode::NOT_FOUND => {
+                    return Ok(false);
+                }
+                Err(error) => return Err(error),
+            };
+            if !session_open_to(principal, &session, permission) {
+                return Ok(false);
             }
+            let agent = state.get_agent(session.agent_id).await?;
+            (agent.team_id, agent.project_id)
         }
         ResourceScope::TeamProject {
             team_id,
             project_id,
-        } => {
-            if let Some(project_id) = project_id {
-                return state
-                    .subject_can_access_project(&principal.subject_id, project_id)
-                    .await;
-            }
-            let Some(team_id) = team_id else {
-                return Ok(true);
-            };
-            state
-                .subject_can_access_team(&principal.subject_id, team_id)
-                .await
-        }
+        } => (team_id, project_id),
+    };
+    if let Some(project_id) = project_id {
+        return state
+            .subject_can_access_project(&principal.subject_id, project_id)
+            .await;
     }
+    let Some(team_id) = team_id else {
+        return Ok(true);
+    };
+    state
+        .subject_can_access_team(&principal.subject_id, team_id)
+        .await
 }
 
 pub(crate) async fn visible_semantic_sources_for_principal(
@@ -709,13 +731,8 @@ pub(crate) async fn visible_semantic_sources_for_principal(
             .get(&source.id)
             .expect("scope cached for every semantic source")
             .clone();
-        if scope_visible_to_principal_with_sessions(
-            state,
-            principal,
-            scope,
-            Some(&visible_session_ids),
-        )
-        .await?
+        if scope_visible_to_principal_with_sessions(state, principal, scope, &visible_session_ids)
+            .await?
         {
             visible.push(source);
         }
@@ -737,13 +754,8 @@ pub(crate) async fn visible_semantic_objects_for_principal(
     for object in objects {
         let scope =
             semantic_object_scope_with_source_scopes(state, &object, &source_scopes).await?;
-        if scope_visible_to_principal_with_sessions(
-            state,
-            principal,
-            scope,
-            Some(&visible_session_ids),
-        )
-        .await?
+        if scope_visible_to_principal_with_sessions(state, principal, scope, &visible_session_ids)
+            .await?
         {
             visible.push(object);
         }
@@ -790,7 +802,7 @@ pub(crate) async fn visible_semantic_links_for_principal(
             state,
             principal,
             from_scope,
-            Some(&visible_session_ids),
+            &visible_session_ids,
         )
         .await?
         {
@@ -807,7 +819,7 @@ pub(crate) async fn visible_semantic_links_for_principal(
             state,
             principal,
             to_scope,
-            Some(&visible_session_ids),
+            &visible_session_ids,
         )
         .await?
         {
@@ -896,7 +908,10 @@ async fn resource_scope(
                 project_id: invitation.project_id,
             })
         }
-        "session" => session_scope(state, resource_id).await,
+        "session" => {
+            let session = state.get_session(resource_id).await?;
+            Ok(ResourceScope::Session(session.id))
+        }
         "work_item" => {
             let work_item = state.get_work_item(resource_id).await?;
             Ok(ResourceScope::TeamProject {
@@ -1122,7 +1137,7 @@ pub(crate) async fn enforce_resource_scope(
         )));
     }
     let scope = resource_scope(state, &request.resource_type, resource_id).await?;
-    if scope_visible_to_principal(state, principal, scope).await? {
+    if scope_open_to_principal(state, principal, scope, request.permission).await? {
         return Ok(());
     }
     Err(AppError::forbidden(format!(

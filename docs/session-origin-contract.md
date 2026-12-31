@@ -15,6 +15,23 @@ AI FDE and Evolve use the creation path to determine origin. An AI FDE request t
 
 `GET /api/sessions` applies its filters to sessions visible to the principal. `agent_version_id`, `origin`, `origin_ref` and the existing filters intersect. `origin_ref` matches the exact stored UUID text. Results sort by creation time and then session UUID, both descending. The optional `limit` is 1 through 500 and is applied to those sorted matches. Existing clients can omit the new parameters.
 
+## Creator
+
+`created_by` is the subject of the request that created the session through `POST /api/sessions`. The server ignores a value from the client. A handoff specialist session gets the creator of its source session. Workflow sessions, Evolve sessions and sessions from before migration 0111 have no creator. A request with a shared development token and no `x-mdn-agents-subject` header names no person, so its session has no creator either. The response omits an absent creator.
+
+A session with a creator is private to that operator. This rule also applies to the events, tool calls, approvals, jobs, context packets and audit rows of the session.
+
+| Principal | Session of another person |
+| --- | --- |
+| `operator` only | No access |
+| `viewer`, `approver` or `worker` | The access of that role, for every session of the team |
+| `operator` and `viewer` | Can read it. Cannot continue it or run a tool in it |
+| `admin` | Full access |
+
+A session without a creator is visible to every operator of its team. `GET /api/sessions?created_by=<subject>` filters the visible sessions. To create a session, a person must have access to the team and project of the agent.
+
+## Creation paths
+
 Workflow creation records the definition UUID on both the primary session and any new graph step session. This includes a primary session created for delegated execution. A step that uses an existing session keeps its original origin. A new handoff specialist records the source session UUID in the same transaction as its assignment. Reusing a specialist or retrying assignment initialization keeps the existing session and its origin.
 
 Migration 0102 backfills existing workflow and handoff sessions from tenant-matched evidence. Workflow-backed handoff steps (`step.handoff_id IS NOT NULL` or `step.step_type = 'handoff'`, or sessions referenced as handoff specialists) are excluded from the workflow-step backfill branch so newly created workflow-backed handoff specialists backfill as `handoff` and reused legacy API sessions stay `unknown`. Sessions with an explicit `fde_mode` or multiple handoff assignments also stay `unknown`. Ambiguous or unlinked rows stay `unknown`. New workflow sessions keep their recorded origin even if initialization fails before the workflow link is written. The migration ledger applies 0102 once, so legacy binaries writing new sessions after 0102 can leave those rows `unknown`.

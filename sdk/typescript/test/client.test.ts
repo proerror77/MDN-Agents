@@ -110,6 +110,12 @@ describe("MdnAgentClient end-to-end against loopback MDN Agents mock server", ()
       assert.equal(listReq?.query["agent_version_id"], v2.id);
       assert.equal(listReq?.query["limit"], "10");
 
+      // The creator is the subject of the request. The filter finds the sessions of one person.
+      assert.equal(session.created_by, "alice-requester");
+      const ownSessions = await requesterClient.listSessions({ created_by: "alice-requester" });
+      assert.deepEqual(ownSessions.map((s) => s.id), [session.id]);
+      assert.deepEqual(await requesterClient.listSessions({ created_by: "bob-approver" }), []);
+
       // 3. Events, versioned interaction, and point-in-time `at_seq` replay
       const ev2 = await requesterClient.sendEvent(session.id, {
         type: "user.message",
