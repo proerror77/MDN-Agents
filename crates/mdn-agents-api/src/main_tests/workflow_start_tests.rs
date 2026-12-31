@@ -301,6 +301,14 @@ async fn assert_interrupted_initialization_cleanup(state: &AppState) {
     );
     let grants = state.list_task_grants_for_workflow_run(run).await.unwrap();
     assert!(!grants.is_empty() && grants.iter().all(|g| g.status == "cancelled"));
+    let events = state.list_events(session).await.unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e.event_type == "session.status_failed")
+            .count(),
+        1
+    );
     let logs = state.list_audit_logs(Some(session)).await.unwrap();
     assert_eq!(
         logs.iter()
@@ -513,6 +521,14 @@ async fn assert_stale_initialization(state: &AppState) {
     );
     let grants = state.list_task_grants_for_workflow_run(run).await.unwrap();
     assert!(!grants.is_empty() && grants.iter().all(|g| g.status == "cancelled"));
+    let events = state.list_events(session).await.unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e.event_type == "session.status_failed")
+            .count(),
+        1
+    );
     let logs = state.list_audit_logs(Some(session)).await.unwrap();
     assert_eq!(
         logs.iter()
