@@ -1734,6 +1734,7 @@ async function main() {
         requireSignature: true,
       });
       const { port: hubPort } = await apolloHub.start(0, "127.0.0.1");
+      assert.equal(apolloHub.storageBackend, "postgresql", "apolloHub storage");
       const hubUrl = `http://127.0.0.1:${hubPort}`;
 
       const hubFetch = async (path, init = {}) => {
@@ -2288,6 +2289,7 @@ fi
         requireSignature: true,
       });
       const { port: evolveHubPort } = await evolveApolloHub.start(0, "127.0.0.1");
+      assert.equal(evolveApolloHub.storageBackend, "postgresql", "evolveApolloHub storage");
       const evolveHubUrl = `http://127.0.0.1:${evolveHubPort}`;
       const hubFetch = async (path, init = {}) => {
         const res = await fetch(`${evolveHubUrl}${path}`, {

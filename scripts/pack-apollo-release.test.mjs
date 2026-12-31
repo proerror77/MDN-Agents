@@ -76,6 +76,7 @@ async function verifyHubRegistration(outDir, catalog, channel, publicKey) {
   });
   try {
     const { port } = await hub.start(0, "127.0.0.1");
+    assert.equal(hub.storageBackend, "postgresql", "packer Hub storage");
     const base = `http://127.0.0.1:${port}`;
     const headers = { authorization: `Bearer ${token}` };
     for (const release of catalog.releases) {
@@ -297,6 +298,7 @@ test("evolve_provenance enforces strict 6-key snake_case allowlist and embeds de
       });
       try {
         const { port } = await hub.start(0, "127.0.0.1");
+        assert.equal(hub.storageBackend, "postgresql", "packer Hub storage");
         const base = `http://127.0.0.1:${port}`;
         const headers = { authorization: `Bearer ${token}` };
         for (const release of apiCatalog.releases) {
