@@ -12,8 +12,8 @@ use crate::agent_manager_model::{
 };
 use crate::api::{
     Agent, AgentRuntimeProfileInfo, AgentVersionInfo, ContextPacket, EvalDatasetInfo, EvalRunInfo,
-    McpServerInfo, OrganizationInfo, SemanticSourceInfo, Session, TeamInfo, ToolDescriptorInfo,
-    api_get, api_post, create_session_body, parse_tool_allowlist_csv,
+    McpServerInfo, OrganizationInfo, Session, TeamInfo, ToolDescriptorInfo, api_get, api_post,
+    create_session_body, parse_tool_allowlist_csv,
 };
 use crate::components::{ApprovalRows, JsonPreview, KeyMetrics, Panel, StatusLogo};
 use crate::state::{ConsoleData, UiLang};
@@ -22,16 +22,43 @@ use crate::{label_or, short_id, status_tone};
 const AGENTS_ROUTE: &str = "/api/agents";
 const RUNTIME_PROFILES_ROUTE: &str = "/api/agent-runtime-profiles";
 const TOOLS_ROUTE: &str = "/api/tools";
-const SEMANTIC_SOURCES_ROUTE: &str = "/api/semantic-sources";
 const ORGANIZATIONS_ROUTE: &str = "/api/organizations";
 const ORG_TEAMS_ROUTE: &str = "/api/organizations/{id}/teams";
 const TEAM_MCP_SERVERS_ROUTE: &str = "/api/teams/{id}/mcp-servers";
 const EVAL_DATASETS_ROUTE: &str = "/api/eval/datasets";
 const EVAL_DATASET_RUNS_ROUTE: &str = "/api/eval/datasets/{id}/runs";
 
+const NATIVE_CONNECTOR_TOOL: &str = "native.connector.call";
+
+/// A new agent runs these built-in tools only after approval.
+const DEFAULT_APPROVAL_POLICY: &str = r#"{
+  "approval_required": [
+    "agent_cli.exec",
+    "codex.exec",
+    "native.connector.call",
+    "shell.exec"
+  ]
+}"#;
+
+const SESSION_INTERACTION_EXAMPLE: &str = r#"{
+  "states": ["waiting", "review"],
+  "initial_state": "waiting",
+  "context_types": { "note": { "type": "object", "properties": { "text": { "type": "string" } } } },
+  "events": { "order.review": { "from": ["waiting"], "to": "review", "context_type": "note" } }
+}"#;
+
+// Settings that earlier versions of this page wrote. The server never read them and now refuses them.
+const UNUSED_RUNTIME_KEYS: [&str; 2] = ["context_variables", "input_schema"];
+const UNUSED_POLICY_KEYS: [&str; 2] = [
+    "require_approval_for_external_writes",
+    "require_approval_for_high_risk",
+];
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct BuilderDraft {
     pub(crate) name: String,
+    /// Empty if the agent has no team.
+    pub(crate) team_id: String,
     pub(crate) kind: String,
     pub(crate) agent_role: String,
     pub(crate) provider: String,
@@ -39,22 +66,18 @@ pub(crate) struct BuilderDraft {
     pub(crate) release_state: String,
     pub(crate) runtime_profile_id: String,
     pub(crate) system_prompt: String,
-    pub(crate) input_schema_json: String,
-    pub(crate) context_variables_json: String,
+    pub(crate) session_interaction_json: String,
     pub(crate) domain_scope: String,
     pub(crate) workflow_scope: String,
     pub(crate) lane_scope: String,
     pub(crate) share_policy: String,
     pub(crate) memory_scope: String,
-    pub(crate) semantic_source_ids: Vec<String>,
     pub(crate) tools: Vec<String>,
     pub(crate) custom_tools_csv: String,
     pub(crate) mcp_server_ids_csv: String,
     pub(crate) skill_ids_csv: String,
     pub(crate) workflow_pack_ids: Vec<String>,
     pub(crate) custom_pack_ids_csv: String,
-    pub(crate) require_approval_high_risk: bool,
-    pub(crate) require_approval_external_writes: bool,
     pub(crate) approval_policy_json: String,
     pub(crate) extra_runtime_config: Map<String, Value>,
     pub(crate) remote_computer_profile: Value,
@@ -65,6 +88,7 @@ impl Default for BuilderDraft {
     fn default() -> Self {
         Self {
             name: String::new(),
+            team_id: String::new(),
             kind: "managed".to_string(),
             agent_role: "specialist".to_string(),
             provider: "deepseek".to_string(),
@@ -72,23 +96,19 @@ impl Default for BuilderDraft {
             release_state: "draft".to_string(),
             runtime_profile_id: String::new(),
             system_prompt: "You are a governed enterprise agent. Ground every recommendation in verified Ontology/semantic context and request human approval before external writes.".to_string(),
-            input_schema_json: "{\n  \"type\": \"object\",\n  \"properties\": {\n    \"objective\": { \"type\": \"string\" }\n  },\n  \"required\": [\"objective\"]\n}".to_string(),
-            context_variables_json: "[]".to_string(),
+            session_interaction_json: String::new(),
             domain_scope: "commerce".to_string(),
             workflow_scope: "operations".to_string(),
             lane_scope: String::new(),
             share_policy: "tenant_scoped".to_string(),
             memory_scope: "session_and_semantic".to_string(),
-            semantic_source_ids: Vec::new(),
-            tools: vec!["semantic.object.search".to_string(), "semantic.object.fetch".to_string()],
+            tools: vec!["semantic_object.search".to_string(), "semantic_object.fetch".to_string()],
             custom_tools_csv: String::new(),
             mcp_server_ids_csv: String::new(),
             skill_ids_csv: String::new(),
             workflow_pack_ids: Vec::new(),
             custom_pack_ids_csv: String::new(),
-            require_approval_high_risk: true,
-            require_approval_external_writes: true,
-            approval_policy_json: "{\n  \"require_approval_for_high_risk\": true,\n  \"require_approval_for_external_writes\": true,\n  \"approval_required_tools\": [],\n  \"blocked_tools\": []\n}".to_string(),
+            approval_policy_json: DEFAULT_APPROVAL_POLICY.to_string(),
             extra_runtime_config: Map::new(),
             remote_computer_profile: json!({}),
             extra_semantic_scopes: Map::new(),
@@ -101,36 +121,55 @@ impl BuilderDraft {
         let scopes = latest_version
             .map(|v| &v.semantic_scopes)
             .unwrap_or(&agent.semantic_scopes);
-        let runtime_cfg = latest_version
-            .map(|v| &v.runtime_config)
+        let mut extra_runtime_config = latest_version
+            .and_then(|v| v.runtime_config.as_object())
             .cloned()
-            .unwrap_or_else(|| json!({}));
-        let approval_pol = latest_version
-            .map(|v| &v.approval_policy)
-            .unwrap_or(&agent.tool_policy);
-
-        let input_schema = runtime_cfg
-            .get("input_schema")
-            .cloned()
-            .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
-        let context_vars = runtime_cfg
-            .get("context_variables")
-            .cloned()
-            .unwrap_or_else(|| json!([]));
-        let semantic_source_ids = scopes
-            .get("semantic_source_ids")
-            .and_then(Value::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(|item| item.as_str().map(ToString::to_string))
-                    .collect::<Vec<_>>()
-            })
+            .unwrap_or_default();
+        for key in UNUSED_RUNTIME_KEYS {
+            extra_runtime_config.remove(key);
+        }
+        let session_interaction_json = extra_runtime_config
+            .remove("session_interaction")
+            .map(|declaration| pretty_json(&declaration))
             .unwrap_or_default();
 
+        let mut approval_policy = latest_version
+            .map(|v| &v.approval_policy)
+            .unwrap_or(&agent.tool_policy)
+            .as_object()
+            .cloned()
+            .unwrap_or_default();
+        for key in UNUSED_POLICY_KEYS {
+            approval_policy.remove(key);
+        }
+        let named_tools = approval_policy.remove("approval_required_tools");
+        let approval_policy_json = pretty_json(&Value::Object(approval_policy));
+        let named_tools = named_tools
+            .iter()
+            .filter_map(Value::as_array)
+            .flatten()
+            .filter_map(|tool| tool.as_str().map(ToString::to_string))
+            .collect::<Vec<_>>();
+        let approval_policy_json = if named_tools.is_empty() {
+            approval_policy_json
+        } else {
+            set_requires_approval(&approval_policy_json, &named_tools, true)
+                .unwrap_or(approval_policy_json)
+        };
+
         let tools = latest_version
-            .map(|v| v.tools.clone())
-            .unwrap_or_else(|| agent.tools.clone());
+            .map(|v| &v.tools)
+            .unwrap_or(&agent.tools)
+            .iter()
+            .map(|tool| {
+                match tool.as_str() {
+                    "semantic.object.search" => "semantic_object.search",
+                    "semantic.object.fetch" => "semantic_object.fetch",
+                    name => name,
+                }
+                .to_string()
+            })
+            .collect();
         let mcp_ids = latest_version
             .map(|v| v.mcp_server_ids.clone())
             .unwrap_or_else(|| agent.mcp_server_ids.clone());
@@ -140,9 +179,6 @@ impl BuilderDraft {
         let pack_ids = latest_version
             .map(|v| v.workflow_pack_ids.clone())
             .unwrap_or_else(|| agent.workflow_pack_ids.clone());
-        let mut extra_runtime_config = runtime_cfg.as_object().cloned().unwrap_or_default();
-        extra_runtime_config.remove("input_schema");
-        extra_runtime_config.remove("context_variables");
         let remote_computer_profile = latest_version
             .map(|v| v.remote_computer_profile.clone())
             .filter(|v| !v.is_null())
@@ -163,15 +199,9 @@ impl BuilderDraft {
             extra_semantic_scopes.remove(key);
         }
 
-        let empty_policy = json!({});
-        let approval_pol_ref = if approval_pol.is_object() {
-            approval_pol
-        } else {
-            &empty_policy
-        };
-
         Self {
             name: agent.name.clone(),
+            team_id: agent.team_id.clone().unwrap_or_default(),
             kind: label_or(&agent.kind, "managed").to_string(),
             agent_role: label_or(&agent.agent_role, "specialist").to_string(),
             provider: latest_version
@@ -191,30 +221,19 @@ impl BuilderDraft {
                 .map(|v| v.system_prompt.clone())
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| agent.system_prompt.clone()),
-            input_schema_json: serde_json::to_string_pretty(&input_schema)
-                .unwrap_or_else(|_| "{}".to_string()),
-            context_variables_json: serde_json::to_string_pretty(&context_vars)
-                .unwrap_or_else(|_| "[]".to_string()),
+            session_interaction_json,
             domain_scope: scopes["domain_scope"].as_str().unwrap_or("").to_string(),
             workflow_scope: scopes["workflow_scope"].as_str().unwrap_or("").to_string(),
             lane_scope: scopes["lane_scope"].as_str().unwrap_or("").to_string(),
             share_policy: scopes["share_policy"].as_str().unwrap_or("").to_string(),
             memory_scope: scopes["memory_scope"].as_str().unwrap_or("").to_string(),
-            semantic_source_ids,
             tools,
             custom_tools_csv: String::new(),
             mcp_server_ids_csv: mcp_ids.join(", "),
             skill_ids_csv: skill_ids.join(", "),
             workflow_pack_ids: pack_ids,
             custom_pack_ids_csv: String::new(),
-            require_approval_high_risk: approval_pol["require_approval_for_high_risk"]
-                .as_bool()
-                .unwrap_or(true),
-            require_approval_external_writes: approval_pol["require_approval_for_external_writes"]
-                .as_bool()
-                .unwrap_or(true),
-            approval_policy_json: serde_json::to_string_pretty(approval_pol_ref)
-                .unwrap_or_else(|_| "{}".to_string()),
+            approval_policy_json,
             extra_runtime_config,
             remote_computer_profile,
             extra_semantic_scopes,
@@ -239,70 +258,151 @@ pub(crate) fn is_uuid_like(value: &str) -> bool {
     true
 }
 
-pub(crate) fn append_input_schema_field(
-    schema_json: &str,
-    field_name: &str,
-    field_type: &str,
-    required: bool,
-) -> Result<String, String> {
-    let field_name = field_name.trim();
-    if field_name.is_empty() {
-        return Err("Input field name is required.".to_string());
-    }
-    let mut root: Value = if schema_json.trim().is_empty() {
-        json!({ "type": "object", "properties": {}, "required": [] })
-    } else {
-        serde_json::from_str(schema_json)
-            .map_err(|error| format!("Invalid input schema JSON: {error}"))?
-    };
-    let Some(obj) = root.as_object_mut() else {
-        return Err("Input schema must be a JSON object.".to_string());
-    };
-    obj.entry("type".to_string())
-        .or_insert_with(|| json!("object"));
-    let props = obj
-        .entry("properties".to_string())
-        .or_insert_with(|| json!({}));
-    let Some(props_obj) = props.as_object_mut() else {
-        return Err("input_schema.properties must be a JSON object.".to_string());
-    };
-    props_obj.insert(field_name.to_string(), json!({ "type": field_type }));
-    if required {
-        let req = obj
-            .entry("required".to_string())
-            .or_insert_with(|| json!([]));
-        if let Some(arr) = req.as_array_mut()
-            && !arr.iter().any(|v| v.as_str() == Some(field_name))
-        {
-            arr.push(json!(field_name));
-        }
-    }
-    serde_json::to_string_pretty(&root).map_err(|error| format!("JSON encode failed: {error}"))
+fn pretty_json(value: &Value) -> String {
+    serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string())
 }
 
-pub(crate) fn append_context_variable(
-    vars_json: &str,
-    name: &str,
-    source_id: &str,
-    query_hint: &str,
-) -> Result<String, String> {
-    let name = name.trim();
-    if name.is_empty() {
-        return Err("Context variable name is required.".to_string());
+fn parse_json_object(field: &str, raw: &str) -> Result<Map<String, Value>, String> {
+    if raw.trim().is_empty() {
+        return Ok(Map::new());
     }
-    let mut list: Vec<Value> = if vars_json.trim().is_empty() {
-        Vec::new()
+    match serde_json::from_str(raw) {
+        Ok(Value::Object(object)) => Ok(object),
+        Ok(_) => Err(format!("{field} must be a JSON object.")),
+        Err(error) => Err(format!("Invalid {field} JSON: {error}")),
+    }
+}
+
+/// Names the settings in this version that never had an effect.
+pub(crate) fn never_used_notice(version: &AgentVersionInfo) -> Option<String> {
+    let unused = UNUSED_RUNTIME_KEYS
+        .into_iter()
+        .filter(|key| version.runtime_config.get(key).is_some())
+        .chain(
+            UNUSED_POLICY_KEYS
+                .into_iter()
+                .chain(["approval_required_tools"])
+                .filter(|key| version.approval_policy.get(key).is_some()),
+        )
+        .collect::<Vec<_>>();
+    (!unused.is_empty()).then(|| {
+        format!(
+            "Version {} has settings that never had an effect: {}. The draft does not contain them. Check the approval rules before you publish.",
+            version.version,
+            unused.join(", ")
+        )
+    })
+}
+
+/// Built-in tools that run commands. The external-write switch covers the native connector. A rule
+/// for `mcp.call` would also stop every read, so rules name the MCP tool itself.
+fn high_risk_tools(catalog: &[ToolDescriptorInfo]) -> Vec<String> {
+    catalog
+        .iter()
+        .filter(|tool| matches!(tool.risk.as_str(), "high" | "critical"))
+        .map(|tool| tool.name.clone())
+        .filter(|name| !matches!(name.as_str(), "mcp.call" | NATIVE_CONNECTOR_TOOL))
+        .collect()
+}
+
+/// The MCP servers that the agent can use.
+fn usable_servers<'a>(
+    draft: &BuilderDraft,
+    servers: &'a [McpServerInfo],
+) -> impl Iterator<Item = &'a McpServerInfo> {
+    let bound_ids = parse_tool_allowlist_csv(&draft.mcp_server_ids_csv);
+    servers
+        .iter()
+        .filter(move |server| bound_ids.contains(&server.id))
+}
+
+/// The native connector and every MCP tool that the agent can use to change data.
+fn external_write_tools(draft: &BuilderDraft, servers: &[McpServerInfo]) -> Vec<String> {
+    usable_servers(draft, servers)
+        .flat_map(|server| server.write_tools.iter().cloned())
+        .chain([NATIVE_CONNECTOR_TOOL.to_string()])
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+/// A rule is a tool name or an object with `tool` and `risk`.
+fn rule_tool(rule: &Value) -> Option<&str> {
+    rule.as_str().or_else(|| rule.get("tool")?.as_str())
+}
+
+pub(crate) fn requires_approval(policy_json: &str, tools: &[String]) -> bool {
+    let policy = parse_json_object("approval_policy", policy_json).unwrap_or_default();
+    let rules = policy.get("approval_required").and_then(Value::as_array);
+    tools.iter().all(|tool| {
+        rules.is_some_and(|rules| rules.iter().any(|rule| rule_tool(rule) == Some(tool)))
+    })
+}
+
+/// Adds or removes the approval rule of each tool. Other rules do not change.
+pub(crate) fn set_requires_approval(
+    policy_json: &str,
+    tools: &[String],
+    required: bool,
+) -> Result<String, String> {
+    let mut policy = parse_json_object("approval_policy", policy_json)?;
+    let rules = policy
+        .entry("approval_required")
+        .or_insert_with(|| json!([]))
+        .as_array_mut()
+        .ok_or("approval_policy.approval_required must be a JSON array.")?;
+    if required {
+        for tool in tools {
+            if !rules.iter().any(|rule| rule_tool(rule) == Some(tool)) {
+                rules.push(json!(tool));
+            }
+        }
     } else {
-        serde_json::from_str(vars_json)
-            .map_err(|error| format!("Invalid context_variables JSON: {error}"))?
+        rules.retain(|rule| !tools.iter().any(|tool| rule_tool(rule) == Some(tool)));
+    }
+    Ok(pretty_json(&Value::Object(policy)))
+}
+
+/// Binds or unbinds an MCP server. The server refuses names of tools that the agent cannot use, so
+/// their rules go. If external writes need approval, every write tool that it can use keeps a rule.
+pub(crate) fn toggle_mcp_server(
+    draft: &BuilderDraft,
+    servers: &[McpServerInfo],
+    server_id: &str,
+) -> Result<BuilderDraft, String> {
+    let mut next = draft.clone();
+    let mut ids = parse_tool_allowlist_csv(&draft.mcp_server_ids_csv);
+    match ids.iter().position(|id| id == server_id) {
+        Some(position) => {
+            ids.remove(position);
+        }
+        None => ids.push(server_id.to_string()),
+    }
+    next.mcp_server_ids_csv = ids.join(", ");
+
+    let mcp_tools = |draft: &BuilderDraft| {
+        usable_servers(draft, servers)
+            .flat_map(|server| server.tool_allowlist.iter().cloned())
+            .collect::<BTreeSet<_>>()
     };
-    list.push(json!({
-        "name": name,
-        "kind": "semantic_source",
-        "semantic_source_id": source_id.trim(),
-        "query": query_hint.trim(),
-    }));
-    serde_json::to_string_pretty(&list).map_err(|error| format!("JSON encode failed: {error}"))
+    let gone = &mcp_tools(draft) - &mcp_tools(&next);
+    next.tools.retain(|tool| !gone.contains(tool));
+    next.approval_policy_json = set_requires_approval(
+        &draft.approval_policy_json,
+        &gone.into_iter().collect::<Vec<_>>(),
+        false,
+    )?;
+    if requires_approval(
+        &draft.approval_policy_json,
+        &external_write_tools(draft, servers),
+    ) {
+        next.approval_policy_json = set_requires_approval(
+            &next.approval_policy_json,
+            &external_write_tools(&next, servers),
+            true,
+        )?;
+    }
+    Ok(next)
 }
 
 struct SharedAgentComponents {
@@ -327,43 +427,16 @@ fn build_shared_agent_components(draft: &BuilderDraft) -> Result<SharedAgentComp
         return Err("runtime_profile_id must be a valid UUID.".to_string());
     }
 
-    let input_schema: Value = if draft.input_schema_json.trim().is_empty() {
-        json!({})
-    } else {
-        serde_json::from_str(&draft.input_schema_json)
-            .map_err(|error| format!("Invalid input_schema JSON: {error}"))?
-    };
-    if !input_schema.is_object() {
-        return Err("input_schema must be a JSON object.".to_string());
+    let approval_policy = parse_json_object("approval_policy", &draft.approval_policy_json)?;
+    let mut runtime_config = draft.extra_runtime_config.clone();
+    if !draft.session_interaction_json.trim().is_empty() {
+        let declaration =
+            parse_json_object("session_interaction", &draft.session_interaction_json)?;
+        runtime_config.insert(
+            "session_interaction".to_string(),
+            Value::Object(declaration),
+        );
     }
-
-    let context_variables: Value = if draft.context_variables_json.trim().is_empty() {
-        json!([])
-    } else {
-        serde_json::from_str(&draft.context_variables_json)
-            .map_err(|error| format!("Invalid context_variables JSON: {error}"))?
-    };
-    if !context_variables.is_array() {
-        return Err("context_variables must be a JSON array.".to_string());
-    }
-
-    let mut approval_policy: Value = if draft.approval_policy_json.trim().is_empty() {
-        json!({})
-    } else {
-        serde_json::from_str(&draft.approval_policy_json)
-            .map_err(|error| format!("Invalid approval_policy JSON: {error}"))?
-    };
-    let Some(policy_obj) = approval_policy.as_object_mut() else {
-        return Err("approval_policy must be a JSON object.".to_string());
-    };
-    policy_obj.insert(
-        "require_approval_for_high_risk".to_string(),
-        json!(draft.require_approval_high_risk),
-    );
-    policy_obj.insert(
-        "require_approval_for_external_writes".to_string(),
-        json!(draft.require_approval_external_writes),
-    );
 
     let mut scopes = draft.extra_semantic_scopes.clone();
     for (key, value) in [
@@ -378,17 +451,6 @@ fn build_shared_agent_components(draft: &BuilderDraft) -> Result<SharedAgentComp
             scopes.insert(key.to_string(), json!(trimmed));
         }
     }
-    if !draft.semantic_source_ids.is_empty() {
-        scopes.insert(
-            "semantic_source_ids".to_string(),
-            json!(draft.semantic_source_ids),
-        );
-    }
-
-    let mut runtime_cfg_map = draft.extra_runtime_config.clone();
-    runtime_cfg_map.insert("input_schema".to_string(), input_schema);
-    runtime_cfg_map.insert("context_variables".to_string(), context_variables);
-    let runtime_config = Value::Object(runtime_cfg_map);
 
     let mut tool_set = BTreeSet::new();
     for t in &draft.tools {
@@ -426,8 +488,8 @@ fn build_shared_agent_components(draft: &BuilderDraft) -> Result<SharedAgentComp
         mcp_server_ids,
         skill_ids,
         workflow_pack_ids,
-        runtime_config,
-        approval_policy,
+        runtime_config: Value::Object(runtime_config),
+        approval_policy: Value::Object(approval_policy),
         semantic_scopes: Value::Object(scopes),
     })
 }
@@ -605,18 +667,9 @@ pub(crate) fn AgentBuilderView(props: &AgentBuilderProps) -> Html {
     let save_notice = use_state(String::new);
     let right_tab = use_state(|| RightPaneTab::Sandbox);
 
-    // Quick schema field & context variable adders
-    let new_field_name = use_state(String::new);
-    let new_field_type = use_state(|| "string".to_string());
-    let new_field_required = use_state(|| true);
-    let new_ctx_var_name = use_state(String::new);
-    let new_ctx_var_source = use_state(String::new);
-    let new_ctx_var_query = use_state(String::new);
-
     // Catalog resources fetched on demand
     let runtime_profiles = use_state(Vec::<AgentRuntimeProfileInfo>::new);
     let tools_catalog = use_state(Vec::<ToolDescriptorInfo>::new);
-    let semantic_sources = use_state(Vec::<SemanticSourceInfo>::new);
     let organizations = use_state(Vec::<OrganizationInfo>::new);
     let selected_org_id = use_state(String::new);
     let teams = use_state(Vec::<TeamInfo>::new);
@@ -649,7 +702,6 @@ pub(crate) fn AgentBuilderView(props: &AgentBuilderProps) -> Html {
     {
         let runtime_profiles = runtime_profiles.clone();
         let tools_catalog = tools_catalog.clone();
-        let semantic_sources = semantic_sources.clone();
         let organizations = organizations.clone();
         let eval_datasets = eval_datasets.clone();
         let read_error = read_error.clone();
@@ -668,13 +720,6 @@ pub(crate) fn AgentBuilderView(props: &AgentBuilderProps) -> Html {
                 match api_get::<Vec<ToolDescriptorInfo>>(TOOLS_ROUTE).await {
                     Ok(list) if active_task.get() => tools_catalog.set(list),
                     Err(error) if active_task.get() => errs.push(format!("Tools: {error}")),
-                    _ => {}
-                }
-                match api_get::<Vec<SemanticSourceInfo>>(SEMANTIC_SOURCES_ROUTE).await {
-                    Ok(list) if active_task.get() => semantic_sources.set(list),
-                    Err(error) if active_task.get() => {
-                        errs.push(format!("Semantic sources: {error}"))
-                    }
                     _ => {}
                 }
                 match api_get::<Vec<OrganizationInfo>>(ORGANIZATIONS_ROUTE).await {
@@ -1300,6 +1345,37 @@ pub(crate) fn AgentBuilderView(props: &AgentBuilderProps) -> Html {
         .take(8)
         .collect();
 
+    let bound_mcp_ids = parse_tool_allowlist_csv(&draft.mcp_server_ids_csv);
+    let bound_servers_loaded = bound_mcp_ids
+        .iter()
+        .all(|id| mcp_servers.iter().any(|server| server.id == *id));
+    // The policy JSON is the only state. A switch shows and edits the rules in it.
+    let approval_switch = |label: &'static str, tools: Vec<String>, enabled: bool| {
+        let checked = enabled && requires_approval(&draft.approval_policy_json, &tools);
+        let draft = draft.clone();
+        let save_notice = save_notice.clone();
+        html! {
+            <label class="stack-checkbox-inline">
+                <input
+                    type="checkbox"
+                    checked={checked}
+                    disabled={!enabled}
+                    onchange={move |_| {
+                        match set_requires_approval(&draft.approval_policy_json, &tools, !checked) {
+                            Ok(policy) => {
+                                let mut next = (*draft).clone();
+                                next.approval_policy_json = policy;
+                                draft.set(next);
+                            }
+                            Err(error) => save_notice.set(error),
+                        }
+                    }}
+                />
+                <span>{ label }</span>
+            </label>
+        }
+    };
+
     html! {
         <div class="page-stack agent-builder-shell">
             <section class="page-purpose">
@@ -1312,7 +1388,6 @@ pub(crate) fn AgentBuilderView(props: &AgentBuilderProps) -> Html {
                     (lang.text("Agents", "智能体数").to_string(), data.agents.data.len().to_string()),
                     (lang.text("Versions", "当前版本数").to_string(), versions.len().to_string()),
                     (lang.text("Catalog tools", "工具目录").to_string(), tools_catalog.len().to_string()),
-                    (lang.text("Semantic sources", "语义源").to_string(), semantic_sources.len().to_string()),
                     (lang.text("Eval datasets", "评测数据集").to_string(), eval_datasets.len().to_string()),
                 ]} />
             </section>
@@ -1432,6 +1507,9 @@ pub(crate) fn AgentBuilderView(props: &AgentBuilderProps) -> Html {
 
                     if !save_notice.is_empty() {
                         <p class="stack-inline-note" role="status">{ (*save_notice).clone() }</p>
+                    }
+                    if let Some(notice) = versions.iter().find(|version| version.id == *selected_version_id).and_then(never_used_notice) {
+                        <p class="stack-inline-note" role="status">{ notice }</p>
                     }
 
                     // 1. Identity, Model & Runtime Profile
@@ -1585,89 +1663,34 @@ pub(crate) fn AgentBuilderView(props: &AgentBuilderProps) -> Html {
                         />
                     </div>
 
-                    // 3. Typed Input Schema
+                    // 3. Typed session interaction
                     <div class="stack-subcard">
-                        <h3>{ lang.text("3. Typed Input Schema (runtime_config.input_schema)", "3. 类型化输入模式（runtime_config.input_schema）") }</h3>
-                        <div class="stack-inline-builder">
-                            <input
-                                value={(*new_field_name).clone()}
-                                placeholder={lang.text("Field name (e.g. customer_id)", "字段名（例如 customer_id）")}
-                                oninput={{
-                                    let new_field_name = new_field_name.clone();
-                                    Callback::from(move |e: InputEvent| new_field_name.set(e.target_unchecked_into::<HtmlInputElement>().value()))
-                                }}
-                            />
-                            <select
-                                value={(*new_field_type).clone()}
-                                onchange={{
-                                    let new_field_type = new_field_type.clone();
-                                    Callback::from(move |e: Event| new_field_type.set(e.target_unchecked_into::<HtmlSelectElement>().value()))
-                                }}
-                            >
-                                { for ["string", "number", "boolean", "object", "array"].into_iter().map(|ty| html! {
-                                    <option value={ty} selected={*new_field_type == ty}>{ ty }</option>
-                                }) }
-                            </select>
-                            <label class="stack-checkbox-inline">
-                                <input
-                                    type="checkbox"
-                                    checked={*new_field_required}
-                                    onchange={{
-                                        let new_field_required = new_field_required.clone();
-                                        Callback::from(move |_| new_field_required.set(!*new_field_required))
-                                    }}
-                                />
-                                <span>{ lang.text("Required", "必填") }</span>
-                            </label>
-                            <button
-                                type="button"
-                                class="secondary"
-                                onclick={{
-                                    let draft = draft.clone();
-                                    let new_field_name = new_field_name.clone();
-                                    let new_field_type = new_field_type.clone();
-                                    let new_field_required = new_field_required.clone();
-                                    let save_notice = save_notice.clone();
-                                    Callback::from(move |_| {
-                                        match append_input_schema_field(
-                                            &draft.input_schema_json,
-                                            &new_field_name,
-                                            &new_field_type,
-                                            *new_field_required,
-                                        ) {
-                                            Ok(updated) => {
-                                                let mut next = (*draft).clone();
-                                                next.input_schema_json = updated;
-                                                draft.set(next);
-                                                new_field_name.set(String::new());
-                                                save_notice.set(String::new());
-                                            }
-                                            Err(error) => save_notice.set(error),
-                                        }
-                                    })
-                                }}
-                            >
-                                { lang.text("+ Add Field", "+ 添加字段") }
-                            </button>
-                        </div>
+                        <h3>{ lang.text("3. Typed Session Interaction (runtime_config.session_interaction)", "3. 类型化会话交互（runtime_config.session_interaction）") }</h3>
+                        <small class="mono-meta">
+                            { lang.text(
+                                "Declare states, typed context and events. The server validates each event against its schema. Leave this empty for a chat-only agent.",
+                                "声明状态、类型化上下文和事件。服务器按 schema 校验每个事件。仅聊天的智能体可留空。",
+                            ) }
+                        </small>
                         <textarea
-                            rows="5"
+                            rows="6"
                             class="mono-editor"
-                            value={draft.input_schema_json.clone()}
+                            value={draft.session_interaction_json.clone()}
+                            placeholder={SESSION_INTERACTION_EXAMPLE}
                             oninput={{
                                 let draft = draft.clone();
                                 Callback::from(move |e: InputEvent| {
                                     let mut next = (*draft).clone();
-                                    next.input_schema_json = e.target_unchecked_into::<HtmlTextAreaElement>().value();
+                                    next.session_interaction_json = e.target_unchecked_into::<HtmlTextAreaElement>().value();
                                     draft.set(next);
                                 })
                             }}
                         />
                     </div>
 
-                    // 4. Semantic / Ontology Context Variables & Scopes
+                    // 4. Semantic / Ontology scopes
                     <div class="stack-subcard">
-                        <h3>{ lang.text("4. Semantic & Ontology Context Variables", "4. 语义与本体预计算上下文变量") }</h3>
+                        <h3>{ lang.text("4. Semantic & Ontology Scopes", "4. 语义与本体范围") }</h3>
                         <div class="stack-form-grid">
                             <label>
                                 <span>{ "domain_scope" }</span>
@@ -1726,121 +1749,6 @@ pub(crate) fn AgentBuilderView(props: &AgentBuilderProps) -> Html {
                                 />
                             </label>
                         </div>
-
-                        <div class="stack-chip-select">
-                            <span class="field-caption">{ lang.text("Bound semantic sources (/api/semantic-sources)", "绑定的语义源（/api/semantic-sources）") }</span>
-                            <div class="stack-chip-row">
-                                { if semantic_sources.is_empty() {
-                                    html! { <small class="mono-meta">{ lang.text("No semantic sources reported yet.", "暂未发现语义源。") }</small> }
-                                } else {
-                                    html! {
-                                        { for semantic_sources.iter().map(|src| {
-                                            let sid = src.id.clone();
-                                            let bound = draft.semantic_source_ids.contains(&sid);
-                                            let draft = draft.clone();
-                                            html! {
-                                                <button
-                                                    type="button"
-                                                    class={classes!("secondary", "stack-mini-btn", bound.then_some("selected"))}
-                                                    aria-pressed={bound.to_string()}
-                                                    onclick={move |_| {
-                                                        let mut next = (*draft).clone();
-                                                        if let Some(pos) = next.semantic_source_ids.iter().position(|x| x == &sid) {
-                                                            next.semantic_source_ids.remove(pos);
-                                                        } else {
-                                                            next.semantic_source_ids.push(sid.clone());
-                                                        }
-                                                        draft.set(next);
-                                                    }}
-                                                >
-                                                    { format!("{} ({})", label_or(&src.display_name, &short_id(&src.id)), src.source_type) }
-                                                </button>
-                                            }
-                                        }) }
-                                    }
-                                } }
-                            </div>
-                        </div>
-
-                        <div class="stack-inline-builder">
-                            <input
-                                value={(*new_ctx_var_name).clone()}
-                                placeholder={lang.text("Context var name (e.g. account_profile)", "上下文变量名")}
-                                oninput={{
-                                    let new_ctx_var_name = new_ctx_var_name.clone();
-                                    Callback::from(move |e: InputEvent| new_ctx_var_name.set(e.target_unchecked_into::<HtmlInputElement>().value()))
-                                }}
-                            />
-                            <select
-                                value={(*new_ctx_var_source).clone()}
-                                onchange={{
-                                    let new_ctx_var_source = new_ctx_var_source.clone();
-                                    Callback::from(move |e: Event| new_ctx_var_source.set(e.target_unchecked_into::<HtmlSelectElement>().value()))
-                                }}
-                            >
-                                <option value="">{ lang.text("Pick semantic source", "选择语义源") }</option>
-                                { for semantic_sources.iter().map(|src| html! {
-                                    <option value={src.id.clone()} selected={*new_ctx_var_source == src.id}>{ label_or(&src.display_name, &src.id) }</option>
-                                }) }
-                            </select>
-                            <input
-                                value={(*new_ctx_var_query).clone()}
-                                placeholder={lang.text("Ontology query / object type", "本体查询 / 对象类型")}
-                                oninput={{
-                                    let new_ctx_var_query = new_ctx_var_query.clone();
-                                    Callback::from(move |e: InputEvent| new_ctx_var_query.set(e.target_unchecked_into::<HtmlInputElement>().value()))
-                                }}
-                            />
-                            <button
-                                type="button"
-                                class="secondary"
-                                onclick={{
-                                    let draft = draft.clone();
-                                    let new_ctx_var_name = new_ctx_var_name.clone();
-                                    let new_ctx_var_source = new_ctx_var_source.clone();
-                                    let new_ctx_var_query = new_ctx_var_query.clone();
-                                    let save_notice = save_notice.clone();
-                                    Callback::from(move |_| {
-                                        match append_context_variable(
-                                            &draft.context_variables_json,
-                                            &new_ctx_var_name,
-                                            &new_ctx_var_source,
-                                            &new_ctx_var_query,
-                                        ) {
-                                            Ok(updated) => {
-                                                let mut next = (*draft).clone();
-                                                next.context_variables_json = updated;
-                                                if !new_ctx_var_source.trim().is_empty()
-                                                    && !next.semantic_source_ids.iter().any(|s| s == new_ctx_var_source.trim())
-                                                {
-                                                    next.semantic_source_ids.push(new_ctx_var_source.trim().to_string());
-                                                }
-                                                draft.set(next);
-                                                new_ctx_var_name.set(String::new());
-                                                new_ctx_var_query.set(String::new());
-                                                save_notice.set(String::new());
-                                            }
-                                            Err(error) => save_notice.set(error),
-                                        }
-                                    })
-                                }}
-                            >
-                                { lang.text("+ Bind Variable", "+ 绑定变量") }
-                            </button>
-                        </div>
-                        <textarea
-                            rows="4"
-                            class="mono-editor"
-                            value={draft.context_variables_json.clone()}
-                            oninput={{
-                                let draft = draft.clone();
-                                Callback::from(move |e: InputEvent| {
-                                    let mut next = (*draft).clone();
-                                    next.context_variables_json = e.target_unchecked_into::<HtmlTextAreaElement>().value();
-                                    draft.set(next);
-                                })
-                            }}
-                        />
                     </div>
 
                     // 5. Tools, MCP Servers, Skills, Workflow Packs & Approval Policy
@@ -1874,6 +1782,25 @@ pub(crate) fn AgentBuilderView(props: &AgentBuilderProps) -> Html {
                                         </button>
                                     }
                                 }) }
+                                { for draft.tools.iter().filter(|name| !tools_catalog.iter().any(|tool| tool.name == **name)).map(|name| {
+                                    let draft = draft.clone();
+                                    let remove = name.clone();
+                                    html! {
+                                        <button
+                                            type="button"
+                                            class="secondary stack-mini-btn selected"
+                                            aria-pressed="true"
+                                            title={lang.text("Not a built-in tool. Click to remove.", "不是内置工具，点击移除。")}
+                                            onclick={move |_| {
+                                                let mut next = (*draft).clone();
+                                                next.tools.retain(|tool| tool != &remove);
+                                                draft.set(next);
+                                            }}
+                                        >
+                                            { format!("{name} [MCP]") }
+                                        </button>
+                                    }
+                                }) }
                             </div>
                         </div>
 
@@ -1882,7 +1809,7 @@ pub(crate) fn AgentBuilderView(props: &AgentBuilderProps) -> Html {
                                 <span>{ lang.text("Extra Tool Names (CSV)", "额外工具名（逗号分隔）") }</span>
                                 <input
                                     value={draft.custom_tools_csv.clone()}
-                                    placeholder="mcp.call, native.connector.call"
+                                    placeholder="query_ontology"
                                     oninput={{
                                         let draft = draft.clone();
                                         Callback::from(move |e: InputEvent| {
@@ -1945,24 +1872,18 @@ pub(crate) fn AgentBuilderView(props: &AgentBuilderProps) -> Html {
                             <div class="stack-chip-row">
                                 { for mcp_servers.iter().map(|srv| {
                                     let sid = srv.id.clone();
-                                    let current = parse_tool_allowlist_csv(&draft.mcp_server_ids_csv);
-                                    let bound = current.contains(&sid);
+                                    let bound = parse_tool_allowlist_csv(&draft.mcp_server_ids_csv).contains(&sid);
                                     let draft = draft.clone();
+                                    let mcp_servers = mcp_servers.clone();
+                                    let save_notice = save_notice.clone();
                                     html! {
                                         <button
                                             type="button"
                                             class={classes!("secondary", "stack-mini-btn", bound.then_some("selected"))}
                                             aria-pressed={bound.to_string()}
-                                            onclick={move |_| {
-                                                let mut ids = parse_tool_allowlist_csv(&draft.mcp_server_ids_csv);
-                                                if let Some(pos) = ids.iter().position(|x| x == &sid) {
-                                                    ids.remove(pos);
-                                                } else {
-                                                    ids.push(sid.clone());
-                                                }
-                                                let mut next = (*draft).clone();
-                                                next.mcp_server_ids_csv = ids.join(", ");
-                                                draft.set(next);
+                                            onclick={move |_| match toggle_mcp_server(&draft, &mcp_servers, &sid) {
+                                                Ok(next) => draft.set(next),
+                                                Err(error) => save_notice.set(error),
                                             }}
                                         >
                                             { format!("{} ({})", srv.name, srv.transport) }
@@ -2018,37 +1939,25 @@ pub(crate) fn AgentBuilderView(props: &AgentBuilderProps) -> Html {
                         </div>
 
                         <div class="stack-actions-row">
-                            <label class="stack-checkbox-inline">
-                                <input
-                                    type="checkbox"
-                                    checked={draft.require_approval_high_risk}
-                                    onchange={{
-                                        let draft = draft.clone();
-                                        Callback::from(move |_| {
-                                            let mut next = (*draft).clone();
-                                            next.require_approval_high_risk = !next.require_approval_high_risk;
-                                            draft.set(next);
-                                        })
-                                    }}
-                                />
-                                <span>{ lang.text("Require approval for high-risk tools", "高风险工具必须人工审批") }</span>
-                            </label>
-                            <label class="stack-checkbox-inline">
-                                <input
-                                    type="checkbox"
-                                    checked={draft.require_approval_external_writes}
-                                    onchange={{
-                                        let draft = draft.clone();
-                                        Callback::from(move |_| {
-                                            let mut next = (*draft).clone();
-                                            next.require_approval_external_writes = !next.require_approval_external_writes;
-                                            draft.set(next);
-                                        })
-                                    }}
-                                />
-                                <span>{ lang.text("Keep external writes draft/approval-only", "外部写操作保持草稿/审批门控") }</span>
-                            </label>
+                            { approval_switch(
+                                lang.text("Require approval for high-risk tools", "高风险工具必须人工审批"),
+                                high_risk_tools(&tools_catalog),
+                                !tools_catalog.is_empty(),
+                            ) }
+                            { approval_switch(
+                                lang.text("Require approval for external writes", "外部写操作必须人工审批"),
+                                external_write_tools(&draft, &mcp_servers),
+                                bound_servers_loaded,
+                            ) }
                         </div>
+                        if !bound_servers_loaded {
+                            <small class="mono-meta">
+                                { lang.text(
+                                    "Approval for external writes is unknown here. Select the organization and team of the bound MCP servers.",
+                                    "此处无法判断外部写操作是否需要审批。请选择已绑定 MCP 服务器所属的组织和团队。",
+                                ) }
+                            </small>
+                        }
 
                         <label>
                             <span>{ lang.text("Approval Policy JSON", "审批策略 JSON") }</span>
@@ -2349,7 +2258,6 @@ mod tests {
         assert!(build_create_agent_body(&draft).is_err());
 
         draft.mcp_server_ids_csv = "11111111-2222-3333-4444-555555555555".to_string();
-        draft.semantic_source_ids = vec!["src-1".to_string()];
         draft.custom_tools_csv = "mcp.call, semantic_object.search".to_string();
         let body = build_create_agent_body(&draft).unwrap();
         assert_eq!(body["name"], "Order Intake Agent");
@@ -2443,6 +2351,199 @@ mod tests {
             })
         );
         assert_eq!(body["semantic_scopes"], json!({"domain_scope": "sales"}));
+    }
+
+    #[test]
+    fn older_settings_without_effect_are_named_to_the_author() {
+        let mut version = AgentVersionInfo {
+            version: 3,
+            approval_policy: json!({"approval_required": ["shell.exec"]}),
+            ..Default::default()
+        };
+        assert_eq!(never_used_notice(&version), None);
+        version.runtime_config = json!({"input_schema": {}});
+        version.approval_policy = json!({"require_approval_for_high_risk": true});
+        let notice = never_used_notice(&version).expect("notice");
+        assert!(notice.contains("Version 3"), "{notice}");
+        assert!(
+            notice.contains("input_schema, require_approval_for_high_risk"),
+            "{notice}"
+        );
+    }
+
+    fn tool(name: &str, risk: &str) -> ToolDescriptorInfo {
+        ToolDescriptorInfo {
+            name: name.to_string(),
+            risk: risk.to_string(),
+            ..Default::default()
+        }
+    }
+
+    fn server(id: &str, reads: &[&str], writes: &[&str]) -> McpServerInfo {
+        let names = |tools: &[&str]| tools.iter().map(ToString::to_string).collect::<Vec<_>>();
+        McpServerInfo {
+            id: id.to_string(),
+            tool_allowlist: [names(reads), names(writes)].concat(),
+            write_tools: names(writes),
+            ..Default::default()
+        }
+    }
+
+    fn rules(draft: &BuilderDraft) -> Value {
+        serde_json::from_str::<Value>(&draft.approval_policy_json).unwrap()["approval_required"]
+            .clone()
+    }
+
+    #[test]
+    fn approval_switches_edit_the_rules_in_the_policy() {
+        let high_risk = high_risk_tools(&[
+            tool("file.read", "low"),
+            tool("mcp.call", "high"),
+            tool("native.connector.call", "high"),
+            tool("shell.exec", "high"),
+        ]);
+        assert_eq!(high_risk, ["shell.exec"]);
+        assert!(requires_approval(DEFAULT_APPROVAL_POLICY, &high_risk));
+
+        let policy =
+            r#"{"approval_required": [{"tool": "shell.exec", "risk": "critical"}, "file.write"]}"#;
+        assert!(requires_approval(policy, &high_risk));
+        let same = set_requires_approval(policy, &high_risk, true).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&same).unwrap(),
+            serde_json::from_str::<Value>(policy).unwrap()
+        );
+        let off = set_requires_approval(policy, &high_risk, false).unwrap();
+        assert!(!requires_approval(&off, &high_risk));
+        assert!(requires_approval(&off, &["file.write".to_string()]));
+
+        let on = set_requires_approval("", &high_risk, true).unwrap();
+        assert!(requires_approval(&on, &high_risk));
+        assert!(!requires_approval("not json", &high_risk));
+        assert!(set_requires_approval("not json", &high_risk, true).is_err());
+        assert!(
+            set_requires_approval(r#"{"approval_required": "all"}"#, &high_risk, true).is_err()
+        );
+    }
+
+    #[test]
+    fn approval_rules_follow_the_bound_mcp_servers() {
+        let servers = [
+            server("crm", &["query_ontology"], &["apply_ontology_action"]),
+            server("erp", &["query_ontology"], &["ontology_import_objects"]),
+        ];
+        let mut draft = BuilderDraft::default();
+        draft.tools.push("query_ontology".to_string());
+
+        let one = toggle_mcp_server(&draft, &servers, "crm").unwrap();
+        assert_eq!(one.mcp_server_ids_csv, "crm");
+        assert!(
+            rules(&one)
+                .as_array()
+                .unwrap()
+                .contains(&json!("apply_ontology_action"))
+        );
+        let two = toggle_mcp_server(&one, &servers, "erp").unwrap();
+        assert!(requires_approval(
+            &two.approval_policy_json,
+            &external_write_tools(&two, &servers)
+        ));
+
+        // The other server still has `query_ontology`, so the name stays.
+        let erp = toggle_mcp_server(&two, &servers, "crm").unwrap();
+        assert!(
+            !rules(&erp)
+                .as_array()
+                .unwrap()
+                .contains(&json!("apply_ontology_action"))
+        );
+        assert!(erp.tools.contains(&"query_ontology".to_string()));
+        let none = toggle_mcp_server(&erp, &servers, "erp").unwrap();
+        assert_eq!(none.approval_policy_json, draft.approval_policy_json);
+        assert_eq!(none.tools, BuilderDraft::default().tools);
+
+        // An author who removed the approval for external writes does not get rules back.
+        draft.approval_policy_json = "{}".to_string();
+        let open = toggle_mcp_server(&draft, &servers, "crm").unwrap();
+        assert_eq!(open.approval_policy_json, "{}");
+    }
+
+    /// Without bound servers an agent can use every server of its team.
+    #[test]
+    fn approval_rules_cover_the_whole_team_when_no_server_is_bound() {
+        let servers = [
+            server("crm", &["query_ontology"], &["apply_ontology_action"]),
+            server("erp", &["query_ontology"], &["ontology_import_objects"]),
+        ]
+        .map(|server| McpServerInfo {
+            team_id: "team-1".to_string(),
+            ..server
+        });
+        let agent = Agent {
+            team_id: Some("team-1".to_string()),
+            ..Default::default()
+        };
+        let draft = BuilderDraft::from_agent(&agent, None);
+        assert_eq!(
+            external_write_tools(&draft, &servers),
+            [
+                "apply_ontology_action",
+                NATIVE_CONNECTOR_TOOL,
+                "ontology_import_objects"
+            ]
+        );
+        let mut other_team = draft.clone();
+        other_team.team_id = "team-2".to_string();
+        assert_eq!(
+            external_write_tools(&other_team, &servers),
+            [NATIVE_CONNECTOR_TOOL]
+        );
+
+        let mut crm_only = toggle_mcp_server(&draft, &servers, "crm").unwrap();
+        crm_only.approval_policy_json =
+            set_requires_approval("", &external_write_tools(&crm_only, &servers), true).unwrap();
+        assert_eq!(
+            rules(&crm_only),
+            json!(["apply_ontology_action", NATIVE_CONNECTOR_TOOL])
+        );
+        let whole_team = toggle_mcp_server(&crm_only, &servers, "crm").unwrap();
+        assert_eq!(whole_team.mcp_server_ids_csv, "");
+        assert_eq!(
+            rules(&whole_team),
+            json!([
+                "apply_ontology_action",
+                NATIVE_CONNECTOR_TOOL,
+                "ontology_import_objects"
+            ])
+        );
+        let crm_again = toggle_mcp_server(&whole_team, &servers, "crm").unwrap();
+        assert_eq!(crm_again, crm_only);
+    }
+
+    #[test]
+    fn the_session_interaction_declaration_is_published_and_loaded_again() {
+        let mut draft = BuilderDraft {
+            name: "Order Intake Agent".to_string(),
+            session_interaction_json: SESSION_INTERACTION_EXAMPLE.to_string(),
+            ..Default::default()
+        };
+        let body = build_create_agent_version_body(&draft).unwrap();
+        assert_eq!(
+            body["runtime_config"]["session_interaction"]["initial_state"],
+            "waiting"
+        );
+        let version = AgentVersionInfo {
+            runtime_config: body["runtime_config"].clone(),
+            ..Default::default()
+        };
+        let loaded = BuilderDraft::from_agent(&Agent::default(), Some(&version));
+        assert_eq!(
+            build_create_agent_version_body(&loaded).unwrap()["runtime_config"],
+            body["runtime_config"]
+        );
+
+        draft.session_interaction_json = "[]".to_string();
+        assert!(build_create_agent_version_body(&draft).is_err());
     }
 
     #[test]
