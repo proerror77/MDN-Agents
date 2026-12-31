@@ -78,11 +78,12 @@ Keep these existing overlaps in place without adding new uses.
 
 - **Foundry** runs its existing model steps through `AgentDriver` and `Tasks`.
 - **Foundry** maintains its saved Scenario evaluation suites.
-- **Agents** stores synchronized objects for semantic context. These copies lack Foundry classification labels.
+- **Agents** stores synchronized objects for semantic context. These copies lack Foundry classification labels. Agents [removed its built-in ontology engine](../db/migrations/0084_drop_legacy_ontology_engine.sql) and stores no authoritative business data.
 
-3. **Domain Semantics Authoring & Formal Proof (`operation-forge-ontology`)**:
-   - Operation Forge Ontology owns formal domain semantics (OWL 2 DL, BFO/FIBO alignment, SHACL rules) that Foundry-style engines do not natively reason over.
-   - For enterprise multi-tenant runtime deployment, Operation Forge Ontology compiles its domain pack into `eigos-ontology-package-v1` / `mdn-solution-package-v1` artifacts deployed onto MDN Foundry, rather than running a parallel flat-file `data/state.ttl` production database. (Local CLI / stdio `of_mcp.py` remains valid for personal/offline single-user mode.)
+**Domain Semantics Authoring & Formal Proof (`operation-forge-ontology`)**
+
+- Operation Forge Ontology owns formal domain semantics (OWL 2 DL, BFO/FIBO alignment, SHACL rules) that Foundry-style engines do not natively reason over.
+- For enterprise multi-tenant runtime deployment, Operation Forge Ontology compiles its domain pack into `eigos-ontology-package-v1` / `mdn-solution-package-v1` artifacts deployed onto MDN Foundry, rather than running a parallel flat-file `data/state.ttl` production database. (Local CLI / stdio `of_mcp.py` remains valid for personal/offline single-user mode.)
 
 ---
 
