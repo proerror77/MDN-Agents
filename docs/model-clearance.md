@@ -4,6 +4,39 @@ Foundry decides which model may see which data. MDN-Agents asks Foundry for that
 
 Everything in a session can reach the model of its agent. So MDN-Agents checks a Foundry result before it enters the session. This covers direct calls of `mcp.call`, approved calls and calls through the runtime bridge.
 
+## Agent Evals
+
+A live replay that identifies Foundry data checks the model under test before it sends the case.
+This applies to single-turn, stateful and multi-turn sandbox cases, even with no judge.
+If a judge runs, it needs a separate decision for its own provider and model.
+Agents runs these models, so it requires `cleared: true`. Foundry driver support is informational.
+The source combines the case input, grading policy and run target. It uses the highest sensitivity and the union of all compartments.
+Every distinct type in `target_type`, `targetType`, `object.type` or `targetObject.type` counts.
+Null and blank types are absent. Other non-string types block the model call.
+Agents asks Foundry once per type, or once without a type if there are none.
+All decisions must allow the model. The first refusal or failed check stops dispatch.
+The evidence lists the types checked in `target_types`.
+A malformed label, conflicting server IDs or a missing server also blocks dispatch.
+
+For a standalone Function trial, the judge check includes the response label from `evaluate_ontology`.
+A workflow trial adds the result item's type and the response labels from `trial_workflow_step` and its verified receipt readback.
+If any response lacks a valid label, Agents checks the available labels and records `classification_known: false`, even for a labelled case.
+
+Use `data_classification` for a sensitivity string or an object with `sensitivity` and optional `compartments`.
+Case labels accept any compartment order. Foundry response labels still require the full canonical form.
+A `classification` object with a `sensitivity` key identifies Foundry data, even without compartments. An invalid value blocks the case.
+A string category such as `"CONFIDENTIAL"` stays ordinary unless another field identifies Foundry data.
+With a Foundry source, both classification fields accept the same short forms and contribute to the combined label.
+An older `foundry_trial_fixture` without a server needs a server ID before replay.
+
+Both object-set import tools and Evolve Test Creation store the server, type and response label on each case.
+Reimport older cases to record the response label. Earlier imports may have only the item label.
+An item label can add restrictions. An older Foundry server can omit the response label.
+In that case, generation warns and the evidence records `classification_known: false`.
+The check still uses the ontology, all available types and any item label. It cannot account for restrictions absent from those inputs.
+If the check fails, the evidence records its status and error code without server text.
+These checks apply independently of the session policy.
+
 ## Modes
 
 Set `oag_policy.model_clearance` in the policy. The default is `off`.
@@ -65,5 +98,6 @@ Neither `off` nor `audit` changes the stored results sent to the model.
 - Only an MCP server with `config.pinned_ontology` counts as Foundry. A result without a label from another server enters the session. `mode: strict` with `require_foundry_pinned_mcp: true` allows only pinned servers.
 - The check uses the provider and model of the agent version. MDN-Agents does not know which model an external runtime, such as a coding CLI, really uses.
 - Foundry objects that the semantic source sync stores have no label.
-- Agent Evals check the clearance of the judge model, but not of the model under test.
 - Text that a model writes has no label, for example a handoff to an agent with another model.
+- Cases generated or captured from sessions or workflow runs can include Foundry data in prompts or summaries without a Foundry marker. Such cases do not trigger a check.
+- AIP Evolve sends case diagnostics to the model that proposes the next candidate without checking that model's clearance.

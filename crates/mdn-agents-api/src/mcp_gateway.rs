@@ -1790,7 +1790,8 @@ async fn post_streamable_http_jsonrpc_classified(
                     format!("MCP server returned HTTP status {status}")
                 } else {
                     format!("MCP server returned HTTP status {status}: {message}")
-                });
+                })
+                .with_structured_details(json!({"http_status":status.as_u16()}));
                 return Err(if is_infrastructure_failure {
                     StreamableHttpRpcError::Infrastructure(app_err)
                 } else {
