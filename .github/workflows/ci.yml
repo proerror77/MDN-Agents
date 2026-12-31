@@ -21,6 +21,19 @@ jobs:
   static:
     name: Static gates
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: synthetic-only
+          POSTGRES_DB: mdn_apollo_gate
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres -d mdn_apollo_gate"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=12
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@1.97.0
@@ -117,6 +130,7 @@ jobs:
         env:
           MDN_APOLLO_DIR: ${{ github.workspace }}/_siblings/MDN-Apollo
           APOLLO_SHA: ${{ steps.apollo.outputs.sha }}
+          MDN_PACKER_POSTGRES_URL: postgres://postgres:synthetic-only@127.0.0.1:5432/mdn_apollo_gate
         run: |
           test "$(git -C "$MDN_APOLLO_DIR" rev-parse HEAD)" = "$APOLLO_SHA"
           npm ci --prefix "$MDN_APOLLO_DIR"
