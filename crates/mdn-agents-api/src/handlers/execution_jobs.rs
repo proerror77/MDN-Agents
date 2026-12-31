@@ -335,7 +335,8 @@ async fn run_execution_job_as_worker(
                 .claim_cancellation(id, worker_id)
                 .await?
         };
-        return finalize_execution_cancellation(state, &claimed).await;
+        let settled = finalize_execution_cancellation(state, &claimed).await?;
+        return Box::pin(crate::execution::settle_ended_session_job(state, settled)).await;
     }
     if job.status == ExecutionJobStatus::Executing {
         if job
@@ -420,7 +421,8 @@ async fn run_execution_job_as_worker(
         result?
     };
     if finished.status == ExecutionJobStatus::CancelRequested {
-        return finalize_execution_cancellation(state, &finished).await;
+        let settled = finalize_execution_cancellation(state, &finished).await?;
+        return Box::pin(crate::execution::settle_ended_session_job(state, settled)).await;
     }
     Ok(finished)
 }
@@ -444,7 +446,8 @@ pub(crate) async fn worker_recover_execution_cancellation(
         .execution_queue
         .claim_cancellation(job.id, &worker_id)
         .await?;
-    finalize_execution_cancellation(state, &claimed).await
+    let settled = finalize_execution_cancellation(state, &claimed).await?;
+    Box::pin(crate::execution::settle_ended_session_job(state, settled)).await
 }
 
 pub(crate) async fn worker_record_execution_outcome_unknown(

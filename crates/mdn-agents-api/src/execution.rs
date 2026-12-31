@@ -266,13 +266,7 @@ pub(crate) async fn run_claimed_execution_job(
                 crate::handlers::execution_jobs::finalize_execution_cancellation(state, job),
             )
             .await?;
-            Box::pin(crate::close_session_work(
-                state,
-                job.session_id,
-                "session ended",
-            ))
-            .await?;
-            return Ok(settled);
+            return Box::pin(settle_ended_session_job(state, settled)).await;
         }
         return retry_or_fail_started_execution_job(
             state,
@@ -1638,13 +1632,21 @@ async fn finish_finalizing_execution_job(
         }
         _ => {}
     }
+    Box::pin(settle_ended_session_job(state, finished)).await
+}
+
+// The first cleanup can leave a live worker in charge of a call or a computer.
+// Recheck after settlement, outside the cancellation primitive used by cleanup.
+pub(crate) async fn settle_ended_session_job(
+    state: &AppState,
+    job: ExecutionJob,
+) -> Result<ExecutionJob, AppError> {
     if state
         .get_session(job.session_id)
         .await?
         .status
         .is_terminal()
     {
-        // A session can end while a worker is publishing a retry.
         Box::pin(crate::close_session_work(
             state,
             job.session_id,
@@ -1653,7 +1655,7 @@ async fn finish_finalizing_execution_job(
         .await?;
         return state.execution_queue.get(job.id).await;
     }
-    Ok(finished)
+    Ok(job)
 }
 
 pub(crate) async fn publish_execution_completion_tail(
@@ -1828,10 +1830,11 @@ async fn record_execution_outcome_unknown_started(
 ) -> Result<ExecutionJob, AppError> {
     append_execution_outcome_unknown_evidence(state, job, crate::ExecutionJobStatus::Executing)
         .await?;
-    state
+    let settled = state
         .execution_queue
         .mark_outcome_unknown_started(job.id, worker_id, job.claim_generation, &error.message)
-        .await
+        .await?;
+    Box::pin(settle_ended_session_job(state, settled)).await
 }
 
 async fn record_execution_outcome_unknown_finalizing(
@@ -1841,7 +1844,7 @@ async fn record_execution_outcome_unknown_finalizing(
 ) -> Result<ExecutionJob, AppError> {
     append_execution_outcome_unknown_evidence(state, job, crate::ExecutionJobStatus::Finalizing)
         .await?;
-    state
+    let settled = state
         .execution_queue
         .mark_outcome_unknown_finalizing(
             job.id,
@@ -1849,7 +1852,8 @@ async fn record_execution_outcome_unknown_finalizing(
             job.claim_generation,
             EXECUTION_OUTCOME_UNKNOWN_REASON,
         )
-        .await
+        .await?;
+    Box::pin(settle_ended_session_job(state, settled)).await
 }
 
 async fn append_execution_outcome_unknown_evidence(
