@@ -640,7 +640,12 @@ pub(crate) async fn check_eval_model_clearance(
                 "clearance_denied: Foundry data ({}) requires mcp_server_id",
                 ctx.trigger_reason
             ),
-            Value::Null,
+            json!({
+                "checked": false,
+                "allowed": false,
+                "http_status": 400,
+                "error_code": "MISSING_MCP_SERVER_ID",
+            }),
         ));
     };
     let decision = check_foundry_model_clearance(
@@ -652,15 +657,27 @@ pub(crate) async fn check_eval_model_clearance(
         ctx.target_type.clone(),
     )
     .await
-    .map_err(|_| {
+    .map_err(|error| {
+        // Keep only the structured status and code. Server text may contain case data.
+        let status = error
+            .structured_details
+            .as_ref()
+            .and_then(|details| details["http_status"].as_u64())
+            .unwrap_or_else(|| u64::from(error.status.as_u16()));
         (
             format!("clearance_check_failed for provider='{provider}' model='{model}'"),
-            Value::Null,
+            json!({
+                "checked": true,
+                "allowed": false,
+                "http_status": status,
+                "error_code": error.error_code.as_deref().unwrap_or("CLEARANCE_CHECK_FAILED"),
+            }),
         )
     })?;
+    // Agents runs these models. Foundry's driver support is informational here.
     let mut evidence = json!({
         "checked": true,
-        "allowed": decision.allowed,
+        "allowed": decision.cleared,
         "cleared": decision.cleared,
         "driver_supported": decision.driver_supported,
         "provider": decision.provider,
@@ -670,7 +687,7 @@ pub(crate) async fn check_eval_model_clearance(
         "release": decision.release,
         "trigger_reason": ctx.trigger_reason,
     });
-    if decision.allowed {
+    if decision.cleared {
         return Ok(evidence);
     }
     evidence["reason"] = json!(

@@ -10,7 +10,9 @@ A live replay that identifies Foundry data checks the model under test before it
 This applies to single-turn, stateful and multi-turn sandbox cases, even with no judge.
 If a judge runs, it needs a separate decision for its own provider and model.
 Both checks use the case's Foundry server, classification and target type.
+Agents runs these models, so it requires `cleared: true`. Foundry driver support is informational.
 A missing server, unavailable decision or refusal blocks the case.
+If the check fails, the evidence records its status and error code without server text.
 These checks apply independently of the session policy.
 
 ## Modes
@@ -60,3 +62,5 @@ An older MDN-Agents refuses a policy with `model_clearance`. Before a rollback, 
 - The check uses the provider and model of the agent version. MDN-Agents does not know which model an external runtime, such as a coding CLI, really uses.
 - Foundry objects that the semantic source sync stores have no label.
 - Text that a model writes has no label, for example a handoff to an agent with another model.
+- Cases generated or captured from sessions or workflow runs can include Foundry data in prompts or summaries without a Foundry marker. Such cases do not trigger a check.
+- AIP Evolve sends case diagnostics to the model that proposes the next candidate without checking that model's clearance.

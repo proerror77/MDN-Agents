@@ -591,12 +591,22 @@ pub(crate) async fn check_foundry_model_clearance(
             "check_model_clearance requires non-empty provider and model",
         ));
     }
-    let server = state.get_mcp_server_by_id(mcp_server_id).await?;
+    let server = state
+        .get_mcp_server_by_id(mcp_server_id)
+        .await
+        .map_err(|error| {
+            if error.status == axum::http::StatusCode::NOT_FOUND {
+                error.with_error_code("MCP_SERVER_NOT_FOUND")
+            } else {
+                error
+            }
+        })?;
     let tool_name = resolve_foundry_tool_alias(
         &server,
         FOUNDRY_TOOL_CHECK_MODEL_CLEARANCE,
         Some("check_model_clearance"),
-    )?;
+    )
+    .map_err(|error| error.with_error_code("MCP_TOOL_NOT_ALLOWED"))?;
     let server_cfg = validate_governed_foundry_server(&server, tool_name)?;
     let secrets = resolve_mcp_runtime_secrets(state, &server).await?;
     let bearer_token = secrets
