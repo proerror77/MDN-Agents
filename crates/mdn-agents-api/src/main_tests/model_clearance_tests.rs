@@ -82,7 +82,7 @@ async fn labelling_foundry(
         }),
         _ => json!({
             "structuredContent": {
-                "ontology": "Staff",
+                "ontology": args["ontology"].as_str().unwrap_or("Staff"),
                 "items": [{ "id": "emp-7", "note": SALARY }]
             }
         }),
@@ -744,6 +744,9 @@ async fn a_denial_or_missing_permission_finishes_an_approved_call_without_dispat
             .await;
         assert_eq!(session.foundry.calls("query_ontology"), 0);
         assert_eq!(call.status, "failed", "{call:?}");
+        let details = &call.error.as_ref().unwrap()["details"];
+        assert_eq!(details["pinned_ontology"], "Staff");
+        assert_eq!(details.get("pinned_organization_id"), Some(&Value::Null));
         let jobs = session
             .state
             .execution_queue
@@ -1157,4 +1160,224 @@ async fn a_stored_result_distinguishes_a_failed_clearance_check_from_a_refusal()
             .unwrap();
         assert!(notice.contains(reason), "{notice}");
     }
+}
+
+impl StaffSession {
+    async fn change_pin(&self, pin: Option<&str>) {
+        let server = self
+            .state
+            .mcp_server_for_session_tool(self.id, "foundry", "query_ontology")
+            .await
+            .unwrap()
+            .unwrap();
+        let mut config = server.config;
+        if let Some(name) = pin {
+            config["pinned_ontology"] = json!(name);
+        } else {
+            config.as_object_mut().unwrap().remove("pinned_ontology");
+        }
+        self.state
+            .update_mcp_server(
+                server.team_id,
+                server.id,
+                UpdateMcpServerRecord {
+                    config: Some(config),
+                    transport: None,
+                    tool_allowlist: None,
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    async fn failed_call_outputs(&self, call: &ToolCall) -> [String; 2] {
+        let failure = self
+            .state
+            .list_events(self.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|e| {
+                e.event_type == "execution.failed" && e.payload["tool_call_id"] == json!(call.id)
+            })
+            .unwrap();
+        let context =
+            build_harness_context(&self.state, self.id, Some(failure.seq), Some(failure.seq))
+                .await
+                .unwrap();
+        let payload = &context.recent_execution_failed[0]["payload"];
+        assert_eq!(payload["status"], "failed");
+        let prompt = self.resume_prompt().await;
+        assert!(prompt.contains(r#""status": "failed""#));
+        for key in ["execution_job_id", "tool_call_id", "approval_id"] {
+            assert_eq!(payload[key], failure.payload[key]);
+            assert!(prompt.contains(payload[key].as_str().unwrap()));
+        }
+        [json!(context).to_string(), prompt]
+    }
+}
+
+#[tokio::test]
+async fn removing_a_pin_does_not_release_a_previous_failure() {
+    let _env = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
+    let session = StaffSession::start(Setup {
+        model_clearance: "off",
+        approval_required: &["query_ontology"],
+        ..Setup::default()
+    })
+    .await;
+    let call = session
+        .approve("query_ontology", failing_read(label("INTERNAL", &[])))
+        .await;
+    assert_eq!(call.status, "failed");
+    for output in session.failed_call_outputs(&call).await {
+        assert!(output.contains(SALARY));
+    }
+    session.change_pin(None).await;
+    session.enable_strict().await;
+    for output in session.failed_call_outputs(&call).await {
+        assert!(!output.contains(SALARY));
+        assert!(output.contains("withheld"));
+    }
+    assert_eq!(session.foundry.calls("ontology_check_model_clearance"), 0);
+
+    session.change_pin(Some("Staff")).await;
+    for output in session.failed_call_outputs(&call).await {
+        assert!(output.contains(SALARY), "matching binding and clearance");
+    }
+    *session.foundry.clearance_answer.lock().unwrap() = Some(json!({"cleared":false}));
+    for output in session.failed_call_outputs(&call).await {
+        assert!(!output.contains(SALARY));
+    }
+}
+
+#[tokio::test]
+async fn a_new_pin_cannot_clear_historical_data_from_another_ontology() {
+    let _env = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
+    for pinned_ontology in [Some("Benefits"), None] {
+        let session = StaffSession::start(Setup {
+            model_clearance: "off",
+            pinned_ontology,
+            ..Setup::default()
+        })
+        .await;
+        let mut args = read(label("INTERNAL", &[]));
+        args["ontology"] = json!("Benefits");
+        let (status, result) = session.call("query_ontology", args).await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        assert_eq!(result["result"]["ontology"], "Benefits");
+        assert_eq!(result["pinned_ontology"], json!(pinned_ontology));
+        assert!(session.resume_prompt().await.contains(SALARY));
+        session.change_pin(Some("Staff")).await;
+        session.enable_strict().await;
+        for output in [
+            json!(session.context().await).to_string(),
+            session.resume_prompt().await,
+        ] {
+            assert!(!output.contains(SALARY), "{pinned_ontology:?}");
+            assert!(output.contains("withheld"));
+        }
+        assert_eq!(session.foundry.calls("ontology_check_model_clearance"), 0);
+    }
+}
+
+#[tokio::test]
+async fn declined_approvals_keep_the_local_reason_without_claiming_execution() {
+    let _env = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
+    for decision in ["rejected", "expired"] {
+        let session = StaffSession::start(Setup {
+            model_clearance: "off",
+            approval_required: &["query_ontology"],
+            ..Setup::default()
+        })
+        .await;
+        let (status, body) = session
+            .call("query_ontology", read(label("INTERNAL", &[])))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let id = Uuid::parse_str(body["approval_id"].as_str().unwrap()).unwrap();
+        let (approval, call, _) = session
+            .state
+            .decline_approval_and_tool_call(id, decision, "system")
+            .await
+            .unwrap();
+        assert_eq!(call.unwrap().status, "denied");
+        session.enable_strict().await;
+        let context = session.context().await;
+        let receipt = &context.recent_tool_results[0]["content"];
+        assert_eq!(receipt["status"], "denied");
+        assert_eq!(receipt["approval"], decision);
+        assert_eq!(receipt["reason"], json!(approval.reason));
+        assert!(receipt.get("withheld").is_none());
+        let prompt = session.resume_prompt().await;
+        assert!(prompt.contains(r#""status": "denied""#));
+        assert!(prompt.contains(&receipt["reason"].to_string()));
+        assert!(prompt.contains(decision));
+        assert!(!prompt.contains("The call ran"));
+        assert_eq!(session.foundry.calls("query_ontology"), 0);
+        assert_eq!(session.foundry.calls("ontology_check_model_clearance"), 0);
+    }
+}
+
+#[tokio::test]
+async fn ordinary_failures_record_null_pins_and_keep_their_text() {
+    let _env = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
+    let session = StaffSession::start(Setup {
+        model_clearance: "off",
+        pinned_ontology: None,
+        approval_required: &["query_ontology"],
+        ..Setup::default()
+    })
+    .await;
+    let call = session
+        .approve("query_ontology", json!({"type":"Employee","fail":true}))
+        .await;
+    assert_eq!(call.status, "failed");
+    session.enable_strict().await;
+    for output in session.failed_call_outputs(&call).await {
+        assert!(output.contains(SALARY));
+    }
+    let details = &call.error.as_ref().unwrap()["details"];
+    for key in ["pinned_ontology", "pinned_organization_id"] {
+        assert_eq!(details.get(key), Some(&Value::Null));
+    }
+    // Older failures did not record a binding. The current config cannot establish it.
+    session
+        .state
+        .update_tool_call_status(call.id, "failed", None, Some(json!({"error":SALARY})))
+        .await
+        .unwrap();
+    for output in session.failed_call_outputs(&call).await {
+        assert!(!output.contains(SALARY));
+    }
+    assert_eq!(session.foundry.calls("ontology_check_model_clearance"), 0);
+}
+
+#[tokio::test]
+async fn stored_data_without_a_label_needs_no_clearance_request() {
+    let _env = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
+    let session = StaffSession::start(Setup {
+        model_clearance: "off",
+        ..Setup::default()
+    })
+    .await;
+    let (status, result) = session
+        .call("query_ontology", json!({"type":"Employee"}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert!(result.to_string().contains(SALARY));
+    session.enable_strict().await;
+    for output in [
+        json!(session.context().await).to_string(),
+        session.resume_prompt().await,
+    ] {
+        assert!(!output.contains(SALARY));
+        assert!(output.contains("withheld"));
+    }
+    assert_eq!(session.foundry.calls("ontology_check_model_clearance"), 0);
 }
