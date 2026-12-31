@@ -10,6 +10,7 @@ const SALARY: &str = "salary-9000";
 #[derive(Default)]
 struct LabellingFoundry {
     calls: Mutex<Vec<String>>,
+    clearance_answer: Mutex<Option<Value>>,
 }
 
 impl LabellingFoundry {
@@ -70,6 +71,11 @@ async fn labelling_foundry(
             }
         }),
     };
+    if tool == "ontology_check_model_clearance"
+        && let Some(answer) = foundry.clearance_answer.lock().expect("answer").as_ref()
+    {
+        result = json!({"structuredContent":answer});
+    }
     if !tool.is_empty() {
         foundry.calls.lock().expect("calls").push(tool.to_string());
     }
@@ -680,4 +686,144 @@ async fn a_denial_or_missing_permission_finishes_an_approved_call_without_dispat
         assert_eq!(jobs[0].status, ExecutionJobStatus::Failed);
         assert_eq!(jobs[0].attempt_count, 1);
     }
+}
+
+impl StaffSession {
+    async fn context(&self) -> HarnessContext {
+        build_harness_context(&self.state, self.id, None, None)
+            .await
+            .expect("context")
+    }
+
+    async fn resume_prompt(&self) -> String {
+        let events = collect_inbound_delta_events(&self.state, self.id, 0, None)
+            .await
+            .expect("resume events");
+        format_resume_delta_prompt(&events)
+    }
+
+    async fn enable_strict(&self) {
+        let mut policy = serde_json::to_value(PolicyConfig::default()).expect("policy");
+        policy["oag_policy"]["model_clearance"] = json!("strict");
+        self.state
+            .activate_runtime_policy(
+                Uuid::new_v4(),
+                serde_json::from_value(policy).expect("policy"),
+                100,
+            )
+            .await;
+    }
+}
+
+#[tokio::test]
+async fn strict_rechecks_prior_labels_and_unknown_results_without_changing_history() {
+    let _env = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
+
+    for mode in ["off", "audit"] {
+        let session = StaffSession::start(Setup {
+            model_clearance: mode,
+            ..Setup::default()
+        })
+        .await;
+        let restricted = label("RESTRICTED", &["HR"]);
+        for args in [read(restricted.clone()), json!({"type":"Employee"})] {
+            let (status, body) = session.call("query_ontology", args).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["result"]["items"][0]["note"], SALARY);
+        }
+        let before = session.foundry.calls("ontology_check_model_clearance");
+        let ordinary = session.context().await;
+        assert_eq!(ordinary.recent_tool_results.len(), 2);
+        assert!(
+            ordinary
+                .recent_tool_results
+                .iter()
+                .all(|r| r.to_string().contains(SALARY))
+        );
+        assert_eq!(
+            session.foundry.calls("ontology_check_model_clearance"),
+            before
+        );
+
+        session.enable_strict().await;
+        let context = session.context().await;
+        assert!(!json!(context).to_string().contains(SALARY), "{mode}");
+        assert_eq!(context.recent_tool_results.len(), 2);
+        assert!(
+            context
+                .recent_tool_results
+                .iter()
+                .any(|r| r["content"]["classification"] == restricted)
+        );
+        for result in &context.recent_tool_results {
+            assert!(result["content"]["result"].is_null());
+            assert!(result["content"]["withheld"].is_string());
+        }
+        assert_eq!(
+            session.foundry.calls("ontology_check_model_clearance"),
+            before + 1
+        );
+        let history = session.state.list_events(session.id).await.expect("events");
+        assert_eq!(
+            history
+                .iter()
+                .filter(|e| e.event_type == "tool.result" && e.payload.to_string().contains(SALARY))
+                .count(),
+            2
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_approved_result_follows_the_current_clearance_on_each_turn() {
+    let _env = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
+
+    let session = StaffSession::start(Setup {
+        approval_required: &["query_ontology"],
+        ..Setup::default()
+    })
+    .await;
+    let data = label("CONFIDENTIAL", &["HR"]);
+    let call = session.approve("query_ontology", read(data.clone())).await;
+    assert!(call.result.expect("result").to_string().contains(SALARY));
+    assert!(json!(session.context().await).to_string().contains(SALARY));
+    for answer in [
+        json!({"cleared": true, "clearedModels":[{"provider":"anthropic","model":"mock-1","clearance":label("INTERNAL",&[])}]}),
+        json!({"cleared": false, "clearedModels":[]}),
+    ] {
+        *session.foundry.clearance_answer.lock().expect("answer") = Some(answer);
+        let context = session.context().await;
+        assert!(!json!(context).to_string().contains(SALARY));
+        assert_eq!(
+            context.recent_tool_results[0]["content"]["classification"],
+            data
+        );
+        assert!(context.recent_tool_results[0]["content"]["withheld"].is_string());
+    }
+    *session.foundry.clearance_answer.lock().expect("answer") = None;
+    assert!(json!(session.context().await).to_string().contains(SALARY));
+    assert_eq!(session.foundry.calls("query_ontology"), 1);
+}
+
+#[tokio::test]
+async fn workflow_resume_rechecks_stored_foundry_data_under_the_current_policy() {
+    let _env = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
+
+    let session = StaffSession::start(Setup {
+        model_clearance: "off",
+        ..Setup::default()
+    })
+    .await;
+    let (status, body) = session
+        .call("query_ontology", read(label("RESTRICTED", &[])))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(session.resume_prompt().await.contains(SALARY));
+    session.enable_strict().await;
+    let prompt = session.resume_prompt().await;
+    assert!(!prompt.contains(SALARY));
+    assert!(prompt.contains("withheld") && prompt.contains("RESTRICTED"));
 }
