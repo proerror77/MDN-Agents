@@ -24,6 +24,16 @@ impl Default for ExecutionQueue {
 }
 
 impl ExecutionQueue {
+    #[cfg(test)]
+    pub(crate) fn memory_expiring_first_failure_tail() -> Self {
+        Self {
+            backend: Arc::new(MemoryExecutionQueue {
+                expire_failure_tail: std::sync::atomic::AtomicBool::new(true),
+                ..Default::default()
+            }),
+        }
+    }
+
     pub(crate) fn backend_kind(&self) -> &'static str {
         self.backend.backend_kind()
     }
@@ -570,6 +580,8 @@ pub(crate) trait ExecutionQueueBackend: Send + Sync {
 #[derive(Default)]
 struct MemoryExecutionQueue {
     inner: Arc<RwLock<ExecutionQueueState>>,
+    #[cfg(test)]
+    expire_failure_tail: std::sync::atomic::AtomicBool,
 }
 
 struct PostgresExecutionQueue {
@@ -1341,6 +1353,14 @@ impl ExecutionQueueBackend for MemoryExecutionQueue {
             "completion_pending"
         };
         job.finalization_details = json!({"stage": stage});
+        #[cfg(test)]
+        if stage == "failure_pending"
+            && self
+                .expire_failure_tail
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            job.lease_expires_at = Some(now);
+        }
         Ok(job.clone())
     }
 

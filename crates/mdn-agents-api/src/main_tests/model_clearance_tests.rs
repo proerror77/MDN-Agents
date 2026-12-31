@@ -847,6 +847,68 @@ async fn a_malformed_grant_is_a_terminal_refusal_after_approval() {
 }
 
 #[tokio::test]
+async fn recovering_a_prepared_failure_does_not_repeat_the_approved_read() {
+    let _env = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
+    let _attempts = EnvVarGuard::set("MDN_AGENTS_EXECUTION_JOB_MAX_ATTEMPTS", "3");
+    let mut session = StaffSession::start(Setup {
+        model_clearance: "off",
+        approval_required: &["query_ontology"],
+        ..Setup::default()
+    })
+    .await;
+    session.state.execution_queue = ExecutionQueue::memory_expiring_first_failure_tail();
+    session.app = build_router(session.state.clone());
+
+    let call = session
+        .approve("query_ontology", failing_read(label("RESTRICTED", &[])))
+        .await;
+    assert_eq!(call.status, "failed");
+    assert_eq!(session.foundry.calls("query_ontology"), 1);
+    let jobs = session
+        .state
+        .execution_queue
+        .list_for_session(session.id)
+        .await
+        .unwrap();
+    let [job] = jobs.as_slice() else {
+        panic!("expected one job")
+    };
+    assert_eq!(job.status, ExecutionJobStatus::Finalizing);
+    assert_eq!(job.finalization_details["stage"], "failure_pending");
+    assert!(job.attempt_count < job.max_attempts);
+    assert!(
+        job.lease_expires_at
+            .is_some_and(|lease| lease <= Utc::now())
+    );
+
+    let recovered = Box::pin(crate::execution::run_execution_job(
+        &session.state,
+        job.id,
+        "recovery-worker",
+    ))
+    .await
+    .unwrap();
+    assert_eq!(recovered.status, ExecutionJobStatus::Failed);
+    assert_eq!(recovered.attempt_count, 1);
+    assert!(recovered.claim_generation > job.claim_generation);
+    let current = session.state.execution_queue.get(job.id).await.unwrap();
+    assert_eq!(current.finalization_details["stage"], "failure_published");
+    let events = session.state.list_events(session.id).await.unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| execution_failure_event_matches_job(e, &current))
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| e.event_type == "execution.retry_queued")
+    );
+    assert_eq!(session.foundry.calls("query_ontology"), 1);
+}
+
+#[tokio::test]
 async fn retry_the_clearance_check_before_dispatching_an_approved_call_once() {
     let _env = env_lock().lock().unwrap_or_else(|e| e.into_inner());
     let _hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
