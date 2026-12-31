@@ -3544,6 +3544,11 @@ async fn fleet_specialists_refuse_a_malformed_marked_category() {
 }
 
 #[tokio::test]
+async fn fleet_specialists_check_the_expected_source_before_a_turn() {
+    Box::pin(exercise_fleet_model_turns("suite_expected")).await;
+}
+
+#[tokio::test]
 async fn fleet_specialists_join_the_suite_and_deduplicate_types_on_every_turn() {
     Box::pin(exercise_fleet_model_turns("suite_join")).await;
 }
@@ -3587,6 +3592,7 @@ async fn exercise_fleet_model_turns(mode: &str) {
         let mut policy = json!({"assertions":[{"value":"Northwind-23"}]});
         match mode {
             "suite_invoice" => input["classification"] = json!("invoice"),
+            "suite_expected" => {}
             "suite_confidential" => input["classification"] = json!("confidential"),
             "suite_object" => input["object"]["type"] = json!("Payroll"),
             "suite_marked_type" | "suite_join" => {
@@ -3607,7 +3613,22 @@ async fn exercise_fleet_model_turns(mode: &str) {
             "suite_changed" => change_after_analysis = Some(dataset.id),
             _ => unreachable!(),
         }
-        add_specialist_case(&state, dataset.id, input, policy).await;
+        if mode == "suite_expected" {
+            state
+                .create_eval_case(
+                    dataset.id,
+                    CreateEvalCase {
+                        input,
+                        grading_policy: policy,
+                        expected: Some(json!({"mcp_server_id":server.id,"targetType":"Payroll",
+                    "classification":{"sensitivity":"RESTRICTED","compartments":["HR"]}})),
+                    },
+                )
+                .await
+                .unwrap();
+        } else {
+            add_specialist_case(&state, dataset.id, input, policy).await;
+        }
         json!({"kind":"suite","dataset_id":dataset.id})
     } else {
         json!({"kind":"representative_cases","object_set":Uuid::new_v4(),"count":3})
@@ -3727,7 +3748,7 @@ async fn exercise_fleet_model_turns(mode: &str) {
                     .to_string()
                     .contains("Northwind-23")
             );
-            if mode != "suite_join" {
+            if !matches!(mode, "suite_join" | "suite_expected") {
                 assert_eq!(checks[0]["classification"]["sensitivity"], "INTERNAL");
             }
             let turns: Vec<_> = checks
@@ -3736,6 +3757,8 @@ async fn exercise_fleet_model_turns(mode: &str) {
                 .collect();
             let types = if mode == "suite_join" {
                 vec!["CustomerLead", "Invoice", "Payroll"]
+            } else if mode == "suite_expected" {
+                vec!["CustomerLead", "Payroll"]
             } else {
                 vec!["CustomerLead"]
             };
@@ -3749,7 +3772,7 @@ async fn exercise_fleet_model_turns(mode: &str) {
                 assert_eq!(actual, types);
             }
             for args in turns {
-                if mode == "suite_join" {
+                if matches!(mode, "suite_join" | "suite_expected") {
                     assert_eq!(
                         args["classification"],
                         json!({"sensitivity":"RESTRICTED","compartments":["HR"]})

@@ -7,6 +7,7 @@ struct MockFoundryEvalMcpState {
     clearance_allowed: Arc<AtomicBool>,
     driver_supported: Arc<AtomicBool>,
     fail_check: Arc<AtomicBool>,
+    fail_type: Arc<Mutex<Option<&'static str>>>,
     denied_compartment: Arc<Mutex<Option<&'static str>>>,
     denied_type: Arc<Mutex<Option<&'static str>>>,
     batch_label: Arc<Mutex<Option<Value>>>,
@@ -33,6 +34,7 @@ impl MockFoundryEvalMcpState {
             clearance_allowed: Arc::new(AtomicBool::new(true)),
             driver_supported: Arc::new(AtomicBool::new(true)),
             fail_check: Arc::default(),
+            fail_type: Arc::default(),
             denied_compartment: Arc::default(),
             denied_type: Arc::default(),
             batch_label: Arc::default(),
@@ -131,7 +133,8 @@ async fn spawn_mock_foundry_eval_mcp_server(
                                 "ontology_check_model_clearance" => {
                                     mcp_state.clearance_calls.fetch_add(1, Ordering::SeqCst);
                                     mcp_state.clearance_requests.lock().await.push(args.clone());
-                                    if mcp_state.fail_check.load(Ordering::SeqCst) {
+                                    if mcp_state.fail_check.load(Ordering::SeqCst)
+                                        || mcp_state.fail_type.lock().unwrap().is_some_and(|ty| args["targetType"] == ty) {
                                         return (StatusCode::SERVICE_UNAVAILABLE, "private check response").into_response();
                                     }
                                     let allowed = mcp_state.clearance_allowed.load(Ordering::SeqCst)
@@ -4689,9 +4692,23 @@ impl ReplayProbe {
     }
 
     async fn case(&self, input: Value, grading_policy: Value) -> Uuid {
+        self.case_with_expected(input, json!({"contains":["Answer"]}), grading_policy)
+            .await
+    }
+
+    async fn case_with_expected(
+        &self,
+        input: Value,
+        expected: Value,
+        grading_policy: Value,
+    ) -> Uuid {
         let dataset = self.dataset().await;
-        eval_post(&self.app,&format!("/api/eval/datasets/{dataset}/cases"),
-            json!({"input":input,"expected":{"contains":["Answer"]},"grading_policy":grading_policy})).await;
+        eval_post(
+            &self.app,
+            &format!("/api/eval/datasets/{dataset}/cases"),
+            json!({"input":input,"expected":expected,"grading_policy":grading_policy}),
+        )
+        .await;
         dataset
     }
 
@@ -4762,6 +4779,156 @@ async fn source_probe() -> (
     )
     .await;
     (probe, mock, id, handle)
+}
+
+#[tokio::test]
+async fn expected_source_enlarges_the_judge_check_only() {
+    let _env = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let (probe, mock, id, server) = source_probe().await;
+    *mock.denied_type.lock().unwrap() = Some("Payroll");
+    let dataset = probe
+        .case_with_expected(
+            json!({"prompt":"Read.", "mcp_server_id":id,"target_type":"Employee",
+            "data_classification":{"sensitivity":"INTERNAL","compartments":["EU"]}}),
+            json!({"contains":["Answer"],"object":{"type":"Payroll"},
+            "classification":{"sensitivity":"RESTRICTED","compartments":["HR"]}}),
+            json!({"kind":"final_answer"}),
+        )
+        .await;
+    let run = probe.run(dataset, json!({}), true).await;
+    assert_eq!(*probe.calls.lock().unwrap(), ["candidate-1"]);
+    let checks = mock.clearance_requests.lock().await;
+    assert_eq!(checks.len(), 3);
+    assert_eq!(checks[0]["model"], "candidate-1");
+    assert_eq!(checks[0]["targetType"], "Employee");
+    assert_eq!(
+        checks[0]["classification"],
+        json!({"sensitivity":"INTERNAL","compartments":["EU"]})
+    );
+    for (check, ty) in checks[1..].iter().zip(["Employee", "Payroll"]) {
+        assert_eq!(check["model"], "judge-2");
+        assert_eq!(check["targetType"], ty);
+        assert_eq!(
+            check["classification"],
+            json!({"sensitivity":"RESTRICTED","compartments":["EU","HR"]})
+        );
+    }
+    let details = &run["details"]["cases"][0]["details"];
+    assert_eq!(details["blocked"], true);
+    assert_eq!(
+        details["judge_verdict"]["clearance_check"]["allowed"],
+        false
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn expected_source_server_and_ordinary_category_are_distinct() {
+    let _env = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let (probe, mock, id, server) = source_probe().await;
+    let dataset = probe
+        .case_with_expected(
+            json!({"prompt":"Read."}),
+            json!({"classification":"invoice"}),
+            json!({"kind":"final_answer"}),
+        )
+        .await;
+    probe.run(dataset, json!({}), true).await;
+    assert_eq!(
+        std::mem::take(&mut *probe.calls.lock().unwrap()),
+        ["candidate-1", "judge-2"]
+    );
+    assert_eq!(mock.clearance_calls.load(Ordering::SeqCst), 0);
+    mock.clearance_allowed.store(false, Ordering::SeqCst);
+    let dataset = probe
+        .case_with_expected(
+            json!({"prompt":"Read."}),
+            json!({"mcpServerId":id}),
+            json!({"kind":"final_answer"}),
+        )
+        .await;
+    let run = probe.run(dataset, json!({}), true).await;
+    assert_eq!(*probe.calls.lock().unwrap(), ["candidate-1"]);
+    assert_eq!(mock.clearance_requests.lock().await[0]["model"], "judge-2");
+    assert_eq!(run["details"]["cases"][0]["details"]["blocked"], true);
+    server.abort();
+}
+
+#[tokio::test]
+async fn expected_source_second_check_error_names_both_types_and_preserves_status() {
+    let _env = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let (probe, mock, id, server) = source_probe().await;
+    *mock.fail_type.lock().unwrap() = Some("Payroll");
+    for judge_only in [false, true] {
+        let mut input = json!({"prompt":"Read.","mcp_server_id":id,"target_type":"Employee"});
+        let mut expected = json!({"contains":["Answer"]});
+        let source = if judge_only {
+            &mut expected
+        } else {
+            &mut input
+        };
+        source["object"] = json!({"type":"Payroll"});
+        let dataset = probe
+            .case_with_expected(input, expected, json!({"kind":"final_answer"}))
+            .await;
+        let run = probe.run(dataset, json!({}), true).await;
+        let calls = std::mem::take(&mut *probe.calls.lock().unwrap());
+        let details = &run["details"]["cases"][0]["details"];
+        let check = if judge_only {
+            assert_eq!(calls, ["candidate-1"]);
+            &details["judge_verdict"]["clearance_check"]
+        } else {
+            assert!(calls.is_empty());
+            &details["clearance_check"]
+        };
+        assert_eq!(check["target_types"], json!(["Employee", "Payroll"]));
+        assert_eq!(check["http_status"], 503);
+        assert_eq!(check["allowed"], false);
+        assert!(!run.to_string().contains("private check response"));
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn expected_source_counts_for_both_kinds_of_trial_judge() {
+    let _env = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let (probe, mock, id, server) = source_probe().await;
+    *mock.denied_type.lock().unwrap() = Some("Payroll");
+    for (kind, target) in [
+        (
+            "foundry_function",
+            json!({"mcp_server_id":id,"function_name":"employee_pay"}),
+        ),
+        (
+            "foundry_workflow_revision",
+            json!({"mcp_server_id":id,"workflow_id":"wf-expected","base_revision":4,"candidate_revision":5}),
+        ),
+    ] {
+        let dataset = probe
+            .case_with_expected(
+                json!({"inputs":{}}),
+                json!({"targetType":"Payroll"}),
+                json!({"kind":"judge"}),
+            )
+            .await;
+        let run = eval_post(
+            &probe.app,
+            &format!("/api/eval/datasets/{dataset}/runs"),
+            json!({"target_kind":kind,"target_ref":target,"execution_mode":"foundry_trial",
+                   "use_judge":true,"judge_profile":"source-judge"}),
+        )
+        .await;
+        assert!(probe.calls.lock().unwrap().is_empty(), "{kind}");
+        let evidence = &run["details"]["cases"][0]["details"]["judge_verdict"]["clearance_check"];
+        assert_eq!(evidence["allowed"], false, "{run}");
+        assert!(
+            evidence["target_types"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("Payroll"))
+        );
+    }
+    server.abort();
 }
 
 async fn trial_with_judge(
@@ -5617,6 +5784,14 @@ async fn exercise_proposal_model(mode: &'static str) {
         add(input.clone(), word).await;
         if word == "denied-answer" {
             // Another case from the same import needs the same decision.
+            let mut expected = input.clone();
+            expected["contains"] = json!(["hidden-expectation"]);
+            post(
+                &cases_url,
+                json!({"input":{"final_answer":"incomplete"},
+                "expected":expected,"grading_policy":{"kind":"final_answer"}}),
+            )
+            .await;
             add(input, "also-hidden").await;
         } else if word == "allowed-answer" {
             // A different type or label on the same server needs its own decision.
@@ -5736,6 +5911,7 @@ async fn exercise_proposal_model(mode: &'static str) {
         for hidden in [
             "denied-answer",
             "also-hidden",
+            "hidden-expectation",
             "unavailable-answer",
             "unknown-answer",
             "private check response",
@@ -5757,7 +5933,7 @@ async fn exercise_proposal_model(mode: &'static str) {
                     .iter()
                     .filter(|d| d.get("message").is_none())
                     .collect();
-                assert_eq!(reduced.len(), 4, "{group}");
+                assert_eq!(reduced.len(), 5, "{group}");
                 for diagnostic in reduced {
                     assert_eq!(diagnostic["kind"], "final_answer");
                     assert_eq!(diagnostic["passed"], false);
@@ -5821,8 +5997,8 @@ async fn exercise_proposal_model(mode: &'static str) {
         (
             vec![4, 2, 2, 2, 2, 2],
             vec![
-                json!({"round_number":1,"reduced_case_count":4}),
-                json!({"round_number":2,"reduced_case_count":4}),
+                json!({"round_number":1,"reduced_case_count":5}),
+                json!({"round_number":2,"reduced_case_count":5}),
             ]
         )
     );
