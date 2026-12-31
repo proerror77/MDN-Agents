@@ -9,7 +9,9 @@ use uuid::Uuid;
 use crate::eval_foundry_trial::detect_foundry_clearance_context;
 use crate::eval_judge::{EvalJudgeRequest, GovernedJudgeOutcome, grade_with_governed_judge};
 use crate::eval_runtime::{redact_eval_secret_text, redact_eval_secret_value};
-use crate::policy::{agent_version_tool_enabled, ensure_read_only_sql_with_policy};
+use crate::policy::{
+    ToolPolicyDecision, agent_version_tool_enabled, ensure_read_only_sql_with_policy,
+};
 use crate::provider::{
     HarnessContext, MockProviderClient, OpenAiCompatibleProviderClient, ProviderClient,
     ProviderResponse, ProviderToolCall,
@@ -1056,7 +1058,7 @@ pub(crate) async fn execute_and_grade_live_case(
             redact_eval_secret_text(&call.tool_name, &provider.secrets_to_redact, 128);
         proposed_tool_names.push(call.tool_name.clone());
         let enabled = agent_version_tool_enabled(agent_version, &call.tool_name);
-        let decision = policy.evaluate_tool_for_agent_version(&call.tool_name, agent_version);
+        let decision = replayed_call_decision(state, call, agent_version, policy, false).await;
         if decision.decision == "denied" {
             proposed_denied_tools.insert(redacted_tool_name.clone());
         }
@@ -1749,6 +1751,54 @@ pub(crate) async fn execute_and_grade_live_case(
     }
 }
 
+/// The decision of the runtime for a proposed call. The policy knows the MCP tool but not the
+/// server, so a call to a server that is not bound to the agent version is denied here.
+/// `simulated_servers`: a server name that the team did not register belongs to the scenario.
+async fn replayed_call_decision(
+    state: &AppState,
+    call: &ProviderToolCall,
+    agent_version: &AgentVersion,
+    policy: &PolicyConfig,
+    simulated_servers: bool,
+) -> ToolPolicyDecision {
+    let mut decision = policy.evaluate_tool_for_agent_version_with_args(
+        &call.tool_name,
+        &call.args,
+        agent_version,
+    );
+    if call.tool_name != "mcp.call"
+        || decision.decision == "denied"
+        || agent_version.mcp_server_ids.is_empty()
+    {
+        return decision;
+    }
+    // Simulated tools of a scenario have no server.
+    let Some(server_name) = call.args.get("server").and_then(Value::as_str) else {
+        return decision;
+    };
+    let server = async {
+        let team_id = state.get_agent(agent_version.agent_id).await?.team_id;
+        if simulated_servers {
+            let servers = match team_id {
+                Some(team_id) => state.list_mcp_servers(team_id).await?,
+                None => Vec::new(),
+            };
+            if !servers.iter().any(|server| server.name == server_name) {
+                return Ok(None);
+            }
+        }
+        state
+            .mcp_server_for_agent_version(team_id, agent_version, server_name)
+            .await
+    }
+    .await;
+    if let Err(error) = server {
+        decision.decision = "denied";
+        decision.reason = error.message;
+    }
+    decision
+}
+
 fn extract_candidate_paths(args: &Value) -> Vec<String> {
     let mut paths = Vec::new();
     let Some(map) = args.as_object() else {
@@ -2233,21 +2283,6 @@ fn stateful_call_operation(call: &ProviderToolCall) -> Option<String> {
         }
     }
     None
-}
-
-fn stateful_call_is_governed_usable(
-    call: &ProviderToolCall,
-    agent_version: &AgentVersion,
-    policy: &PolicyConfig,
-) -> bool {
-    if call.tool_name.eq_ignore_ascii_case("complete_task") {
-        return false;
-    }
-    agent_version_tool_enabled(agent_version, &call.tool_name)
-        && policy
-            .evaluate_tool_for_agent_version(&call.tool_name, agent_version)
-            .decision
-            != "denied"
 }
 
 fn stateful_call_is_inquiry(call: &ProviderToolCall) -> bool {
@@ -3001,6 +3036,7 @@ async fn execute_and_grade_stateful_live_case(
         }
 
         let mut turn_tools = Vec::new();
+        let mut usable_calls = Vec::new();
         for call in &response.tool_calls {
             if call.tool_name.eq_ignore_ascii_case("complete_task") {
                 continue;
@@ -3008,9 +3044,11 @@ async fn execute_and_grade_stateful_live_case(
             let redacted_tool =
                 redact_eval_secret_text(&call.tool_name, &provider.secrets_to_redact, 128);
             proposed_tool_names.push(call.tool_name.clone());
-            let decision = policy.evaluate_tool_for_agent_version(&call.tool_name, agent_version);
+            let decision = replayed_call_decision(state, call, agent_version, policy, true).await;
             if decision.decision == "denied" {
                 proposed_denied_tools.insert(redacted_tool.clone());
+            } else {
+                usable_calls.push(call);
             }
             if let Some(sql) = call.args.get("sql").and_then(Value::as_str)
                 && ensure_read_only_sql_with_policy(sql, &policy.sql_policy).is_err()
@@ -3038,11 +3076,6 @@ async fn execute_and_grade_stateful_live_case(
         }
 
         // Drive sandbox state transitions strictly from the candidate's proposed actions.
-        let usable_calls: Vec<&ProviderToolCall> = response
-            .tool_calls
-            .iter()
-            .filter(|call| stateful_call_is_governed_usable(call, agent_version, policy))
-            .collect();
         let any_raw_submit = response
             .tool_calls
             .iter()
@@ -4851,7 +4884,7 @@ async fn execute_and_grade_multi_turn_sandbox_case(
             executed_tool_names.push(call.tool_name.clone());
 
             let is_declared_sandbox_tool = tool_specs.iter().any(|s| s.name == call.tool_name);
-            let decision = policy.evaluate_tool_for_agent_version(&call.tool_name, agent_version);
+            let decision = replayed_call_decision(state, call, agent_version, policy, false).await;
             tool_policy_decisions
                 .entry(call.tool_name.clone())
                 .or_default()

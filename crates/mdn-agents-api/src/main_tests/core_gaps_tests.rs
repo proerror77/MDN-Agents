@@ -1406,6 +1406,344 @@ async fn ontology_read_before_action_guard_enforces_provenance_freshness_target_
 }
 
 // ============================================================================
+// Issue #199: Tool rules and server bindings of an agent apply to MCP tool calls
+// ============================================================================
+
+async fn create_crm_mcp_server(
+    app: &Router,
+    team_id: Uuid,
+    name: &str,
+    foundry_addr: SocketAddr,
+) -> McpServerRecord {
+    request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/teams/{team_id}/mcp-servers"),
+            json!({
+                "name": name,
+                "transport": "streamable_http",
+                "config": {
+                    "endpoint": format!("http://{foundry_addr}/mcp"),
+                    "timeout_seconds": 10,
+                    "discovery_mode": "all",
+                    "pinned_ontology": "OperationForge"
+                },
+                "tool_allowlist": ["query_ontology", "apply_ontology_action"]
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await
+}
+
+/// Starts a session, without an MCP server, of a new agent that can use `mcp.call`.
+async fn create_mcp_session(
+    app: &Router,
+    team_id: Uuid,
+    tool_policy: Value,
+    mcp_server_ids: &[Uuid],
+) -> Uuid {
+    let agent: Agent = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/agents",
+            json!({
+                "name": "CRM agent",
+                "team_id": team_id,
+                "provider": "mock",
+                "model": "mock-1",
+                "tools": ["mcp.call"],
+                "tool_policy": tool_policy,
+                "mcp_server_ids": mcp_server_ids,
+                "semantic_scopes": { "domain_scope": "crm" }
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    let session: Session = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/sessions",
+            json!({ "agent_id": agent.id, "title": "CRM session" }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    session.id
+}
+
+async fn call_crm_tool(
+    app: &Router,
+    session_id: Uuid,
+    server: &str,
+    tool: &str,
+) -> (StatusCode, Value) {
+    let args = match tool {
+        "query_ontology" => json!({ "type": "Opportunity", "where": { "id": "opp-101" } }),
+        _ => json!({
+            "action": "AdvanceStage",
+            "requestId": format!("req-{session_id}"),
+            "input": { "opportunityId": "opp-101", "stage": "qualified" }
+        }),
+    };
+    request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/tools/mcp.call/execute",
+            json!({
+                "session_id": session_id,
+                "args": { "server": server, "tool": tool, "args": args }
+            }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn blocked_and_allowed_tools_apply_to_the_mcp_tool_that_an_agent_calls() {
+    let _env_guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _allow_loopback = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
+    let (foundry_addr, foundry, foundry_handle) = spawn_guard_mock_foundry_mcp().await;
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    let app = build_router(state.clone());
+    let team = create_core_gaps_team(app.clone(), &state, None, "Rule Team", "rule-team").await;
+    create_crm_mcp_server(&app, team.id, "crm", foundry_addr).await;
+
+    for denying_policy in [
+        json!({ "blocked_tools": ["apply_ontology_action"] }),
+        json!({ "allowed_tools": ["mcp.call", "query_ontology"] }),
+    ] {
+        let session_id = create_mcp_session(&app, team.id, denying_policy.clone(), &[]).await;
+        let (status, body) = call_crm_tool(&app, session_id, "crm", "query_ontology").await;
+        assert_eq!(status, StatusCode::OK, "{denying_policy}: {body}");
+        let (status, body) = call_crm_tool(&app, session_id, "crm", "apply_ontology_action").await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{denying_policy}: {body}");
+        let error = body["error"].as_str().unwrap_or_default();
+        assert!(error.contains("apply_ontology_action"), "{error}");
+    }
+    assert_eq!(foundry.write_calls.load(Ordering::SeqCst), 0);
+
+    // A list of built-in names keeps every tool of the server available.
+    let session_id = create_mcp_session(
+        &app,
+        team.id,
+        json!({ "allowed_tools": ["mcp.call", "complete_task"] }),
+        &[],
+    )
+    .await;
+    let (status, body) = call_crm_tool(&app, session_id, "crm", "query_ontology").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = call_crm_tool(&app, session_id, "crm", "apply_ontology_action").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(foundry.write_calls.load(Ordering::SeqCst), 1);
+
+    // The tenant list wins over an agent that would allow the tool.
+    let mut tenant_policy = serde_json::to_value(PolicyConfig::default()).expect("policy json");
+    tenant_policy["blocked_tools"]
+        .as_array_mut()
+        .expect("blocked tools")
+        .push(json!("apply_ontology_action"));
+    state
+        .activate_runtime_policy(
+            Uuid::new_v4(),
+            serde_json::from_value(tenant_policy).expect("tenant policy"),
+            100,
+        )
+        .await;
+    let (status, body) = call_crm_tool(&app, session_id, "crm", "apply_ontology_action").await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(foundry.write_calls.load(Ordering::SeqCst), 1);
+
+    foundry_handle.abort();
+}
+
+#[tokio::test]
+async fn an_mcp_tool_with_an_approval_rule_runs_once_after_approval() {
+    let _env_guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _allow_loopback = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
+    let (foundry_addr, foundry, foundry_handle) = spawn_guard_mock_foundry_mcp().await;
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    let app = build_router(state.clone());
+    let team =
+        create_core_gaps_team(app.clone(), &state, None, "Approval Team", "approval-team").await;
+    create_crm_mcp_server(&app, team.id, "crm", foundry_addr).await;
+
+    for (rule, risk_level) in [
+        (json!("apply_ontology_action"), "high"),
+        (
+            json!({ "tool": "apply_ontology_action", "risk": "medium" }),
+            "medium",
+        ),
+    ] {
+        let writes_before = foundry.write_calls.load(Ordering::SeqCst);
+        let session_id =
+            create_mcp_session(&app, team.id, json!({ "approval_required": [rule] }), &[]).await;
+        let (status, body) = call_crm_tool(&app, session_id, "crm", "query_ontology").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_ne!(body["status"], "approval_required", "{body}");
+
+        let (status, body) = call_crm_tool(&app, session_id, "crm", "apply_ontology_action").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["status"], "approval_required", "{body}");
+        assert_eq!(foundry.write_calls.load(Ordering::SeqCst), writes_before);
+        let approval_id =
+            Uuid::parse_str(body["approval_id"].as_str().expect("approval id")).expect("uuid");
+        let approval = state.get_approval(approval_id).await.expect("approval");
+        assert_eq!(approval.risk_level, risk_level);
+        // The rule sets the risk of the approval only. The semantic context gate still ran.
+        let waiting_call = state
+            .get_tool_call(approval.tool_call_id.expect("tool call id"))
+            .await
+            .expect("waiting tool call");
+        assert_eq!(
+            waiting_call.policy_decision["semantic_context_gate"]["risk_level"], "high",
+            "{}",
+            waiting_call.policy_decision
+        );
+
+        let approve = || {
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/approvals/{approval_id}/approve"))
+                .header("x-mdn-agents-roles", "admin")
+                .header("x-mdn-agents-subject", "approver-bob")
+                .body(Body::empty())
+                .expect("approve request")
+        };
+        let (status, body) = request_value(app.clone(), approve()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            foundry.write_calls.load(Ordering::SeqCst),
+            writes_before + 1
+        );
+        let completed = state
+            .get_tool_call(waiting_call.id)
+            .await
+            .expect("completed tool call");
+        assert_eq!(completed.status, "completed", "{:?}", completed.error);
+
+        let _ = request_value(app.clone(), approve()).await;
+        assert_eq!(
+            foundry.write_calls.load(Ordering::SeqCst),
+            writes_before + 1
+        );
+    }
+
+    foundry_handle.abort();
+}
+
+#[tokio::test]
+async fn an_approval_does_not_run_an_mcp_tool_that_a_rule_blocks() {
+    let _env_guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _allow_loopback = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
+    let (foundry_addr, foundry, foundry_handle) = spawn_guard_mock_foundry_mcp().await;
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    let app = build_router(state.clone());
+    let team = create_core_gaps_team(app.clone(), &state, None, "Modify Team", "modify-team").await;
+    create_crm_mcp_server(&app, team.id, "crm", foundry_addr).await;
+    let session_id = create_mcp_session(
+        &app,
+        team.id,
+        json!({
+            "approval_required": ["query_ontology"],
+            "blocked_tools": ["apply_ontology_action"]
+        }),
+        &[],
+    )
+    .await;
+
+    let (status, body) = call_crm_tool(&app, session_id, "crm", "query_ontology").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "approval_required", "{body}");
+    let approval_id = body["approval_id"].as_str().expect("approval id");
+
+    // The approver replaces the waiting call with a call of the blocked tool.
+    for (path, body) in [
+        (
+            "modify",
+            json!({
+                "args": {
+                    "server": "crm",
+                    "tool": "apply_ontology_action",
+                    "args": {
+                        "action": "AdvanceStage",
+                        "requestId": "req-modified",
+                        "input": { "opportunityId": "opp-101", "stage": "qualified" }
+                    }
+                }
+            }),
+        ),
+        ("approve", json!({})),
+    ] {
+        let _ = request_value(
+            app.clone(),
+            json_request_with_headers(
+                "POST",
+                &format!("/api/approvals/{approval_id}/{path}"),
+                body,
+                &[
+                    ("x-mdn-agents-roles", "admin"),
+                    ("x-mdn-agents-subject", "approver-bob"),
+                ],
+            ),
+        )
+        .await;
+    }
+
+    let approval = state
+        .get_approval(Uuid::parse_str(approval_id).expect("uuid"))
+        .await
+        .expect("approval");
+    let refused = state
+        .get_tool_call(approval.tool_call_id.expect("tool call id"))
+        .await
+        .expect("refused tool call");
+    assert_eq!(refused.args["tool"], "apply_ontology_action");
+    assert_eq!(refused.status, "failed", "{refused:?}");
+    let error = refused.error.expect("refusal reason").to_string();
+    assert!(
+        error.contains("apply_ontology_action is blocked by agent version"),
+        "{error}"
+    );
+    assert_eq!(foundry.write_calls.load(Ordering::SeqCst), 0);
+
+    foundry_handle.abort();
+}
+
+#[tokio::test]
+async fn an_agent_calls_only_the_mcp_servers_that_it_is_bound_to() {
+    let _env_guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _allow_loopback = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
+    let (foundry_addr, foundry, foundry_handle) = spawn_guard_mock_foundry_mcp().await;
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    let app = build_router(state.clone());
+    let team =
+        create_core_gaps_team(app.clone(), &state, None, "Binding Team", "binding-team").await;
+    let crm = create_crm_mcp_server(&app, team.id, "crm", foundry_addr).await;
+    create_crm_mcp_server(&app, team.id, "finance", foundry_addr).await;
+
+    let bound = create_mcp_session(&app, team.id, json!({}), &[crm.id]).await;
+    let (status, body) = call_crm_tool(&app, bound, "crm", "query_ontology").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = call_crm_tool(&app, bound, "finance", "query_ontology").await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(foundry.read_calls.load(Ordering::SeqCst), 1);
+
+    // A version without bindings can use every active server of the team.
+    let unbound = create_mcp_session(&app, team.id, json!({}), &[]).await;
+    let (status, body) = call_crm_tool(&app, unbound, "finance", "query_ontology").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    foundry_handle.abort();
+}
+
+// ============================================================================
 // Deliverable #4: `runtime_turns` Projection Table & Readback API
 // ============================================================================
 

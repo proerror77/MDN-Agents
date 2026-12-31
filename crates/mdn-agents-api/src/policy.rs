@@ -8,7 +8,7 @@ use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::{Token, Tokenizer};
 
-use crate::{AgentVersion, AppError};
+use crate::{AgentVersion, AppError, built_in_tool_names};
 
 pub(crate) const DEFAULT_POLICY_VERSION: u32 = 1;
 pub(crate) const DEFAULT_POLICY_MAX_TURNS: i32 = 20;
@@ -373,21 +373,34 @@ impl PolicyConfig {
         self.evaluate_tool_with_args(name, &Value::Null)
     }
 
-    pub(crate) fn evaluate_tool_with_args(&self, name: &str, _args: &Value) -> ToolPolicyDecision {
-        if self.blocked_tools.iter().any(|tool| tool == name) {
-            return ToolPolicyDecision {
+    fn tenant_block(&self, name: &str, risk_level: &str) -> Option<ToolPolicyDecision> {
+        self.blocked_tools
+            .iter()
+            .any(|tool| tool == name)
+            .then(|| ToolPolicyDecision {
                 decision: "denied",
-                risk_level: tool_risk_level(name).to_string(),
+                risk_level: risk_level.to_string(),
                 reason: format!("{name} is blocked by config/policy.stage1.yaml"),
-            };
-        }
+            })
+    }
 
-        if let Some(rule) = self.approval_required.iter().find(|rule| rule.tool == name) {
-            return ToolPolicyDecision {
+    fn tenant_approval_rule(&self, name: &str) -> Option<ToolPolicyDecision> {
+        self.approval_required
+            .iter()
+            .find(|rule| rule.tool == name)
+            .map(|rule| ToolPolicyDecision {
                 decision: "requires_approval",
                 risk_level: rule.risk.clone(),
                 reason: format!("{name} requires approval by config/policy.stage1.yaml"),
-            };
+            })
+    }
+
+    pub(crate) fn evaluate_tool_with_args(&self, name: &str, _args: &Value) -> ToolPolicyDecision {
+        if let Some(decision) = self
+            .tenant_block(name, tool_risk_level(name))
+            .or_else(|| self.tenant_approval_rule(name))
+        {
+            return decision;
         }
 
         if self
@@ -417,18 +430,32 @@ impl PolicyConfig {
         self.evaluate_tool_for_agent_version_with_args(name, &Value::Null, agent_version)
     }
 
+    /// The decision for one tool call. `mcp.call` runs an MCP tool, so the rules for that MCP tool
+    /// apply too. The more specific rule decides, except that a denied `mcp.call` stays denied.
     pub(crate) fn evaluate_tool_for_agent_version_with_args(
         &self,
         name: &str,
         args: &Value,
         agent_version: &AgentVersion,
     ) -> ToolPolicyDecision {
-        if self.blocked_tools.iter().any(|tool| tool == name) {
-            return ToolPolicyDecision {
-                decision: "denied",
-                risk_level: tool_risk_level(name).to_string(),
-                reason: format!("{name} is blocked by config/policy.stage1.yaml"),
-            };
+        let decision = self.evaluate_named_tool_for_agent_version(name, args, agent_version);
+        if name != "mcp.call" || decision.decision == "denied" {
+            return decision;
+        }
+        args.get("tool")
+            .and_then(Value::as_str)
+            .and_then(|mcp_tool| self.mcp_tool_rule(mcp_tool, agent_version))
+            .unwrap_or(decision)
+    }
+
+    fn evaluate_named_tool_for_agent_version(
+        &self,
+        name: &str,
+        args: &Value,
+        agent_version: &AgentVersion,
+    ) -> ToolPolicyDecision {
+        if let Some(blocked) = self.tenant_block(name, tool_risk_level(name)) {
+            return blocked;
         }
 
         if !agent_version_tool_enabled(agent_version, name) {
@@ -442,14 +469,39 @@ impl PolicyConfig {
             };
         }
 
-        if let Some(decision) = evaluate_agent_version_policy(name, agent_version) {
-            if decision.decision == "denied" {
-                return decision;
-            }
-            return decision;
-        }
+        evaluate_agent_version_policy(name, agent_version)
+            .unwrap_or_else(|| self.evaluate_tool_with_args(name, args))
+    }
 
-        self.evaluate_tool_with_args(name, args)
+    /// The rule for an MCP tool, if the tenant or the agent version has one.
+    fn mcp_tool_rule(
+        &self,
+        mcp_tool: &str,
+        agent_version: &AgentVersion,
+    ) -> Option<ToolPolicyDecision> {
+        let risk_level = tool_risk_level("mcp.call");
+        // A list of built-in names does not say which MCP tools the agent can call.
+        let allowlist_names_mcp_tools = agent_version
+            .approval_policy
+            .get("allowed_tools")
+            .and_then(Value::as_array)
+            .is_some_and(|names| {
+                let built_in = built_in_tool_names();
+                names
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .any(|name| !built_in.contains(name))
+            });
+        self.tenant_block(mcp_tool, risk_level)
+            .or_else(|| {
+                agent_version_rule(
+                    mcp_tool,
+                    risk_level,
+                    allowlist_names_mcp_tools,
+                    agent_version,
+                )
+            })
+            .or_else(|| self.tenant_approval_rule(mcp_tool))
     }
 
     /// Returns a strictly tighter copy of `self`:
@@ -732,11 +784,20 @@ pub(crate) fn evaluate_agent_version_policy(
     name: &str,
     agent_version: &AgentVersion,
 ) -> Option<ToolPolicyDecision> {
+    agent_version_rule(name, tool_risk_level(name), true, agent_version)
+}
+
+fn agent_version_rule(
+    name: &str,
+    default_risk_level: &str,
+    allowlist_applies: bool,
+    agent_version: &AgentVersion,
+) -> Option<ToolPolicyDecision> {
     let policy = &agent_version.approval_policy;
     if json_string_array_contains(policy.get("blocked_tools"), name) {
         return Some(ToolPolicyDecision {
             decision: "denied",
-            risk_level: tool_risk_level(name).to_string(),
+            risk_level: default_risk_level.to_string(),
             reason: format!(
                 "{name} is blocked by agent version {} policy",
                 agent_version.version
@@ -744,12 +805,13 @@ pub(crate) fn evaluate_agent_version_policy(
         });
     }
 
-    if let Some(allowed_tools) = policy.get("allowed_tools")
+    if allowlist_applies
+        && let Some(allowed_tools) = policy.get("allowed_tools")
         && !json_string_array_contains(Some(allowed_tools), name)
     {
         return Some(ToolPolicyDecision {
             decision: "denied",
-            risk_level: tool_risk_level(name).to_string(),
+            risk_level: default_risk_level.to_string(),
             reason: format!(
                 "{name} is not allowed by agent version {} policy",
                 agent_version.version
@@ -757,7 +819,9 @@ pub(crate) fn evaluate_agent_version_policy(
         });
     }
 
-    if let Some(risk) = approval_required_risk(policy.get("approval_required"), name) {
+    if let Some(risk) =
+        approval_required_risk(policy.get("approval_required"), name, default_risk_level)
+    {
         return Some(ToolPolicyDecision {
             decision: "requires_approval",
             risk_level: risk,
@@ -777,18 +841,22 @@ fn json_string_array_contains(value: Option<&Value>, needle: &str) -> bool {
         .is_some_and(|items| items.iter().any(|item| item.as_str() == Some(needle)))
 }
 
-fn approval_required_risk(value: Option<&Value>, name: &str) -> Option<String> {
+fn approval_required_risk(
+    value: Option<&Value>,
+    name: &str,
+    default_risk_level: &str,
+) -> Option<String> {
     value.and_then(Value::as_array).and_then(|items| {
         items.iter().find_map(|item| {
             if item.as_str() == Some(name) {
-                return Some(tool_risk_level(name).to_string());
+                return Some(default_risk_level.to_string());
             }
             let tool = item.get("tool").and_then(Value::as_str)?;
             if tool == name {
                 Some(
                     item.get("risk")
                         .and_then(Value::as_str)
-                        .unwrap_or_else(|| tool_risk_level(name))
+                        .unwrap_or(default_risk_level)
                         .to_string(),
                 )
             } else {

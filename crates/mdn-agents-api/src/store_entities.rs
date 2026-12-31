@@ -41,7 +41,7 @@ pub(super) async fn insert_session_row<'e>(
     Ok(())
 }
 
-fn validate_agent_version_json(value: &Value, field: &str) -> Result<(), AppError> {
+pub(crate) fn validate_agent_version_json(value: &Value, field: &str) -> Result<(), AppError> {
     if !value.is_object() {
         return Err(AppError::bad_request(format!(
             "agent version {field} must be an object"
