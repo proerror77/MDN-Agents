@@ -1058,7 +1058,7 @@ pub(crate) async fn execute_and_grade_live_case(
             redact_eval_secret_text(&call.tool_name, &provider.secrets_to_redact, 128);
         proposed_tool_names.push(call.tool_name.clone());
         let enabled = agent_version_tool_enabled(agent_version, &call.tool_name);
-        let decision = replayed_call_decision(state, call, agent_version, policy).await;
+        let decision = replayed_call_decision(state, call, agent_version, policy, false).await;
         if decision.decision == "denied" {
             proposed_denied_tools.insert(redacted_tool_name.clone());
         }
@@ -1753,11 +1753,13 @@ pub(crate) async fn execute_and_grade_live_case(
 
 /// The decision of the runtime for a proposed call. The policy knows the MCP tool but not the
 /// server, so a call to a server that is not bound to the agent version is denied here.
+/// `simulated_servers`: a server name that the team did not register belongs to the scenario.
 async fn replayed_call_decision(
     state: &AppState,
     call: &ProviderToolCall,
     agent_version: &AgentVersion,
     policy: &PolicyConfig,
+    simulated_servers: bool,
 ) -> ToolPolicyDecision {
     let mut decision = policy.evaluate_tool_for_agent_version_with_args(
         &call.tool_name,
@@ -1774,14 +1776,22 @@ async fn replayed_call_decision(
     let Some(server_name) = call.args.get("server").and_then(Value::as_str) else {
         return decision;
     };
-    let server = match state.get_agent(agent_version.agent_id).await {
-        Ok(agent) => {
-            state
-                .mcp_server_for_agent_version(agent.team_id, agent_version, server_name)
-                .await
+    let server = async {
+        let team_id = state.get_agent(agent_version.agent_id).await?.team_id;
+        if simulated_servers {
+            let servers = match team_id {
+                Some(team_id) => state.list_mcp_servers(team_id).await?,
+                None => Vec::new(),
+            };
+            if !servers.iter().any(|server| server.name == server_name) {
+                return Ok(None);
+            }
         }
-        Err(error) => Err(error),
-    };
+        state
+            .mcp_server_for_agent_version(team_id, agent_version, server_name)
+            .await
+    }
+    .await;
     if let Err(error) = server {
         decision.decision = "denied";
         decision.reason = error.message;
@@ -3034,7 +3044,7 @@ async fn execute_and_grade_stateful_live_case(
             let redacted_tool =
                 redact_eval_secret_text(&call.tool_name, &provider.secrets_to_redact, 128);
             proposed_tool_names.push(call.tool_name.clone());
-            let decision = replayed_call_decision(state, call, agent_version, policy).await;
+            let decision = replayed_call_decision(state, call, agent_version, policy, true).await;
             if decision.decision == "denied" {
                 proposed_denied_tools.insert(redacted_tool.clone());
             } else {
@@ -4874,7 +4884,7 @@ async fn execute_and_grade_multi_turn_sandbox_case(
             executed_tool_names.push(call.tool_name.clone());
 
             let is_declared_sandbox_tool = tool_specs.iter().any(|s| s.name == call.tool_name);
-            let decision = replayed_call_decision(state, call, agent_version, policy).await;
+            let decision = replayed_call_decision(state, call, agent_version, policy, false).await;
             tool_policy_decisions
                 .entry(call.tool_name.clone())
                 .or_default()
