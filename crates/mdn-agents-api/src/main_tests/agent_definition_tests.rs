@@ -227,6 +227,25 @@ async fn policy_rules_that_the_server_cannot_read_are_refused() {
     );
 }
 
+/// A value without keys has no unused key, but the server cannot read a setting from it either.
+#[tokio::test]
+async fn settings_that_are_not_objects_are_refused_for_a_new_agent() {
+    let app = build_router(test_state_with_worker(Arc::new(InlineExecutionWorker)));
+    for field in [
+        "runtime_config",
+        "tool_policy",
+        "remote_computer_profile",
+        "semantic_scopes",
+    ] {
+        let mut definition = json!({"name": "Order desk", "provider": "mock", "model": "mock-1"});
+        definition[field] = json!(["file.read"]);
+        let (status, body) = create_agent(&app, definition).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{field}: {body}");
+        let message = body["error"].as_str().expect("error message");
+        assert!(message.contains(field), "{message}");
+    }
+}
+
 /// An agent without `mcp_server_ids` can use every MCP server of its team.
 #[tokio::test]
 async fn a_definition_may_name_tools_of_the_mcp_servers_that_the_agent_can_use() {
@@ -390,7 +409,7 @@ async fn labels_written_by_the_server_are_accepted_only_unchanged() {
 }
 
 #[tokio::test]
-async fn stored_versions_with_unused_entries_still_load() {
+async fn stored_versions_with_unused_entries_still_load_but_cannot_be_published_again() {
     let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
     let app = build_router(state.clone());
     let agent = state
@@ -420,7 +439,7 @@ async fn stored_versions_with_unused_entries_still_load() {
     assert_eq!(session.agent_id, agent.id);
 
     let version: AgentVersion = request_json(
-        app,
+        app.clone(),
         json_request_with_headers(
             "GET",
             &format!("/api/agents/{}/versions/1", agent.id),
@@ -434,6 +453,31 @@ async fn stored_versions_with_unused_entries_still_load() {
         version.runtime_config,
         json!({"inputs_schema": {"type": "object"}})
     );
+
+    let publish = |body: Value| {
+        request_value(
+            app.clone(),
+            json_request_with_headers(
+                "POST",
+                &format!("/api/agents/{}/versions", agent.id),
+                version_body(body),
+                ADMIN,
+            ),
+        )
+    };
+    let unchanged = json!({"tools": version.tools, "runtime_config": version.runtime_config});
+    let (status, body) = publish(unchanged).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(
+        unused(&body),
+        entries(&[
+            ("tools", "lookup_order"),
+            ("runtime_config", "inputs_schema")
+        ])
+    );
+    let (status, body) = publish(json!({"tools": ["file.read"]})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["version"], 2);
 }
 
 /// The catalog that the model provider receives and the public tool list must both stay valid in

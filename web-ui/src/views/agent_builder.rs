@@ -2324,7 +2324,7 @@ mod tests {
         assert_eq!(version["approval_policy"], body["tool_policy"]);
     }
 
-    /// Earlier versions of this page wrote settings and tool names that the server never read.
+    /// Earlier versions of this page and of the SDKs wrote settings that the server never read.
     #[test]
     fn loading_an_older_version_drops_settings_that_the_server_never_used() {
         let agent = Agent {
@@ -2342,12 +2342,17 @@ mod tests {
             ],
             runtime_config: json!({
                 "input_schema": {"type": "object"},
+                "inputs_schema": {"type": "object"},
                 "context_variables": [],
+                "context_items": [],
+                "effects": [],
                 "handoffs": handoffs
             }),
             approval_policy: json!({
                 "require_approval_for_high_risk": true,
                 "require_approval_for_external_writes": true,
+                "require_four_eyes": true,
+                "max_auto_approve_risk": "low",
                 "approval_required_tools": ["file.write"],
                 "approval_required": [{"tool": "shell.exec", "risk": "critical"}],
                 "blocked_tools": []
@@ -2382,12 +2387,15 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(never_used_notice(&version), None);
-        version.runtime_config = json!({"input_schema": {}});
-        version.approval_policy = json!({"require_approval_for_high_risk": true});
+        version.runtime_config = json!({"inputs_schema": {}, "input_schema": {}});
+        version.approval_policy =
+            json!({"require_approval_for_high_risk": true, "require_four_eyes": true});
         let notice = never_used_notice(&version).expect("notice");
         assert!(notice.contains("Version 3"), "{notice}");
         assert!(
-            notice.contains("input_schema, require_approval_for_high_risk"),
+            notice.contains(
+                "input_schema, inputs_schema, require_approval_for_high_risk, require_four_eyes"
+            ),
             "{notice}"
         );
     }
@@ -2487,6 +2495,69 @@ mod tests {
         draft.approval_policy_json = "{}".to_string();
         let open = toggle_mcp_server(&draft, &servers, "crm").unwrap();
         assert_eq!(open.approval_policy_json, "{}");
+    }
+
+    /// The page writes the rules of the external-write switch again. Every other entry is a decision
+    /// of the author, and the page must not drop it.
+    #[test]
+    fn a_change_of_servers_does_not_drop_what_the_author_wrote_about_their_tools() {
+        let servers = [
+            server("crm", &["query_ontology"], &["apply_ontology_action"]),
+            server("erp", &["lookup_order"], &["ontology_import_objects"]),
+        ];
+        let draft = |ids: &str, policy: &Value| BuilderDraft {
+            mcp_server_ids_csv: ids.to_string(),
+            approval_policy_json: policy.to_string(),
+            ..Default::default()
+        };
+        let switch_rules = external_write_tools(&draft("crm, erp", &json!({})), &servers);
+        let with_rule = |rule: Value| {
+            let mut rules = json!(switch_rules);
+            rules.as_array_mut().unwrap().push(rule);
+            rules
+        };
+
+        for (policy, entry) in [
+            (
+                json!({"approval_required": switch_rules, "blocked_tools": ["lookup_order"]}),
+                "blocked_tools: lookup_order",
+            ),
+            (
+                json!({"allowed_tools": ["mcp.call", "ontology_import_objects"]}),
+                "allowed_tools: ontology_import_objects",
+            ),
+            (
+                json!({"approval_required": with_rule(json!("lookup_order"))}),
+                "approval_required: lookup_order",
+            ),
+            (
+                json!({"approval_required": with_rule(json!({"tool": "lookup_order", "risk": "high"}))}),
+                "approval_required: lookup_order",
+            ),
+            // The switch is off, so it does not write this rule again.
+            (
+                json!({"approval_required": ["ontology_import_objects"]}),
+                "approval_required: ontology_import_objects",
+            ),
+        ] {
+            let error = toggle_mcp_server(&draft("crm, erp", &policy), &servers, "erp")
+                .expect_err(&format!("{policy}"));
+            assert!(error.contains(entry), "{policy}: {error}");
+        }
+
+        let policy = json!({
+            "approval_required": with_rule(json!("query_ontology")),
+            "blocked_tools": ["shell.exec"]
+        });
+        let next = toggle_mcp_server(&draft("crm, erp", &policy), &servers, "erp").unwrap();
+        assert_eq!(next.mcp_server_ids_csv, "crm");
+        assert_eq!(
+            serde_json::from_str::<Value>(&next.approval_policy_json).unwrap(),
+            json!({
+                "approval_required": ["apply_ontology_action", NATIVE_CONNECTOR_TOOL, "query_ontology"],
+                "blocked_tools": ["shell.exec"]
+            })
+        );
     }
 
     /// Without bound servers an agent can use every server of its team.
