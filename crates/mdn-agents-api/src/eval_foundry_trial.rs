@@ -495,6 +495,8 @@ fn present(value: &Value) -> bool {
     !value.is_null() && !value.as_str().is_some_and(|s| s.trim().is_empty())
 }
 
+pub(crate) const EVAL_LABEL_FORMAT: &str = "Use PUBLIC, INTERNAL, CONFIDENTIAL or RESTRICTED as a string, or an object with sensitivity and optional compartments (up to 100 names).";
+
 fn join_source_labels<'a>(
     mut label: Option<Classification>,
     sources: impl IntoIterator<Item = &'a Value>,
@@ -503,7 +505,7 @@ fn join_source_labels<'a>(
         for key in ["data_classification", "classification"] {
             let value = &source[key];
             if present(value) {
-                let next = Classification::from_label(value).ok_or(key)?;
+                let next = Classification::from_eval_input(value).ok_or(key)?;
                 label = Some(match label {
                     Some(existing) => existing.join(next).ok_or(key)?,
                     None => next,
@@ -533,7 +535,7 @@ pub(crate) fn detect_foundry_clearance_context(
                 return Some(Invalid(key));
             };
             if server.replace(id).is_some_and(|other| other != id) {
-                return Some(Invalid(key));
+                return Some(FoundryClearanceContext::ConflictingServers(key));
             }
         }
     }
@@ -543,7 +545,7 @@ pub(crate) fn detect_foundry_clearance_context(
         || server.is_some()
         || sources.iter().any(|s| {
             present(&s["data_classification"])
-                || Classification::from_label(&s["classification"]).is_some()
+                || s["classification"].get("sensitivity").is_some()
                 || s["foundry_data"] == true
         })
         || [
@@ -5387,8 +5389,9 @@ pub(crate) fn record_foundry_case_source(
     item: &Value,
     fallback_type: Option<&str>,
 ) -> Result<(), AppError> {
-    let label = join_source_labels(batch_label.cloned(), [item])
-        .map_err(|field| AppError::bad_gateway(format!("invalid Foundry case {field}")))?;
+    let label = join_source_labels(batch_label.cloned(), [item]).map_err(|field| {
+        AppError::bad_gateway(format!("invalid Foundry case {field}. {EVAL_LABEL_FORMAT}"))
+    })?;
     input["mcp_server_id"] = json!(server);
     input["foundry_data"] = json!(true);
     if batch_label.is_none() {

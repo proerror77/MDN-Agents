@@ -49,6 +49,25 @@ impl Classification {
             .then_some(label)
     }
 
+    /// Case authors can use the old short form. Response metadata must use from_label.
+    pub(crate) fn from_eval_input(value: &Value) -> Option<Self> {
+        let mut object = match value {
+            Value::String(name) => json!({"sensitivity":name}),
+            Value::Object(_) => value.clone(),
+            _ => return None,
+        };
+        let sensitivity = object["sensitivity"].as_str()?.trim().to_ascii_uppercase();
+        object["sensitivity"] = json!(sensitivity);
+        object
+            .as_object_mut()?
+            .entry("compartments")
+            .or_insert_with(|| json!([]));
+        let mut label = Self::from_grant(&object)?;
+        label.compartments.sort_unstable();
+        label.compartments.dedup();
+        Some(label)
+    }
+
     /// A combined label covers everything read from either source.
     pub(crate) fn join(mut self, other: Self) -> Option<Self> {
         self.sensitivity = self.sensitivity.max(other.sensitivity);
