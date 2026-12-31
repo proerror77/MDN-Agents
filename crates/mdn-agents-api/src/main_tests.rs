@@ -33280,6 +33280,28 @@ async fn mcp_commit_write_uses_approval_commit_token_exact_binding() {
         StoreBackend::Postgres(_) => panic!("test uses memory store"),
     }
 
+    // Use the same commit_write grant that issued a token above.
+    let open: Value = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            "/api/tools/mcp.call/execute",
+            json!({
+                "session_id": run.primary_session_id,
+                "task_grant_id": root_task_grant_id,
+                "args": {"server":"social", "tool":"publish_post", "args":{
+                    "account":"brand-main", "channel":"x", "content":"Pending review"
+                }}
+            }),
+            &[
+                ("x-mdn-agents-subject", "admin-1"),
+                ("x-mdn-agents-roles", "admin"),
+            ],
+        ),
+    )
+    .await;
+    let open_id: Uuid = serde_json::from_value(open["approval_id"].clone()).unwrap();
+
     let revoked_required: Value = request_json(
         app.clone(),
         Request::builder()
@@ -33358,6 +33380,39 @@ async fn mcp_commit_write_uses_approval_commit_token_exact_binding() {
         1,
         "gateway should not be called after connector scope is revoked"
     );
+
+    set_managed_session_status(
+        &state,
+        run.primary_session_id,
+        SessionStatus::Terminated,
+        "end",
+    )
+    .await
+    .unwrap();
+    let (status, _) = request_value(
+        app,
+        approve_request(format!("/api/approvals/{open_id}/approve")),
+    )
+    .await;
+    assert!(
+        state
+            .approval_commit_token_for_approval(open_id)
+            .await
+            .unwrap()
+            .is_none(),
+        "approval after session end issued a commit token"
+    );
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(
+        state
+            .execution_queue
+            .list_for_session(run.primary_session_id)
+            .await
+            .unwrap()
+            .iter()
+            .all(|job| job.approval_id != open_id)
+    );
+    assert_eq!(mcp_client.requests.lock().await.len(), 1);
 }
 
 #[tokio::test]
