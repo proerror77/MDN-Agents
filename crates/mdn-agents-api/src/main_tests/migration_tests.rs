@@ -110,7 +110,7 @@ async fn migration_paths_include_stage2_migrations_in_order() {
     assert!(names.contains(&"0110_budget_bucket_stripes.sql"));
     assert!(names.contains(&"0111_session_created_by.sql"));
     assert!(names.contains(&"0112_workflow_run_idempotency.sql"));
-    assert!(names.contains(&"0113_session_person.sql"));
+    assert!(names.contains(&"0114_session_person.sql"));
     assert!(
         names.windows(2).all(|window| window[0] <= window[1]),
         "migrations should run lexicographically: {names:?}"

@@ -67,6 +67,7 @@ async fn check_instructions(state: &AppState) {
                 "steps" => format!("/api/workflow-runs/{}/steps", id(&run["id"])),
                 "tool" => {
                     data["session_id"] = json!(session);
+                    data["task_grant_id"] = run["root_task_grant_id"].clone();
                     "/api/tools/approval.request/execute".into()
                 }
                 _ => format!("/api/sessions/{session}/{route}"),
@@ -144,7 +145,8 @@ async fn approval_changes_the_person_only_when_somebody_else_changes_args() {
             &app,
             "/api/tools/file.write/execute",
             json!({
-                "session_id":session,"args":{"path":"before.md","content":"before"}
+                "session_id":session,"task_grant_id":run["root_task_grant_id"],
+                "args":{"path":"before.md","content":"before"}
             }),
             ALICE,
         )

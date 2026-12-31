@@ -212,7 +212,21 @@ async fn foundry_sessions_are_per_person_and_clearance_uses_the_service() {
         .store(404, Ordering::SeqCst);
     let (status, body) = session.call("query_ontology", query()).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    session
+        .foundry
+        .identity
+        .next_error
+        .store(429, Ordering::SeqCst);
+    let (status, body) = session.call("query_ontology", query()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
     let requests = session.foundry.identity.requests.lock().unwrap();
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|(op, _, _)| op == "query_ontology")
+            .count(),
+        6
+    );
     let mut subjects = std::collections::BTreeMap::new();
     for (op, person, sid) in requests.iter() {
         if op == "initialize" {
