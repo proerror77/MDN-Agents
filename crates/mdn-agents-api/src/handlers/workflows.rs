@@ -1095,13 +1095,14 @@ async fn create_workflow_run(
     let input = if principal.roles.contains(&Role::RunStarter) {
         // Inspect the original keys, including unknown fields and explicit nulls.
         let Json(raw) = Json::<Value>::from_request(request, &state).await?;
-        if let Some(field) = raw.as_object().and_then(|obj| {
-            obj.keys().find(|k| {
-                !matches!(
-                    k.as_str(),
-                    "workflow_definition_id" | "title" | "input_payload"
-                )
-            })
+        let fields = raw
+            .as_object()
+            .ok_or_else(|| AppError::bad_request("run_starter requires a JSON object"))?;
+        if let Some(field) = fields.keys().find(|key| {
+            !matches!(
+                key.as_str(),
+                "workflow_definition_id" | "title" | "input_payload"
+            )
         }) {
             return Err(AppError::bad_request(format!("run_starter cannot set {field}")).into());
         }
