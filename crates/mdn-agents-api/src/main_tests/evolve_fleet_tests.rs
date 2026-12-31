@@ -3727,6 +3727,9 @@ async fn exercise_fleet_model_turns(mode: &str) {
                     .to_string()
                     .contains("Northwind-23")
             );
+            if mode != "suite_join" {
+                assert_eq!(checks[0]["classification"]["sensitivity"], "INTERNAL");
+            }
             let turns: Vec<_> = checks
                 .iter()
                 .filter(|args| args["provider"] == "specialist-alias")
