@@ -471,9 +471,12 @@ async fn mock_evolve_foundry_mcp(
                     // Both the immediate response and persisted copy contain the same
                     // error. Readback equality alone must never authorize scoring.
                     match mode.as_str() {
-                        "suite_readback_label" | "suite_step_label" | "suite_row_type" => {
+                        "suite_readback_label"
+                        | "suite_step_label"
+                        | "suite_row_type"
+                        | "suite_checkpoint" => {
                             receipt["results"][0]["finalOutput"] = json!("OUTPUT_FROM_READBACK");
-                            if mode == "suite_row_type" {
+                            if matches!(mode.as_str(), "suite_row_type" | "suite_checkpoint") {
                                 receipt["results"][0]["targetType"] = json!("Payroll");
                             }
                         }
@@ -650,7 +653,7 @@ async fn mock_evolve_foundry_mcp(
 
             let mode = state.trial_mode.lock().await.clone();
             let meta = (tool_name == "ontology_evaluation_cases_from_set"
-                || (mode == "suite_readback_label" && tool_name == "ontology_get_trial_workflow_receipt")
+                || (matches!(mode.as_str(), "suite_readback_label" | "suite_checkpoint") && tool_name == "ontology_get_trial_workflow_receipt")
                 || (mode == "suite_step_label" && tool_name == "ontology_trial_workflow_step")).then(|| {
                 json!({
                     "mdn.foundry/classification":{"sensitivity":"RESTRICTED","compartments":["HR"]}
@@ -3626,6 +3629,11 @@ async fn receipt_source_error_stays_out_of_all_specialist_requests() {
     Box::pin(exercise_fleet_model_turns("suite_failed_row")).await;
 }
 
+#[tokio::test]
+async fn receipt_source_resume_rechecks_the_source_and_omits_stored_errors() {
+    Box::pin(exercise_fleet_model_turns("suite_checkpoint")).await;
+}
+
 async fn exercise_fleet_model_turns(mode: &str) {
     let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
     let _hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
@@ -3655,7 +3663,8 @@ async fn exercise_fleet_model_turns(mode: &str) {
             | "suite_readback_label"
             | "suite_step_label"
             | "suite_row_type"
-            | "suite_failed_row" => {}
+            | "suite_failed_row"
+            | "suite_checkpoint" => {}
             "suite_expected_category" => policy["mcp_server_id"] = json!(server.id),
             "suite_confidential" => input["classification"] = json!("confidential"),
             "suite_object" => input["object"]["type"] = json!("Payroll"),
@@ -3704,11 +3713,15 @@ async fn exercise_fleet_model_turns(mode: &str) {
     };
     let writer = state.clone();
     let log = requests.clone();
+    let checkpoint = Arc::new(tokio::sync::Mutex::new(None));
+    let snapshot = checkpoint.clone();
+    let save_checkpoint = mode == "suite_checkpoint";
     let llm=axum::Router::new().route("/v1/chat/completions",post(move |Json(body):Json<Value>| {
         let log=log.clone();
         let writer=writer.clone();
+        let snapshot=snapshot.clone();
         async move{
-            let input:Value=serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
+            let mut input:Value=serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
             let related = input["context"]["mode"] == "related_graph";
             let output=match input["role"].as_str().unwrap(){
                 "analysis" if related=>json!({"analysis":"risk of missed closure","criterion":"retain all closures"}),
@@ -3732,6 +3745,12 @@ async fn exercise_fleet_model_turns(mode: &str) {
                     json!({"name":"new-origin","mcp_server_id":Uuid::new_v4()}),
                     json!({"assertions":[{"value":"other-origin"}]})).await;
             }
+            if save_checkpoint && input["role"] == "proposal_writing" {
+                let StoreBackend::Memory(inner) = &writer.store else {unreachable!()};
+                let store = inner.read().await;
+                *snapshot.lock().await = Some((store.evolve_fleet_runs.values().next().unwrap().clone(), store.evolve_fleet_artifacts.clone()));
+            }
+            input["whole_request"] = body;
             log.lock().await.push(input);
             Json(json!({"choices":[{"message":{"content":output.to_string()}}],"usage":{"prompt_tokens":72,"completion_tokens":18,"total_tokens":90}}))
         }
@@ -3785,6 +3804,71 @@ async fn exercise_fleet_model_turns(mode: &str) {
         ),
     )
     .await;
+    if mode == "suite_checkpoint" {
+        assert_eq!(status, StatusCode::OK, "{detail}");
+        // Restore the last durable state before proposal writing. Old scoring
+        // records kept the full reason and both copies of each diagnostic.
+        let (mut interrupted, artifacts) = checkpoint.lock().await.take().unwrap();
+        let checkpoint = interrupted.checkpoint.as_mut().unwrap();
+        assert_eq!(checkpoint["phase"], "evaluation_completed");
+        let scoring = &mut checkpoint["data"]["best_scoring"];
+        scoring["limitations"] = json!(["LIMIT_MARKER"]);
+        interrupted.status = "created".into();
+        interrupted.execution_lease_id = None;
+        interrupted.stop_reason = Some("STOP_MARKER".into());
+        for variant in [
+            &mut scoring["baseline"],
+            &mut interrupted.best_candidate.as_mut().unwrap()["metrics"],
+        ] {
+            variant["constraint_violations"] =
+                json!(["CREATION_MARKER", "GUARD_MARKER", "SYNTHESIS_MARKER"]);
+            variant["aggregate_metrics"]["failure_diagnostics"] = json!([{
+                "case_id":Uuid::new_v4(),"kind":"foundry_trial","passed":false,"safety_passed":true,
+                "message":"ROW_MARKER LIVE_MARKER","judge_feedback":"JUDGE_MARKER",
+                "missing_tools":["ordinary-tool"]
+            }]);
+        }
+        let StoreBackend::Memory(inner) = &state.store else {
+            unreachable!()
+        };
+        {
+            let mut store = inner.write().await;
+            store.evolve_fleet_runs.insert(interrupted.id, interrupted);
+            store.evolve_fleet_artifacts = artifacts;
+        }
+        let (status, detail) = request_value(
+            build_router(state.clone()),
+            json_request_with_headers(
+                "POST",
+                &format!("/api/evolve/runs/{id}/execute"),
+                json!({}),
+                &headers,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{detail}");
+        let inputs = requests.lock().await;
+        assert_eq!(inputs.len(), 7);
+        assert_eq!(inputs[4]["role"], "evaluation");
+        assert!(inputs[4].to_string().contains("OUTPUT_FROM_READBACK"));
+        assert_eq!(inputs[6]["role"], "proposal_writing");
+        assert!(inputs[6].to_string().contains("ordinary-tool"));
+        assert!(!json!(*inputs).to_string().contains("_MARKER"));
+        let calls = foundry.calls.lock().await;
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|(_, args)| args["targetType"] == "Payroll"
+                    && args["classification"]
+                        == json!({"sensitivity":"RESTRICTED","compartments":["HR"]})
+                    && args["provider"] == "specialist-alias")
+                .count(),
+            3
+        );
+        provider_handle.abort();
+        foundry_handle.abort();
+        return;
+    }
     if suite {
         let inputs = requests.lock().await;
         let calls = foundry.calls.lock().await;

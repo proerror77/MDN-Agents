@@ -5845,7 +5845,9 @@ async fn exercise_proposal_model(mode: &'static str) {
                     return (StatusCode::UNPROCESSABLE_ENTITY,Json(json!({"error":{"message":"REPLAY_TYPED_422"}}))).into_response();
                 }
                 let mut requests = capture.lock().await;
-                requests.push(serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap());
+                let mut input: Value=serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
+                input["whole_request"]=body;
+                requests.push(input);
                 if requests.len() == 1 {
                     if matches!(mode, "http_error" | "resume" | "legacy") {
                         fail_next.store(true, Ordering::SeqCst);
@@ -6025,9 +6027,20 @@ async fn exercise_proposal_model(mode: &'static str) {
                 unreachable!()
             };
             let mut store = inner.write().await;
-            let case = &mut store.eval_runs.get_mut(&eval_id).unwrap().details["cases"][0];
-            case["message"] = json!("LIVE_MARKER");
-            case["details"]["judge_verdict"] = json!({"passed":false,"error":"JUDGE_MARKER"});
+            let cases = store.eval_runs.get_mut(&eval_id).unwrap().details["cases"]
+                .as_array_mut()
+                .unwrap();
+            for case in cases {
+                case["message"] = json!("LIVE_MARKER");
+                case["details"]["judge_verdict"] = if case["details"]["missing"]
+                    .to_string()
+                    .contains("ordinary-answer")
+                {
+                    json!({"configured":true,"passed":false,"message":"explain the ordinary verdict","score":0.2})
+                } else {
+                    json!({"configured":true,"passed":false,"error":"JUDGE_MARKER"})
+                };
+            }
         }
         if mode == "legacy" {
             let mut round: EvolveJobRound =
@@ -6111,6 +6124,9 @@ async fn exercise_proposal_model(mode: &'static str) {
                 );
             } else {
                 assert!(stored.to_string().contains("GUARD_MARKER"), "{stored}");
+                if mode == "old_fields" {
+                    assert!(next.contains("explain the ordinary verdict"));
+                }
                 assert!(
                     !next.contains("_MARKER"),
                     "outgoing proposal repeated a stored error"
