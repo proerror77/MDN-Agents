@@ -657,6 +657,8 @@ async function main() {
   const agentsDbName = `mdn_agents_gate_${runSuffix}`;
   const foundryDbName = `mdn_foundry_gate_${runSuffix}`;
   const evolveDbName = `mdn_agents_evolve_gate_${runSuffix}`;
+  const apolloDbName = `mdn_apollo_gate_${runSuffix}`;
+  const databases = [agentsDbName, foundryDbName, evolveDbName, apolloDbName];
 
   let pgContainerName = "";
   let vaultContainerName = "";
@@ -747,7 +749,7 @@ async function main() {
       try {
         const pg = new PgClient({ connectionString: adminPgUrl });
         await pg.connect();
-        for (const dbName of [agentsDbName, foundryDbName, evolveDbName]) {
+        for (const dbName of databases) {
           await pg.query(
             `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()`,
             [dbName],
@@ -825,9 +827,9 @@ async function main() {
       try {
         await pg.connect();
         await pg.query("SELECT 1");
-        await pg.query(`CREATE DATABASE "${agentsDbName}"`);
-        await pg.query(`CREATE DATABASE "${foundryDbName}"`);
-        await pg.query(`CREATE DATABASE "${evolveDbName}"`);
+        for (const dbName of databases) {
+          await pg.query(`CREATE DATABASE "${dbName}"`);
+        }
         await pg.end();
         pgReady = true;
         break;
@@ -839,6 +841,7 @@ async function main() {
     assert.ok(pgReady, "Timed out waiting for isolated Postgres 17");
 
     const pgBase = new URL(adminPgUrl);
+    const apolloDbUrl = new URL(`/${apolloDbName}`, pgBase).href;
     const agentsDbUrl = `postgres://${pgBase.username}:${pgBase.password}@${pgBase.hostname}:${pgBase.port}/${agentsDbName}`;
     const foundryDbUrl = `postgres://${pgBase.username}:${pgBase.password}@${pgBase.hostname}:${pgBase.port}/${foundryDbName}`;
     const evolveDbUrl = `postgres://${pgBase.username}:${pgBase.password}@${pgBase.hostname}:${pgBase.port}/${evolveDbName}`;
@@ -1610,7 +1613,7 @@ async function main() {
         label: "MDN-Agents scripts/pack-apollo-release.test.mjs",
         cwd: AGENTS_ROOT,
         testFile: resolve(AGENTS_ROOT, manifest.repos.mdnAgents.packerTestScript),
-        env: { MDN_APOLLO_DIR: opts.apolloDir },
+        env: { MDN_APOLLO_DIR: opts.apolloDir, MDN_PACKER_POSTGRES_URL: apolloDbUrl },
       });
       return res;
     });
@@ -1727,13 +1730,15 @@ async function main() {
       const hubArtifactDir = join(apolloDirWork, "hub-artifacts");
       mkdirSync(hubArtifactDir, { recursive: true });
       apolloHub = createApolloHubServer({
-        dbPath: join(apolloDirWork, "hub.sqlite"),
+        databaseUrl: apolloDbUrl,
+        pgSchema: "rollout",
         artifactDir: hubArtifactDir,
         operatorToken: adminToken,
         publisherPublicKeys: { "gate-pub-2026": publisher.pub },
         requireSignature: true,
       });
       const { port: hubPort } = await apolloHub.start(0, "127.0.0.1");
+      assert.equal(apolloHub.storageBackend, "postgresql", "apolloHub storage");
       const hubUrl = `http://127.0.0.1:${hubPort}`;
 
       const hubFetch = async (path, init = {}) => {
@@ -2095,6 +2100,7 @@ fi
       assert.equal(vmVerifyPartialPack.installation.components["mdn-agents-packs"].archiveDigest, packsV1.archiveDigest);
 
       report.rollbackProof = {
+        hubStorage: apolloHub.storageBackend,
         packIntegrityChecks: {
           tamperedPackRejected: true,
           missingPackDirRejected: true,
@@ -2281,13 +2287,15 @@ fi
       const hubArtifactDir = join(evolveWorkDir, "hub-artifacts");
       mkdirSync(hubArtifactDir, { recursive: true });
       evolveApolloHub = createApolloHubServer({
-        dbPath: join(evolveWorkDir, "hub.sqlite"),
+        databaseUrl: apolloDbUrl,
+        pgSchema: "evolve",
         artifactDir: hubArtifactDir,
         operatorToken: evolveHubToken,
         publisherPublicKeys: { "evolve-pub-2026": publisher.pub },
         requireSignature: true,
       });
       const { port: evolveHubPort } = await evolveApolloHub.start(0, "127.0.0.1");
+      assert.equal(evolveApolloHub.storageBackend, "postgresql", "evolveApolloHub storage");
       const evolveHubUrl = `http://127.0.0.1:${evolveHubPort}`;
       const hubFetch = async (path, init = {}) => {
         const res = await fetch(`${evolveHubUrl}${path}`, {
@@ -3059,6 +3067,7 @@ fi
         assert.equal(latestObs?.recommendation, "healthy_keep_promoted");
 
         return {
+          hubStorage: evolveApolloHub.storageBackend,
           evolveJobId: jobId,
           roundsExecuted: jobDetail.rounds.length,
           baselineCostUsd: baselineCost,

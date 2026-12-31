@@ -149,9 +149,23 @@ node scripts/verify-three-repo-live-gate.mjs
 
 CI runs ten scenarios twice with the same Agents binaries. The
 `three-repo-live-gate-report` artifact checks the released Foundry and Apollo
-revisions in `release/three-repo-manifest.json`. The
-`three-repo-candidate-gate-report` artifact checks the Foundry and Apollo
-candidate revisions pinned in `.github/workflows/three-repo-live-gate.yml`.
+revisions in `release/three-repo-manifest.json`, the oldest that Agents
+supports. The `three-repo-candidate-gate-report` artifact checks the candidate:
+
+| Run | Foundry and Apollo |
+| --- | --- |
+| Pull request, push | The pins in `.github/workflows/three-repo-live-gate.yml` |
+| Daily | `main` of both repositories |
+| Manual | The commits in the inputs, or the pins |
+
+Before a cutover, test the exact commits that will run together:
+
+```bash
+gh workflow run three-repo-live-gate.yml --ref <branch or tag of the Agents build> \
+  -f foundry_sha=<commit of the Foundry build> -f apollo_sha=<commit of the Apollo build>
+```
+
+The summary of the run and the report name the three commits.
 Both runs use the candidate Foundry for native event pages. The runs have
 separate disposable databases, workspaces and Vault paths. The temporary
 candidate manifest contains contracts, entrypoints and source revisions
@@ -160,11 +174,18 @@ only. Neither report establishes a production rollout.
 For a local comparison, build the Agents API and worker with `cargo build
 -p mdn-agents-api --bin mdn-agents-api --bin mdn-agents-worker --locked`.
 Set `MDN_FOUNDRY_DIR` and `MDN_APOLLO_DIR` to the released checkouts.
-Export `MDN_EVENT_PAGE_FOUNDRY_SHA` and `MDN_CANDIDATE_APOLLO_SHA` from the
-workflow pins, and point `MDN_EVENT_PAGE_FOUNDRY_DIR` and
+Export `MDN_EVENT_PAGE_FOUNDRY_SHA` and `MDN_CANDIDATE_APOLLO_SHA` with the
+candidate commits, and point `MDN_EVENT_PAGE_FOUNDRY_DIR` and
 `MDN_CANDIDATE_APOLLO_DIR` to those checkouts. Run `npm ci` in each sibling
 checkout and `npm run build` in both Foundry checkouts. The gate starts its
 own disposable PostgreSQL and Vault containers when run without CI services.
+The gate creates one Apollo database per run. Packer, rollout and Evolve
+Hubs use separate schemas. The report records Hub storage for rollout and Evolve.
+
+For `node --test scripts/pack-apollo-release.test.mjs` with `MDN_APOLLO_DIR`,
+set `MDN_PACKER_POSTGRES_URL` to a disposable PostgreSQL 17 database.
+Use `postgres://postgres:synthetic-only@127.0.0.1:<port>/mdn_apollo_gate`.
+Discard the database after the test. The full gate manages this itself.
 
 ```bash
 set -e
