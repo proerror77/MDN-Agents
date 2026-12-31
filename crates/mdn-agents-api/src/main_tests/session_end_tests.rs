@@ -482,12 +482,12 @@ async fn cancel_workflow_closes_its_session_approval() {
 }
 
 async fn run_with_child(pg: bool) -> (AppState, Router, WorkflowRun, WorkflowStepRun) {
-    child_workflow(pg, false).await
+    child_workflow(pg, None).await
 }
 
 async fn child_workflow(
     pg: bool,
-    compensate: bool,
+    successor: Option<Value>,
 ) -> (AppState, Router, WorkflowRun, WorkflowStepRun) {
     let (state, app, primary) = fixture(pg).await;
     let agent: Agent = request_json(app.clone(), post("/api/agents",json!({
@@ -498,12 +498,7 @@ async fn child_workflow(
     let mut steps = vec![json!({
         "key":"child","type":"agent","agent_id":agent.id,"agent_version_id":version.id,"start":true
     })];
-    if compensate {
-        steps.push(
-            json!({"key":"cleanup","type":"rollback_adapter","on_failure_of":["child"],
-            "adapter":{"kind":"internal_compensation"}}),
-        );
-    }
+    steps.extend(successor);
     let run = start_run(&app, &primary, json!({"steps":steps})).await;
     let step = state
         .list_workflow_step_runs(run.id)
@@ -1482,8 +1477,14 @@ async fn postgres_session_end_after_modification() {
     check_modified_end(true).await;
 }
 
-async fn check_interrupted_child(pg: bool) {
-    let (state, app, run, _) = child_workflow(pg, true).await;
+async fn check_interrupted_child(pg: bool, compensate: bool) {
+    let successor = if compensate {
+        json!({"key":"cleanup","type":"rollback_adapter","on_failure_of":["child"],
+            "adapter":{"kind":"internal_compensation"}})
+    } else {
+        json!({"key":"after","type":"agent","depends_on":["child"]})
+    };
+    let (state, app, run, _) = child_workflow(pg, Some(successor)).await;
     let run = state
         .update_workflow_run_status(run.id, "running".into(), Some(Utc::now()), None)
         .await
@@ -1514,6 +1515,29 @@ async fn check_interrupted_child(pg: bool) {
     .await
     .unwrap();
     assert_eq!(stopped.status, "canceled");
+    if !compensate {
+        let run = state.get_workflow_run(run.id).await.unwrap();
+        assert_eq!(run.status, "canceled");
+        assert_ne!(
+            state
+                .get_task_grant(run.root_task_grant_id.unwrap())
+                .await
+                .unwrap()
+                .status,
+            "active"
+        );
+        let steps = state.list_workflow_step_runs(run.id).await.unwrap();
+        assert!(
+            steps
+                .iter()
+                .any(|s| s.step_key == "after" && s.status == "skipped")
+        );
+        return;
+    }
+    assert_eq!(
+        state.get_workflow_run(run.id).await.unwrap().status,
+        "running"
+    );
     let cleanup = state
         .list_workflow_step_runs(run.id)
         .await
@@ -1539,12 +1563,22 @@ async fn check_interrupted_child(pg: bool) {
 
 #[tokio::test]
 async fn session_interrupt_keeps_the_live_runs_failure_policy() {
-    Box::pin(check_interrupted_child(false)).await;
+    Box::pin(check_interrupted_child(false, true)).await;
 }
 #[tokio::test]
 #[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
 async fn postgres_session_interrupt_keeps_the_live_runs_failure_policy() {
-    Box::pin(check_interrupted_child(true)).await;
+    Box::pin(check_interrupted_child(true, true)).await;
+}
+
+#[tokio::test]
+async fn session_interrupt_skips_dependents_and_closes_the_root_grant() {
+    Box::pin(check_interrupted_child(false, false)).await;
+}
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_session_interrupt_skips_dependents_and_closes_the_root_grant() {
+    Box::pin(check_interrupted_child(true, false)).await;
 }
 
 #[tokio::test]
