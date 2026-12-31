@@ -5840,9 +5840,42 @@ async fn proposal_trial_unambiguous_failed_verdict_keeps_its_comment() {
     Box::pin(exercise_proposal_model("trial_fail")).await;
 }
 
+#[tokio::test]
+async fn proposal_trial_resume_missing_first_run_omits_the_other_verdicts() {
+    Box::pin(exercise_proposal_model("trial_resume_verdict")).await;
+}
+
+#[tokio::test]
+async fn proposal_trial_resume_missing_first_run_omits_the_other_statuses() {
+    Box::pin(exercise_proposal_model("trial_resume_http")).await;
+}
+
+#[tokio::test]
+async fn proposal_trial_resume_legacy_baseline_cannot_grade_three_trials_from_one() {
+    Box::pin(exercise_proposal_model("trial_resume_legacy")).await;
+}
+
+#[tokio::test]
+async fn proposal_trial_resume_missing_representative_keeps_the_baseline_metrics() {
+    Box::pin(exercise_proposal_model("trial_resume_baseline")).await;
+}
+
+#[tokio::test]
+async fn proposal_trial_resume_without_metrics_checks_the_number_of_ids() {
+    Box::pin(exercise_proposal_model("trial_resume_ids")).await;
+}
+
 async fn exercise_proposal_model(mode: &'static str) {
     let live_trial = mode.starts_with("trial_");
+    let incomplete = mode.starts_with("trial_resume_");
     let repeated = matches!(mode, "trial_no_verdict" | "trial_http");
+    let trial_count = if incomplete {
+        3
+    } else if mode == "judge_422" || repeated {
+        2
+    } else {
+        1
+    };
     let _env = env_lock().lock().unwrap_or_else(|e| e.into_inner());
     let _hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
     let _eval_hosts = EnvVarGuard::set("MDN_AGENTS_EVAL_ALLOWED_HOSTS", "127.0.0.1");
@@ -5864,12 +5897,12 @@ async fn exercise_proposal_model(mode: &'static str) {
             async move {
                 if body["model"] == "judge-2" {
                     if live_trial {
-                        let first=ordinary_trials.fetch_add(1,Ordering::SeqCst).is_multiple_of(2);
-                        if mode=="trial_http" && first {
+                        let first=ordinary_trials.fetch_add(1,Ordering::SeqCst).is_multiple_of(trial_count);
+                        if (mode=="trial_http" && first) || (mode=="trial_resume_http" && !first) {
                             return (StatusCode::UNPROCESSABLE_ENTITY,"trial failed").into_response();
                         }
                         let passed=mode=="trial_pass";
-                        let content=if mode=="trial_no_verdict" && first {
+                        let content=if (mode=="trial_no_verdict" || incomplete) && first {
                             "invalid verdict".to_owned()
                         } else {
                             json!({"passed":passed,"score":if passed {1.0} else {0.2},"rationale":"distinct trial explanation"}).to_string()
@@ -6057,7 +6090,7 @@ async fn exercise_proposal_model(mode: &'static str) {
         "agent_id":agent["id"],"eval_suite_id":dataset["id"],"execution_mode":match mode {"foundry_trial"=>"foundry_trial","live_422"=>"live_replay",_ if live_trial=>"live_replay",_=>"trajectory_replay"},
         "objective":"maximize_quality","max_rounds":2,"allowed_mutation_fields":if mode=="creation" {vec!["system_prompt","model"]} else {vec!["system_prompt"]},
         "synthesizer_mode":"provider","synthesizer_model":"proposal-2",
-        "trials_per_candidate":if mode=="judge_422" || repeated {2} else {1},
+        "trials_per_candidate":trial_count,
         "use_judge":live_trial.then_some(true),
         "judge_profile":live_trial.then_some("proposal-judge"),
     })).await;
@@ -6070,6 +6103,42 @@ async fn exercise_proposal_model(mode: &'static str) {
         let paused = post(&run_uri, json!({"max_rounds_this_run":1})).await;
         assert_eq!(paused["current_round"], 1);
         assert_eq!(paused["status"], "running");
+        if incomplete {
+            let StoreBackend::Memory(inner) = &state.store else {
+                unreachable!()
+            };
+            let mut store = inner.write().await;
+            let run_id = |id: &Value| Uuid::parse_str(id.as_str().unwrap()).unwrap();
+            let round = &paused["rounds"][0];
+            assert_eq!(round["aggregate_metrics_json"]["trials"], 3);
+            let job_id = run_id(&job["id"]);
+            let job = store.evolve_jobs.get_mut(&job_id).unwrap();
+            let missing = match mode {
+                "trial_resume_legacy" => {
+                    // An older job retained only a representative with a verdict.
+                    job.baseline_eval_run_id = Some(run_id(&job.baseline_eval_run_ids_json[1]));
+                    job.baseline_eval_run_ids_json = json!([]);
+                    None
+                }
+                "trial_resume_baseline" => {
+                    let first = run_id(&job.baseline_eval_run_ids_json[0]);
+                    job.baseline_eval_run_id = Some(first);
+                    Some(first)
+                }
+                _ => Some(run_id(&round["eval_run_ids_json"][0])),
+            };
+            if mode == "trial_resume_ids" {
+                store.evolve_job_rounds.get_mut(&job_id).unwrap()[0].aggregate_metrics_json =
+                    json!({});
+            }
+            if let Some(id) = missing {
+                let removed = store.eval_runs.remove(&id).unwrap();
+                assert_eq!(
+                    removed.details["cases"][0]["details"]["judge_verdict"]["execution_error"],
+                    true
+                );
+            }
+        }
         if mode == "old_fields" {
             let mut round: EvolveJobRound =
                 serde_json::from_value(paused["rounds"][0].clone()).unwrap();
@@ -6144,43 +6213,51 @@ async fn exercise_proposal_model(mode: &'static str) {
     assert_eq!(prompts.len(), 2, "{}", done["stop_reason"]);
     if live_trial {
         let ids = done["rounds"][0]["eval_run_ids_json"].as_array().unwrap();
-        assert_eq!(ids.len(), if repeated { 2 } else { 1 });
-        let mut cases = Vec::new();
-        for id in ids {
-            let run = state
-                .get_eval_run(Uuid::parse_str(id.as_str().unwrap()).unwrap())
-                .await
-                .unwrap();
-            cases.push(run.details["cases"][0].clone());
-        }
-        if repeated {
-            assert_eq!(
-                &cases[0]["message"].as_str().unwrap()[..512],
-                &cases[1]["message"].as_str().unwrap()[..512]
-            );
-            assert_eq!(
-                cases[0]["details"]["judge_verdict"]["execution_error"],
-                true
-            );
-            assert_eq!(
-                cases[1]["details"]["judge_verdict"]["message"],
-                "distinct trial explanation"
-            );
-        } else {
-            assert_eq!(
-                cases[0]["details"]["judge_verdict"]["passed"],
-                mode == "trial_pass"
-            );
+        assert_eq!(ids.len(), trial_count);
+        if !incomplete {
+            let mut cases = Vec::new();
+            for id in ids {
+                let run = state
+                    .get_eval_run(Uuid::parse_str(id.as_str().unwrap()).unwrap())
+                    .await
+                    .unwrap();
+                cases.push(run.details["cases"][0].clone());
+            }
+            if repeated {
+                assert_eq!(
+                    &cases[0]["message"].as_str().unwrap()[..512],
+                    &cases[1]["message"].as_str().unwrap()[..512]
+                );
+                assert_eq!(
+                    cases[0]["details"]["judge_verdict"]["execution_error"],
+                    true
+                );
+                assert_eq!(
+                    cases[1]["details"]["judge_verdict"]["message"],
+                    "distinct trial explanation"
+                );
+            } else {
+                assert_eq!(
+                    cases[0]["details"]["judge_verdict"]["passed"],
+                    mode == "trial_pass"
+                );
+            }
         }
         for round in [
             &prompts[0]["baseline"]["feedback"],
             &prompts[1]["baseline"]["feedback"],
             &prompts[1]["prior_rounds"][0],
         ] {
-            for rows in [
-                &round["per_case_diagnostics"],
-                &round["aggregate_metrics"]["failure_diagnostics"],
-            ] {
+            let metrics = &round["aggregate_metrics"];
+            if mode == "trial_resume_ids" && round["round_number"] == 1 {
+                assert!(metrics.is_null());
+            } else {
+                assert_eq!(metrics["trials"], trial_count);
+                assert_eq!(metrics["failure_diagnostics"].as_array().unwrap().len(), 1);
+            }
+            for rows in std::iter::once(&round["per_case_diagnostics"])
+                .chain(metrics.get("failure_diagnostics"))
+            {
                 assert_eq!(rows.as_array().unwrap().len(), 1);
                 let diag = &rows[0];
                 assert_eq!(diag["missing_answer_fragments"][0], "x".repeat(600));
