@@ -41,6 +41,18 @@ pub(crate) struct ProviderRecord {
     pub(crate) created_at: DateTime<Utc>,
 }
 
+impl ProviderRecord {
+    /// The name of this provider in the model clearances of Foundry.
+    pub(crate) fn clearance_provider(&self) -> &str {
+        self.config
+            .get("clearance_provider")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .unwrap_or(&self.name)
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub(crate) struct CreateProviderRecord {
     pub(crate) provider_type: String,

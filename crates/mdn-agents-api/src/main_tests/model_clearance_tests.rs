@@ -1,0 +1,937 @@
+//! A Foundry result enters a session only if the model of its agent may see it (issue #207).
+
+use super::*;
+use axum::routing::post;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// The mock Foundry returns this text in each result and in each error.
+const SALARY: &str = "salary-9000";
+
+/// A Foundry that clears one model. It records the tools that MDN-Agents calls.
+#[derive(Default)]
+struct LabellingFoundry {
+    calls: Mutex<Vec<String>>,
+    clearance_answer: Mutex<Option<Value>>,
+    fail_initialize: AtomicBool,
+    fail_check: AtomicBool,
+}
+
+impl LabellingFoundry {
+    fn calls(&self, tool: &str) -> usize {
+        let calls = self.calls.lock().expect("calls");
+        calls.iter().filter(|called| *called == tool).count()
+    }
+}
+
+/// `args.label` is the label of the result. `args.fail` makes the tool report an error.
+async fn labelling_foundry(
+    State(foundry): State<Arc<LabellingFoundry>>,
+    Json(request): Json<Value>,
+) -> (StatusCode, Json<Value>) {
+    if request["method"] == "initialize" {
+        foundry
+            .calls
+            .lock()
+            .expect("calls")
+            .push("initialize".into());
+        if foundry.fail_initialize.swap(false, Ordering::SeqCst) {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"message": SALARY})),
+            );
+        }
+    }
+    let tool = request["params"]["name"].as_str().unwrap_or_default();
+    let args = &request["params"]["arguments"];
+    let mut result = match tool {
+        "" => json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": { "tools": {} },
+            "serverInfo": { "name": "foundry", "version": "1.0.0" }
+        }),
+        "ontology_check_model_clearance" if args["provider"] == "check-error" => json!({
+            "isError": true,
+            "content": [{"type": "text", "text": format!("unavailable: {SALARY}")}],
+            "structuredContent": {"code":"CONFLICT","nextCursor":SALARY}
+        }),
+        // A list entry cannot override a negative answer for the requested model.
+        "ontology_check_model_clearance" if args["provider"] == "denied" => json!({
+            "structuredContent": {
+                "cleared": false, "allowed": false,
+                "clearedModels": [{
+                    "provider": "denied", "model": "mock-1",
+                    "clearance": {"sensitivity": "INTERNAL", "compartments": []}
+                }]
+            }
+        }),
+        // The compartments of a clearance have no fixed order.
+        "ontology_check_model_clearance" => json!({
+            "structuredContent": {
+                "cleared": args["provider"] == "anthropic",
+                "clearedModels": [{
+                    "provider": "anthropic",
+                    "model": "mock-1",
+                    "clearance": { "sensitivity": "CONFIDENTIAL", "compartments": ["HR", "Finance"] }
+                }]
+            }
+        }),
+        _ if args["fail"] == true => json!({
+            "isError": true,
+            "structuredContent": { "code": "CONFLICT", "nextCursor": SALARY },
+            "content": [{ "type": "text", "text": format!("emp-7 has {SALARY}") }]
+        }),
+        _ => json!({
+            "structuredContent": {
+                "ontology": "Staff",
+                "items": [{ "id": "emp-7", "note": SALARY }]
+            }
+        }),
+    };
+    if tool == "ontology_check_model_clearance"
+        && let Some(answer) = foundry.clearance_answer.lock().expect("answer").as_ref()
+    {
+        result = json!({"structuredContent":answer});
+    }
+    if !tool.is_empty() {
+        foundry.calls.lock().expect("calls").push(tool.to_string());
+    }
+    if tool == "ontology_check_model_clearance" && foundry.fail_check.load(Ordering::SeqCst) {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"message": SALARY})),
+        );
+    }
+    if let Some(label) = args.get("label") {
+        result["_meta"] = json!({ "mdn.foundry/classification": label });
+    }
+    (
+        StatusCode::OK,
+        Json(json!({ "jsonrpc": "2.0", "id": request["id"], "result": result })),
+    )
+}
+
+struct Setup {
+    model_clearance: &'static str,
+    /// The provider of the agent as Foundry knows it. `None`: MDN-Agents does not know it either.
+    provider: Option<&'static str>,
+    server_tools: &'static [&'static str],
+    pinned_ontology: Option<&'static str>,
+    approval_required: &'static [&'static str],
+}
+
+impl Default for Setup {
+    fn default() -> Self {
+        Self {
+            model_clearance: "strict",
+            provider: Some("anthropic"),
+            server_tools: &[
+                "query_ontology",
+                "apply_ontology_action",
+                "ontology_check_model_clearance",
+            ],
+            pinned_ontology: Some("Staff"),
+            approval_required: &[],
+        }
+    }
+}
+
+async fn post_as(subject: &str, app: &Router, uri: &str, body: Value) -> (StatusCode, Value) {
+    let headers = [
+        ("x-mdn-agents-roles", "admin"),
+        ("x-mdn-agents-subject", subject),
+    ];
+    request_value(
+        app.clone(),
+        json_request_with_headers("POST", uri, body, &headers),
+    )
+    .await
+}
+
+async fn create(app: &Router, uri: &str, body: Value) -> Value {
+    let (status, created) = post_as("staff-admin", app, uri, body).await;
+    assert_eq!(status, StatusCode::OK, "{uri}: {created}");
+    created
+}
+
+/// A session whose agent runs on the model `mock-1` and reads the ontology `Staff`.
+struct StaffSession {
+    app: Router,
+    state: AppState,
+    foundry: Arc<LabellingFoundry>,
+    server: tokio::task::JoinHandle<()>,
+    id: Uuid,
+    approval_answers: Mutex<Vec<Value>>,
+}
+
+impl Drop for StaffSession {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+impl StaffSession {
+    async fn start(setup: Setup) -> Self {
+        let foundry = Arc::new(LabellingFoundry::default());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind foundry");
+        let address = listener.local_addr().expect("foundry address");
+        let router = Router::new()
+            .route("/mcp", post(labelling_foundry))
+            .with_state(foundry.clone());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router).await.expect("serve foundry");
+        });
+
+        let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+        let mut policy = serde_json::to_value(PolicyConfig::default()).expect("policy json");
+        policy["oag_policy"]["model_clearance"] = json!(setup.model_clearance);
+        let policy = serde_json::from_value(policy).expect("policy");
+        state
+            .activate_runtime_policy(Uuid::new_v4(), policy, 100)
+            .await;
+        if let Some(provider) = setup.provider {
+            state
+                .create_provider(CreateProviderRecord {
+                    provider_type: "mock".to_string(),
+                    name: "staff-llm".to_string(),
+                    base_url: None,
+                    default_model: None,
+                    config: json!({ "clearance_provider": provider }),
+                })
+                .await
+                .expect("provider");
+        }
+
+        let app = build_router(state.clone());
+        let organization = create(
+            &app,
+            "/api/organizations",
+            json!({ "name": "Staff", "slug": format!("staff-{}", Uuid::new_v4().simple()) }),
+        )
+        .await;
+        let team = create(
+            &app,
+            &format!(
+                "/api/organizations/{}/teams",
+                organization["id"].as_str().expect("organization id")
+            ),
+            json!({ "name": "Staff", "slug": format!("staff-{}", Uuid::new_v4().simple()) }),
+        )
+        .await;
+        let team_id = team["id"].as_str().expect("team id");
+        create(
+            &app,
+            &format!("/api/teams/{team_id}/provider-access"),
+            json!({ "provider_name": "staff-llm", "model_allowlist": ["mock-1"] }),
+        )
+        .await;
+        let mut config = json!({ "endpoint": format!("http://{address}/mcp") });
+        if let Some(ontology) = setup.pinned_ontology {
+            config["pinned_ontology"] = json!(ontology);
+        }
+        create(
+            &app,
+            &format!("/api/teams/{team_id}/mcp-servers"),
+            json!({
+                "name": "foundry",
+                "transport": "streamable_http",
+                "config": config,
+                "tool_allowlist": setup.server_tools
+            }),
+        )
+        .await;
+        let agent = create(
+            &app,
+            "/api/agents",
+            json!({
+                "name": "Staff agent",
+                "team_id": team_id,
+                "provider": "staff-llm",
+                "model": "mock-1",
+                "tools": ["mcp.call"],
+                "tool_policy": { "approval_required": setup.approval_required },
+                "semantic_scopes": { "domain_scope": "staff" }
+            }),
+        )
+        .await;
+        let session = create(
+            &app,
+            "/api/sessions",
+            json!({ "agent_id": agent["id"], "title": "Staff session" }),
+        )
+        .await;
+        let id = Uuid::parse_str(session["id"].as_str().expect("session id")).expect("uuid");
+        Self {
+            app,
+            state,
+            foundry,
+            server,
+            id,
+            approval_answers: Mutex::default(),
+        }
+    }
+
+    async fn call(&self, tool: &str, args: Value) -> (StatusCode, Value) {
+        let call = json!({
+            "session_id": self.id,
+            "args": { "server": "foundry", "tool": tool, "args": args }
+        });
+        post_as(
+            "staff-admin",
+            &self.app,
+            "/api/tools/mcp.call/execute",
+            call,
+        )
+        .await
+    }
+
+    /// Requests a call that needs an approval, approves it and returns the finished call.
+    async fn approve(&self, tool: &str, args: Value) -> ToolCall {
+        let (status, body) = self.call(tool, args).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["status"], "approval_required", "{body}");
+        let approval_id =
+            Uuid::parse_str(body["approval_id"].as_str().expect("approval id")).expect("uuid");
+        let approve = format!("/api/approvals/{approval_id}/approve");
+        let (_, answer) = post_as("staff-approver", &self.app, &approve, json!({})).await;
+        self.approval_answers
+            .lock()
+            .expect("approval answers")
+            .push(answer);
+        let approval = self
+            .state
+            .get_approval(approval_id)
+            .await
+            .expect("approval");
+        self.state
+            .get_tool_call(approval.tool_call_id.expect("tool call id"))
+            .await
+            .expect("tool call")
+    }
+
+    /// Everything that the session stores, and the context that its model gets.
+    async fn stored(&self) -> String {
+        let answers = self
+            .approval_answers
+            .lock()
+            .expect("approval answers")
+            .clone();
+        let stored = json!({
+            "approval_answers": answers,
+            "execution_jobs": self.state.execution_queue.list_for_session(self.id).await.expect("jobs"),
+            "events": self.state.list_events(self.id).await.expect("events"),
+            "tool_calls": self.state.list_tool_calls(Some(self.id)).await.expect("tool calls"),
+            "audit_logs": self.state.list_audit_logs(Some(self.id)).await.expect("audit logs"),
+            "context": build_harness_context(&self.state, self.id, None, None)
+                .await
+                .expect("context"),
+        });
+        stored.to_string()
+    }
+
+    /// Code and enforcement of each recorded violation.
+    async fn violations(&self) -> Vec<(String, bool)> {
+        let events = self.state.list_events(self.id).await.expect("events");
+        let audits = self
+            .state
+            .list_audit_logs(Some(self.id))
+            .await
+            .expect("audit");
+        let violations: Vec<_> = events
+            .iter()
+            .filter(|event| event.event_type == "oag.policy_violation")
+            .collect();
+        let logged: Vec<_> = audits
+            .iter()
+            .filter(|row| row.action == "oag.policy_violation")
+            .collect();
+        assert_eq!(violations.len(), logged.len());
+        for event in &violations {
+            assert!(
+                logged
+                    .iter()
+                    .any(|row| row.resource_id == event.actor_id && row.details == event.payload)
+            );
+        }
+        violations
+            .into_iter()
+            .map(|event| {
+                let code = event.payload["code"].as_str().expect("code");
+                let enforced = event.payload["enforced"].as_bool().expect("enforced");
+                (code.to_string(), enforced)
+            })
+            .collect()
+    }
+}
+
+fn label(sensitivity: &str, compartments: &[&str]) -> Value {
+    json!({ "sensitivity": sensitivity, "compartments": compartments })
+}
+
+fn read(label: Value) -> Value {
+    json!({ "type": "Employee", "label": label })
+}
+
+fn failing_read(label: Value) -> Value {
+    json!({ "type": "Employee", "label": label, "fail": true })
+}
+
+#[tokio::test]
+async fn a_result_enters_the_session_only_if_the_model_may_see_it() {
+    let _env = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
+
+    let session = StaffSession::start(Setup::default()).await;
+    for covered in [
+        label("INTERNAL", &[]),
+        label("CONFIDENTIAL", &["Finance", "HR"]),
+    ] {
+        let (status, body) = session.call("query_ontology", read(covered.clone())).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["classification"], covered, "{body}");
+        assert_eq!(body["result"]["items"][0]["note"], SALARY, "{body}");
+        assert_eq!(body.get("withheld"), None, "{body}");
+    }
+    assert!(session.stored().await.contains(SALARY));
+    assert!(session.violations().await.is_empty());
+
+    let above = "oag_result_above_model_clearance";
+    let unknown = "oag_result_label_missing";
+    for (args, stored_label, code) in [
+        (
+            read(label("RESTRICTED", &["HR"])),
+            label("RESTRICTED", &["HR"]),
+            above,
+        ),
+        (
+            read(label("CONFIDENTIAL", &["Legal"])),
+            label("CONFIDENTIAL", &["Legal"]),
+            above,
+        ),
+        // The contract requires sorted compartments.
+        (
+            read(label("CONFIDENTIAL", &["HR", "Finance"])),
+            Value::Null,
+            unknown,
+        ),
+        (json!({ "type": "Employee" }), Value::Null, unknown),
+    ] {
+        let session = StaffSession::start(Setup::default()).await;
+        let (status, body) = session.call("query_ontology", args).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["status"], "called", "{body}");
+        assert_eq!(body["classification"], stored_label, "{body}");
+        assert_eq!(body["result"], Value::Null, "{body}");
+        let notice = body["withheld"].as_str().expect("notice");
+        assert!(notice.contains("anthropic/mock-1"), "{notice}");
+        assert!(!session.stored().await.contains(SALARY));
+        assert_eq!(session.violations().await, [(code.to_string(), true)]);
+    }
+}
+
+#[tokio::test]
+async fn the_text_of_an_error_needs_the_same_clearance() {
+    let _env = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
+    let session = StaffSession::start(Setup::default()).await;
+
+    let restricted = label("RESTRICTED", &[]);
+    let (status, body) = session
+        .call("query_ontology", failing_read(restricted.clone()))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "CONFLICT", "{body}");
+    assert_eq!(body["details"]["classification"], restricted, "{body}");
+    assert!(!body.to_string().contains(SALARY), "{body}");
+    assert!(!session.stored().await.contains(SALARY));
+
+    let confidential = label("CONFIDENTIAL", &["HR"]);
+    let (status, body) = session
+        .call("query_ontology", failing_read(confidential.clone()))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["details"]["classification"], confidential, "{body}");
+    let error = body["error"].as_str().expect("error");
+    assert!(error.contains(SALARY), "{error}");
+}
+
+#[tokio::test]
+async fn a_call_does_not_run_if_the_model_has_no_clearance() {
+    let _env = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
+
+    for setup in [
+        Setup {
+            provider: Some("openai"),
+            ..Setup::default()
+        },
+        // The provider is not registered, so the model can be any model of the environment.
+        Setup {
+            provider: None,
+            ..Setup::default()
+        },
+        // The server does not let MDN-Agents ask for the clearance.
+        Setup {
+            server_tools: &["query_ontology"],
+            ..Setup::default()
+        },
+    ] {
+        let session = StaffSession::start(setup).await;
+        let (status, body) = session
+            .call("query_ontology", read(label("INTERNAL", &[])))
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        let error = body["error"].as_str().expect("error");
+        assert!(error.contains("clearance"), "{error}");
+        assert_eq!(session.foundry.calls("query_ontology"), 0);
+        assert_eq!(
+            session.violations().await,
+            [("oag_model_clearance_missing".to_string(), true)]
+        );
+    }
+}
+
+#[tokio::test]
+async fn audit_records_what_strict_would_do() {
+    let _env = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
+
+    let session = StaffSession::start(Setup {
+        model_clearance: "audit",
+        ..Setup::default()
+    })
+    .await;
+    let (status, body) = session
+        .call("query_ontology", read(label("INTERNAL", &[])))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(session.violations().await.is_empty());
+
+    let (status, body) = session
+        .call("query_ontology", read(label("RESTRICTED", &[])))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["result"]["items"][0]["note"], SALARY, "{body}");
+    let (status, body) = session
+        .call("query_ontology", failing_read(label("RESTRICTED", &[])))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(body.to_string().contains(SALARY), "{body}");
+    let above = ("oag_result_above_model_clearance".to_string(), false);
+    assert_eq!(session.violations().await, [above.clone(), above]);
+
+    let session = StaffSession::start(Setup {
+        model_clearance: "audit",
+        provider: Some("openai"),
+        ..Setup::default()
+    })
+    .await;
+    let (status, body) = session
+        .call("query_ontology", read(label("INTERNAL", &[])))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["result"]["items"][0]["note"], SALARY, "{body}");
+    assert_eq!(
+        session.violations().await,
+        [("oag_model_clearance_missing".to_string(), false)]
+    );
+}
+
+#[tokio::test]
+async fn without_the_switch_a_result_only_gets_its_label() {
+    let _env = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
+    // An older server refuses the field, so a client that copies the policy must not get it.
+    let default_policy = serde_json::to_value(PolicyConfig::default()).expect("policy json");
+    assert_eq!(default_policy["oag_policy"].get("model_clearance"), None);
+    {
+        let _oag_mode = EnvVarGuard::set("MDN_AGENTS_OAG_MODE", "strict");
+        let effective = PolicyConfig::default().effective_oag_policy();
+        assert_eq!(effective.mode, crate::policy::OagMode::Strict);
+        assert_eq!(effective.model_clearance, crate::policy::OagMode::Off);
+    }
+
+    let session = StaffSession::start(Setup {
+        model_clearance: "off",
+        ..Setup::default()
+    })
+    .await;
+    let restricted = label("RESTRICTED", &["Legal"]);
+    let (status, body) = session
+        .call("query_ontology", read(restricted.clone()))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["classification"], restricted, "{body}");
+    assert_eq!(body["result"]["items"][0]["note"], SALARY, "{body}");
+    assert_eq!(session.foundry.calls("ontology_check_model_clearance"), 0);
+    assert!(session.violations().await.is_empty());
+}
+
+#[tokio::test]
+async fn an_approved_call_follows_the_model_clearance() {
+    let _env = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
+
+    let session = StaffSession::start(Setup {
+        approval_required: &["query_ontology"],
+        ..Setup::default()
+    })
+    .await;
+    let restricted = label("RESTRICTED", &[]);
+    let withheld = session
+        .approve("query_ontology", read(restricted.clone()))
+        .await;
+    assert_eq!(withheld.status, "completed", "{withheld:?}");
+    let result = withheld.result.expect("result");
+    assert_eq!(result["classification"], restricted, "{result}");
+    assert_eq!(result["result"], Value::Null, "{result}");
+    assert!(result["withheld"].is_string(), "{result}");
+    let failed = session
+        .approve("query_ontology", failing_read(restricted))
+        .await;
+    assert_eq!(failed.status, "failed", "{failed:?}");
+    assert_eq!(session.foundry.calls("query_ontology"), 2);
+    assert!(!session.stored().await.contains(SALARY));
+    let visible = session
+        .approve("query_ontology", read(label("CONFIDENTIAL", &["HR"])))
+        .await;
+    let result = visible.result.expect("result");
+    assert_eq!(result["result"]["items"][0]["note"], SALARY, "{result}");
+
+    let session = StaffSession::start(Setup {
+        provider: Some("openai"),
+        approval_required: &["query_ontology"],
+        ..Setup::default()
+    })
+    .await;
+    let refused = session
+        .approve("query_ontology", read(label("INTERNAL", &[])))
+        .await;
+    assert_eq!(refused.status, "failed", "{refused:?}");
+    let error = refused.error.expect("error").to_string();
+    assert!(error.contains("clearance"), "{error}");
+    assert_eq!(session.foundry.calls("query_ontology"), 0);
+}
+
+#[tokio::test]
+async fn a_withheld_read_does_not_allow_an_action() {
+    let _env = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
+    let session = StaffSession::start(Setup::default()).await;
+    let promote = json!({
+        "action": "Promote",
+        "requestId": "promote-emp-7",
+        "input": { "employeeId": "emp-7" },
+        "label": label("INTERNAL", &[])
+    });
+
+    let (status, body) = session
+        .call("query_ontology", read(label("RESTRICTED", &[])))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = session.call("apply_ontology_action", promote.clone()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let error = body["error"].as_str().expect("error");
+    assert!(error.contains("ontology_read_result_empty"), "{error}");
+    assert_eq!(session.foundry.calls("apply_ontology_action"), 0);
+
+    let (status, body) = session
+        .call("query_ontology", read(label("INTERNAL", &[])))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = session.call("apply_ontology_action", promote).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(session.foundry.calls("apply_ontology_action"), 1);
+}
+
+#[tokio::test]
+async fn a_server_without_a_pinned_ontology_cannot_send_labelled_data() {
+    let _env = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
+    let session = StaffSession::start(Setup {
+        pinned_ontology: None,
+        ..Setup::default()
+    })
+    .await;
+
+    // Servers other than Foundry have no labels, and Foundry does not know their data.
+    let (status, body) = session
+        .call("query_ontology", json!({ "type": "Employee" }))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["result"]["items"][0]["note"], SALARY, "{body}");
+    assert!(session.violations().await.is_empty());
+
+    let (status, body) = session
+        .call("query_ontology", read(label("INTERNAL", &[])))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["result"], Value::Null, "{body}");
+    assert_eq!(session.foundry.calls("ontology_check_model_clearance"), 0);
+    assert_eq!(
+        session.violations().await,
+        [("oag_model_clearance_missing".to_string(), true)]
+    );
+}
+
+#[tokio::test]
+async fn a_clearance_error_does_not_copy_foundry_text_to_an_event_or_audit() {
+    let _env = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
+    let session = StaffSession::start(Setup {
+        provider: Some("check-error"),
+        ..Setup::default()
+    })
+    .await;
+    let (status, body) = session
+        .call("query_ontology", read(label("INTERNAL", &[])))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(session.foundry.calls("query_ontology"), 0);
+    assert!(!session.stored().await.contains(SALARY));
+    assert!(!body.to_string().contains(SALARY));
+    assert_eq!(
+        session.violations().await,
+        [("oag_model_clearance_missing".to_owned(), true)]
+    );
+
+    let approved = StaffSession::start(Setup {
+        provider: Some("check-error"),
+        approval_required: &["query_ontology"],
+        ..Setup::default()
+    })
+    .await;
+    let call = approved
+        .approve("query_ontology", read(label("INTERNAL", &[])))
+        .await;
+    assert_eq!(call.status, "waiting_approval");
+    assert_eq!(
+        approved
+            .state
+            .execution_queue
+            .list_for_session(approved.id)
+            .await
+            .unwrap()[0]
+            .status,
+        ExecutionJobStatus::Queued
+    );
+    assert_eq!(approved.foundry.calls("query_ontology"), 0);
+    assert!(!approved.stored().await.contains(SALARY));
+}
+
+#[tokio::test]
+async fn a_denial_or_missing_permission_finishes_an_approved_call_without_dispatch() {
+    let _env = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
+    for setup in [
+        Setup {
+            server_tools: &["query_ontology"],
+            ..Setup::default()
+        },
+        Setup {
+            provider: Some("denied"),
+            ..Setup::default()
+        },
+    ] {
+        let session = StaffSession::start(Setup {
+            approval_required: &["query_ontology"],
+            ..setup
+        })
+        .await;
+        let call = session
+            .approve("query_ontology", read(label("INTERNAL", &[])))
+            .await;
+        assert_eq!(session.foundry.calls("query_ontology"), 0);
+        assert_eq!(call.status, "failed", "{call:?}");
+        let jobs = session
+            .state
+            .execution_queue
+            .list_for_session(session.id)
+            .await
+            .unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].status, ExecutionJobStatus::Failed);
+        assert_eq!(jobs[0].attempt_count, 1);
+    }
+}
+
+#[tokio::test]
+async fn a_label_requires_a_string_sensitivity_for_data_and_error_text() {
+    let _env = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
+    let session = StaffSession::start(Setup::default()).await;
+    let invalid = json!({"sensitivity":{"INTERNAL":null},"compartments":[]});
+    let (status, body) = session.call("query_ontology", read(invalid.clone())).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.get("classification"), Some(&Value::Null));
+    assert_eq!(body.get("result"), Some(&Value::Null));
+    assert!(!body.to_string().contains(SALARY));
+    let (status, body) = session.call("query_ontology", failing_read(invalid)).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(!body.to_string().contains(SALARY));
+    assert!(!session.stored().await.contains(SALARY));
+    assert_eq!(
+        session.violations().await,
+        vec![("oag_result_label_missing".to_string(), true); 2]
+    );
+}
+
+fn grant(model: &str, clearance: Value) -> Value {
+    json!({"cleared":true, "clearedModels":[{
+        "provider":"anthropic", "model":model, "clearance":clearance
+    }]})
+}
+
+#[tokio::test]
+async fn a_positive_answer_needs_a_matching_model_and_a_valid_grant() {
+    let _env = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
+    let names = (0..101).map(|i| format!("c{i}")).collect::<Vec<_>>();
+    for answer in [
+        grant("another-model", label("INTERNAL", &[])),
+        grant(
+            "mock-1",
+            json!({"sensitivity":{"INTERNAL":null},"compartments":[]}),
+        ),
+        grant("mock-1", label("INTERNAL", &["bad value"])),
+        grant("mock-1", label("INTERNAL", &[""])),
+        grant("mock-1", label("INTERNAL", &[&"x".repeat(81)])),
+        grant(
+            "mock-1",
+            json!({"sensitivity":"INTERNAL","compartments":names}),
+        ),
+    ] {
+        let session = StaffSession::start(Setup::default()).await;
+        *session.foundry.clearance_answer.lock().unwrap() = Some(answer.clone());
+        let (status, body) = session
+            .call("query_ontology", read(label("INTERNAL", &[])))
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{answer}: {body}");
+        assert_eq!(session.foundry.calls("query_ontology"), 0);
+        assert_eq!(
+            session.violations().await,
+            [("oag_model_clearance_missing".to_string(), true)]
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_malformed_grant_is_a_terminal_refusal_after_approval() {
+    let _env = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
+    let session = StaffSession::start(Setup {
+        approval_required: &["query_ontology"],
+        ..Setup::default()
+    })
+    .await;
+    *session.foundry.clearance_answer.lock().unwrap() =
+        Some(grant("mock-1", label("INTERNAL", &["bad value"])));
+    let call = session
+        .approve("query_ontology", read(label("INTERNAL", &[])))
+        .await;
+    assert_eq!(call.status, "failed");
+    let jobs = session
+        .state
+        .execution_queue
+        .list_for_session(session.id)
+        .await
+        .unwrap();
+    assert_eq!(jobs[0].status, ExecutionJobStatus::Failed);
+    assert_eq!(session.foundry.calls("query_ontology"), 0);
+    assert!(!session.stored().await.contains(SALARY));
+    assert_eq!(
+        session.violations().await,
+        [("oag_model_clearance_missing".to_string(), true)]
+    );
+}
+
+#[tokio::test]
+async fn retry_the_clearance_check_before_dispatching_an_approved_call_once() {
+    let _env = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
+    let _backoff = EnvVarGuard::set("MDN_AGENTS_EXECUTION_JOB_RETRY_BACKOFF_BASE_MS", "10");
+    let session = StaffSession::start(Setup {
+        approval_required: &["query_ontology"],
+        ..Setup::default()
+    })
+    .await;
+    session
+        .foundry
+        .fail_initialize
+        .store(true, Ordering::SeqCst);
+    let call = session
+        .approve("query_ontology", read(label("INTERNAL", &[])))
+        .await;
+    let jobs = session
+        .state
+        .execution_queue
+        .list_for_session(session.id)
+        .await
+        .unwrap();
+    let job = &jobs[0];
+    assert_eq!(job.status, ExecutionJobStatus::Queued);
+    assert_eq!(job.attempt_count, 1);
+    assert_eq!(session.foundry.calls("query_ontology"), 0);
+    assert!(!session.stored().await.contains(SALARY));
+    let delay = job.available_at.expect("backoff") - Utc::now();
+    tokio::time::sleep(delay.to_std().unwrap_or_default() + std::time::Duration::from_millis(5))
+        .await;
+    let finished = Box::pin(crate::execution::run_execution_job(
+        &session.state,
+        job.id,
+        "retry-worker",
+    ))
+    .await
+    .expect("retry");
+    assert_eq!(finished.status, ExecutionJobStatus::Completed);
+    assert_eq!(finished.attempt_count, 2);
+    assert_eq!(
+        session.state.get_tool_call(call.id).await.unwrap().status,
+        "completed"
+    );
+    assert_eq!(session.foundry.calls("initialize"), 2);
+    assert_eq!(session.foundry.calls("ontology_check_model_clearance"), 1);
+    assert_eq!(session.foundry.calls("query_ontology"), 1);
+}
+
+#[tokio::test]
+async fn an_unavailable_clearance_check_does_not_open_the_business_circuit() {
+    let _env = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
+    let _threshold = EnvVarGuard::set("MDN_AGENTS_MCP_CIRCUIT_FAILURE_THRESHOLD", "1");
+    let session = StaffSession::start(Setup {
+        model_clearance: "audit",
+        ..Setup::default()
+    })
+    .await;
+    session.foundry.fail_check.store(true, Ordering::SeqCst);
+    let (status, body) = session
+        .call("query_ontology", read(label("INTERNAL", &[])))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["result"]["items"][0]["note"], SALARY);
+    assert_eq!(session.foundry.calls("query_ontology"), 1);
+    assert_eq!(session.foundry.calls("ontology_check_model_clearance"), 1);
+    assert_eq!(
+        session.violations().await,
+        [("oag_model_clearance_missing".to_string(), false)]
+    );
+}
+
+#[tokio::test]
+async fn an_unlabelled_generic_error_keeps_its_original_details() {
+    let _env = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
+    let session = StaffSession::start(Setup {
+        pinned_ontology: None,
+        ..Setup::default()
+    })
+    .await;
+    let (status, body) = session
+        .call("query_ontology", json!({"type":"Employee","fail":true}))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(body.to_string().contains(SALARY));
+    assert!(body["details"].get("classification").is_none(), "{body}");
+}

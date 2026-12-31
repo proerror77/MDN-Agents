@@ -1734,7 +1734,7 @@ async fn streamable_http_mcp_blocks_redirects_and_works_through_runtime_bridge()
     redir_handle.abort();
 
     // 2. End-to-end delegated runtime_bridge -> forge_tool_mcp_call -> streamable_http mock MDN Foundry
-    let (foundry_addr, _foundry_state, foundry_handle) = spawn_mock_mdn_foundry(None).await;
+    let (foundry_addr, foundry_state, foundry_handle) = spawn_mock_mdn_foundry(None).await;
     let mut state = test_state_with_worker(Arc::new(InlineExecutionWorker));
     state.mcp_gateway_config = None;
     let app = build_router(state.clone());
@@ -1909,14 +1909,13 @@ async fn streamable_http_mcp_blocks_redirects_and_works_through_runtime_bridge()
         .await
         .expect("create runtime bridge token");
 
-    let (bridge_status, bridge_resp) = request_value(
-        app.clone(),
+    let bridge_call = |id: u64| {
         json_request_with_headers(
             "POST",
             "/api/runtime-bridge/mcp",
             json!({
                 "jsonrpc": "2.0",
-                "id": 7,
+                "id": id,
                 "method": "tools/call",
                 "params": {
                     "name": "forge_tool_mcp_call",
@@ -1928,9 +1927,9 @@ async fn streamable_http_mcp_blocks_redirects_and_works_through_runtime_bridge()
                 }
             }),
             &[("authorization", &format!("Bearer {raw_bridge_token}"))],
-        ),
-    )
-    .await;
+        )
+    };
+    let (bridge_status, bridge_resp) = request_value(app.clone(), bridge_call(7)).await;
     assert_eq!(
         bridge_status,
         StatusCode::OK,
@@ -1949,6 +1948,24 @@ async fn streamable_http_mcp_blocks_redirects_and_works_through_runtime_bridge()
         bridge_resp["result"]["structuredContent"]["result"]["result"]["items"][0]["name"],
         "Acme Corp"
     );
+
+    // The bridge follows the model clearance. This server does not let MDN-Agents ask for it.
+    let mut policy = serde_json::to_value(PolicyConfig::default()).expect("policy json");
+    policy["oag_policy"]["model_clearance"] = json!("strict");
+    let policy = serde_json::from_value(policy).expect("policy");
+    state
+        .activate_runtime_policy(Uuid::new_v4(), policy, 100)
+        .await;
+    let (_, refused) = request_value(app.clone(), bridge_call(8)).await;
+    let refused = refused.to_string();
+    assert!(refused.contains("clearance"), "{refused}");
+    assert!(!refused.contains("Acme Corp"), "{refused}");
+    let calls = foundry_state.calls.lock().await;
+    let reads = calls
+        .iter()
+        .filter(|call| call.tool_name.as_deref() == Some("query_ontology"))
+        .count();
+    assert_eq!(reads, 1);
 
     foundry_handle.abort();
 }

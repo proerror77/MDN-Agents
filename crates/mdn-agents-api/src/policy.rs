@@ -47,6 +47,10 @@ impl OagMode {
         }
     }
 
+    fn is_off(&self) -> bool {
+        *self == Self::Off
+    }
+
     pub(crate) fn parse_env(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "off" | "disabled" | "false" | "0" => Some(Self::Off),
@@ -108,6 +112,11 @@ pub(crate) struct OagPolicy {
     pub(crate) allow_coding_sandbox_lane: bool,
     #[serde(default = "default_true")]
     pub(crate) require_task_grant_in_oag: bool,
+    /// Checks Foundry results against the clearance of the model before they enter a session.
+    /// `effective_oag_policy` never raises it. An older server refuses this field, so clients
+    /// that read the policy get it only if it is on.
+    #[serde(skip_serializing_if = "OagMode::is_off")]
+    pub(crate) model_clearance: OagMode,
 }
 
 impl Default for OagPolicy {
@@ -121,6 +130,7 @@ impl Default for OagPolicy {
             fail_closed_write_classification: true,
             allow_coding_sandbox_lane: true,
             require_task_grant_in_oag: true,
+            model_clearance: OagMode::Off,
         }
     }
 }

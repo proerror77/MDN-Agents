@@ -185,23 +185,24 @@ pub(crate) fn validate_governed_foundry_mcp_server(
     Ok(())
 }
 
-async fn handle_violation(
+/// Records a violation in the session and in the audit log. Only `strict` enforces the rule.
+pub(crate) async fn record_violation(
     state: &AppState,
-    oag: &OagPolicy,
+    mode: OagMode,
     session_id: Option<Uuid>,
     actor_type: &str,
     resource_type: &str,
     resource_id: Option<Uuid>,
     stage: &str,
-    violation: OagViolation,
-) -> Result<(), AppError> {
+    violation: &OagViolation,
+) {
     let payload = json!({
         "code": violation.code,
         "reason": violation.reason,
-        "mode": oag.mode.as_str(),
+        "mode": mode.as_str(),
         "lane": violation.lane.as_str(),
         "stage": stage,
-        "enforced": oag.mode == OagMode::Strict,
+        "enforced": mode == OagMode::Strict,
         "details": violation.details,
     });
     if let Some(sid) = session_id {
@@ -226,6 +227,29 @@ async fn handle_violation(
             payload,
         ))
         .await;
+}
+
+async fn handle_violation(
+    state: &AppState,
+    oag: &OagPolicy,
+    session_id: Option<Uuid>,
+    actor_type: &str,
+    resource_type: &str,
+    resource_id: Option<Uuid>,
+    stage: &str,
+    violation: OagViolation,
+) -> Result<(), AppError> {
+    record_violation(
+        state,
+        oag.mode,
+        session_id,
+        actor_type,
+        resource_type,
+        resource_id,
+        stage,
+        &violation,
+    )
+    .await;
     if oag.mode == OagMode::Strict {
         return Err(AppError::forbidden(format!(
             "{OAG_POLICY_VIOLATION_EVENT} ({}): {}",
