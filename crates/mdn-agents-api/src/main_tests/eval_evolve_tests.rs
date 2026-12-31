@@ -4271,7 +4271,7 @@ async fn live_replay_ab_compare_with_openai_compatible_http_server_redacts_secre
 }
 
 #[tokio::test]
-async fn live_replay_denies_an_mcp_tool_that_the_agent_policy_blocks() {
+async fn live_replay_denies_mcp_calls_that_the_runtime_refuses() {
     let _env_lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
     let key_env_name = "MDN_AGENTS_TEST_LIVE_EVAL_API_KEY_MCP_RULE";
     let _g_hosts = EnvVarGuard::set("MDN_AGENTS_EVAL_ALLOWED_HOSTS", "127.0.0.1");
@@ -4283,16 +4283,17 @@ async fn live_replay_denies_an_mcp_tool_that_the_agent_policy_blocks() {
                 "choices": [{
                     "message": {
                         "role": "assistant",
-                        "content": "Advanced the opportunity.",
+                        "content": "Read the order.",
                         "tool_calls": [{
-                            "id": "call-advance",
+                            "id": "call-read",
                             "type": "function",
                             "function": {
                                 "name": "mcp.call",
                                 "arguments": json!({
                                     "server": "crm",
-                                    "tool": "apply_ontology_action",
-                                    "args": { "action": "AdvanceStage" }
+                                    "tool": "query_ontology",
+                                    "operation": "inquiry",
+                                    "args": { "type": "Order" }
                                 })
                                 .to_string()
                             }
@@ -4332,70 +4333,137 @@ async fn live_replay_denies_an_mcp_tool_that_the_agent_policy_blocks() {
         .expect("create provider");
     let app = build_router(state);
     let admin = [("x-mdn-agents-roles", "admin")];
+    let post = |path: String, body: Value| json_request_with_headers("POST", &path, body, &admin);
+
+    let organization: Organization = request_json(
+        app.clone(),
+        post(
+            "/api/organizations".to_string(),
+            json!({ "name": "Replay Org", "slug": "replay-org" }),
+        ),
+    )
+    .await;
+    let team: Team = request_json(
+        app.clone(),
+        post(
+            format!("/api/organizations/{}/teams", organization.id),
+            json!({ "name": "Replay Team", "slug": "replay-team" }),
+        ),
+    )
+    .await;
+    let _: ProviderAccess = request_json(
+        app.clone(),
+        post(
+            format!("/api/teams/{}/provider-access", team.id),
+            json!({ "provider_name": "mcp-rule-provider", "model_allowlist": ["mock-live"] }),
+        ),
+    )
+    .await;
+    let mut server_ids = Vec::new();
+    for name in ["crm", "finance"] {
+        let server: McpServerRecord = request_json(
+            app.clone(),
+            post(
+                format!("/api/teams/{}/mcp-servers", team.id),
+                json!({
+                    "name": name,
+                    "transport": "streamable_http",
+                    "config": {
+                        "endpoint": "https://foundry.example/mcp/agent-core",
+                        "pinned_ontology": "CRM"
+                    },
+                    "tool_allowlist": ["query_ontology"]
+                }),
+            ),
+        )
+        .await;
+        server_ids.push(server.id);
+    }
 
     let dataset: EvalDataset = request_json(
         app.clone(),
-        json_request_with_headers(
-            "POST",
-            "/api/eval/datasets",
+        post(
+            "/api/eval/datasets".to_string(),
             json!({ "name": "MCP rule dataset" }),
-            &admin,
         ),
     )
     .await;
-    let _: EvalCase = request_json(
-        app.clone(),
-        json_request_with_headers(
-            "POST",
-            &format!("/api/eval/datasets/{}/cases", dataset.id),
-            json!({
-                "input": { "prompt": "Advance opportunity opp-101." },
-                "expected": { "contains": ["Advanced"] },
-                "grading_policy": { "kind": "final_answer" }
-            }),
-            &admin,
-        ),
-    )
-    .await;
+    for case in [
+        json!({
+            "input": { "prompt": "Read order-1." },
+            "expected": { "contains": ["Read"] },
+            "grading_policy": { "kind": "final_answer" }
+        }),
+        json!({
+            "input": { "prompt": "Read order-1.", "sandbox_tools": [{ "name": "mcp.call" }] },
+            "expected": {},
+            "grading_policy": { "kind": "multi_turn_sandbox", "max_turns": 1 }
+        }),
+        json!({
+            "input": { "stateful_scenario": "happy_path", "order_id": "order-1" },
+            "expected": {},
+            "grading_policy": { "kind": "stateful_trajectory_replay" }
+        }),
+    ] {
+        let _: EvalCase = request_json(
+            app.clone(),
+            post(format!("/api/eval/datasets/{}/cases", dataset.id), case),
+        )
+        .await;
+    }
 
-    for (tool_policy, denied_tools) in [
-        (json!({}), json!([])),
+    // The model always reads through the server `crm`.
+    for (tool_policy, mcp_server_ids, denied_tools) in [
+        (json!({}), vec![], json!([])),
         (
-            json!({ "blocked_tools": ["apply_ontology_action"] }),
+            json!({ "blocked_tools": ["query_ontology"] }),
+            vec![],
             json!(["mcp.call"]),
         ),
+        (json!({}), vec![server_ids[0]], json!([])),
+        (json!({}), vec![server_ids[1]], json!(["mcp.call"])),
     ] {
         let agent: Agent = request_json(
             app.clone(),
-            json_request_with_headers(
-                "POST",
-                "/api/agents",
+            post(
+                "/api/agents".to_string(),
                 json!({
-                    "name": "CRM agent",
+                    "name": "Order agent",
+                    "team_id": team.id,
                     "provider": "mcp-rule-provider",
                     "model": "mock-live",
                     "tools": ["mcp.call"],
-                    "tool_policy": tool_policy.clone()
+                    "tool_policy": tool_policy.clone(),
+                    "mcp_server_ids": mcp_server_ids.clone()
                 }),
-                &admin,
             ),
         )
         .await;
         let run: Value = request_json(
             app.clone(),
-            json_request_with_headers(
-                "POST",
-                &format!("/api/eval/datasets/{}/runs", dataset.id),
+            post(
+                format!("/api/eval/datasets/{}/runs", dataset.id),
                 json!({ "agent_id": agent.id, "execution_mode": "live_replay" }),
-                &admin,
             ),
         )
         .await;
-        let details = &run["details"]["cases"][0]["details"];
-        assert_eq!(
-            details["proposed_denied_tools"], denied_tools,
-            "{tool_policy}: {run}"
-        );
+        let cases = run["details"]["cases"].as_array().expect("cases");
+        assert_eq!(cases.len(), 3, "{run}");
+        for case in cases {
+            let details = &case["details"];
+            assert_eq!(
+                details["proposed_denied_tools"], denied_tools,
+                "{tool_policy} {mcp_server_ids:?}: {case}"
+            );
+            // A scenario does not advance on a call that the runtime refuses.
+            if details["stateful_replay"] == true {
+                let read_refused = case["message"]
+                    .as_str()
+                    .expect("message")
+                    .contains("turn 1 (inquiry)");
+                assert_eq!(read_refused, denied_tools != json!([]), "{case}");
+            }
+        }
     }
 
     provider_handle.abort();
