@@ -482,15 +482,29 @@ async fn cancel_workflow_closes_its_session_approval() {
 }
 
 async fn run_with_child(pg: bool) -> (AppState, Router, WorkflowRun, WorkflowStepRun) {
+    child_workflow(pg, false).await
+}
+
+async fn child_workflow(
+    pg: bool,
+    compensate: bool,
+) -> (AppState, Router, WorkflowRun, WorkflowStepRun) {
     let (state, app, primary) = fixture(pg).await;
     let agent: Agent = request_json(app.clone(), post("/api/agents",json!({
         "name":format!("Child {}", Uuid::new_v4()), "kind":"specialist", "agent_role":"specialist",
         "provider":"mock", "tools":["file.write","approval.request"]
     }))).await;
     let version = state.get_agent_version(agent.id, 1).await.unwrap();
-    let run = start_run(&app, &primary, json!({"steps":[{
+    let mut steps = vec![json!({
         "key":"child","type":"agent","agent_id":agent.id,"agent_version_id":version.id,"start":true
-    }]})).await;
+    })];
+    if compensate {
+        steps.push(
+            json!({"key":"cleanup","type":"rollback_adapter","on_failure_of":["child"],
+            "adapter":{"kind":"internal_compensation"}}),
+        );
+    }
+    let run = start_run(&app, &primary, json!({"steps":steps})).await;
     let step = state
         .list_workflow_step_runs(run.id)
         .await
@@ -1466,4 +1480,155 @@ async fn session_end_after_modification() {
 #[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
 async fn postgres_session_end_after_modification() {
     check_modified_end(true).await;
+}
+
+async fn check_interrupted_child(pg: bool) {
+    let (state, app, run, _) = child_workflow(pg, true).await;
+    let run = state
+        .update_workflow_run_status(run.id, "running".into(), Some(Utc::now()), None)
+        .await
+        .unwrap();
+    let step = claimed_step(&state, &run).await;
+    let id = step.session_id.unwrap();
+    let event = append_user_message_event(&state, id, "Start now".into())
+        .await
+        .unwrap();
+    let job = state
+        .enqueue_session_loop_job(id, Some(event.id), "user.message")
+        .await
+        .unwrap();
+    let turn = state.start_session_loop_job(job.id, "claim").await.unwrap();
+    set_managed_session_status(&state, id, SessionStatus::Running, "managed turn")
+        .await
+        .unwrap();
+    let _: Value = request_json(app.clone(), interrupt(id)).await;
+    let session = state.get_session(id).await.unwrap();
+    let job = state
+        .complete_session_loop_job(turn.id, "claim", turn.attempt_count)
+        .await
+        .unwrap();
+    let refs = collect_session_runtime_refs(&state, id).await.unwrap();
+    let stopped = Box::pin(update_workflow_step_after_worker_session(
+        &state, &run, &step, &session, &job, "claim", refs, None, false,
+    ))
+    .await
+    .unwrap();
+    assert_eq!(stopped.status, "canceled");
+    let cleanup = state
+        .list_workflow_step_runs(run.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|s| s.step_key == "cleanup")
+        .expect("failure policy must run after a session interrupt");
+    assert_eq!(cleanup.status, "queued");
+    let result: Value = request_json(
+        app,
+        post(
+            &format!("/api/workflow-step-runs/{}/run", cleanup.id),
+            json!({"worker_id":"cleanup-worker"}),
+        ),
+    )
+    .await;
+    assert_eq!(result["step"]["status"], "completed");
+    assert_eq!(
+        state.get_workflow_run(run.id).await.unwrap().status,
+        "canceled"
+    );
+}
+
+#[tokio::test]
+async fn session_interrupt_keeps_the_live_runs_failure_policy() {
+    Box::pin(check_interrupted_child(false)).await;
+}
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_session_interrupt_keeps_the_live_runs_failure_policy() {
+    Box::pin(check_interrupted_child(true)).await;
+}
+
+#[tokio::test]
+async fn cancellation_attempts_all_unfinished_sessions_even_if_cleanup_fails() {
+    let (state, app, run, step) = run_with_child(false).await;
+    let sessions = [run.primary_session_id, step.session_id.unwrap()];
+    // Both sessions fail in cleanup, regardless of which is visited first.
+    for id in sessions {
+        let held = manual_approval(&state, id).await;
+        let StoreBackend::Memory(inner) = &state.store else {
+            unreachable!()
+        };
+        inner
+            .write()
+            .await
+            .approvals
+            .get_mut(&held.id)
+            .unwrap()
+            .tool_call_id = Some(Uuid::new_v4());
+    }
+    assert_eq!(
+        request_value(app, cancel(&run)).await.0,
+        StatusCode::NOT_FOUND
+    );
+    for id in sessions {
+        assert_eq!(
+            state.get_session(id).await.unwrap().status,
+            SessionStatus::Terminated
+        );
+    }
+}
+
+async fn check_other_end(pg: bool, interrupt_request: bool) {
+    let (state, app, agent) = fixture(pg).await;
+    let id = session(&app, &agent).await;
+    let pending = manual_approval(&state, id).await;
+    let thread = ensure_primary_session_thread(&state, id).await.unwrap();
+    state
+        .set_session_and_primary_thread_status(id, thread.id, SessionStatus::Failed, "failed")
+        .await
+        .unwrap();
+    if interrupt_request {
+        assert_eq!(
+            request_value(app, interrupt(id)).await.0,
+            StatusCode::CONFLICT
+        );
+    } else {
+        set_managed_session_status(&state, id, SessionStatus::Terminated, "late end")
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        state.get_session(id).await.unwrap().status,
+        SessionStatus::Failed
+    );
+    assert_eq!(
+        state.get_approval(pending.id).await.unwrap().status,
+        "rejected"
+    );
+    assert!(
+        !state
+            .list_events(id)
+            .await
+            .unwrap()
+            .iter()
+            .any(|e| matches!(
+                e.event_type.as_str(),
+                "user.interrupt" | "session.status_terminated"
+            ))
+    );
+}
+
+#[tokio::test]
+async fn another_terminal_status_finishes_cleanup() {
+    check_other_end(false, false).await;
+}
+#[tokio::test]
+async fn interrupt_finishes_cleanup_before_refusing_a_failed_session() {
+    check_other_end(false, true).await;
+}
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_other_terminal_status_and_interrupt_finish_cleanup() {
+    for interrupt_request in [false, true] {
+        check_other_end(true, interrupt_request).await;
+    }
 }
