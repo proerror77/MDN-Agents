@@ -865,6 +865,11 @@ impl AppState {
         match &self.store {
             StoreBackend::Memory(inner) => {
                 let mut store = inner.write().await;
+                #[cfg(test)]
+                if status == "failed" && store.interrupt_error_projection == Some(id) {
+                    store.interrupt_error_projection = None;
+                    return Err(AppError::internal("interrupted error projection"));
+                }
                 let tool_call = store
                     .tool_calls
                     .get_mut(&id)

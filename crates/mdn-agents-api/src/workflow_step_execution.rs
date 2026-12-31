@@ -2219,15 +2219,25 @@ async fn delegated_interaction_context(
     ))
 }
 
-async fn collect_inbound_delta_events(
+pub(crate) async fn collect_inbound_delta_events(
     state: &AppState,
     session_id: Uuid,
     after_seq: i64,
     session_version_id: Option<Uuid>,
 ) -> Result<Vec<InboundRuntimeEvent>, AppError> {
-    let events = state.list_events(session_id).await?;
+    let mut events = state.list_events(session_id).await?;
+    let policy = state.policy_for_session(session_id).await?;
+    crate::model_clearance::recheck_stored_results(
+        state,
+        session_id,
+        policy.effective_oag_policy().model_clearance,
+        &mut events,
+        Some(after_seq),
+    )
+    .await;
+    events.retain(|event| event.seq > after_seq);
     let mut delta = Vec::new();
-    for event in events.into_iter().filter(|event| event.seq > after_seq) {
+    for event in events {
         match event.event_type.as_str() {
             "approval.approved" | "approval.rejected" | "approval.expired" => {
                 let approval_id = event
@@ -2275,10 +2285,10 @@ async fn collect_inbound_delta_events(
                     .and_then(Value::as_str)
                     .unwrap_or("unknown")
                     .to_string();
-                let succeeded = event
-                    .payload
-                    .get("status")
-                    .and_then(Value::as_str)
+                // Declined approvals record the decision in the local receipt.
+                let succeeded = event.payload["status"]
+                    .as_str()
+                    .or_else(|| event.payload["content"]["status"].as_str())
                     .map(|status| !matches!(status, "failed" | "denied" | "expired" | "error"))
                     .unwrap_or(true);
                 let content = event
