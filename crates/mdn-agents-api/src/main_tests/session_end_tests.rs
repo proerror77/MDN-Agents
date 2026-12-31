@@ -396,8 +396,13 @@ async fn delayed_approval_cannot_enqueue_after_interrupt() {
     check_delayed_enqueue(false).await;
 }
 
-#[tokio::test]
-async fn running_worker_keeps_its_lease_until_the_result_is_recorded() {
+async fn assigned_worker() -> (
+    AppState,
+    Router,
+    execution_queue::ExecutionJob,
+    RemoteComputerLease,
+    RemoteComputerJobAssignment,
+) {
     let (state, app, agent) = fixture(false).await;
     let id = session(&app, &agent).await;
     let job = enqueue(&state, &app, id).await;
@@ -412,7 +417,7 @@ async fn running_worker_keeps_its_lease_until_the_result_is_recorded() {
         ),
     )
     .await;
-    let _: RemoteComputerJobAssignment = request_json(
+    let assignment: RemoteComputerJobAssignment = request_json(
         app.clone(),
         post(
             &format!("/api/execution-jobs/{}/remote-computer-lease", job.id),
@@ -425,6 +430,64 @@ async fn running_worker_keeps_its_lease_until_the_result_is_recorded() {
         .begin_executing_started(job.id, "worker", job.claim_generation)
         .await
         .unwrap();
+    (state, app, job, lease, assignment)
+}
+
+#[tokio::test]
+async fn session_end_during_retry_publication_does_not_rewrite_a_released_assignment() {
+    let (state, app, job, _, assignment) = assigned_worker().await;
+    assert!(job.attempt_count < job.max_attempts);
+    let job = state
+        .execution_queue
+        .begin_finalizing_started(
+            job.id,
+            "worker",
+            job.claim_generation,
+            Some("transient"),
+            json!({"stage":"transient"}),
+        )
+        .await
+        .unwrap();
+    // Crash after the first durable write of the retry tail.
+    state
+        .finalize_remote_computer_job_assignment_for_attempt(
+            assignment.id,
+            job.id,
+            job.attempt_count,
+            job.claim_generation,
+            "worker",
+            ExecutionJobStatus::Finalizing,
+            "released",
+            json!({"execution_job_status":"queued"}),
+        )
+        .await
+        .unwrap();
+    let _: Value = request_json(app, interrupt(job.session_id)).await;
+    let done = run_claimed_execution_job(&state, &job, "worker")
+        .await
+        .unwrap();
+    assert_eq!(done.status, ExecutionJobStatus::Canceled);
+    assert_eq!(
+        state.execution_queue.get(job.id).await.unwrap().status,
+        ExecutionJobStatus::Canceled
+    );
+    assert_eq!(
+        state
+            .list_remote_computer_job_assignments()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|a| a.id == assignment.id)
+            .unwrap()
+            .status,
+        "released"
+    );
+}
+
+#[tokio::test]
+async fn running_worker_keeps_its_lease_until_the_result_is_recorded() {
+    let (state, app, job, lease, _) = assigned_worker().await;
+    let id = job.session_id;
     let _: Value = request_json(app, interrupt(id)).await;
     let lease_status = || async {
         state
