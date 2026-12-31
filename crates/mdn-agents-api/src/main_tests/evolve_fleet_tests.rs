@@ -252,11 +252,13 @@ async fn mock_evolve_foundry_mcp(
                     })
                 }
                 "ontology_check_model_clearance" => {
+                    let mode = state.trial_mode.lock().await.clone();
                     let allowed = state
                         .clearance_allowed
                         .load(std::sync::atomic::Ordering::SeqCst)
-                        && !(args["targetType"] == "Dependency"
-                            && *state.trial_mode.lock().await == "related_denied");
+                        && !(args["targetType"] == "Dependency" && mode == "related_denied")
+                        && !(args["classification"]["sensitivity"] == "RESTRICTED"
+                            && mode == "deny_restricted_batch");
                     let provider = args["provider"].as_str().unwrap_or("deepseek");
                     let model = args["model"].as_str().unwrap_or("deepseek-flash");
                     json!({
@@ -3496,12 +3498,20 @@ async fn postgres_evolve_fleet_persists_and_enforces_forced_tenant_rls() {
 
 #[tokio::test]
 async fn evolve_fleet_model_turns_chain_verified_outputs_and_use_measured_usage() {
+    Box::pin(exercise_fleet_model_turns("normal")).await;
+}
+
+#[tokio::test]
+async fn fleet_specialists_need_clearance_for_the_batch_before_reading_case_assertions() {
+    Box::pin(exercise_fleet_model_turns("deny_restricted_batch")).await;
+}
+
+async fn exercise_fleet_model_turns(mode: &str) {
     let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
     let _hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
     let _eval_hosts = EnvVarGuard::set("MDN_AGENTS_EVAL_ALLOWED_HOSTS", "127.0.0.1");
     let _key = EnvVarGuard::set("MDN_TEST_FLEET_MODEL_KEY", "local-test-key");
-    let (foundry_addr, foundry, foundry_handle) =
-        spawn_mock_evolve_foundry(3, true, "normal").await;
+    let (foundry_addr, foundry, foundry_handle) = spawn_mock_evolve_foundry(3, true, mode).await;
     let mut state = test_state_with_worker(Arc::new(InlineExecutionWorker));
     state.mcp_gateway_config = None;
     let app = build_router(state.clone());
@@ -3566,6 +3576,29 @@ async fn evolve_fleet_model_turns_chain_verified_outputs_and_use_measured_usage(
         ),
     )
     .await;
+    if mode == "deny_restricted_batch" {
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(detail["error"], "specialist model failed Foundry clearance");
+        let calls = foundry.calls.lock().await;
+        let checks: Vec<_> = calls
+            .iter()
+            .filter(|(tool, _)| tool == "ontology_check_model_clearance")
+            .map(|(_, args)| args)
+            .collect();
+        assert_eq!(checks.len(), 2);
+        assert_eq!(checks[0]["classification"]["sensitivity"], "CONFIDENTIAL");
+        assert_eq!(checks[1]["targetType"], "CustomerLead");
+        assert_eq!(
+            checks[1]["classification"],
+            json!({"sensitivity":"RESTRICTED","compartments":["HR"]})
+        );
+        let inputs = requests.lock().await;
+        assert_eq!(inputs.len(), 1);
+        assert_eq!(inputs[0]["role"], "analysis");
+        provider_handle.abort();
+        foundry_handle.abort();
+        return;
+    }
     assert_eq!(status, StatusCode::OK, "{detail}");
     let inputs = requests.lock().await;
     assert_eq!(inputs.len(), 6);

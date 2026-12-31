@@ -5320,7 +5320,21 @@ async fn proposal_model_only_receives_case_text_with_its_own_clearance() {
                 json!({"sensitivity":"CONFIDENTIAL","compartments":["HR"]});
             servers.push((mock, handle));
         }
-        post(&cases_url,json!({"input":input,"expected":{"contains":[word]},"grading_policy":{"kind":"final_answer"}})).await;
+        let add = async |input: Value, word: &str| {
+            post(&cases_url,json!({"input":input,"expected":{"contains":[word]},"grading_policy":{"kind":"final_answer"}})).await;
+        };
+        add(input.clone(), word).await;
+        if word == "denied-answer" {
+            // Another case from the same import needs the same decision.
+            add(input, "also-hidden").await;
+        } else if word == "allowed-answer" {
+            // A different type or label on the same server needs its own decision.
+            let mut typed = input.clone();
+            typed["target_type"] = json!("Delivery");
+            add(typed, "allowed-type").await;
+            input["data_classification"]["compartments"] = json!(["EU"]);
+            add(input, "allowed-label").await;
+        }
     }
     let job = post("/api/evolve/jobs",json!({
         "agent_id":agent["id"],"eval_suite_id":dataset["id"],"execution_mode":"trajectory_replay",
@@ -5339,6 +5353,7 @@ async fn proposal_model_only_receives_case_text_with_its_own_clearance() {
         let sent = prompt.to_string();
         for hidden in [
             "denied-answer",
+            "also-hidden",
             "unavailable-answer",
             "unknown-answer",
             "private check response",
@@ -5360,7 +5375,7 @@ async fn proposal_model_only_receives_case_text_with_its_own_clearance() {
                     .iter()
                     .filter(|d| d.get("message").is_none())
                     .collect();
-                assert_eq!(reduced.len(), 3, "{group}");
+                assert_eq!(reduced.len(), 4, "{group}");
                 for diagnostic in reduced {
                     assert_eq!(diagnostic["kind"], "final_answer");
                     assert_eq!(diagnostic["passed"], false);
@@ -5379,16 +5394,50 @@ async fn proposal_model_only_receives_case_text_with_its_own_clearance() {
         }
     }
     drop(prompts);
-    for (mock, handle) in servers {
+    let mut checks_per_source = Vec::new();
+    for (index, (mock, handle)) in servers.into_iter().enumerate() {
         let checks = mock.clearance_requests.lock().await;
-        assert_eq!(checks.len(), 2, "one check per case per proposal");
         for request in checks.iter() {
             assert_eq!(request["provider"], "proposal-alias");
             assert_eq!(request["model"], "proposal-2");
-            assert_eq!(request["targetType"], "Order");
-            assert_eq!(request["classification"]["compartments"], json!(["HR"]));
+        }
+        for (target, compartment) in [("Order", "HR"), ("Delivery", "HR"), ("Order", "EU")] {
+            let count = checks
+                .iter()
+                .filter(|r| {
+                    r["targetType"] == target
+                        && r["classification"]["compartments"] == json!([compartment])
+                })
+                .count();
+            if index == 0 || (target, compartment) == ("Order", "HR") {
+                checks_per_source.push(count);
+            } else {
+                assert_eq!(count, 0);
+            }
         }
         handle.abort();
     }
+    let mut reductions: Vec<_> = state
+        .list_audit_logs(None)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|log| {
+            log.action == "eval.evolve_feedback_reduced" && json!(log.resource_id) == job["id"]
+        })
+        .map(|log| log.details)
+        .collect();
+    reductions.sort_by_key(|d| d["round_number"].as_i64());
+    // Count each case once even when the same diagnostic appears in both lists and rounds.
+    assert_eq!(
+        (checks_per_source, reductions),
+        (
+            vec![2, 2, 2, 2, 2],
+            vec![
+                json!({"round_number":1,"reduced_case_count":4}),
+                json!({"round_number":2,"reduced_case_count":4}),
+            ]
+        )
+    );
     provider.abort();
 }
