@@ -180,14 +180,17 @@ async fn enqueue_approved_job(
     let environment_id = state.get_session(approval.session_id).await?.environment_id;
     let enqueued = state
         .execution_queue
-        .enqueue(ExecutionJobRequest {
-            session_id: approval.session_id,
-            environment_id,
-            approval_id: approval.id,
-            tool_call_id,
-            tool_name: tool_call.tool_name,
-            max_attempts: None,
-        })
+        .enqueue_approved(
+            state,
+            ExecutionJobRequest {
+                session_id: approval.session_id,
+                environment_id,
+                approval_id: approval.id,
+                tool_call_id,
+                tool_name: tool_call.tool_name,
+                max_attempts: None,
+            },
+        )
         .await?;
     crate::store_session_loop_jobs::notify_state_work_available(
         state,
@@ -1544,7 +1547,14 @@ async fn finish_finalizing_execution_job(
         details["stage"].as_str(),
         Some("failure_pending" | "oag_policy_revalidation" | "tool_policy_revalidation")
     );
-    let retryable_failure = failed && !committed_known_failure && !non_retryable_stage;
+    let retryable_failure = failed
+        && !committed_known_failure
+        && !non_retryable_stage
+        && !state
+            .get_session(job.session_id)
+            .await?
+            .status
+            .is_terminal();
     let terminal_failure = failed && (!retryable_failure || job.attempt_count >= job.max_attempts);
     let queue_backend = state.execution_queue.backend_kind();
     let mut finalizing = job.clone();
@@ -1584,6 +1594,31 @@ async fn finish_finalizing_execution_job(
             publish_execution_failure_tail(state, &finished).await?
         }
         _ => {}
+    }
+    if (assignment.is_some() || finished.status == crate::ExecutionJobStatus::Queued)
+        && state
+            .get_session(job.session_id)
+            .await?
+            .status
+            .is_terminal()
+    {
+        // An interrupt can finish while a worker is publishing a retry.
+        if finished.status == crate::ExecutionJobStatus::Queued {
+            Box::pin(crate::handlers::execution_jobs::cancel_queued_session_jobs(
+                state,
+                job.session_id,
+            ))
+            .await?;
+        }
+        if assignment.is_some() {
+            Box::pin(crate::cleanup_remote_computer_session_runtimes(
+                state,
+                job.session_id,
+                "session ended",
+            ))
+            .await?;
+        }
+        return state.execution_queue.get(job.id).await;
     }
     Ok(finished)
 }

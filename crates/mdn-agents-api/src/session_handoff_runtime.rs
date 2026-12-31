@@ -916,7 +916,7 @@ pub(crate) async fn set_managed_session_status(
     status: SessionStatus,
     reason: &str,
 ) -> Result<Session, AppError> {
-    let terminal = matches!(status, SessionStatus::Terminated | SessionStatus::Failed);
+    let terminal = status.is_terminal();
     let thread = ensure_primary_session_thread(state, session_id).await?;
     let thread_status = managed_thread_status_for_session(&status);
     let (session, updated_thread) = state
@@ -947,9 +947,25 @@ pub(crate) async fn set_managed_session_status(
         )
         .await?;
     if terminal {
-        cleanup_remote_computer_session_runtimes(state, session_id, reason).await?;
+        // Keep the cleanup future off the stack of every session loop turn.
+        Box::pin(close_session_work(state, session_id, reason)).await?;
     }
     Ok(session)
+}
+
+async fn close_session_work(
+    state: &AppState,
+    session_id: Uuid,
+    reason: &str,
+) -> Result<(), AppError> {
+    // Attempt all three even when one fails.
+    let approvals = state.close_session_approvals(session_id).await;
+    let jobs = crate::handlers::execution_jobs::cancel_queued_session_jobs(state, session_id).await;
+    let runtimes = cleanup_remote_computer_session_runtimes(state, session_id, reason).await;
+    approvals?;
+    jobs?;
+    runtimes?;
+    Ok(())
 }
 
 pub(crate) fn session_thread_event_payload(thread: &SessionThread) -> Value {

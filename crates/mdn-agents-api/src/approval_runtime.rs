@@ -13,6 +13,11 @@ pub(crate) async fn decide_approval(
     decider_subject: Option<String>,
 ) -> Result<Json<Approval>, AppError> {
     let approval = state.get_approval(approval_id).await?;
+    if status == "approved" {
+        state
+            .ensure_approval_session_open(approval.session_id)
+            .await?;
+    }
     if approval.status != "pending" {
         return Err(AppError::bad_request(
             "only pending approvals can be decided",
@@ -52,13 +57,23 @@ pub(crate) async fn decide_approval(
                 project_session_event_to_loop(&state, &decision_event).await?;
             }
             ExecutionWorkerOutcome::Job(ExecutionJobStatus::Queued) => {
-                set_managed_session_status(
+                // An interrupt may have canceled the accepted job before this status write.
+                if let Err(error) = set_managed_session_status(
                     &state,
                     updated.session_id,
                     SessionStatus::Running,
                     "approved execution queued for worker",
                 )
-                .await?;
+                .await
+                    && (error.status != axum::http::StatusCode::BAD_REQUEST
+                        || !state
+                            .get_session(updated.session_id)
+                            .await?
+                            .status
+                            .is_terminal())
+                {
+                    return Err(error);
+                }
             }
             // Execution events own continuation and reconciliation after a worker handles the job.
             ExecutionWorkerOutcome::Job(_) => {}

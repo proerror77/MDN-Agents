@@ -92,6 +92,9 @@ async fn modify_approval(
 ) -> Result<Json<Approval>, AppError> {
     authorize_approval_decision(&state, &headers, id).await?;
     let approval = state.get_approval(id).await?;
+    state
+        .ensure_approval_session_open(approval.session_id)
+        .await?;
     if approval.status != "pending" {
         return Err(AppError::bad_request(
             "only pending approvals can be modified",

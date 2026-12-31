@@ -51,11 +51,20 @@ impl ExecutionQueue {
         self.backend.notify_channel()
     }
 
+    #[cfg(test)]
     pub(crate) async fn enqueue(
         &self,
         request: ExecutionJobRequest,
     ) -> Result<ExecutionJob, AppError> {
-        self.backend.enqueue(request).await
+        self.backend.enqueue(request, None).await
+    }
+
+    pub(crate) async fn enqueue_approved(
+        &self,
+        state: &crate::AppState,
+        request: ExecutionJobRequest,
+    ) -> Result<ExecutionJob, AppError> {
+        self.backend.enqueue(request, Some(state)).await
     }
 
     pub(crate) async fn start(
@@ -276,7 +285,11 @@ impl ExecutionQueue {
     }
 
     pub(crate) async fn cancel(&self, job_id: Uuid) -> Result<ExecutionJob, AppError> {
-        self.backend.cancel(job_id).await
+        self.backend.cancel(job_id, false).await
+    }
+
+    pub(crate) async fn cancel_if_queued(&self, job_id: Uuid) -> Result<ExecutionJob, AppError> {
+        self.backend.cancel(job_id, true).await
     }
 
     pub(crate) async fn acknowledge_canceled(
@@ -359,7 +372,11 @@ pub(crate) trait ExecutionQueueBackend: Send + Sync {
         None
     }
 
-    async fn enqueue(&self, request: ExecutionJobRequest) -> Result<ExecutionJob, AppError>;
+    async fn enqueue(
+        &self,
+        request: ExecutionJobRequest,
+        state: Option<&crate::AppState>,
+    ) -> Result<ExecutionJob, AppError>;
 
     async fn start(&self, job_id: Uuid, worker_id: &str) -> Result<ExecutionJob, AppError>;
 
@@ -522,7 +539,7 @@ pub(crate) trait ExecutionQueueBackend: Send + Sync {
 
     async fn fail(&self, job_id: Uuid) -> Result<ExecutionJob, AppError>;
 
-    async fn cancel(&self, job_id: Uuid) -> Result<ExecutionJob, AppError>;
+    async fn cancel(&self, job_id: Uuid, queued_only: bool) -> Result<ExecutionJob, AppError>;
 
     async fn acknowledge_canceled(
         &self,
@@ -648,7 +665,7 @@ mod tests {
     #[tokio::test]
     async fn memory_queue_reclaims_only_expired_execution_lease() {
         let queue = MemoryExecutionQueue::default();
-        let job = queue.enqueue(request()).await.expect("enqueue job");
+        let job = queue.enqueue(request(), None).await.expect("enqueue job");
         let first = queue
             .start(job.id, "worker-a")
             .await
@@ -679,7 +696,7 @@ mod tests {
     #[tokio::test]
     async fn memory_queue_recovers_finalization_without_restarting_attempt() {
         let queue = MemoryExecutionQueue::default();
-        let job = queue.enqueue(request()).await.expect("enqueue job");
+        let job = queue.enqueue(request(), None).await.expect("enqueue job");
         let running = queue.start(job.id, "worker-a").await.expect("start job");
         queue
             .begin_executing_started(job.id, "worker-a", running.claim_generation)
@@ -725,8 +742,11 @@ mod tests {
     #[tokio::test]
     async fn memory_queue_allows_only_one_cancellation_cleanup_owner() {
         let queue = MemoryExecutionQueue::default();
-        let job = queue.enqueue(request()).await.expect("enqueue job");
-        queue.cancel(job.id).await.expect("request cancellation");
+        let job = queue.enqueue(request(), None).await.expect("enqueue job");
+        queue
+            .cancel(job.id, false)
+            .await
+            .expect("request cancellation");
         let claim = queue
             .claim_cancellation(job.id, "worker-a")
             .await
@@ -766,14 +786,14 @@ mod tests {
     #[tokio::test]
     async fn memory_queue_never_replays_an_expired_committed_execution() {
         let queue = MemoryExecutionQueue::default();
-        let job = queue.enqueue(request()).await.expect("enqueue job");
+        let job = queue.enqueue(request(), None).await.expect("enqueue job");
         let running = queue.start(job.id, "worker-a").await.expect("start job");
         let executing = queue
             .begin_executing_started(job.id, "worker-a", running.claim_generation)
             .await
             .expect("commit execution attempt");
 
-        let uncanceled = queue.cancel(job.id).await.expect("cancel is fenced");
+        let uncanceled = queue.cancel(job.id, false).await.expect("cancel is fenced");
         assert_eq!(uncanceled.status, ExecutionJobStatus::Executing);
         queue.inner.write().await.jobs[0].lease_expires_at =
             Some(Utc::now() - chrono::Duration::seconds(1));
@@ -1039,9 +1059,19 @@ impl ExecutionQueueBackend for MemoryExecutionQueue {
         "memory"
     }
 
-    async fn enqueue(&self, request: ExecutionJobRequest) -> Result<ExecutionJob, AppError> {
+    async fn enqueue(
+        &self,
+        request: ExecutionJobRequest,
+        state: Option<&crate::AppState>,
+    ) -> Result<ExecutionJob, AppError> {
         let job = new_execution_job(request);
-        self.inner.write().await.jobs.push(job.clone());
+        // Hold the queue lock while reading the session, in the same order as
+        // a worker publishing its result. Terminal cleanup takes this lock too.
+        let mut queue = self.inner.write().await;
+        if let Some(state) = state {
+            state.ensure_approval_session_open(job.session_id).await?;
+        }
+        queue.jobs.push(job.clone());
         Ok(job)
     }
 
@@ -1490,13 +1520,16 @@ impl ExecutionQueueBackend for MemoryExecutionQueue {
         self.update(job_id, ExecutionJobStatus::Failed, None).await
     }
 
-    async fn cancel(&self, job_id: Uuid) -> Result<ExecutionJob, AppError> {
+    async fn cancel(&self, job_id: Uuid, queued_only: bool) -> Result<ExecutionJob, AppError> {
         let mut state = self.inner.write().await;
         let job = state
             .jobs
             .iter_mut()
             .find(|job| job.id == job_id)
             .ok_or_else(|| AppError::not_found("execution job not found"))?;
+        if queued_only && job.status != ExecutionJobStatus::Queued {
+            return Ok(job.clone());
+        }
         match job.status {
             ExecutionJobStatus::Queued | ExecutionJobStatus::Running => {
                 job.status = ExecutionJobStatus::CancelRequested;
@@ -1833,8 +1866,22 @@ impl ExecutionQueueBackend for PostgresExecutionQueue {
         Some(format!("mf_queue_{}", self.current_tenant_id().simple()))
     }
 
-    async fn enqueue(&self, request: ExecutionJobRequest) -> Result<ExecutionJob, AppError> {
+    async fn enqueue(
+        &self,
+        request: ExecutionJobRequest,
+        state: Option<&crate::AppState>,
+    ) -> Result<ExecutionJob, AppError> {
         let job = new_execution_job(request);
+        let mut tx = if state.is_some() {
+            crate::store_approvals::lock_approval_session(
+                &self.pool,
+                self.current_tenant_id(),
+                job.session_id,
+            )
+            .await?
+        } else {
+            self.pool.begin().await?
+        };
         sqlx::query(
             "INSERT INTO execution_jobs
                 (id, tenant_id, session_id, environment_id, approval_id, tool_call_id, tool_name, status, enqueued_at, started_at, completed_at, worker_id, lease_expires_at, available_at, claim_generation, finalization_details, attempt_count, max_attempts, last_error)
@@ -1859,8 +1906,9 @@ impl ExecutionQueueBackend for PostgresExecutionQueue {
         .bind(job.attempt_count)
         .bind(job.max_attempts)
         .bind(&job.last_error)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         // Wake any workers listening on this tenant's channel immediately.
         let channel = format!("mf_queue_{}", self.current_tenant_id().simple());
         let _ = sqlx::query("SELECT pg_notify($1, $2)")
@@ -2290,16 +2338,17 @@ impl ExecutionQueueBackend for PostgresExecutionQueue {
         self.update(job_id, ExecutionJobStatus::Failed, None).await
     }
 
-    async fn cancel(&self, job_id: Uuid) -> Result<ExecutionJob, AppError> {
+    async fn cancel(&self, job_id: Uuid, queued_only: bool) -> Result<ExecutionJob, AppError> {
         let row = sqlx::query(
             "UPDATE execution_jobs
              SET status = 'cancel_requested',
                  finalization_details = finalization_details || '{\"stage\":\"cancellation_pending\"}'::jsonb
-             WHERE tenant_id = $1 AND id = $2 AND status IN ('queued', 'running')
+             WHERE tenant_id = $1 AND id = $2 AND (status = 'queued' OR (NOT $3 AND status = 'running'))
              RETURNING id, session_id, environment_id, approval_id, tool_call_id, tool_name, status, enqueued_at, started_at, completed_at, worker_id, lease_expires_at, available_at, claim_generation, finalization_details, attempt_count, max_attempts, last_error",
         )
         .bind(self.current_tenant_id())
         .bind(job_id)
+        .bind(queued_only)
         .fetch_optional(&self.pool)
         .await?;
         match row {

@@ -854,17 +854,40 @@ async fn cancel_execution_job_route(
         record_execution_cancel_requested(&state, &cancel_requested).await?;
         return Ok(Json(cancel_requested));
     }
+    Ok(Json(
+        finish_queued_cancellation(&state, cancel_requested.id).await?,
+    ))
+}
+
+pub(crate) async fn cancel_queued_session_jobs(
+    state: &AppState,
+    session_id: Uuid,
+) -> Result<(), AppError> {
+    for job in state.execution_queue.list_for_session(session_id).await? {
+        if job.status == ExecutionJobStatus::Queued {
+            // The worker can acquire the job between the list and the write.
+            let updated = state.execution_queue.cancel_if_queued(job.id).await?;
+            if updated.status == ExecutionJobStatus::CancelRequested {
+                finish_queued_cancellation(state, updated.id).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn finish_queued_cancellation(
+    state: &AppState,
+    id: Uuid,
+) -> Result<crate::execution_queue::ExecutionJob, AppError> {
     let claimed = match state
         .execution_queue
-        .claim_cancellation(cancel_requested.id, "api-cancel")
+        .claim_cancellation(id, "api-cancel")
         .await
     {
         Ok(claimed) => claimed,
-        Err(_) => return Ok(Json(state.execution_queue.get(cancel_requested.id).await?)),
+        Err(_) => return state.execution_queue.get(id).await,
     };
-    Ok(Json(
-        finalize_execution_cancellation(&state, &claimed).await?,
-    ))
+    finalize_execution_cancellation(state, &claimed).await
 }
 
 async fn record_execution_cancel_requested(

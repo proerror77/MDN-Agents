@@ -4,7 +4,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::store_audit::validate_idempotent_audit_identity;
-use crate::store_backend::StoreBackend;
+use crate::store_backend::{MemoryStore, StoreBackend};
 use crate::store_events::{
     POSTGRES_SESSION_EVENT_CHANNEL, session_event_notify_payload,
     validate_idempotent_event_identity,
@@ -19,6 +19,41 @@ use crate::{
     approval_commit_binding_for_args, deterministic_record_id, new_audit_log,
     streamable_http_mcp_target_overlay_for_session_args, task_grant_requires_approval_commit_token,
 };
+
+fn check_open(status: &crate::SessionStatus) -> Result<(), AppError> {
+    if status.is_terminal() {
+        return Err(AppError::conflict("session ended"));
+    }
+    Ok(())
+}
+
+fn require_open_session(store: &MemoryStore, id: Uuid) -> Result<(), AppError> {
+    let session = store
+        .sessions
+        .get(&id)
+        .ok_or_else(|| AppError::not_found("session not found"))?;
+    check_open(&session.status)
+}
+
+// The terminal transition takes FOR UPDATE on the same row. Either cleanup
+// sees this write or this writer sees that the session has ended.
+pub(crate) async fn lock_approval_session(
+    pool: &sqlx::PgPool,
+    tenant_id: Uuid,
+    id: Uuid,
+) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, AppError> {
+    let mut tx = pool.begin().await?;
+    let status = sqlx::query_scalar::<_, String>(
+        "SELECT status FROM sessions WHERE tenant_id = $1 AND id = $2 FOR SHARE",
+    )
+    .bind(tenant_id)
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| AppError::not_found("session not found"))?;
+    check_open(&crate::SessionStatus::try_from(status.as_str())?)?;
+    Ok(tx)
+}
 
 fn validate_modified_tool_args(
     tool_call: &ToolCall,
@@ -67,6 +102,19 @@ fn declined_approval_event(
     }
 }
 
+fn record_session_end(approval: &mut Approval) -> bool {
+    if approval.status != "pending" {
+        return false;
+    }
+    let mut payload = approval.decision_payload.take();
+    if !payload.is_object() {
+        payload = serde_json::json!({});
+    }
+    payload["reason"] = Value::from("session ended");
+    approval.decision_payload = payload;
+    true
+}
+
 fn declined_approval_records(
     approval: &Approval,
     decision: &str,
@@ -77,7 +125,7 @@ fn declined_approval_records(
         "status": "denied",
         "approval": decision,
         "approval_id": approval.id,
-        "reason": approval.reason,
+        "reason": approval.decision_payload["reason"].as_str().unwrap_or(&approval.reason),
     });
     let mut events = Vec::with_capacity(if tool_call.is_some() { 3 } else { 1 });
     let mut audits = Vec::with_capacity(if tool_call.is_some() { 2 } else { 1 });
@@ -167,21 +215,30 @@ fn declined_approval_records(
         }),
     );
     audit.id = deterministic_record_id(event_id, "audit", &[event_type.as_str()]);
+    if let Some(reason) = approval.decision_payload.get("reason") {
+        events.last_mut().expect("decision event").payload["reason"] = reason.clone();
+        audit.details["reason"] = reason.clone();
+    }
     audits.push(audit);
     (result, events, audits)
 }
 
 impl AppState {
+    pub(crate) async fn ensure_approval_session_open(&self, id: Uuid) -> Result<(), AppError> {
+        check_open(&self.get_session(id).await?.status)
+    }
+
     pub(crate) async fn insert_approval(&self, approval: Approval) -> Result<Approval, AppError> {
         match &self.store {
             StoreBackend::Memory(inner) => {
-                inner
-                    .write()
-                    .await
-                    .approvals
-                    .insert(approval.id, approval.clone());
+                let mut store = inner.write().await;
+                require_open_session(&store, approval.session_id)?;
+                store.approvals.insert(approval.id, approval.clone());
             }
             StoreBackend::Postgres(pool) => {
+                let mut tx =
+                    lock_approval_session(pool, self.current_tenant_id(), approval.session_id)
+                        .await?;
                 sqlx::query(
                     "INSERT INTO approvals (id, tenant_id, session_id, tool_call_id, action, risk_level, reason, evidence, decision_payload, status, expires_at, created_at, decided_at)
                      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
@@ -199,8 +256,9 @@ impl AppState {
                 .bind(approval.expires_at)
                 .bind(approval.created_at)
                 .bind(approval.decided_at)
-                .execute(pool)
+                .execute(&mut *tx)
                 .await?;
+                tx.commit().await?;
             }
         }
         Ok(approval)
@@ -212,14 +270,14 @@ impl AppState {
     ) -> Result<ApprovalCommitToken, AppError> {
         match &self.store {
             StoreBackend::Memory(inner) => {
-                inner
-                    .write()
-                    .await
-                    .approval_commit_tokens
-                    .insert(token.id, token.clone());
+                let mut store = inner.write().await;
+                require_open_session(&store, token.session_id)?;
+                store.approval_commit_tokens.insert(token.id, token.clone());
                 Ok(token)
             }
             StoreBackend::Postgres(pool) => {
+                let mut tx =
+                    lock_approval_session(pool, self.current_tenant_id(), token.session_id).await?;
                 let row = sqlx::query(
                     "INSERT INTO approval_commit_tokens
                         (id, tenant_id, approval_id, tool_call_id, task_grant_id, session_id, tool_name, normalized_args_hash, target_binding, approver_subject, status, expires_at, consumed_at, created_at)
@@ -240,8 +298,9 @@ impl AppState {
                 .bind(token.expires_at)
                 .bind(token.consumed_at)
                 .bind(token.created_at)
-                .fetch_one(pool)
+                .fetch_one(&mut *tx)
                 .await?;
+                tx.commit().await?;
                 approval_commit_token_from_row(row)
             }
         }
@@ -444,6 +503,12 @@ impl AppState {
         match &self.store {
             StoreBackend::Memory(inner) => {
                 let mut store = inner.write().await;
+                let session_id = store
+                    .approvals
+                    .get(&approval_id)
+                    .ok_or_else(|| AppError::not_found("approval not found"))?
+                    .session_id;
+                require_open_session(&store, session_id)?;
                 let approval = store
                     .approvals
                     .get_mut(&approval_id)
@@ -458,6 +523,10 @@ impl AppState {
                 Ok(approval.clone())
             }
             StoreBackend::Postgres(pool) => {
+                let current = self.get_approval(approval_id).await?;
+                let mut tx =
+                    lock_approval_session(pool, self.current_tenant_id(), current.session_id)
+                        .await?;
                 let row = sqlx::query(
                     "UPDATE approvals
                      SET status = $1, decided_at = now()
@@ -467,29 +536,11 @@ impl AppState {
                 .bind(status)
                 .bind(self.current_tenant_id())
                 .bind(approval_id)
-                .fetch_optional(pool)
-                .await?;
-                match row {
-                    Some(row) => approval_from_row(row),
-                    None => {
-                        let exists = sqlx::query_scalar::<_, bool>(
-                            "SELECT EXISTS(
-                                 SELECT 1 FROM approvals WHERE tenant_id = $1 AND id = $2
-                             )",
-                        )
-                        .bind(self.current_tenant_id())
-                        .bind(approval_id)
-                        .fetch_one(pool)
-                        .await?;
-                        if exists {
-                            Err(AppError::bad_request(
-                                "only pending approvals can be decided",
-                            ))
-                        } else {
-                            Err(AppError::not_found("approval not found"))
-                        }
-                    }
-                }
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(|| AppError::bad_request("only pending approvals can be decided"))?;
+                tx.commit().await?;
+                approval_from_row(row)
             }
         }
     }
@@ -500,6 +551,28 @@ impl AppState {
         decision: &str,
         actor_type: &str,
     ) -> Result<(Approval, Option<ToolCall>, Vec<SessionEvent>), AppError> {
+        self.decline_approval(approval_id, decision, actor_type, false)
+            .await
+    }
+
+    pub(crate) async fn close_session_approvals(&self, session_id: Uuid) -> Result<(), AppError> {
+        for approval in self.list_approvals_for_sessions(&[session_id]).await? {
+            if approval.status == "pending" {
+                // Keep the denial events and audit, without waking the ended session.
+                self.decline_approval(approval.id, "rejected", "system", true)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn decline_approval(
+        &self,
+        approval_id: Uuid,
+        decision: &str,
+        actor_type: &str,
+        session_ended: bool,
+    ) -> Result<(Approval, Option<ToolCall>, Vec<SessionEvent>), AppError> {
         if !matches!(decision, "rejected" | "expired") {
             return Err(AppError::bad_request(
                 "declined approval decision must be rejected or expired",
@@ -508,11 +581,14 @@ impl AppState {
         let committed = match &self.store {
             StoreBackend::Memory(inner) => {
                 let mut store = inner.write().await;
-                let current = store
+                let mut current = store
                     .approvals
                     .get(&approval_id)
                     .cloned()
                     .ok_or_else(|| AppError::not_found("approval not found"))?;
+                if session_ended && !record_session_end(&mut current) {
+                    return Ok((current, None, Vec::new()));
+                }
                 if current.status != "pending" && current.status != decision {
                     if decision == "expired" {
                         return Ok((current, None, Vec::new()));
@@ -612,6 +688,7 @@ impl AppState {
                         .approvals
                         .get_mut(&approval_id)
                         .expect("validated approval");
+                    approval.decision_payload = current.decision_payload;
                     approval.status = decision.to_string();
                     approval.decided_at = Some(Utc::now());
                 }
@@ -674,6 +751,9 @@ impl AppState {
                 .await?
                 .ok_or_else(|| AppError::not_found("approval not found"))?;
                 let mut approval = approval_from_row(approval_row)?;
+                if session_ended && !record_session_end(&mut approval) {
+                    return Ok((approval, None, Vec::new()));
+                }
                 if approval.status != "pending" && approval.status != decision {
                     if decision == "expired" {
                         return Ok((approval, None, Vec::new()));
@@ -708,13 +788,14 @@ impl AppState {
                 if approval.status == "pending" {
                     let row = sqlx::query(
                         "UPDATE approvals
-                         SET status = $1, decided_at = now()
+                         SET status = $1, decided_at = now(), decision_payload = $4
                          WHERE tenant_id = $2 AND id = $3 AND status = 'pending'
                          RETURNING id, session_id, tool_call_id, action, risk_level, reason, evidence, decision_payload, status, expires_at, created_at, decided_at",
                     )
                     .bind(decision)
                     .bind(tenant_id)
                     .bind(approval_id)
+                    .bind(&approval.decision_payload)
                     .fetch_one(&mut *tx)
                     .await?;
                     approval = approval_from_row(row)?;
@@ -909,30 +990,23 @@ impl AppState {
             "modified_args": modified_args,
             "comment": comment,
         });
-        let precomputed_streamable_overlay = match self.get_approval(approval_id).await {
-            Ok(existing) => {
-                if let Some(tc_id) = existing.tool_call_id {
-                    match self.get_tool_call(tc_id).await {
-                        Ok(tc) => {
-                            streamable_http_mcp_target_overlay_for_session_args(
-                                self,
-                                existing.session_id,
-                                &tc.tool_name,
-                                &modified_args,
-                            )
-                            .await?
-                        }
-                        Err(_) => None,
-                    }
-                } else {
-                    None
-                }
-            }
-            Err(_) => None,
+        let existing = self.get_approval(approval_id).await?;
+        let precomputed_streamable_overlay = if let Some(tc_id) = existing.tool_call_id {
+            let call = self.get_tool_call(tc_id).await?;
+            streamable_http_mcp_target_overlay_for_session_args(
+                self,
+                existing.session_id,
+                &call.tool_name,
+                &modified_args,
+            )
+            .await?
+        } else {
+            None
         };
         match &self.store {
             StoreBackend::Memory(inner) => {
                 let mut store = inner.write().await;
+                require_open_session(&store, existing.session_id)?;
                 let current = store
                     .approvals
                     .get(&approval_id)
@@ -991,7 +1065,7 @@ impl AppState {
             }
             StoreBackend::Postgres(pool) => {
                 let tenant_id = self.current_tenant_id();
-                let mut tx = pool.begin().await?;
+                let mut tx = lock_approval_session(pool, tenant_id, existing.session_id).await?;
                 let approval_row = sqlx::query(
                     "SELECT id, session_id, tool_call_id, action, risk_level, reason, evidence, decision_payload, status, expires_at, created_at, decided_at
                      FROM approvals
