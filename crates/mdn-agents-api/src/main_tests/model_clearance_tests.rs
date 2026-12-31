@@ -827,3 +827,86 @@ async fn workflow_resume_rechecks_stored_foundry_data_under_the_current_policy()
     assert!(!prompt.contains(SALARY));
     assert!(prompt.contains("withheld") && prompt.contains("RESTRICTED"));
 }
+
+#[tokio::test]
+async fn withholding_an_approved_action_keeps_evidence_that_it_ran_on_turn_and_resume() {
+    let _env = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
+    let session = StaffSession::start(Setup {
+        model_clearance: "off",
+        approval_required: &["apply_ontology_action"],
+        ..Setup::default()
+    })
+    .await;
+    let (status, body) = session
+        .call("query_ontology", read(label("RESTRICTED", &[])))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let action = session
+        .approve(
+            "apply_ontology_action",
+            json!({
+                "action":"Promote", "requestId":"promote-emp-7", "input":{"employeeId":"emp-7"}
+            }),
+        )
+        .await;
+    assert_eq!(action.status, "completed");
+    assert!(action.result.expect("result").to_string().contains(SALARY));
+    assert_eq!(session.context().await.approved_tool_result_count, 1);
+    assert!(session.resume_prompt().await.contains(SALARY));
+
+    session.enable_strict().await;
+    let context = session.context().await;
+    assert_eq!(context.approved_tool_result_count, 1);
+    assert!(!json!(context).to_string().contains(SALARY));
+    let approved = context
+        .recent_tool_results
+        .iter()
+        .find(|r| r["tool_call_id"] == json!(action.id))
+        .expect("approved result");
+    let content = &approved["content"];
+    assert_eq!(content["status"], "called");
+    assert_eq!(content["approval"], "approved");
+    assert_eq!(content["transport"], "streamable_http");
+    assert_eq!(content["pinned_ontology"], "Staff");
+    assert!(content.get("pinned_organization_id").is_some());
+    assert!(content.get("approval_commit_token_id").is_none());
+    assert!(content.get("target_binding").is_none());
+    assert_eq!(content["result"], Value::Null);
+    let notice = content["withheld"].as_str().expect("notice");
+    assert!(notice.starts_with("The call ran, but its result is withheld"));
+    let prompt = session.resume_prompt().await;
+    assert!(!prompt.contains(SALARY));
+    assert!(prompt.contains(r#""approval": "approved""#));
+    assert!(prompt.contains(r#""status": "called""#));
+    assert!(prompt.contains(notice));
+    assert_eq!(session.foundry.calls("apply_ontology_action"), 1);
+}
+
+#[tokio::test]
+async fn a_stored_result_distinguishes_a_failed_clearance_check_from_a_refusal() {
+    let _env = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
+    for (provider, reason) in [
+        ("check-error", "clearance check failed"),
+        ("denied", "no confirmed clearance"),
+    ] {
+        let session = StaffSession::start(Setup {
+            model_clearance: "off",
+            provider: Some(provider),
+            ..Setup::default()
+        })
+        .await;
+        let (status, body) = session
+            .call("query_ontology", read(label("INTERNAL", &[])))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        session.enable_strict().await;
+        let context = session.context().await;
+        assert!(!json!(context).to_string().contains(SALARY));
+        let notice = context.recent_tool_results[0]["content"]["withheld"]
+            .as_str()
+            .unwrap();
+        assert!(notice.contains(reason), "{notice}");
+    }
+}
