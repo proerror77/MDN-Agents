@@ -372,6 +372,11 @@ async fn run_starter_requires_ingress_scope_api_and_an_explicit_request() {
         post(body.clone(), &[SUBJECT, BEARER]).await.0,
         StatusCode::BAD_REQUEST
     );
+    // Do not accept a positional representation of the typed request.
+    assert_eq!(
+        post(json!([body["workflow_definition_id"]]), HEADERS).await.0,
+        StatusCode::BAD_REQUEST
+    );
     for (field, value) in [
         ("runtime_adapter", Value::Null),
         ("environment_id", json!(42)),
