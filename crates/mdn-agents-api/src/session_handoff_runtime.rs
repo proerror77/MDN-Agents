@@ -701,11 +701,12 @@ pub(crate) async fn append_incoming_session_event_with_idempotency(
         }
         "user.interrupt" => {
             if state.get_session(session_id).await?.status == SessionStatus::Failed {
-                Box::pin(close_session_work(
+                set_managed_session_status(
                     state,
                     session_id,
+                    SessionStatus::Failed,
                     "session already failed",
-                ))
+                )
                 .await?;
                 return Err(AppError::conflict("session already failed"));
             }
@@ -972,23 +973,25 @@ async fn set_managed_session_status_inner(
     status: SessionStatus,
     reason: &str,
 ) -> Result<Session, AppError> {
-    let terminal = status.is_terminal();
     let requested = status.as_str();
     let thread = ensure_primary_session_thread(state, session_id).await?;
     let thread_status = managed_thread_status_for_session(&status);
     let (session, updated_thread) = state
         .set_session_and_primary_thread_status(session_id, thread.id, status, thread_status)
         .await?;
-    if session.status.as_str() != requested {
-        // The other terminal status won. Repair its cleanup without changing the event.
-        Box::pin(close_session_work(state, session_id, "session ended")).await?;
-        return Ok(session);
-    }
+    // Recover both events for the stored outcome even when another end won.
+    // The losing request cannot supply the reason for that outcome.
+    let reason = if session.status.as_str() == requested {
+        reason
+    } else {
+        "session already ended"
+    };
+    let thread_status = managed_thread_status_for_session(&session.status);
     let kind = managed_session_status_event(&session.status);
     let payload = json!({
         "status":session.status, "reason":reason, "environment_id":session.environment_id
     });
-    if terminal {
+    if session.status.is_terminal() {
         // The transaction may have completed in a previous call.
         let thread = match updated_thread {
             Some(updated) => updated,
