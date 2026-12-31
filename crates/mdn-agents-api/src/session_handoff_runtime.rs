@@ -917,11 +917,15 @@ pub(crate) async fn set_managed_session_status(
     reason: &str,
 ) -> Result<Session, AppError> {
     let terminal = status.is_terminal();
+    let requested = status.as_str();
     let thread = ensure_primary_session_thread(state, session_id).await?;
     let thread_status = managed_thread_status_for_session(&status);
     let (session, updated_thread) = state
         .set_session_and_primary_thread_status(session_id, thread.id, status, thread_status)
         .await?;
+    if session.status.as_str() != requested {
+        return Ok(session);
+    }
     if let Some(updated_thread) = updated_thread {
         state
             .append_event(

@@ -556,11 +556,46 @@ impl AppState {
     }
 
     pub(crate) async fn close_session_approvals(&self, session_id: Uuid) -> Result<(), AppError> {
-        for approval in self.list_approvals_for_sessions(&[session_id]).await? {
+        let approvals = self.list_approvals_for_sessions(&[session_id]).await?;
+        for approval in &approvals {
             if approval.status == "pending" {
                 // Keep the denial events and audit, without waking the ended session.
                 self.decline_approval(approval.id, "rejected", "system", true)
                     .await?;
+            }
+        }
+        // The tool can be waiting before the approval exists. The session
+        // lock now excludes new approvals. Leave approved executions alone.
+        let result = serde_json::json!({"status":"denied", "reason":"session ended"});
+        match &self.store {
+            StoreBackend::Memory(inner) => {
+                let linked: std::collections::HashSet<_> =
+                    approvals.iter().filter_map(|a| a.tool_call_id).collect();
+                let mut store = inner.write().await;
+                for call in store.tool_calls.values_mut().filter(|call| {
+                    call.session_id == session_id
+                        && call.status == "waiting_approval"
+                        && !linked.contains(&call.id)
+                }) {
+                    call.status = "denied".into();
+                    call.result = Some(result.clone());
+                    call.error = None;
+                    call.completed_at = Some(Utc::now());
+                }
+            }
+            StoreBackend::Postgres(pool) => {
+                sqlx::query(
+                    "UPDATE tool_calls t
+                     SET status = 'denied', result = $3, error = NULL, completed_at = now()
+                     WHERE t.tenant_id = $1 AND t.session_id = $2 AND t.status = 'waiting_approval'
+                       AND NOT EXISTS (SELECT 1 FROM approvals a WHERE a.tenant_id = t.tenant_id
+                                       AND a.session_id = t.session_id AND a.tool_call_id = t.id)",
+                )
+                .bind(self.current_tenant_id())
+                .bind(session_id)
+                .bind(result)
+                .execute(pool)
+                .await?;
             }
         }
         Ok(())

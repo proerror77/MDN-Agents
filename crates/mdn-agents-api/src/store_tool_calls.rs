@@ -874,6 +874,13 @@ impl AppState {
                     .tool_calls
                     .get_mut(&id)
                     .ok_or_else(|| AppError::not_found("tool call not found"))?;
+                // This write attaches the approval id. It cannot reopen a
+                // call that an approval decision or session cleanup settled.
+                if status == "waiting_approval" && tool_call.status != status {
+                    return Err(AppError::conflict(
+                        "tool call is no longer waiting for approval",
+                    ));
+                }
                 tool_call.status = status.to_string();
                 tool_call.completed_at = Some(Utc::now());
                 tool_call.result = result;
@@ -885,6 +892,7 @@ impl AppState {
                     "UPDATE tool_calls
                      SET status = $1, result = $2, error = $3, completed_at = now()
                      WHERE tenant_id = $4 AND id = $5
+                       AND ($1 <> 'waiting_approval' OR status = 'waiting_approval')
                      RETURNING id, session_id, event_id, tool_name, args, task_grant_id, normalized_args_hash, target_binding, status, risk_level, policy_decision, result, error, started_at, completed_at, created_at",
                 )
                 .bind(status)
@@ -894,7 +902,13 @@ impl AppState {
                 .bind(id)
                 .fetch_optional(pool)
                 .await?
-                .ok_or_else(|| AppError::not_found("tool call not found"))?;
+                .ok_or_else(|| {
+                    if status == "waiting_approval" {
+                        AppError::conflict("tool call is no longer waiting for approval")
+                    } else {
+                        AppError::not_found("tool call not found")
+                    }
+                })?;
                 tool_call_from_row(row)
             }
         }

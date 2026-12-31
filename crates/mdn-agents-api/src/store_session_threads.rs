@@ -160,30 +160,26 @@ impl AppState {
         thread_status: &str,
     ) -> Result<(Session, Option<SessionThread>), AppError> {
         let updated_at = Utc::now();
-        let next_is_terminal = matches!(
-            session_status,
-            SessionStatus::Terminated | SessionStatus::Failed
-        );
+        // Check under the same lock as the write. The first terminal outcome
+        // wins, but repeating that outcome can still finish its cleanup.
+        let may_update = |current: &SessionStatus| -> Result<bool, AppError> {
+            if current.is_terminal() && !session_status.is_terminal() {
+                return Err(AppError::bad_request(
+                    "session is terminal and cannot run session loop work",
+                ));
+            }
+            Ok(!current.is_terminal() || *current == session_status)
+        };
         match &self.store {
             StoreBackend::Memory(inner) => {
                 let mut store = inner.write().await;
                 let session = store
                     .sessions
-                    .get(&session_id)
-                    .ok_or_else(|| AppError::not_found("session not found"))?;
-                if matches!(
-                    session.status,
-                    SessionStatus::Terminated | SessionStatus::Failed
-                ) && !next_is_terminal
-                {
-                    return Err(AppError::bad_request(
-                        "session is terminal and cannot run session loop work",
-                    ));
-                }
-                let session = store
-                    .sessions
                     .get_mut(&session_id)
                     .ok_or_else(|| AppError::not_found("session not found"))?;
+                if !may_update(&session.status)? {
+                    return Ok((session.clone(), None));
+                }
                 session.status = session_status;
                 session.updated_at = updated_at;
                 let session = session.clone();
@@ -203,9 +199,8 @@ impl AppState {
             }
             StoreBackend::Postgres(pool) => {
                 let mut tx = pool.begin().await?;
-                let current_status = sqlx::query_scalar::<_, String>(
-                    "SELECT status
-                     FROM sessions
+                let current = sqlx::query(
+                    "SELECT * FROM sessions
                      WHERE tenant_id = $1 AND id = $2
                      FOR UPDATE",
                 )
@@ -214,10 +209,10 @@ impl AppState {
                 .fetch_optional(&mut *tx)
                 .await?
                 .ok_or_else(|| AppError::not_found("session not found"))?;
-                if matches!(current_status.as_str(), "terminated" | "failed") && !next_is_terminal {
-                    return Err(AppError::bad_request(
-                        "session is terminal and cannot run session loop work",
-                    ));
+                let current = session_from_row(current)?;
+                if !may_update(&current.status)? {
+                    tx.commit().await?;
+                    return Ok((current, None));
                 }
                 let session_row = sqlx::query(
                     "UPDATE sessions

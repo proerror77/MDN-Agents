@@ -1547,19 +1547,33 @@ async fn finish_finalizing_execution_job(
         details["stage"].as_str(),
         Some("failure_pending" | "oag_policy_revalidation" | "tool_policy_revalidation")
     );
-    let retryable_failure = failed
-        && !committed_known_failure
-        && !non_retryable_stage
-        && !state
+    // A retry may already have released its assignment or published the
+    // attempt event when the session ends. Finish that decision, then cancel
+    // the queued job below. A fresh failure must not schedule a new attempt.
+    let candidate = failed && !committed_known_failure && !non_retryable_stage;
+    let ended = candidate
+        && state
             .get_session(job.session_id)
             .await?
             .status
             .is_terminal();
+    let published_retry = ended
+        && state
+            .has_session_event(
+                job.session_id,
+                execution_attempt_event_id(job, "execution.retry_queued"),
+            )
+            .await?;
+    let retryable_failure = candidate
+        && (!ended || published_retry || assignment.is_some_and(|a| a.status == "released"));
     let terminal_failure = failed && (!retryable_failure || job.attempt_count >= job.max_attempts);
     let queue_backend = state.execution_queue.backend_kind();
     let mut finalizing = job.clone();
     if failed {
-        record_execution_failure_tail(state, job, assignment, retryable_failure, details).await?;
+        if !published_retry {
+            record_execution_failure_tail(state, job, assignment, retryable_failure, details)
+                .await?;
+        }
     } else {
         finalize_remote_computer_assignment_for_job(
             state,

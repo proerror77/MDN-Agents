@@ -432,6 +432,30 @@ impl AppState {
         }
     }
 
+    pub(crate) async fn has_session_event(
+        &self,
+        session_id: Uuid,
+        event_id: Uuid,
+    ) -> Result<bool, AppError> {
+        match &self.store {
+            StoreBackend::Memory(inner) => Ok(inner
+                .read()
+                .await
+                .events
+                .get(&session_id)
+                .is_some_and(|events| events.iter().any(|e| e.id == event_id))),
+            StoreBackend::Postgres(pool) => Ok(sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM session_events
+                 WHERE tenant_id = $1 AND session_id = $2 AND id = $3)",
+            )
+            .bind(self.current_tenant_id())
+            .bind(session_id)
+            .bind(event_id)
+            .fetch_one(pool)
+            .await?),
+        }
+    }
+
     pub(crate) async fn list_events(
         &self,
         session_id: Uuid,

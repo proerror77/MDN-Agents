@@ -934,16 +934,34 @@ async fn cancel_workflow_run(
                 Err(error) => Some(format!("interrupt_error:{}", error.message)),
             };
         }
-        if !has_running_step {
-            let _ = set_managed_session_status(
-                &state,
-                updated.primary_session_id,
-                SessionStatus::Terminated,
-                "workflow run cancelled",
-            )
-            .await;
+        let remote_cancel_pending =
+            has_running_step && updated.execution_strategy == "delegated_runtime";
+        if !remote_cancel_pending {
+            let mut sessions = HashSet::from([updated.primary_session_id]);
+            if has_running_step {
+                // Managed turns can still be waiting for the model in a child session.
+                sessions.extend(
+                    state
+                        .list_workflow_step_runs(updated.id)
+                        .await?
+                        .into_iter()
+                        .filter(|step| {
+                            matches!(step.status.as_str(), "running" | "waiting_approval")
+                        })
+                        .filter_map(|step| step.session_id),
+                );
+            }
+            for session_id in sessions {
+                set_managed_session_status(
+                    &state,
+                    session_id,
+                    SessionStatus::Terminated,
+                    "workflow run cancelled",
+                )
+                .await?;
+            }
         }
-        let event_type = if has_running_step && updated.execution_strategy == "delegated_runtime" {
+        let event_type = if remote_cancel_pending {
             "workflow.run.cancel_requested"
         } else {
             "workflow.run.cancelled"
