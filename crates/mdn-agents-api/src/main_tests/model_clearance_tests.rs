@@ -2,6 +2,9 @@
 
 use super::*;
 use axum::routing::post;
+
+#[path = "foundry_identity_tests.rs"]
+mod foundry_identity_tests;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The mock Foundry returns this text in each result and in each error.
@@ -12,6 +15,7 @@ const SALARY: &str = "salary-9000";
 struct LabellingFoundry {
     calls: Mutex<Vec<String>>,
     clearance_answer: Mutex<Option<Value>>,
+    identity: foundry_identity_tests::ObservedCalls,
     fail_initialize: AtomicBool,
     fail_check: AtomicBool,
 }
@@ -111,6 +115,7 @@ async fn labelling_foundry(
 }
 
 struct Setup {
+    on_behalf_of: Option<&'static str>,
     model_clearance: &'static str,
     /// The provider of the agent as Foundry knows it. `None`: MDN-Agents does not know it either.
     provider: Option<&'static str>,
@@ -122,6 +127,7 @@ struct Setup {
 impl Default for Setup {
     fn default() -> Self {
         Self {
+            on_behalf_of: None,
             model_clearance: "strict",
             provider: Some("anthropic"),
             server_tools: &[
@@ -185,7 +191,14 @@ impl StaffSession {
             .expect("bind foundry");
         let address = listener.local_addr().expect("foundry address");
         let router = Router::new()
-            .route("/mcp", post(labelling_foundry))
+            .route(
+                "/mcp",
+                if setup.on_behalf_of.is_some() {
+                    post(foundry_identity_tests::respond)
+                } else {
+                    post(labelling_foundry)
+                },
+            )
             .with_state(foundry.clone());
         let server = tokio::spawn(async move {
             axum::serve(listener, router).await.expect("serve foundry");
@@ -234,6 +247,9 @@ impl StaffSession {
         )
         .await;
         let mut config = json!({ "endpoint": format!("http://{address}/mcp") });
+        if let Some(mode) = setup.on_behalf_of {
+            foundry_identity_tests::configure(&state, team_id, mode, &mut config).await;
+        }
         if let Some(ontology) = setup.pinned_ontology {
             config["pinned_ontology"] = json!(ontology);
         }
