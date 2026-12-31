@@ -238,12 +238,11 @@ pub(crate) fn semantic_object_visible_to_sessions(
     if let Some(source_uri) = object.source_uri.as_deref() {
         collect_session_ids_from_uri(source_uri, &mut object_session_ids);
     }
+    collect_session_ids_from_json(&object.semantic_scopes, &mut object_session_ids);
     collect_session_ids_from_json(&object.content, &mut object_session_ids);
     collect_session_ids_from_json(&object.provenance, &mut object_session_ids);
 
-    object_session_ids
-        .iter()
-        .any(|session_id| visible_session_ids.contains(session_id))
+    !object_session_ids.is_empty() && object_session_ids.is_subset(visible_session_ids)
 }
 
 pub(crate) fn collect_session_ids_from_uri(uri: &str, session_ids: &mut HashSet<Uuid>) {
