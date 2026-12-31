@@ -1334,7 +1334,7 @@ class AgentTestHarness:
 
     def invoke_tool(self, tool_name: str, payload: dict[str, Any]) -> dict[str, Any]:
         mcp_tool = payload.get("tool") if tool_name == "mcp.call" else None
-        names = [tool_name] if mcp_tool is None else [tool_name, mcp_tool]
+        names = [tool_name, mcp_tool] if isinstance(mcp_tool, str) else [tool_name]
         policy = self.agent.published_policy()
 
         if any(name in policy["blocked_tools"] for name in names):
@@ -1358,7 +1358,9 @@ class AgentTestHarness:
         gated = {
             rule if isinstance(rule, str) else rule["tool"] for rule in policy["approval_required"]
         }
-        if any(name in gated and name not in self._approved for name in names):
+        # The server selects one approval rule. An MCP tool rule takes precedence.
+        waiting = next((name for name in reversed(names) if name in gated), None)
+        if waiting is not None and waiting not in self._approved:
             return self._record({"name": tool_name, "status": "approval_required"})
         output = stand_in.handler(payload)
         return self._record({"name": tool_name, "status": "completed", "output": output})

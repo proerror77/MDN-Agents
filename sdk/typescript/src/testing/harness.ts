@@ -147,11 +147,11 @@ export class AgentTestHarness {
     }
 
     const rules = (policy["approval_required"] ?? []) as ApprovalRule[];
-    const gated = names.filter((candidate) =>
+    // The server selects one approval rule. An MCP tool rule takes precedence.
+    const waiting = names.findLast((candidate) =>
       rules.some((rule) => (typeof rule === "string" ? rule : rule.tool) === candidate),
     );
-    const waiting = gated.find((candidate) => !this.approved.has(candidate));
-    if (waiting !== undefined) {
+    if (waiting !== undefined && !this.approved.has(waiting)) {
       return this.record({
         name,
         input,
