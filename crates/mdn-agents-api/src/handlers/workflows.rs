@@ -987,25 +987,13 @@ async fn cancel_workflow_run(
         .close_active_task_grants_for_workflow_run(updated.id, "cancelled")
         .await?;
     if !remote_cancel_pending {
-        let mut sessions = HashSet::from([updated.primary_session_id]);
-        // The store has already changed queued and waiting steps to cancelled.
-        sessions.extend(
-            state
-                .list_workflow_step_runs(updated.id)
-                .await?
-                .into_iter()
-                .filter(|step| !matches!(step.status.as_str(), "completed" | "failed" | "skipped"))
-                .filter_map(|step| step.session_id),
-        );
-        for session_id in sessions {
-            set_managed_session_status(
-                &state,
-                session_id,
-                SessionStatus::Terminated,
-                "workflow run cancelled",
-            )
-            .await?;
-        }
+        end_unfinished_workflow_sessions(
+            &state,
+            &updated,
+            SessionStatus::Terminated,
+            "workflow run cancelled",
+        )
+        .await?;
     }
     Ok(Json(updated))
 }
@@ -1050,6 +1038,29 @@ pub(crate) fn workflow_start_key(
     }))
 }
 
+async fn end_unfinished_workflow_sessions(
+    state: &AppState,
+    run: &WorkflowRun,
+    status: SessionStatus,
+    reason: &str,
+) -> Result<(), AppError> {
+    let mut sessions = HashSet::from([run.primary_session_id]);
+    // On cancellation the store has already changed queued and waiting steps
+    // to cancelled. On a failed start, earlier steps can still be queued.
+    sessions.extend(
+        state
+            .list_workflow_step_runs(run.id)
+            .await?
+            .into_iter()
+            .filter(|step| !matches!(step.status.as_str(), "completed" | "failed" | "skipped"))
+            .filter_map(|step| step.session_id),
+    );
+    for id in sessions {
+        set_managed_session_status(state, id, status.clone(), reason).await?;
+    }
+    Ok(())
+}
+
 async fn fail_workflow_initialization(
     state: &AppState,
     run: &WorkflowRun,
@@ -1068,9 +1079,9 @@ async fn fail_workflow_initialization(
         state
             .close_active_task_grants_for_workflow_run(ended.id, "cancelled")
             .await?;
-        set_managed_session_status(
+        end_unfinished_workflow_sessions(
             state,
-            ended.primary_session_id,
+            &ended,
             SessionStatus::Failed,
             "workflow run initialization failed",
         )
