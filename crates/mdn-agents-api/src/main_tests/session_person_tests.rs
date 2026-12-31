@@ -49,6 +49,11 @@ async fn check_instructions(state: &AppState) {
             "session.goal.created",
         ),
         (
+            "task-grants",
+            json!({"objective":"Review the invoice"}),
+            "task_grant.issued",
+        ),
+        (
             "steps",
             json!({"step_key":"extra","step_type":"agent","input_payload":{"task":"Review"}}),
             "workflow.step.created",
@@ -67,6 +72,10 @@ async fn check_instructions(state: &AppState) {
             assert_eq!(state.get_session(session).await.unwrap().created_by, None);
             let mut data = payload.clone();
             let path = match route {
+                "task-grants" => {
+                    data["parent_grant_id"] = run["root_task_grant_id"].clone();
+                    format!("/api/workflow-runs/{}/task-grants", id(&run["id"]))
+                }
                 "steps" => format!("/api/workflow-runs/{}/steps", id(&run["id"])),
                 "tool" => {
                     data["session_id"] = json!(session);

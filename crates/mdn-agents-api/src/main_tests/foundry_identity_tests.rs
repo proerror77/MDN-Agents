@@ -408,3 +408,45 @@ async fn signed_calls_require_a_bounded_subject() {
     assert!(body["error"].as_str().is_some_and(|e| e.contains("200")));
     assert!(session.foundry.identity.requests.lock().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn a_saved_person_cannot_be_signed_without_authenticated_ingress() {
+    let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _vault = vault().await;
+    let session = StaffSession::start(Setup {
+        on_behalf_of: Some("refuse"),
+        model_clearance: "off",
+        ..Setup::default()
+    })
+    .await;
+    let _dev = EnvVarGuard::remove("MDN_AGENTS_INSECURE_DEV_AUTH");
+    let _ingress = EnvVarGuard::remove("MDN_AGENTS_TRUSTED_INGRESS_TOKEN");
+    let v = vector();
+    let cfg = crate::mcp_gateway::StreamableHttpMcpServerConfig::from_config(&json!({
+        "endpoint":"http://127.0.0.1/mcp","auth_secret_ref":"vault:integration#bearer",
+        "on_behalf_of":{"key_id":v["keyId"],"signing_key_ref":"vault:integration#signing"}
+    }))
+    .unwrap();
+    let secrets = crate::ResolvedMcpRuntimeSecrets {
+        resolved_count: 2,
+        bearer_token: Some(crate::secrets::SecretValue::from_plaintext(
+            v["token"].as_str().unwrap(),
+        )),
+        signing_key: Some(crate::secrets::SecretValue::from_plaintext(
+            v["privateKeyPem"].as_str().unwrap(),
+        )),
+    };
+    let result = crate::mcp_identity::McpIdentity::for_session(
+        &session.state,
+        session.id,
+        None,
+        &cfg,
+        &secrets,
+    )
+    .await;
+    let Err(err) = result else {
+        panic!("the issuer needs authenticated ingress")
+    };
+    assert!(err.message.contains("MDN_AGENTS_TRUSTED_INGRESS_TOKEN"));
+    assert!(session.foundry.identity.requests.lock().unwrap().is_empty());
+}
