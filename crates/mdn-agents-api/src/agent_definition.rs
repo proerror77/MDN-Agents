@@ -4,8 +4,6 @@
 //! definition. Only definitions from API callers are checked. Stored versions still load, and
 //! versions that the server builds itself are not checked.
 
-use std::collections::BTreeSet;
-
 use axum::http::StatusCode;
 use serde_json::{Value, json};
 
