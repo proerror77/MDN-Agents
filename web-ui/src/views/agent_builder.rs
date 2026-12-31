@@ -305,15 +305,20 @@ fn high_risk_tools(catalog: &[ToolDescriptorInfo]) -> Vec<String> {
         .collect()
 }
 
-/// The MCP servers that the agent can use.
+/// The MCP servers that the agent can use: the bound ones, or every server of its team.
 fn usable_servers<'a>(
     draft: &BuilderDraft,
     servers: &'a [McpServerInfo],
 ) -> impl Iterator<Item = &'a McpServerInfo> {
     let bound_ids = parse_tool_allowlist_csv(&draft.mcp_server_ids_csv);
-    servers
-        .iter()
-        .filter(move |server| bound_ids.contains(&server.id))
+    let team_id = draft.team_id.clone();
+    servers.iter().filter(move |server| {
+        if bound_ids.is_empty() {
+            !team_id.is_empty() && server.team_id == team_id
+        } else {
+            bound_ids.contains(&server.id)
+        }
+    })
 }
 
 /// The native connector and every MCP tool that the agent can use to change data.
@@ -346,11 +351,14 @@ pub(crate) fn set_requires_approval(
     required: bool,
 ) -> Result<String, String> {
     let mut policy = parse_json_object("approval_policy", policy_json)?;
-    let rules = policy
-        .entry("approval_required")
-        .or_insert_with(|| json!([]))
-        .as_array_mut()
-        .ok_or("approval_policy.approval_required must be a JSON array.")?;
+    let mut rules = match policy.remove("approval_required") {
+        Some(Value::Array(rules)) => rules,
+        Some(_) => {
+            return Err("approval_policy.approval_required must be a JSON array.".to_string());
+        }
+        None => Vec::new(),
+    };
+    let count = rules.len();
     if required {
         for tool in tools {
             if !rules.iter().any(|rule| rule_tool(rule) == Some(tool)) {
@@ -360,6 +368,10 @@ pub(crate) fn set_requires_approval(
     } else {
         rules.retain(|rule| !tools.iter().any(|tool| rule_tool(rule) == Some(tool)));
     }
+    if rules.len() == count {
+        return Ok(policy_json.to_string());
+    }
+    policy.insert("approval_required".to_string(), Value::Array(rules));
     Ok(pretty_json(&Value::Object(policy)))
 }
 
@@ -675,6 +687,7 @@ pub(crate) fn AgentBuilderView(props: &AgentBuilderProps) -> Html {
     let teams = use_state(Vec::<TeamInfo>::new);
     let selected_team_id = use_state(String::new);
     let mcp_servers = use_state(Vec::<McpServerInfo>::new);
+    let mcp_servers_team_id = use_state(String::new);
 
     // Preview sandbox state
     let preview_session_id = use_state(String::new);
@@ -782,18 +795,22 @@ pub(crate) fn AgentBuilderView(props: &AgentBuilderProps) -> Html {
     {
         let team_id = (*selected_team_id).clone();
         let mcp_servers = mcp_servers.clone();
+        let mcp_servers_team_id = mcp_servers_team_id.clone();
         let read_error = read_error.clone();
         use_effect_with(team_id, move |team_id| {
             let active = std::rc::Rc::new(std::cell::Cell::new(true));
             mcp_servers.set(Vec::new());
+            mcp_servers_team_id.set(String::new());
             if !team_id.is_empty() {
                 let path = TEAM_MCP_SERVERS_ROUTE.replace("{id}", team_id);
+                let team_id = team_id.clone();
                 let active_task = active.clone();
                 spawn_local(async move {
                     match api_get::<Vec<McpServerInfo>>(&path).await {
                         Ok(list) if active_task.get() => {
                             read_error.set(String::new());
                             mcp_servers.set(list);
+                            mcp_servers_team_id.set(team_id);
                         }
                         Err(error) if active_task.get() => {
                             mcp_servers.set(Vec::new());
@@ -1346,9 +1363,13 @@ pub(crate) fn AgentBuilderView(props: &AgentBuilderProps) -> Html {
         .collect();
 
     let bound_mcp_ids = parse_tool_allowlist_csv(&draft.mcp_server_ids_csv);
-    let bound_servers_loaded = bound_mcp_ids
-        .iter()
-        .all(|id| mcp_servers.iter().any(|server| server.id == *id));
+    let usable_servers_loaded = if bound_mcp_ids.is_empty() {
+        draft.team_id.is_empty() || *mcp_servers_team_id == draft.team_id
+    } else {
+        bound_mcp_ids
+            .iter()
+            .all(|id| mcp_servers.iter().any(|server| server.id == *id))
+    };
     // The policy JSON is the only state. A switch shows and edits the rules in it.
     let approval_switch = |label: &'static str, tools: Vec<String>, enabled: bool| {
         let checked = enabled && requires_approval(&draft.approval_policy_json, &tools);
@@ -1947,14 +1968,14 @@ pub(crate) fn AgentBuilderView(props: &AgentBuilderProps) -> Html {
                             { approval_switch(
                                 lang.text("Require approval for external writes", "外部写操作必须人工审批"),
                                 external_write_tools(&draft, &mcp_servers),
-                                bound_servers_loaded,
+                                usable_servers_loaded,
                             ) }
                         </div>
-                        if !bound_servers_loaded {
+                        if !usable_servers_loaded {
                             <small class="mono-meta">
                                 { lang.text(
-                                    "Approval for external writes is unknown here. Select the organization and team of the bound MCP servers.",
-                                    "此处无法判断外部写操作是否需要审批。请选择已绑定 MCP 服务器所属的组织和团队。",
+                                    "Approval for external writes is unknown here. Select the organization and team of the MCP servers that this agent can use.",
+                                    "此处无法判断外部写操作是否需要审批。请选择该智能体可用的 MCP 服务器所属的组织和团队。",
                                 ) }
                             </small>
                         }
