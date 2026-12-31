@@ -82,12 +82,17 @@ pub(crate) async fn refuse_unused_settings(
             _ => unused.push(("mcp_server_ids".to_string(), server_id.to_string())),
         }
     }
-    // Without this list the agent can use every MCP server of its team.
-    if definition.mcp_server_ids.is_empty()
-        && let Some(team_id) = definition.team_id
-    {
-        for server in state.list_mcp_servers(team_id).await? {
-            known_tools.extend(server.tool_allowlist);
+    // Without this list the agent can use every MCP server of its team, or the static gateway if
+    // it has no team. The gateway has no tool list, so any name in a rule can be a tool.
+    let mut rules_can_name_any_tool = false;
+    if definition.mcp_server_ids.is_empty() {
+        match definition.team_id {
+            Some(team_id) => {
+                for server in state.list_mcp_servers(team_id).await? {
+                    known_tools.extend(server.tool_allowlist);
+                }
+            }
+            None => rules_can_name_any_tool = state.mcp_gateway_config.is_some(),
         }
     }
 
@@ -115,8 +120,9 @@ pub(crate) async fn refuse_unused_settings(
     for key in TOOL_RULE_KEYS {
         if let Some(rules) = definition.policy.get(key) {
             let field = format!("{}.{key}", definition.policy_field);
+            let is_known = |tool: &str| rules_can_name_any_tool || known_tools.contains(tool);
             unused.extend(
-                unknown_tool_rules(key, rules, &known_tools).map(|entry| (field.clone(), entry)),
+                unknown_tool_rules(key, rules, is_known).map(|entry| (field.clone(), entry)),
             );
         }
     }
@@ -166,7 +172,7 @@ fn unused_keys(
 fn unknown_tool_rules(
     key: &str,
     rules: &Value,
-    known_tools: &BTreeSet<String>,
+    is_known: impl Fn(&str) -> bool,
 ) -> impl Iterator<Item = String> {
     let items = match rules.as_array() {
         Some(items) => items.clone(),
@@ -181,7 +187,7 @@ fn unknown_tool_rules(
                     .flatten()
             });
             match tool {
-                Some(tool) if known_tools.contains(tool) => None,
+                Some(tool) if is_known(tool) => None,
                 Some(tool) => Some(tool.to_string()),
                 None => Some(rule.to_string()),
             }
