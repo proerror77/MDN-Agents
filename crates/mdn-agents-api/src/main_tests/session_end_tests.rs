@@ -96,6 +96,12 @@ async fn check_interruption(pg: bool) {
     let running = enqueue(&state, &app, id).await;
     let queue = &state.execution_queue;
     let running = queue.start(running.id, "worker").await.unwrap();
+    let running = queue
+        .begin_executing_started(running.id, "worker", running.claim_generation)
+        .await
+        .unwrap();
+    let claimed = enqueue(&state, &app, id).await;
+    let claimed = queue.start(claimed.id, "other-worker").await.unwrap();
     let queued = enqueue(&state, &app, id).await;
     let waiting = pending(&state, &app, id).await;
     let _: Value = request_json(app, interrupt(id)).await;
@@ -141,8 +147,12 @@ async fn check_interruption(pg: bool) {
         );
     }
     assert_eq!(
-        queue.get(running.id).await.unwrap().status,
+        queue.get(claimed.id).await.unwrap().status,
         ExecutionJobStatus::Running
+    );
+    assert_eq!(
+        queue.get(running.id).await.unwrap().status,
+        ExecutionJobStatus::Executing
     );
     // The worker that already owns the claim can still record its result.
     state
@@ -410,6 +420,11 @@ async fn running_worker_keeps_its_lease_until_the_result_is_recorded() {
         ),
     )
     .await;
+    let job = state
+        .execution_queue
+        .begin_executing_started(job.id, "worker", job.claim_generation)
+        .await
+        .unwrap();
     let _: Value = request_json(app, interrupt(id)).await;
     let lease_status = || async {
         state
