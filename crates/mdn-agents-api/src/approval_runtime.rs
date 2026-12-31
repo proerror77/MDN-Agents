@@ -1937,7 +1937,7 @@ pub(crate) async fn enforce_delegated_approver(
             group.name
         )));
     }
-    if approval.risk_level == "high" {
+    if is_high_risk(&approval.risk_level) {
         return Err(AppError::forbidden(
             "high-risk approvals require an explicit approver subject or approval group",
         ));

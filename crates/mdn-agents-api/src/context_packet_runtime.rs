@@ -1689,7 +1689,7 @@ pub(crate) async fn evaluate_semantic_context_gate(
     risk_level: &str,
     decision: &str,
 ) -> Result<Option<Value>, AppError> {
-    if risk_level != "high" || decision == "denied" {
+    if !is_high_risk(risk_level) || decision == "denied" {
         return Ok(None);
     }
 
@@ -3829,23 +3829,29 @@ pub(crate) async fn execute_tool_invocation_with_id(
             fail_closed_write_classification,
         )
     });
-    let semantic_gate_risk_level = if oag_policy.mode == crate::policy::OagMode::Strict
+    let is_strict_oag_write = oag_policy.mode == crate::policy::OagMode::Strict
         && oag_lane == crate::policy::ExecutionLane::Oag
-        && is_mutating_oag_mcp
-    {
-        "high"
+        && is_mutating_oag_mcp;
+    // The approval of a commit_write call covers its exact content. Only strict OAG also needs
+    // the gate.
+    let mut semantic_context_gate = if commit_binding.is_some() && !is_strict_oag_write {
+        None
     } else {
-        policy_decision.risk_level.as_str()
+        let risk_level = if is_strict_oag_write {
+            "high"
+        } else {
+            policy_decision.risk_level.as_str()
+        };
+        evaluate_semantic_context_gate(
+            state,
+            &agent,
+            task_grant.as_ref(),
+            &input,
+            risk_level,
+            policy_decision.decision,
+        )
+        .await?
     };
-    let mut semantic_context_gate = evaluate_semantic_context_gate(
-        state,
-        &agent,
-        task_grant.as_ref(),
-        &input,
-        semantic_gate_risk_level,
-        policy_decision.decision,
-    )
-    .await?;
     let pre_action_dependency_gate = if policy_decision.decision != "denied" {
         evaluate_pre_action_dependency_gate_for_tool(
             state,

@@ -703,6 +703,11 @@ pub(crate) fn ensure_read_only_sql(sql: &str) -> Result<(), AppError> {
     ensure_read_only_sql_with_policy(sql, &PolicyConfig::default().sql_policy)
 }
 
+/// `critical` needs at least the controls of `high`.
+pub(crate) fn is_high_risk(risk_level: &str) -> bool {
+    matches!(risk_level, "high" | "critical")
+}
+
 fn tool_risk_level(name: &str) -> &'static str {
     match name {
         "file.read"
