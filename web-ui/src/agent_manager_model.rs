@@ -134,7 +134,12 @@ pub(crate) fn build_session_message_body(message: &str) -> Result<Value, String>
     Ok(json!({ "message": trimmed }))
 }
 
-pub(crate) fn end_session_action(status: &str, at_seq: Option<i64>, reason: &str) -> Option<Value> {
+pub(crate) fn end_session_action(
+    status: &str,
+    at_seq: Option<i64>,
+    reason: &str,
+    _runs: &[&WorkflowRun],
+) -> Option<Value> {
     if at_seq.is_some() || matches!(status, "terminated" | "failed") {
         return None;
     }
@@ -294,17 +299,17 @@ mod tests {
     #[test]
     fn end_session_action_only_interrupts_a_live_nonterminal_session() {
         for status in ["failed", "terminated"] {
-            assert_eq!(end_session_action(status, None, ""), None);
+            assert_eq!(end_session_action(status, None, "", &[]), None);
         }
         for status in ["idle", "running", "requires_action", "rescheduling"] {
-            assert_eq!(end_session_action(status, Some(7), ""), None);
+            assert_eq!(end_session_action(status, Some(7), "", &[]), None);
             assert_eq!(
-                end_session_action(status, None, "   "),
+                end_session_action(status, None, "   ", &[]),
                 Some(json!({"events":[{"type":"user.interrupt","payload":{}}]}))
             );
         }
         assert_eq!(
-            end_session_action("requires_action", None, "  done  "),
+            end_session_action("requires_action", None, "  done  ", &[]),
             Some(json!({"events":[{"type":"user.interrupt","payload":{"reason":"done"}}]}))
         );
     }
@@ -375,6 +380,19 @@ mod tests {
                 ..Default::default()
             },
         ];
-        assert_eq!(cancelable_workflow_runs(&runs, "s-1").len(), 1);
+        let active = cancelable_workflow_runs(&runs, "s-1");
+        assert_eq!(active.len(), 1);
+        assert!(end_session_action("requires_action", None, "", &active).is_none());
+        let ordinary = cancelable_workflow_runs(&runs, "s-2");
+        assert!(end_session_action("requires_action", None, "", &ordinary).is_some());
+        assert!(
+            end_session_action(
+                "idle",
+                None,
+                "",
+                &cancelable_workflow_runs(&runs[1..], "s-1")
+            )
+            .is_some()
+        );
     }
 }

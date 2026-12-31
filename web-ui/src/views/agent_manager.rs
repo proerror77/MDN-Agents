@@ -563,7 +563,6 @@ fn SessionReplayAndControls(props: &ReplayAndControlsProps) -> Html {
     let show_event_form = use_state(|| false);
     let confirm_end = use_state(|| false);
     let end_reason = use_state(String::new);
-    let end_action = end_session_action(&session.status, *at_seq, &end_reason);
 
     let events = use_read::<Vec<SessionEventInfo>>(
         Some(SESSION_EVENTS_ROUTE.replace("{id}", id)),
@@ -578,6 +577,7 @@ fn SessionReplayAndControls(props: &ReplayAndControlsProps) -> Html {
     let pending_approvals = session_pending_approvals(&props.data.approvals.data, id);
     let active_jobs = cancelable_execution_jobs(&props.data.execution_jobs.data, id);
     let active_workflows = cancelable_workflow_runs(&props.data.workflow_runs.data, id);
+    let end_action = end_session_action(&session.status, *at_seq, &end_reason, &active_workflows);
 
     let pick_seq = {
         let at_seq = at_seq.clone();
