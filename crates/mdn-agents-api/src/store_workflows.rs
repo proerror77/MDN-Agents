@@ -990,11 +990,13 @@ impl AppState {
                 let updated_run = run.clone();
                 for step in store.workflow_step_runs.values_mut() {
                     if step.workflow_run_id == id
-                        && (matches!(step.status.as_str(), "queued" | "scheduled")
-                            || (matches!(step.status.as_str(), "running" | "waiting_approval")
-                                && step
-                                    .lease_expires_at
-                                    .is_none_or(|expires_at| expires_at <= now)))
+                        && (matches!(
+                            step.status.as_str(),
+                            "queued" | "scheduled" | "requires_action"
+                        ) || (matches!(step.status.as_str(), "running" | "waiting_approval")
+                            && step
+                                .lease_expires_at
+                                .is_none_or(|expires_at| expires_at <= now)))
                     {
                         step.status = "cancelled".to_string();
                         step.claimed_by_worker = None;
@@ -1082,7 +1084,7 @@ impl AppState {
                          updated_at = $3
                      WHERE tenant_id = $1
                        AND workflow_run_id = $2
-                       AND (status IN ('queued', 'scheduled')
+                       AND (status IN ('queued', 'scheduled', 'requires_action')
                          OR (status IN ('running', 'waiting_approval') AND (lease_expires_at IS NULL OR lease_expires_at <= $3)))",
                 )
                 .bind(tenant_id)

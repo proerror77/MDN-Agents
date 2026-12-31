@@ -432,6 +432,28 @@ impl AppState {
         }
     }
 
+    // Existing installations can have terminal events with random IDs.
+    // Read just the last event for this actor and kind, never the transcript.
+    pub(crate) async fn latest_session_event(
+        &self,
+        session_id: Uuid,
+        actor_id: Option<Uuid>,
+        kind: &str,
+    ) -> Result<Option<SessionEvent>, AppError> {
+        match &self.store {
+            StoreBackend::Memory(inner) => Ok(inner.read().await.events.get(&session_id)
+                .and_then(|events| events.iter().rev().find(|event| event.event_type==kind && event.actor_id==actor_id)).cloned()),
+            StoreBackend::Postgres(pool) => sqlx::query(
+                "SELECT id, session_id, seq, parent_event_id, actor_type, actor_id, event_type, payload, created_at
+                 FROM session_events
+                 WHERE tenant_id = $1 AND session_id = $2 AND event_type = $3
+                   AND actor_id IS NOT DISTINCT FROM $4
+                 ORDER BY seq DESC LIMIT 1",
+            ).bind(self.current_tenant_id()).bind(session_id).bind(kind).bind(actor_id)
+             .fetch_optional(pool).await?.map(event_from_row).transpose(),
+        }
+    }
+
     pub(crate) async fn has_session_event(
         &self,
         session_id: Uuid,

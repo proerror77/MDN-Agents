@@ -168,7 +168,7 @@ impl AppState {
                     "session is terminal and cannot run session loop work",
                 ));
             }
-            Ok(!current.is_terminal() || *current == session_status)
+            Ok(!current.is_terminal())
         };
         match &self.store {
             StoreBackend::Memory(inner) => {

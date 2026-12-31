@@ -1539,6 +1539,14 @@ async fn finish_finalizing_execution_job(
 ) -> Result<ExecutionJob, AppError> {
     let details = job.finalization_details.clone();
     let failed = job.last_error.is_some();
+    // An early stop can precede the worker's assignment lookup. Settle any
+    // assignment for this attempt before releasing its deferred lease.
+    let deferred = if failed && assignment.is_none() {
+        remote_computer_assignment_for_job(state, job).await?
+    } else {
+        None
+    };
+    let assignment = assignment.or(deferred.as_ref());
     let committed_known_failure = details["stage"] == "tool_known_failure"
         && reconcile_durable_tool_outcome(state, job).await? == DurableToolOutcome::Failure;
     // The memory queue prepares a failure only after the terminal decision.
