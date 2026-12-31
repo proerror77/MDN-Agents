@@ -107,6 +107,15 @@ async fn modify_approval(
     let updated = state
         .modify_approval(id, input.args.clone(), input.comment.clone())
         .await?;
+    finish_modified_approval(&state, updated, input).await
+}
+
+pub(crate) async fn finish_modified_approval(
+    state: &AppState,
+    updated: Approval,
+    input: ModifyApproval,
+) -> Result<Json<Approval>, AppError> {
+    let id = updated.id;
     state
         .append_event(
             "user",

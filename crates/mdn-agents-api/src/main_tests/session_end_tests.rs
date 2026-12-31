@@ -1373,3 +1373,73 @@ async fn session_end_live_retry_recovery() {
 async fn postgres_session_end_live_retry_recovery() {
     check_stopped_worker(true, StopPoint::LiveRecovery).await;
 }
+
+async fn check_modified_end(pg: bool) {
+    let (state, app, agent) = fixture(pg).await;
+    let id = session(&app, &agent).await;
+    let approval = pending(&state, &app, id).await;
+    let input = ModifyApproval {
+        args: json!({"path":"test.txt","content":"edited"}),
+        comment: Some("new content".into()),
+    };
+    let updated = state
+        .modify_approval(approval.id, input.args.clone(), input.comment.clone())
+        .await
+        .unwrap();
+    commit_end(&state, id).await;
+    let error = crate::handlers::approvals::finish_modified_approval(&state, updated, input)
+        .await
+        .unwrap_err();
+    assert_eq!(error.status, StatusCode::CONFLICT);
+    assert_eq!(
+        state.get_approval(approval.id).await.unwrap().status,
+        "rejected"
+    );
+    assert_eq!(
+        state
+            .get_tool_call(approval.tool_call_id.unwrap())
+            .await
+            .unwrap()
+            .status,
+        "denied"
+    );
+    assert!(
+        state
+            .execution_queue
+            .list_for_session(id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        state
+            .list_events(id)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|e| e.event_type == "approval.modified" && e.actor_id == Some(approval.id))
+            .count(),
+        1
+    );
+    assert_eq!(
+        state
+            .list_audit_logs(Some(id))
+            .await
+            .unwrap()
+            .iter()
+            .filter(|a| a.action == "approval.modified" && a.resource_id == Some(approval.id))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn session_end_after_modification() {
+    check_modified_end(false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_session_end_after_modification() {
+    check_modified_end(true).await;
+}
