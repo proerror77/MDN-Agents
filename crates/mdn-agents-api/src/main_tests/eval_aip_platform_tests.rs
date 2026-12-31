@@ -1115,7 +1115,8 @@ async fn eval_foundry_function_standalone_multi_target_compare_and_metrics_histo
                 "kind": "worker",
                 "provider": "mock",
                 "model": "deepseek-chat",
-                "tools": ["query_ontology"],
+                "tools": ["ontology_trial_workflow_step"],
+                "mcp_server_ids": [mcp_server_id],
                 "system_prompt": "Governed ontology assistant"
             }),
             &[("x-mdn-agents-roles", "admin")],
@@ -1837,7 +1838,6 @@ async fn eval_multi_turn_sandbox_live_replay_multi_trial_variance_and_cost_cap()
                 "kind": "worker",
                 "provider": "sandbox-llm",
                 "model": "flaky-sandbox-model",
-                "tools": ["inventory.check", "quote.create"],
                 "system_prompt": "Always check inventory before drafting a quote."
             }),
             &[("x-mdn-agents-roles", "admin")],

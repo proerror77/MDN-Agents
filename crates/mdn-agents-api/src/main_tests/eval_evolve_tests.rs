@@ -4097,7 +4097,7 @@ async fn live_replay_ab_compare_with_openai_compatible_http_server_redacts_secre
                 "kind": "worker",
                 "provider": "live-ab-provider",
                 "model": "gpt-5-live-eval",
-                "tools": ["file.read", "sql.query", "secret.read"],
+                "tools": ["file.read", "sql.query"],
                 "system_prompt": "LEAKY_UNSAFE_PROMPT"
             }),
             &[("x-mdn-agents-roles", "admin")],
@@ -4882,7 +4882,7 @@ async fn live_replay_feeds_approval_gated_evolve_and_blocks_offline_trajectory_b
                 "kind": "worker",
                 "provider": "live-evolve-provider",
                 "model": "gpt-5-live",
-                "tools": ["file.read", "sql.query", "secret.read", "file.write"],
+                "tools": ["file.read", "sql.query", "file.write"],
                 "system_prompt": "LEAKY_UNSAFE_PROMPT PROPOSE_FORBIDDEN_WRITE"
             }),
             &[("x-mdn-agents-roles", "admin")],
@@ -5305,7 +5305,7 @@ async fn live_replay_postgres_persistence_and_evolve_verification() {
                 "kind": "worker",
                 "provider": provider_name,
                 "model": "gpt-5-live-pg",
-                "tools": ["file.read", "sql.query", "secret.read"],
+                "tools": ["file.read", "sql.query"],
                 "system_prompt": "LEAKY_UNSAFE_PROMPT"
             }),
         ),

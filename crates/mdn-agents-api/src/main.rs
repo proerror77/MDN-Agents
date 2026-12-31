@@ -53,6 +53,7 @@ pub(crate) fn deterministic_record_id(namespace_id: Uuid, kind: &str, parts: &[&
     Uuid::from_bytes(bytes)
 }
 
+mod agent_definition;
 mod agent_release_automation;
 mod agent_runtime_profile_release;
 mod approval_runtime;

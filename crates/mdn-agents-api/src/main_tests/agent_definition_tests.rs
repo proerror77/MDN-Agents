@@ -227,33 +227,61 @@ async fn policy_rules_that_the_server_cannot_read_are_refused() {
     );
 }
 
+/// An agent without `mcp_server_ids` can use every MCP server of its team.
 #[tokio::test]
-async fn a_definition_may_name_tools_that_a_bound_mcp_server_allows() {
+async fn a_definition_may_name_tools_of_the_mcp_servers_that_the_agent_can_use() {
     let app = build_router(test_state_with_worker(Arc::new(InlineExecutionWorker)));
-    let (team_id, server_id) =
+    let (team_id, crm) =
         team_mcp_server(&app, json!(["query_ontology", "apply_ontology_action"])).await;
-    let definition = |servers: Value| {
+    let erp: McpServerRecord = request_json(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/teams/{team_id}/mcp-servers"),
+            json!({
+                "name": "foundry-erp",
+                "transport": "streamable_http",
+                "tool_allowlist": ["query_ontology"],
+                "config": {
+                    "endpoint": "https://foundry.example/mcp/agent-core",
+                    "pinned_ontology": "ERP"
+                }
+            }),
+            ADMIN,
+        ),
+    )
+    .await;
+    let definition = |team: Value, servers: Value| {
         json!({
             "name": "CRM reader",
-            "team_id": team_id,
+            "team_id": team,
             "provider": "mock",
             "model": "mock-1",
             "tools": ["mcp.call", "query_ontology"],
-            "tool_policy": {"approval_required": ["apply_ontology_action"]},
+            "tool_policy": {"blocked_tools": ["apply_ontology_action"]},
             "mcp_server_ids": servers
         })
     };
 
-    let (status, body) = create_agent(&app, definition(json!([server_id]))).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    for servers in [json!([crm]), json!([])] {
+        let (status, body) = create_agent(&app, definition(json!(team_id), servers)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
 
-    let (status, body) = create_agent(&app, definition(json!([]))).await;
+    let (status, body) = create_agent(&app, definition(json!(team_id), json!([erp.id]))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(
+        unused(&body),
+        entries(&[("tool_policy.blocked_tools", "apply_ontology_action")])
+    );
+
+    let (status, body) = create_agent(&app, definition(Value::Null, json!([]))).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert_eq!(
         unused(&body),
         entries(&[
             ("tools", "query_ontology"),
-            ("tool_policy.approval_required", "apply_ontology_action"),
+            ("tool_policy.blocked_tools", "apply_ontology_action"),
         ])
     );
 }
