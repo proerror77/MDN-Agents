@@ -169,6 +169,24 @@ describe("defineAgent", () => {
 });
 
 describe("AgentTestHarness", () => {
+  it("uses the MCP tool approval when both it and mcp.call have a rule", async () => {
+    const agent = dealDesk({
+      approvalPolicy: { approvalRequired: ["mcp.call", { tool: "apply_ontology_action", risk: "high" }] },
+    });
+    const harness = new AgentTestHarness(agent, [foundry]);
+    const write = { server: "crm", tool: "apply_ontology_action" };
+    const read = { server: "crm", tool: "query_ontology" };
+    assert.equal((await harness.invokeTool("mcp.call", write)).status, "approval_required");
+    harness.grantApprovalFor(write.tool);
+    assert.equal((await harness.invokeTool("mcp.call", write)).status, "completed");
+    assert.equal((await harness.invokeTool("mcp.call", read)).status, "approval_required");
+
+    const outer = new AgentTestHarness(agent, [foundry]);
+    outer.grantApprovalFor("mcp.call");
+    assert.equal((await outer.invokeTool("mcp.call", write)).status, "approval_required");
+    assert.equal((await outer.invokeTool("mcp.call", read)).status, "completed");
+  });
+
   it("runs stand-ins under the approval policy of the agent", async () => {
     const harness = new AgentTestHarness(dealDesk(), [foundry]);
 

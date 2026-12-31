@@ -184,6 +184,23 @@ class AgentTestHarnessTestCase(unittest.TestCase):
             ["completed", "approval_required", "completed", "denied"],
         )
 
+    def test_uses_the_mcp_tool_approval_when_both_it_and_mcp_call_have_a_rule(self) -> None:
+        agent = deal_desk(approval_policy={
+            "approval_required": ["mcp.call", {"tool": "apply_ontology_action", "risk": "high"}]
+        })
+        harness = AgentTestHarness(agent, [FOUNDRY])
+        write = {"server": "crm", "tool": "apply_ontology_action"}
+        read = {"server": "crm", "tool": "query_ontology"}
+        self.assertEqual(harness.invoke_tool("mcp.call", write)["status"], "approval_required")
+        harness.grant_approval_for(write["tool"])
+        self.assertEqual(harness.invoke_tool("mcp.call", write)["status"], "completed")
+        self.assertEqual(harness.invoke_tool("mcp.call", read)["status"], "approval_required")
+
+        outer = AgentTestHarness(agent, [FOUNDRY])
+        outer.grant_approval_for("mcp.call")
+        self.assertEqual(outer.invoke_tool("mcp.call", write)["status"], "approval_required")
+        self.assertEqual(outer.invoke_tool("mcp.call", read)["status"], "completed")
+
     def test_refuses_unlisted_tools_and_calls_without_a_stand_in(self) -> None:
         harness = AgentTestHarness(deal_desk(), [FOUNDRY])
         with self.assertRaises(MdnBridgePolicyError):
