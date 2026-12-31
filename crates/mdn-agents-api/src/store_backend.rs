@@ -48,6 +48,8 @@ pub(crate) struct MemoryStore {
         HashMap<Uuid, ApprovalNotificationChannelPolicy>,
     pub(crate) artifacts: HashMap<Uuid, Artifact>,
     pub(crate) tool_calls: HashMap<Uuid, ToolCall>,
+    #[cfg(test)]
+    pub(crate) interrupt_error_projection: Option<Uuid>,
     pub(crate) audit_logs: HashMap<Uuid, AuditLog>,
     pub(crate) cost_alert_routes: HashMap<Uuid, CostAlertRoute>,
     pub(crate) organizations: HashMap<Uuid, Organization>,

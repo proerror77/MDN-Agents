@@ -751,7 +751,12 @@ async fn a_denial_or_missing_permission_finishes_an_approved_call_without_dispat
             .await;
         assert_eq!(session.foundry.calls("query_ontology"), 0);
         assert_eq!(call.status, "failed", "{call:?}");
-        let details = &call.error.as_ref().unwrap()["details"];
+        let events = session.state.list_events(session.id).await.unwrap();
+        let failure = events
+            .iter()
+            .find(|event| event.event_type == "execution.failed")
+            .unwrap();
+        let details = &failure.payload["mcp_binding"];
         assert_eq!(details["pinned_ontology"], "Staff");
         assert_eq!(details.get("pinned_organization_id"), Some(&Value::Null));
         let jobs = session
@@ -1359,12 +1364,24 @@ async fn ordinary_failures_record_null_pins_and_keep_their_text() {
     for key in ["pinned_ontology", "pinned_organization_id"] {
         assert_eq!(details.get(key), Some(&Value::Null));
     }
-    // Older failures did not record a binding. The current config cannot establish it.
-    session
-        .state
-        .update_tool_call_status(call.id, "failed", None, Some(json!({"error":SALARY})))
-        .await
-        .unwrap();
+    // A legacy event has no binding. The shared tool row cannot supply one.
+    let StoreBackend::Memory(store) = &session.state.store else {
+        unreachable!()
+    };
+    {
+        let mut store = store.write().await;
+        let error = store
+            .events
+            .get_mut(&session.id)
+            .unwrap()
+            .iter_mut()
+            .find(|e| e.event_type == "tool.error")
+            .unwrap();
+        error.payload["content"]
+            .as_object_mut()
+            .unwrap()
+            .remove("details");
+    }
     for output in session.failed_call_outputs(&call).await {
         assert!(!output.contains(SALARY));
     }
@@ -1396,78 +1413,153 @@ async fn stored_data_without_a_label_needs_no_clearance_request() {
     assert_eq!(session.foundry.calls("ontology_check_model_clearance"), 0);
 }
 
-#[tokio::test]
-async fn only_the_last_failed_attempt_can_use_the_stored_error_label() {
-    let _env = env_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let _hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
-    let _backoff = EnvVarGuard::set("MDN_AGENTS_EXECUTION_JOB_RETRY_BACKOFF_BASE_MS", "0");
-    let session = StaffSession::start(Setup {
-        model_clearance: "off",
-        approval_required: &["query_ontology"],
-        ..Setup::default()
-    })
+/// Leave the first error on the shared tool row. The last attempt runs through
+/// the worker, including the real MCP request and its durable outcome writers.
+async fn approved_retry_with_stale_row() -> (StaffSession, ToolCall, Uuid) {
+    let session = StaffSession::with_state(
+        Setup {
+            model_clearance: "off",
+            approval_required: &["query_ontology"],
+            ..Setup::default()
+        },
+        test_state_with_worker(Arc::new(QueueBackedExecutionWorker)),
+    )
     .await;
-    let (_, body) = session
-        .call("query_ontology", read(label("INTERNAL", &[])))
+    let call = session
+        .approve("query_ontology", failing_read(label("RESTRICTED", &[])))
         .await;
-    let state = &session.state;
-    let approval_id = Uuid::parse_str(body["approval_id"].as_str().unwrap()).unwrap();
-    let tool_call_id = state
-        .get_approval(approval_id)
-        .await
-        .unwrap()
-        .tool_call_id
-        .unwrap();
-    let queue = &state.execution_queue;
-    let job = queue
-        .enqueue(ExecutionJobRequest {
-            session_id: session.id,
-            environment_id: None,
-            approval_id,
-            tool_call_id,
-            tool_name: "mcp.call".into(),
-            max_attempts: Some(2),
-        })
+    let queue = &session.state.execution_queue;
+    let id = queue.list_for_session(session.id).await.unwrap()[0].id;
+    queue.start(id, "first-worker").await.unwrap();
+    let stale = json!({"error":"earlier error","details":{
+        "pinned_ontology":"Staff","pinned_organization_id":null,
+        "classification":label("INTERNAL",&[])
+    }});
+    session
+        .state
+        .update_tool_call_status(call.id, "failed", None, Some(stale))
         .await
         .unwrap();
+    let retry = queue.retry_or_fail(id, "earlier error").await.unwrap();
+    assert_eq!(retry.status, ExecutionJobStatus::Queued);
+    (session, call, id)
+}
 
-    // Each attempt leaves an event. The tool row holds only the last failure.
-    for (sensitivity, text) in [
-        ("RESTRICTED", "first-private-error"),
-        ("INTERNAL", "last-visible-error"),
-    ] {
-        let attempt = queue.start(job.id, "worker").await.unwrap();
-        state.update_tool_call_status(tool_call_id, "failed", None, Some(json!({
-            "message":text, "details":{"pinned_ontology":"Staff","pinned_organization_id":null,
-            "classification":label(sensitivity,&[])}
-        }))).await.unwrap();
-        state.append_event("worker",Some(job.id),session.id,"execution.failed",json!({
-            "execution_job_id":job.id,"tool_call_id":tool_call_id,"approval_id":approval_id,
-            "tool":"mcp.call","status":"failed","last_error":text,
-            "attempt_count":attempt.attempt_count,"claim_generation":attempt.claim_generation,
-        })).await.unwrap();
-        queue.retry_or_fail(job.id, text).await.unwrap();
-    }
+async fn check_stale_row_replay(session: &StaffSession, call: &ToolCall) {
+    let row = session.state.get_tool_call(call.id).await.unwrap();
     assert_eq!(
-        queue.get(job.id).await.unwrap().status,
-        ExecutionJobStatus::Failed
+        row.error.unwrap()["details"]["classification"],
+        label("INTERNAL", &[])
     );
     session.enable_strict().await;
-    let prompt = session.resume_prompt().await;
-    assert!(!prompt.contains("first-private-error"));
-    assert!(prompt.contains("withheld"));
-    assert!(prompt.contains("last-visible-error"));
-    assert_eq!(session.foundry.calls("ontology_check_model_clearance"), 1);
-    let history = json!(state.list_events(session.id).await.unwrap()).to_string();
-    assert!(history.contains("first-private-error"));
-    assert!(history.contains("last-visible-error"));
+    *session.foundry.clearance_answer.lock().unwrap() =
+        Some(grant("mock-1", label("INTERNAL", &[])));
+    let outputs = session.failed_call_outputs(call).await;
+    assert_eq!(
+        outputs.each_ref().map(|s| s.contains(SALARY)),
+        [false, false]
+    );
+    assert!(outputs.iter().all(|s| s.contains("withheld")));
 }
 
 #[tokio::test]
-#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
-async fn postgres_an_approved_failure_keeps_its_binding_after_a_pin_change() {
+async fn a_failure_before_dispatch_cannot_use_the_previous_attempts_label() {
     let _env = env_lock().lock().unwrap_or_else(|e| e.into_inner());
     let _hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
+    let _limit = EnvVarGuard::set("MDN_AGENTS_EXECUTION_JOB_MAX_ATTEMPTS", "2");
+    let _backoff = EnvVarGuard::set("MDN_AGENTS_EXECUTION_JOB_RETRY_BACKOFF_BASE_MS", "0");
+    let (session, call, id) = approved_retry_with_stale_row().await;
+    session
+        .foundry
+        .fail_initialize
+        .store(true, Ordering::SeqCst);
+    let _ = Box::pin(crate::execution::run_execution_job(
+        &session.state,
+        id,
+        "last-worker",
+    ))
+    .await;
+    let job = session.state.execution_queue.get(id).await.unwrap();
+    assert_eq!(job.status, ExecutionJobStatus::Failed);
+    assert_eq!(job.attempt_count, 2);
+    assert!(job.last_error.as_deref().unwrap().contains(SALARY));
+    assert_eq!(session.foundry.calls("query_ontology"), 0);
+    let events = session.state.list_events(session.id).await.unwrap();
+    assert!(!events.iter().any(|e| e.event_type == "tool.error"));
+    let failure = events
+        .iter()
+        .find(|e| execution_failure_event_matches_job(e, &job))
+        .unwrap();
+    assert_eq!(failure.payload["mcp_binding"]["pinned_ontology"], "Staff");
+    assert!(failure.payload["mcp_binding"]["classification"].is_null());
+    check_stale_row_replay(&session, &call).await;
+    assert_eq!(session.foundry.calls("ontology_check_model_clearance"), 0);
+}
+
+#[tokio::test]
+async fn recovery_uses_the_label_from_the_error_event_when_the_row_write_stopped() {
+    let _env = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
+    let _limit = EnvVarGuard::set("MDN_AGENTS_EXECUTION_JOB_MAX_ATTEMPTS", "2");
+    let _backoff = EnvVarGuard::set("MDN_AGENTS_EXECUTION_JOB_RETRY_BACKOFF_BASE_MS", "0");
+    let (session, call, id) = approved_retry_with_stale_row().await;
+    let state = &session.state;
+    let StoreBackend::Memory(store) = &state.store else {
+        unreachable!()
+    };
+    store.write().await.interrupt_error_projection = Some(call.id);
+    let err = Box::pin(crate::execution::run_execution_job(
+        state,
+        id,
+        "last-worker",
+    ))
+    .await
+    .unwrap_err();
+    assert!(
+        err.message.contains("interrupted error projection"),
+        "{err:?}"
+    );
+    let job = state.execution_queue.get(id).await.unwrap();
+    assert_eq!(job.status, ExecutionJobStatus::Executing);
+    assert_eq!(job.attempt_count, 2);
+    let events = state.list_events(session.id).await.unwrap();
+    let error = events
+        .iter()
+        .find(|e| e.event_type == "tool.error")
+        .unwrap();
+    assert_eq!(
+        error.payload["content"]["details"]["classification"],
+        label("RESTRICTED", &[])
+    );
+    state
+        .execution_queue
+        .renew_started(id, "last-worker", job.claim_generation, 1)
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let recovered = Box::pin(
+        crate::execution::recover_expired_execution_with_durable_outcome(
+            state,
+            &job,
+            "recovery-worker",
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(recovered.status, ExecutionJobStatus::Failed);
+    assert!(recovered.claim_generation > job.claim_generation);
+    assert!(recovered.last_error.as_deref().unwrap().contains(SALARY));
+    check_stale_row_replay(&session, &call).await;
+    *session.foundry.clearance_answer.lock().unwrap() =
+        Some(grant("mock-1", label("RESTRICTED", &[])));
+    for output in session.failed_call_outputs(&call).await {
+        assert!(output.contains(SALARY));
+    }
+    assert_eq!(session.foundry.calls("query_ontology"), 1);
+    assert_eq!(session.foundry.calls("ontology_check_model_clearance"), 4);
+}
+
+async fn postgres_staff_session(pinned_ontology: Option<&'static str>) -> StaffSession {
     let mut state = workflow_store_postgres_tests::postgres_workflow_store_state().await;
     let StoreBackend::Postgres(pool) = &state.store else {
         unreachable!()
@@ -1481,23 +1573,19 @@ async fn postgres_an_approved_failure_keeps_its_binding_after_a_pin_change() {
         .await
         .unwrap();
     state.execution_queue = ExecutionQueue::postgres(pool.clone(), state.tenant_id);
-    let session = StaffSession::with_state(
+    StaffSession::with_state(
         Setup {
             model_clearance: "off",
+            pinned_ontology,
             approval_required: &["query_ontology"],
             ..Setup::default()
         },
         state,
     )
-    .await;
-    let call = session
-        .approve("query_ontology", failing_read(label("INTERNAL", &[])))
-        .await;
-    assert_eq!(call.status, "failed");
-    let error = call.error.as_ref().unwrap();
-    assert_eq!(error["details"]["pinned_ontology"], "Staff");
-    assert_eq!(error["details"]["classification"], label("INTERNAL", &[]));
-    assert_eq!(session.foundry.calls("ontology_check_model_clearance"), 0);
+    .await
+}
+
+async fn activate_postgres_strict(session: &StaffSession) {
     let mut policy = serde_json::to_value(PolicyConfig::default()).unwrap();
     policy["oag_policy"]["model_clearance"] = json!("strict");
     let revision = create(
@@ -1525,6 +1613,23 @@ async fn postgres_an_approved_failure_keeps_its_binding_after_a_pin_change() {
             .model_clearance,
         crate::policy::OagMode::Strict
     );
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_an_approved_failure_keeps_its_binding_after_a_pin_change() {
+    let _env = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
+    let session = postgres_staff_session(Some("Staff")).await;
+    let call = session
+        .approve("query_ontology", failing_read(label("INTERNAL", &[])))
+        .await;
+    assert_eq!(call.status, "failed");
+    let error = call.error.as_ref().unwrap();
+    assert_eq!(error["details"]["pinned_ontology"], "Staff");
+    assert_eq!(error["details"]["classification"], label("INTERNAL", &[]));
+    assert_eq!(session.foundry.calls("ontology_check_model_clearance"), 0);
+    activate_postgres_strict(&session).await;
     for output in session.failed_call_outputs(&call).await {
         assert!(output.contains(SALARY));
     }
@@ -1536,4 +1641,52 @@ async fn postgres_an_approved_failure_keeps_its_binding_after_a_pin_change() {
         assert!(output.contains("withheld"));
     }
     assert_eq!(session.foundry.calls("ontology_check_model_clearance"), 2);
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_a_failure_without_a_tool_error_uses_the_finalizing_jobs_binding() {
+    let _env = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
+    let _limit = EnvVarGuard::set("MDN_AGENTS_EXECUTION_JOB_MAX_ATTEMPTS", "1");
+    let session = postgres_staff_session(None).await;
+    session
+        .foundry
+        .fail_initialize
+        .store(true, Ordering::SeqCst);
+    let call = session
+        .approve("query_ontology", read(label("INTERNAL", &[])))
+        .await;
+    assert_eq!(call.status, "failed");
+    let jobs = session
+        .state
+        .execution_queue
+        .list_for_session(session.id)
+        .await
+        .unwrap();
+    let job = &jobs[0];
+    assert_eq!(job.status, ExecutionJobStatus::Failed);
+    assert_eq!(
+        job.finalization_details["mcp_binding"].get("pinned_ontology"),
+        Some(&Value::Null)
+    );
+    assert!(job.last_error.as_deref().unwrap().contains(SALARY));
+    let events = session.state.list_events(session.id).await.unwrap();
+    assert!(!events.iter().any(|event| event.event_type == "tool.error"));
+    let failure = events
+        .iter()
+        .find(|e| execution_failure_event_matches_job(e, job))
+        .unwrap();
+    assert!(failure.payload.get("mcp_binding").is_none());
+    activate_postgres_strict(&session).await;
+    for output in session.failed_call_outputs(&call).await {
+        assert!(output.contains(SALARY));
+    }
+    session.change_pin(Some("Staff")).await;
+    for output in session.failed_call_outputs(&call).await {
+        assert!(!output.contains(SALARY));
+        assert!(output.contains("withheld"));
+    }
+    assert_eq!(session.foundry.calls("query_ontology"), 0);
+    assert_eq!(session.foundry.calls("ontology_check_model_clearance"), 0);
 }
