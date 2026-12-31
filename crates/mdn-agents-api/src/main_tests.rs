@@ -96,10 +96,10 @@ mod oag_enforcement_tests;
 mod policy_runtime_tests;
 #[path = "main_tests/session_creator_tests.rs"]
 mod session_creator_tests;
-#[path = "main_tests/session_person_tests.rs"]
-mod session_person_tests;
 #[path = "main_tests/session_interaction_tests.rs"]
 mod session_interaction_tests;
+#[path = "main_tests/session_person_tests.rs"]
+mod session_person_tests;
 #[path = "main_tests/workflow_start_tests.rs"]
 mod workflow_start_tests;
 

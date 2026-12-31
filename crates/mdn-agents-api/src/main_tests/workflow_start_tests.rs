@@ -953,7 +953,10 @@ async fn run_starter_requires_ingress_scope_api_and_an_explicit_request() {
         .await
         .unwrap();
     assert_eq!(session.created_by, None);
-    assert_eq!(serde_json::to_value(session).unwrap()["acts_for"], Value::Null);
+    assert_eq!(
+        serde_json::to_value(session).unwrap()["acts_for"],
+        Value::Null
+    );
     assert_eq!(first["started_by"], Value::Null);
     let again = created(&app, RUNS, body.clone(), HEADERS).await;
     assert_eq!(first["id"], again["id"]);

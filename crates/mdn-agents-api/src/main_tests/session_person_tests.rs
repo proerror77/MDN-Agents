@@ -11,7 +11,10 @@ async fn workflow(app: &Router, agent: &Value) -> Value {
         "/api/workflow-definitions",
         json!({
             "name":"Shared work","entrypoint":"review","release_state":"released",
-            "default_agent_id":agent["id"]
+            "default_agent_id":agent["id"],
+            "handoff_rules":{"root_task_grant":{"tool_scope":{
+                "read":[],"write":["approval.request","file.write"],"external_write":[]
+            }}}
         }),
         ADMIN,
     )
@@ -53,7 +56,7 @@ async fn check_instructions(state: &AppState) {
         (
             "tool",
             json!({"args":{"action":"manual.review"}}),
-            "approval.requested",
+            "tool.call",
         ),
     ] {
         for actor in [ALICE, BOB, &[("x-mdn-agents-roles", "operator")]] {
