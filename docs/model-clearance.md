@@ -41,9 +41,16 @@ A withheld error keeps its status, code and retry information. Errors during the
 
 An older MDN-Agents refuses a policy with `model_clearance`. Before a rollback, activate a policy without this field.
 
-## Limits
+## Later turns
 
-- The check runs when a result arrives. A later policy change or clearance revocation does not recheck stored results before another turn.
+In `strict` mode, each model request and workflow resume rechecks stored MCP results against the current policy and model clearance.
+The check asks each Foundry server once per request. It also applies to calls that ran before strict mode or after approval.
+If the label or clearance is missing, or the clearance no longer covers the data, the model receives the label and a reason.
+The session keeps the original event. A later turn can use the result again if clearance returns.
+A result withheld when it first arrived has no stored data to recover.
+Neither `off` nor `audit` changes the stored results sent to the model.
+
+## Limits
 
 - Foundry does not label the results of actions, tasks and workflow history. In `strict` mode the agent learns only that such a call ran.
 - A transport error has no label, so `strict` withholds its text.

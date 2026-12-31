@@ -740,9 +740,17 @@ pub(crate) async fn build_harness_context(
     pending_event_seq_end: Option<i64>,
 ) -> Result<HarnessContext, AppError> {
     let agent_version = state.agent_version_for_session(session_id).await?;
-    let history = state
+    let mut history = state
         .load_harness_events(session_id, pending_event_seq_start, pending_event_seq_end)
         .await?;
+    let policy = state.policy_for_session(session_id).await?;
+    crate::model_clearance::recheck_stored_results(
+        state,
+        session_id,
+        policy.effective_oag_policy().model_clearance,
+        &mut history.events,
+    )
+    .await;
     let events = &history.events;
     let execution_jobs = state.execution_queue.list_for_session(session_id).await?;
     let jobs_by_id: HashMap<_, _> = execution_jobs.iter().map(|job| (job.id, job)).collect();
@@ -838,7 +846,6 @@ pub(crate) async fn build_harness_context(
         };
     let mut truncated_fields = BTreeSet::new();
     let mut dropped_history_items = BTreeMap::new();
-    let policy = state.policy_for_session(session_id).await?;
     let raw_last_user_message = if context_events
         .iter()
         .any(|event| event.event_type == "user.message")

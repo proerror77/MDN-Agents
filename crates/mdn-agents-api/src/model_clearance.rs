@@ -5,14 +5,16 @@
 //! agent. So MDN-Agents compares the two before a result enters the session. See
 //! `docs/model-clearance.md`.
 
+use std::collections::{HashMap, hash_map::Entry};
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::{
-    AgentVersion, AppError, AppState, McpServerRecord, ProviderRecord,
+    AgentVersion, AppError, AppState, McpServerRecord, ProviderRecord, SessionEvent,
     eval_foundry_trial::check_foundry_model_clearance,
-    mcp_gateway::McpCallResponse,
+    mcp_gateway::{McpCallRequest, McpCallResponse},
     oag_policy::{
         OagViolation, execution_lane_for_agent, is_foundry_pinned_mcp_server, record_violation,
     },
@@ -281,6 +283,131 @@ impl Check {
         )
         .await;
     }
+}
+
+/// Recheck copies of durable events before they enter a model request. A session may have
+/// changed policy or lost clearance since the call. Never reuse an answer on the next turn.
+pub(crate) async fn recheck_stored_results(
+    state: &AppState,
+    session_id: Uuid,
+    mode: OagMode,
+    events: &mut [SessionEvent],
+) {
+    if mode != OagMode::Strict {
+        return;
+    }
+
+    let mut clearances = HashMap::new();
+    for event in events {
+        if !matches!(
+            event.event_type.as_str(),
+            "tool.result" | "execution.failed"
+        ) || event.payload["tool"] != "mcp.call"
+        {
+            continue;
+        }
+
+        let failed = event.event_type == "execution.failed";
+        let content = &event.payload["content"];
+        if !failed && content["result"].is_null() && content["withheld"].is_string() {
+            continue;
+        }
+        let label = Classification::from_label(&content["classification"]);
+        let pinned = content["pinned_ontology"].as_str();
+        let marked = pinned.is_some() || !content["classification"].is_null();
+        let reason = match stored_server(state, session_id, event).await {
+            Ok(None) if !marked => continue, // Static gateway
+            Ok(Some(server)) if is_foundry_pinned_mcp_server(&server) => {
+                let config = &server.config;
+                if pinned.is_some_and(|name| config["pinned_ontology"] != name)
+                    || (!failed
+                        && content["pinned_organization_id"] != config["pinned_organization_id"])
+                {
+                    "the original Foundry binding changed"
+                } else {
+                    let clearance = match clearances.entry(server.id) {
+                        Entry::Occupied(entry) => entry.into_mut(),
+                        Entry::Vacant(entry) => {
+                            entry.insert(current_clearance(state, session_id, server.id).await.ok())
+                        }
+                    };
+                    match (clearance, label.as_ref()) {
+                        (Some(grant), Some(data)) if grant.covers(data) => continue,
+                        (None, _) => "the current model has no confirmed clearance",
+                        (_, None) => "the stored result has no valid classification label",
+                        _ => "the classification exceeds the current model clearance",
+                    }
+                }
+            }
+            Ok(Some(_)) if !marked => continue, // Other MCP server
+            _ => "the original Foundry server is unavailable",
+        };
+        let notice = format!("Stored MCP result withheld: {reason}");
+        if failed {
+            // A worker can copy the error into several fields. Preserve only job identity
+            // and state for execution_failure_event_matches_job and the resume adapter.
+            if let Some(payload) = event.payload.as_object_mut() {
+                payload.retain(|key, _| {
+                    matches!(
+                        key.as_str(),
+                        "execution_job_id"
+                            | "tool_call_id"
+                            | "approval_id"
+                            | "tool"
+                            | "status"
+                            | "attempt_count"
+                            | "claim_generation"
+                    )
+                });
+                payload.insert("last_error".into(), json!(notice));
+            }
+        } else {
+            event.payload["content"] = json!({
+                "classification": label, "result": null, "withheld": notice,
+            });
+        }
+    }
+}
+
+async fn stored_server(
+    state: &AppState,
+    session_id: Uuid,
+    event: &SessionEvent,
+) -> Result<Option<McpServerRecord>, AppError> {
+    let call_id = event.payload["tool_call_id"]
+        .as_str()
+        .and_then(|id| Uuid::parse_str(id).ok())
+        .or(event.actor_id)
+        .ok_or_else(|| AppError::not_found("missing stored MCP call"))?;
+    let call = state.get_tool_call(call_id).await?;
+    if call.session_id != session_id || call.tool_name != "mcp.call" {
+        return Err(AppError::forbidden(
+            "stored MCP call does not match its session",
+        ));
+    }
+    let request: McpCallRequest = serde_json::from_value(call.args)?;
+    state
+        .mcp_server_for_session_tool(session_id, &request.server, &request.tool)
+        .await
+}
+
+async fn current_clearance(
+    state: &AppState,
+    session_id: Uuid,
+    server_id: Uuid,
+) -> Result<Classification, AppError> {
+    let version = state.agent_version_for_session(session_id).await?;
+    let provider = state
+        .provider_by_name(&version.provider)
+        .await?
+        .ok_or_else(|| AppError::forbidden("unregistered provider"))?;
+    foundry_clearance(
+        state,
+        server_id,
+        provider.clearance_provider(),
+        model_name(&provider, &version),
+    )
+    .await
 }
 
 fn model_name<'a>(provider: &'a ProviderRecord, version: &'a AgentVersion) -> &'a str {
