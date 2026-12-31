@@ -699,6 +699,83 @@ async fn complete_task_defers_while_durable_actions_are_unresolved() {
 }
 
 #[tokio::test]
+async fn a_declined_approval_is_not_a_successful_tool_result_on_resume() {
+    let (state, session) = harness_test_session().await;
+    let mut decisions = Vec::new();
+    for decision in ["rejected", "expired"] {
+        let call = state
+            .insert_tool_call(waiting_approval_tool_call(session.id))
+            .await
+            .unwrap();
+        let approval = state
+            .insert_approval(pending_tool_approval(&call, None))
+            .await
+            .unwrap();
+        state
+            .decline_approval_and_tool_call(approval.id, decision, "system")
+            .await
+            .unwrap();
+        decisions.push((call.id, decision, approval.reason));
+    }
+    let delta = collect_inbound_delta_events(&state, session.id, 0, None)
+        .await
+        .unwrap();
+    let results: Vec<_> = delta
+        .iter()
+        .filter_map(|event| match event {
+            InboundRuntimeEvent::ToolResult {
+                tool_call_id,
+                succeeded,
+                content,
+                ..
+            } => Some((*tool_call_id, *succeeded, content)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(results.len(), decisions.len());
+    for ((id, success, receipt), (expected_id, decision, reason)) in
+        results.into_iter().zip(decisions)
+    {
+        assert_eq!(id, expected_id);
+        assert_eq!(receipt["approval"], decision);
+        assert_eq!(receipt["reason"], reason);
+        assert!(!success, "{decision}");
+    }
+}
+
+#[tokio::test]
+async fn workflow_resume_prefers_the_top_level_status_and_preserves_success() {
+    let (state, session) = harness_test_session().await;
+    for payload in [
+        json!({"status":"failed","content":{"status":"called"}}),
+        json!({"status":"completed","content":{"status":"denied"}}),
+        json!({"content":{"status":"called"}}),
+        json!({"content":{"result":"ok"}}),
+    ] {
+        state
+            .append_event(
+                "tool",
+                Some(Uuid::new_v4()),
+                session.id,
+                "tool.result",
+                payload,
+            )
+            .await
+            .unwrap();
+    }
+    let results = collect_inbound_delta_events(&state, session.id, 0, None)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|event| match event {
+            InboundRuntimeEvent::ToolResult { succeeded, .. } => Some(succeeded),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(results, [false, true, true, true]);
+}
+
+#[tokio::test]
 async fn expired_approval_resolves_waiting_tool_before_completion() {
     let (state, session) = harness_test_session().await;
     let tool_call = state
