@@ -701,6 +701,12 @@ pub(crate) async fn append_incoming_session_event_with_idempotency(
         }
         "user.interrupt" => {
             if state.get_session(session_id).await?.status == SessionStatus::Failed {
+                Box::pin(close_session_work(
+                    state,
+                    session_id,
+                    "session already failed",
+                ))
+                .await?;
                 return Err(AppError::conflict("session already failed"));
             }
             let (stored, replayed) = append_end_event(
@@ -974,6 +980,8 @@ async fn set_managed_session_status_inner(
         .set_session_and_primary_thread_status(session_id, thread.id, status, thread_status)
         .await?;
     if session.status.as_str() != requested {
+        // The other terminal status won. Repair its cleanup without changing the event.
+        Box::pin(close_session_work(state, session_id, "session ended")).await?;
         return Ok(session);
     }
     let kind = managed_session_status_event(&session.status);

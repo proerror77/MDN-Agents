@@ -72,7 +72,8 @@ pub(crate) async fn lock_wake_rows(
 }
 
 fn respect_run_cancellation(step: &mut WorkflowStepRun, run_status: &str, now: DateTime<Utc>) {
-    if !matches!(run_status, "cancelled" | "canceled") {
+    // Delegated adapters record their own terminal cancellation and evidence.
+    if !matches!(run_status, "cancelled" | "canceled") || step.status == "cancelled" {
         return;
     }
     step.status = "canceled".into();
@@ -2628,11 +2629,9 @@ impl AppState {
                                     .is_none_or(|expires_at| expires_at <= now))
                     })
                     .ok_or_else(|| AppError::not_found("workflow step run not found"))?;
-                let run = store
-                    .workflow_runs
-                    .get(&step.workflow_run_id)
-                    .ok_or_else(|| AppError::not_found("workflow run not found"))?;
-                respect_run_cancellation(&mut step, &run.status, now);
+                if let Some(run) = store.workflow_runs.get(&step.workflow_run_id) {
+                    respect_run_cancellation(&mut step, &run.status, now);
+                }
                 store.workflow_step_runs.insert(step.id, step.clone());
                 Ok(step)
             }

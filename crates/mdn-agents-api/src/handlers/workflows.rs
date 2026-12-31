@@ -1055,10 +1055,13 @@ async fn end_unfinished_workflow_sessions(
             .filter(|step| !matches!(step.status.as_str(), "completed" | "failed" | "skipped"))
             .filter_map(|step| step.session_id),
     );
+    let mut first_error = None;
     for id in sessions {
-        set_managed_session_status(state, id, status.clone(), reason).await?;
+        if let Err(err) = set_managed_session_status(state, id, status.clone(), reason).await {
+            first_error.get_or_insert(err);
+        }
     }
-    Ok(())
+    first_error.map_or(Ok(()), Err)
 }
 
 async fn fail_workflow_initialization(
