@@ -197,12 +197,25 @@ export interface AgentDefinition {
 }
 
 /** Declarations that MDN Agents does not run, and the feature that covers each one. */
-const UNSUPPORTED_OPTIONS: Readonly<Record<string, string>> = {
-  inputsSchema: "Declare the typed input as an event in `sessionInteraction`.",
-  contextItems: "Declare typed context in `sessionInteraction.context_types`.",
-  contextVariables: "Read the value from Foundry through `mcp.call`.",
-  effects: "Put the side effect in a Foundry Action and call it through `mcp.call`.",
-};
+const UNSUPPORTED_OPTIONS: ReadonlyMap<string, string> = new Map([
+  ["inputsSchema", "Declare the typed input as an event in `sessionInteraction`."],
+  ["contextItems", "Declare typed context in `sessionInteraction.context_types`."],
+  ["contextVariables", "Read the value from Foundry through `mcp.call`."],
+  ["effects", "Put the side effect in a Foundry Action and call it through `mcp.call`."],
+]);
+
+/** Checks options and `runtime_config`. Earlier versions of the SDK wrote these declarations there. */
+function refuseUnsupported(agent: string, settings: object = {}): void {
+  for (const key of Object.keys(settings)) {
+    const option = key.replace(/_[a-z]/g, (part) => part.charAt(1).toUpperCase());
+    const advice = UNSUPPORTED_OPTIONS.get(option);
+    if (advice) {
+      throw new MdnValidationError(
+        `Agent '${agent}': MDN Agents does not run \`${key}\`. ${advice}`,
+      );
+    }
+  }
+}
 
 /**
  * Declares an agent. A definition contains only what the server runs: tool names, bound MCP
@@ -222,13 +235,8 @@ export function defineAgent(options: DefineAgentOptions): AgentDefinition {
   if (!systemPrompt) {
     throw new MdnValidationError(`Agent '${name}' requires a non-empty systemPrompt`);
   }
-  for (const [option, advice] of Object.entries(UNSUPPORTED_OPTIONS)) {
-    if (Object.hasOwn(options, option)) {
-      throw new MdnValidationError(
-        `Agent '${name}': MDN Agents does not run \`${option}\`. ${advice}`,
-      );
-    }
-  }
+  refuseUnsupported(name, options);
+  refuseUnsupported(name, options.runtimeConfig);
 
   const tools = new Set<string>();
   for (const tool of options.tools ?? []) {
@@ -291,6 +299,7 @@ export function defineAgent(options: DefineAgentOptions): AgentDefinition {
       for (const [key, value] of Object.entries(overrides)) {
         if (value !== undefined) Object.assign(version, { [key]: value });
       }
+      refuseUnsupported(name, version.runtime_config);
       return version;
     },
   });

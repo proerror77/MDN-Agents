@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import json
 import unittest
+from pathlib import Path
 from typing import Any
 
 from mdn_agent_sdk import (
@@ -12,6 +14,7 @@ from mdn_agent_sdk import (
     SessionInteractionSpec,
     validate_json_schema,
 )
+from mdn_agent_sdk.testing import BUILT_IN_TOOLS
 
 MCP_SERVER_ID = "44444444-4444-4444-8444-444444444444"
 
@@ -97,6 +100,17 @@ class AgentSpecTestCase(unittest.TestCase):
             with self.subTest(option), self.assertRaisesRegex(MdnValidationError, option):
                 deal_desk(**{option: {}})
 
+    def test_refuses_the_runtime_keys_that_earlier_versions_of_the_sdk_wrote(self) -> None:
+        for key in ("inputs_schema", "context_items", "effects"):
+            runtime_config = {key: {"type": "object"}}
+            with self.subTest(key), self.assertRaisesRegex(MdnValidationError, key):
+                deal_desk(runtime_config=runtime_config)
+            with self.subTest(key), self.assertRaisesRegex(MdnValidationError, key):
+                deal_desk().to_create_version_payload({"runtime_config": runtime_config})
+        # The server checks any other key.
+        created = deal_desk(runtime_config={"execution_lane": "read"}).to_create_agent_payload()
+        self.assertEqual(created["runtime_config"]["execution_lane"], "read")
+
     def test_keeps_an_explicit_empty_allowlist_and_unknown_policy_keys(self) -> None:
         def policy(approval_policy: dict[str, Any]) -> dict[str, Any]:
             return deal_desk(approval_policy=approval_policy).to_create_agent_payload()["tool_policy"]
@@ -154,10 +168,18 @@ class AgentTestHarnessTestCase(unittest.TestCase):
             call(["semantic_object.fetch"], "query_ontology")
         # `mcp.call` alone allows every MCP tool. An MCP tool name narrows the list to such names.
         self.assertEqual(call(["mcp.call"], "apply_ontology_action")["status"], "completed")
+        # A built-in tool that the agent does not have is still not an MCP tool.
+        built_in = ["mcp.call", "sql.query"]
+        self.assertEqual(call(built_in, "apply_ontology_action")["status"], "completed")
         narrowed = ["mcp.call", "query_ontology"]
         self.assertEqual(call(narrowed, "query_ontology")["status"], "completed")
         with self.assertRaises(MdnBridgePolicyError):
             call(narrowed, "apply_ontology_action")
+
+    def test_knows_the_built_in_tools_of_the_server(self) -> None:
+        contract = Path(__file__).parents[3] / "contracts/agent-tools/mdn-built-in-tools-v1.json"
+        tools = json.loads(contract.read_text(encoding="utf-8"))["tools"]
+        self.assertEqual(sorted(BUILT_IN_TOOLS), tools)
 
     def test_checks_the_typed_input_of_a_declared_event(self) -> None:
         harness = AgentTestHarness(deal_desk())

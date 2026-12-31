@@ -1275,6 +1275,28 @@ class LocalTool:
     handler: Callable[[dict[str, Any]], Any]
 
 
+# Tools that the server runs itself. Any other tool name in a rule is an MCP tool.
+BUILT_IN_TOOLS = frozenset(
+    {
+        "agent_cli.exec",
+        "approval.request",
+        "artifact.create",
+        "codex.exec",
+        "complete_task",
+        "file.read",
+        "file.write",
+        "mcp.call",
+        "native.connector.call",
+        "semantic_link.expand",
+        "semantic_object.fetch",
+        "semantic_object.search",
+        "shell.exec",
+        "sql.get_schema",
+        "sql.query",
+    }
+)
+
+
 class AgentTestHarness:
     """
     Runs the tool calls of an agent against local stand-ins, under the tool list and the tool rules
@@ -1321,9 +1343,8 @@ class AgentTestHarness:
             self._deny(tool_name, "tool is not listed on agent")
         allowed = policy.get("allowed_tools")
         if allowed is not None:
-            # An allowed name that the agent does not list as a tool is an MCP tool. It narrows
-            # `mcp.call`.
-            narrowed = any(name not in self.agent.tools for name in allowed)
+            # The list narrows `mcp.call` only if it names an MCP tool.
+            narrowed = any(name not in BUILT_IN_TOOLS for name in allowed)
             if any(name not in allowed for name in (names if narrowed else names[:1])):
                 self._deny(tool_name, "tool is not allowed by agent approval_policy")
 

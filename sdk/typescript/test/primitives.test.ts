@@ -9,6 +9,8 @@ import {
   type DefineAgentOptions,
   type LocalTool,
 } from "../src/index.ts";
+import { BUILT_IN_TOOLS } from "../src/testing/harness.ts";
+import contract from "../../../contracts/agent-tools/mdn-built-in-tools-v1.json" with { type: "json" };
 
 const MCP_SERVER_ID = "44444444-4444-4444-8444-444444444444";
 
@@ -95,6 +97,23 @@ describe("defineAgent", () => {
     }
   });
 
+  it("refuses the runtime keys that earlier versions of the SDK wrote for them", () => {
+    for (const key of ["inputs_schema", "context_items", "effects"]) {
+      const refused = (err: unknown) =>
+        err instanceof MdnValidationError && err.message.includes(key);
+      const runtimeConfig = { [key]: { type: "object" } };
+      assert.throws(() => dealDesk({ runtimeConfig }), refused, key);
+      assert.throws(
+        () => dealDesk().toCreateVersionPayload({ runtime_config: runtimeConfig }),
+        refused,
+        key,
+      );
+    }
+    // The server checks any other key.
+    const agent = dealDesk({ runtimeConfig: { execution_lane: "read" } });
+    assert.equal(agent.toCreateAgentPayload().runtime_config?.["execution_lane"], "read");
+  });
+
   it("keeps wire-format policy keys and an explicit empty allowlist", () => {
     const policy = (approvalPolicy: DefineAgentOptions["approvalPolicy"]) =>
       dealDesk({ approvalPolicy }).toCreateAgentPayload().tool_policy;
@@ -155,11 +174,17 @@ describe("AgentTestHarness", () => {
     await assert.rejects(() => call(["semantic_object.fetch"], "query_ontology"), MdnBridgePolicyError);
     // `mcp.call` alone allows every MCP tool. An MCP tool name narrows the list to such names.
     assert.equal((await call(["mcp.call"], "apply_ontology_action")).status, "completed");
+    // A built-in tool that the agent does not have is still not an MCP tool.
+    assert.equal((await call(["mcp.call", "sql.query"], "apply_ontology_action")).status, "completed");
     assert.equal((await call(["mcp.call", "query_ontology"], "query_ontology")).status, "completed");
     await assert.rejects(
       () => call(["mcp.call", "query_ontology"], "apply_ontology_action"),
       MdnBridgePolicyError,
     );
+  });
+
+  it("knows the built-in tools of the server", () => {
+    assert.deepEqual([...BUILT_IN_TOOLS].sort(), contract.tools);
   });
 
   it("checks the typed input of a declared event", () => {

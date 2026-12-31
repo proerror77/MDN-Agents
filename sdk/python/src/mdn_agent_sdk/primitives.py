@@ -15,6 +15,13 @@ _UNSUPPORTED_OPTIONS = {
 }
 
 
+def _refuse_unsupported(settings: dict[str, Any]) -> None:
+    # Earlier versions of the SDK wrote these declarations to `runtime_config`.
+    for option, advice in _UNSUPPORTED_OPTIONS.items():
+        if option in settings:
+            raise MdnValidationError(f"MDN Agents does not run `{option}`. {advice}")
+
+
 def validate_json_schema(
     schema: dict[str, Any] | None,
     value: Any,
@@ -152,9 +159,7 @@ class AgentSpec:
     fde_profile: str | None = None
 
     def __new__(cls, *args: Any, **options: Any) -> AgentSpec:
-        for option, advice in _UNSUPPORTED_OPTIONS.items():
-            if option in options:
-                raise MdnValidationError(f"MDN Agents does not run `{option}`. {advice}")
+        _refuse_unsupported(options)
         return super().__new__(cls)
 
     def __post_init__(self) -> None:
@@ -164,6 +169,7 @@ class AgentSpec:
             raise MdnValidationError(f"AgentSpec '{self.name}' requires a non-empty model")
         if not self.system_prompt.strip():
             raise MdnValidationError(f"AgentSpec '{self.name}' requires a non-empty system_prompt")
+        _refuse_unsupported(self.runtime_config)
         for tool in self.tools:
             if not isinstance(tool, str):
                 label = getattr(tool, "name", None) or getattr(tool, "__name__", "tool")
@@ -197,11 +203,13 @@ class AgentSpec:
     def to_create_version_payload(
         self, overrides: dict[str, Any] | None = None
     ) -> dict[str, Any]:
-        return {
+        version = {
             **self._shared_payload(),
             "approval_policy": self.published_policy(),
             **(overrides or {}),
         }
+        _refuse_unsupported(version["runtime_config"] or {})
+        return version
 
     def _shared_payload(self) -> dict[str, Any]:
         runtime_config = dict(self.runtime_config)

@@ -26,6 +26,25 @@ export interface HarnessToolInvocation {
   reason?: string;
 }
 
+/** Tools that the server runs itself. Any other tool name in a rule is an MCP tool. */
+export const BUILT_IN_TOOLS: ReadonlySet<string> = new Set([
+  "agent_cli.exec",
+  "approval.request",
+  "artifact.create",
+  "codex.exec",
+  "complete_task",
+  "file.read",
+  "file.write",
+  "mcp.call",
+  "native.connector.call",
+  "semantic_link.expand",
+  "semantic_object.fetch",
+  "semantic_object.search",
+  "shell.exec",
+  "sql.get_schema",
+  "sql.query",
+]);
+
 /**
  * Runs the tool calls of an agent against local stand-ins, under the tool list and the tool rules
  * that the definition publishes. The server also applies tenant policy, TaskGrants and MCP server
@@ -112,8 +131,8 @@ export class AgentTestHarness {
     if (!this.agent.tools.includes(name)) {
       return this.deny(name, input, "tool is not listed on agent");
     }
-    // An allowed name that the agent does not list as a tool is an MCP tool. It narrows `mcp.call`.
-    const narrowed = allowed?.some((candidate) => !this.agent.tools.includes(candidate));
+    // The list narrows `mcp.call` only if it names an MCP tool.
+    const narrowed = allowed?.some((candidate) => !BUILT_IN_TOOLS.has(candidate));
     if (allowed && (narrowed ? names : [name]).some((candidate) => !allowed.includes(candidate))) {
       return this.deny(name, input, "tool is not allowed by agent approvalPolicy");
     }
