@@ -623,7 +623,7 @@ pub(crate) async fn check_foundry_model_clearance(
         session_id: None,
         tool_call_id: None,
     };
-    let response = call_streamable_http_mcp_tool(
+    let response = crate::mcp_gateway::call_mcp_clearance_check(
         server_cfg,
         tool_name,
         &Value::Object(payload),

@@ -1,0 +1,21 @@
+{
+  "contract": "mdn-built-in-tools-v1",
+  "description": "Tools that MDN Agents runs itself. Any other tool name in a rule is an MCP tool.",
+  "tools": [
+    "agent_cli.exec",
+    "approval.request",
+    "artifact.create",
+    "codex.exec",
+    "complete_task",
+    "file.read",
+    "file.write",
+    "mcp.call",
+    "native.connector.call",
+    "semantic_link.expand",
+    "semantic_object.fetch",
+    "semantic_object.search",
+    "shell.exec",
+    "sql.get_schema",
+    "sql.query"
+  ]
+}

@@ -4601,7 +4601,7 @@ async fn postgres_harness_recent_tool_results_preserve_history_and_window_counte
     assert_harness_recent_tool_results_history_and_counters(&state, &session).await;
 }
 
-fn sample_foundry_ontology_changes_event(
+pub(super) fn sample_foundry_ontology_changes_event(
     subscription: Uuid,
     conversation_id: &str,
     after: &str,

@@ -990,6 +990,7 @@ pub(crate) async fn claim_workflow_step_run(
                     agent.name, step.step_key
                 ),
                 json!({
+                    "session_id": step.session_id.unwrap_or(run.primary_session_id),
                     "workflow_run_id": run.id,
                     "workflow_step_run_id": step.id,
                     "task_grant_id": task_grant.id,

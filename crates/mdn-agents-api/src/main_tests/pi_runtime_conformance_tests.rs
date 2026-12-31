@@ -1687,7 +1687,7 @@ else:
             "POST",
             &format!("/api/approvals/{}/reject", approval.id),
             json!({"reason": "budget not approved"}),
-            &[("x-mdn-agents-roles", "approver")],
+            &[("x-mdn-agents-roles", "admin")],
         ),
     )
     .await;

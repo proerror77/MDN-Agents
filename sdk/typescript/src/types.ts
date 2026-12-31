@@ -170,6 +170,8 @@ export interface Session {
   target_ontology?: string | null;
   origin?: string | null;
   origin_ref?: string | null;
+  /** The person who created the session directly. Other sessions have none. */
+  created_by?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -189,6 +191,7 @@ export interface SessionListFilter {
   agent_version_id?: string;
   origin?: string;
   origin_ref?: string;
+  created_by?: string;
   limit?: number;
   mcp_server_id?: string;
   target_ontology?: string;

@@ -2885,12 +2885,10 @@ async fn foundry_impact_plan_and_evolve_auto_routes_affected_agents_and_records_
     )
     .await;
 
-    let agent_team_b: Agent = request_json(
-        app.clone(),
-        json_request_with_headers(
-            "POST",
-            "/api/agents",
-            json!({
+    // The API refuses a server of another team. A stored agent can still have one.
+    let agent_team_b = state
+        .create_agent(
+            serde_json::from_value(json!({
                 "name": "Cross Team Agent",
                 "kind": "assistant",
                 "team_id": team_b.id,
@@ -2902,11 +2900,11 @@ async fn foundry_impact_plan_and_evolve_auto_routes_affected_agents_and_records_
                 "semantic_scopes": {
                     "foundry_rids": ["rid.mdn.foundry.main.function.CatalogOps.ScoreDelayRisk"]
                 }
-            }),
-            &[("x-mdn-agents-roles", "admin")],
-        ),
-    )
-    .await;
+            }))
+            .expect("create agent input"),
+        )
+        .await
+        .expect("create cross-team agent");
 
     // Passing eval dataset with baseline run for affected agent
     let dataset_pass = state

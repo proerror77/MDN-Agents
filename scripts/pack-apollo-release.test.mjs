@@ -60,6 +60,19 @@ test("invalid CLI and environment channels preserve the previous catalog", (t) =
   assert.throws(() => buildReleaseEnvelope({ archiveDigest: "a".repeat(64), channel: "stable" }), /channel/);
 });
 
+// The gate drops its per-run database. Standalone CI uses a disposable service.
+// Give every registration a fresh catalog, including repeated channel tests.
+function packerStorage() {
+  const databaseUrl = process.env.MDN_PACKER_POSTGRES_URL;
+  assert.ok(databaseUrl, "MDN_PACKER_POSTGRES_URL must name a disposable PostgreSQL database");
+  const pg = new URL(databaseUrl);
+  if (pg.protocol !== "postgres:" || !["127.0.0.1", "localhost"].includes(pg.hostname)
+      || pg.password !== "synthetic-only" || pg.search || !/^\/mdn_apollo_gate(?:_[a-f0-9]+)?$/.test(pg.pathname)) {
+    throw new Error("Packer Hub tests require a loopback mdn_apollo_gate database with synthetic-only credentials");
+  }
+  return { databaseUrl, pgSchema: "packer_" + randomUUID().replaceAll("-", "") };
+}
+
 async function verifyHubRegistration(outDir, catalog, channel, publicKey) {
   const hubModule = pathToFileURL(resolve(process.env.MDN_APOLLO_DIR, "hub.mjs"));
   const { createApolloHubServer } = await import(hubModule.href);
@@ -67,7 +80,7 @@ async function verifyHubRegistration(outDir, catalog, channel, publicKey) {
   const artifacts = join(outDir, "hub-artifacts");
   mkdirSync(artifacts);
   const hub = createApolloHubServer({
-    dbPath: join(outDir, "hub.sqlite"),
+    ...packerStorage(),
     artifactDir: artifacts,
     artifactRedirectBaseUrl: null,
     operatorToken: token,
@@ -76,6 +89,7 @@ async function verifyHubRegistration(outDir, catalog, channel, publicKey) {
   });
   try {
     const { port } = await hub.start(0, "127.0.0.1");
+    assert.equal(hub.storageBackend, "postgresql", "packer Hub storage");
     const base = `http://127.0.0.1:${port}`;
     const headers = { authorization: `Bearer ${token}` };
     for (const release of catalog.releases) {
@@ -288,7 +302,7 @@ test("evolve_provenance enforces strict 6-key snake_case allowlist and embeds de
       const artifacts = join(outApi, "hub-artifacts-evolve");
       mkdirSync(artifacts, { recursive: true });
       const hub = createApolloHubServer({
-        dbPath: join(outApi, "hub-evolve.sqlite"),
+        ...packerStorage(),
         artifactDir: artifacts,
         artifactRedirectBaseUrl: null,
         operatorToken: token,
@@ -297,6 +311,7 @@ test("evolve_provenance enforces strict 6-key snake_case allowlist and embeds de
       });
       try {
         const { port } = await hub.start(0, "127.0.0.1");
+        assert.equal(hub.storageBackend, "postgresql", "packer Hub storage");
         const base = `http://127.0.0.1:${port}`;
         const headers = { authorization: `Bearer ${token}` };
         for (const release of apiCatalog.releases) {

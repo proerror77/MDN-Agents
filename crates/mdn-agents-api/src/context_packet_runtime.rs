@@ -1690,7 +1690,7 @@ pub(crate) async fn evaluate_semantic_context_gate(
     risk_level: &str,
     decision: &str,
 ) -> Result<Option<Value>, AppError> {
-    if risk_level != "high" || decision == "denied" {
+    if !is_high_risk(risk_level) || decision == "denied" {
         return Ok(None);
     }
 
@@ -3157,6 +3157,7 @@ pub(crate) async fn session_event_principal(
     state: &AppState,
     headers: &HeaderMap,
     id: Uuid,
+    only_foundry_wakes: bool,
 ) -> Result<Principal, AppError> {
     let principal = authenticated_principal(state, headers).await?;
     let permission = if principal.roles.contains(&Role::ReadonlyWake) {
@@ -3173,13 +3174,18 @@ pub(crate) async fn session_event_principal(
     } else {
         Permission::SessionsWrite
     };
-    let request = AuthorizationRequest {
+    let mut request = AuthorizationRequest {
         tenant_id: state.current_tenant_id(),
         permission,
         resource_type: "session".to_string(),
         resource_id: Some(id),
     };
     state.authorizer.authorize(&principal, &request).await?;
+    if only_foundry_wakes {
+        // The sender is an allowed service. It is never the creator of a direct session.
+        crate::authorize_foundry_change_wake_ingress(&principal)?;
+        request.permission = Permission::DeliverBoundWake;
+    }
     enforce_resource_scope(state, &principal, &request).await?;
     Ok(principal)
 }
@@ -3856,23 +3862,29 @@ pub(crate) async fn execute_tool_invocation_with_id(
             fail_closed_write_classification,
         )
     });
-    let semantic_gate_risk_level = if oag_policy.mode == crate::policy::OagMode::Strict
+    let is_strict_oag_write = oag_policy.mode == crate::policy::OagMode::Strict
         && oag_lane == crate::policy::ExecutionLane::Oag
-        && is_mutating_oag_mcp
-    {
-        "high"
+        && is_mutating_oag_mcp;
+    // The approval of a commit_write call covers its exact content. Only strict OAG also needs
+    // the gate.
+    let mut semantic_context_gate = if commit_binding.is_some() && !is_strict_oag_write {
+        None
     } else {
-        gate_risk_level.as_str()
+        let risk_level = if is_strict_oag_write {
+            "high"
+        } else {
+            gate_risk_level.as_str()
+        };
+        evaluate_semantic_context_gate(
+            state,
+            &agent,
+            task_grant.as_ref(),
+            &input,
+            risk_level,
+            policy_decision.decision,
+        )
+        .await?
     };
-    let mut semantic_context_gate = evaluate_semantic_context_gate(
-        state,
-        &agent,
-        task_grant.as_ref(),
-        &input,
-        semantic_gate_risk_level,
-        policy_decision.decision,
-    )
-    .await?;
     let pre_action_dependency_gate = if policy_decision.decision != "denied" {
         evaluate_pre_action_dependency_gate_for_tool(
             state,

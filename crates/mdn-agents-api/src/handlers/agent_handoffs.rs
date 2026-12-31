@@ -575,6 +575,7 @@ async fn assign_agent_handoff_event_locked(
                 status: crate::SessionStatus::Idle,
                 origin: origin_kind,
                 origin_ref,
+                created_by: source_session.created_by.clone(),
                 mode: None,
                 mcp_server_id: None,
                 target_ontology: None,

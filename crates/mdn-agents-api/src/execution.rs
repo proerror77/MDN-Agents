@@ -1326,8 +1326,8 @@ async fn execute_approved_mcp_call(
         )
         .await
         {
-            // A known answer is the outcome of this call. Without this step the worker would retry it.
-            Err(err) if err.execution_outcome_known => {
+            // A refusal is final. A check that failed before dispatch can be retried.
+            Err(err) if err.execution_outcome_known && !err.execution_retry_safe => {
                 commit.begin().await?;
                 return Err(err);
             }

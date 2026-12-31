@@ -93,6 +93,19 @@ async fn create_core_gaps_team(
 // ============================================================================
 
 #[test]
+fn the_built_in_tools_contract_names_the_tools_of_this_server() {
+    const CONTRACT_JSON: &str =
+        include_str!("../../../../contracts/agent-tools/mdn-built-in-tools-v1.json");
+    let contract: Value = serde_json::from_str(CONTRACT_JSON).expect("built-in tools contract");
+    let names: BTreeSet<String> = tool_descriptors()
+        .into_iter()
+        .map(|descriptor| descriptor.name.to_string())
+        .chain(default_provider_tool_names())
+        .collect();
+    assert_eq!(contract["tools"], json!(names));
+}
+
+#[test]
 fn fde_modes_contract_registry_matches_rust_implementation() {
     const CONTRACT_JSON: &str =
         include_str!("../../../../contracts/fde-modes/mdn-fde-modes-v1.json");

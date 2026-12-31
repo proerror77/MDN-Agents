@@ -56,6 +56,8 @@ impl Drop for EnvVarGuard {
     }
 }
 
+#[path = "main_tests/agent_definition_tests.rs"]
+mod agent_definition_tests;
 #[path = "main_tests/agent_manager_delegation_tests.rs"]
 mod agent_manager_delegation_tests;
 #[path = "main_tests/approval_notification_controller_tests.rs"]
@@ -64,6 +66,8 @@ mod approval_notification_controller_tests;
 mod codex_app_server_tests;
 #[path = "main_tests/core_gaps_tests.rs"]
 mod core_gaps_tests;
+#[path = "main_tests/critical_risk_tests.rs"]
+mod critical_risk_tests;
 #[path = "main_tests/environment_tests.rs"]
 mod environment_tests;
 #[path = "main_tests/eval_aip_platform_tests.rs"]
@@ -90,6 +94,8 @@ mod model_clearance_tests;
 mod oag_enforcement_tests;
 #[path = "main_tests/policy_runtime_tests.rs"]
 mod policy_runtime_tests;
+#[path = "main_tests/session_creator_tests.rs"]
+mod session_creator_tests;
 #[path = "main_tests/session_interaction_tests.rs"]
 mod session_interaction_tests;
 
@@ -3320,7 +3326,7 @@ async fn creates_agent_version_as_complete_immutable_snapshot() {
                 "runtime_profile_id": runtime_profile.id,
                 "system_prompt": "version two",
                 "tools": ["file.read", "file.write"],
-                "runtime_config": {"temperature": 0.1},
+                "runtime_config": {},
                 "approval_policy": {"approval_required": ["file.write"]},
                 "mcp_server_ids": [],
                 "skill_ids": ["coding"],
@@ -3568,7 +3574,7 @@ async fn context_packet_uses_pinned_agent_version_and_environment_runtime_preced
                 "runtime_profile_id": version_profile.id,
                 "system_prompt": "context version one",
                 "tools": ["file.read"],
-                "tool_policy": {"allowed_tools": ["file.read"], "revision": "v1"},
+                "tool_policy": {"allowed_tools": ["file.read"]},
                 "skill_ids": ["skill-v1"],
                 "workflow_pack_ids": ["pack-v1"],
                 "remote_computer_profile": {"pool": "v1"},
@@ -3618,7 +3624,7 @@ async fn context_packet_uses_pinned_agent_version_and_environment_runtime_preced
                 "system_prompt": "context version two",
                 "tools": ["file.write"],
                 "runtime_config": {},
-                "approval_policy": {"allowed_tools": ["file.write"], "revision": "v2"},
+                "approval_policy": {"allowed_tools": ["file.write"]},
                 "mcp_server_ids": [],
                 "skill_ids": ["skill-v2"],
                 "workflow_pack_ids": ["pack-v2"],
@@ -3662,7 +3668,7 @@ async fn context_packet_uses_pinned_agent_version_and_environment_runtime_preced
     assert_eq!(pinned.agent.workflow_pack_ids, vec!["pack-v1".to_string()]);
     assert_eq!(pinned.agent.remote_computer_profile["pool"], "v1");
     assert_eq!(pinned.semantic_scopes["service_scope"], "api-v1");
-    assert_eq!(pinned.tool_policy["revision"], "v1");
+    assert_eq!(pinned.tool_policy["allowed_tools"], json!(["file.read"]));
     let pinned_profile = pinned.runtime_profile.expect("pinned runtime profile");
     assert_eq!(pinned_profile.id, version_profile.id);
     assert_eq!(pinned_profile.status, "enabled");
@@ -24809,6 +24815,7 @@ async fn worker_task_board_and_execution_authorization_follow_step_session_scope
         status: SessionStatus::Idle,
         origin: Default::default(),
         origin_ref: None,
+        created_by: None,
         mode: None,
         mcp_server_id: None,
         target_ontology: None,
@@ -24824,6 +24831,7 @@ async fn worker_task_board_and_execution_authorization_follow_step_session_scope
         status: SessionStatus::Idle,
         origin: Default::default(),
         origin_ref: None,
+        created_by: None,
         mode: None,
         mcp_server_id: None,
         target_ontology: None,
@@ -29885,7 +29893,7 @@ async fn managed_agent_registry_persists_runtime_profile_and_semantic_scope() {
                 "model": "gpt-5.5-mini",
                 "system_prompt": "Implement backend tasks through governed runtime profiles.",
                 "tools": ["agent_cli.exec", "file.read", "file.write"],
-                "tool_policy": {"risk": "approval_required"},
+                "tool_policy": {"approval_required": ["agent_cli.exec"]},
                 "mcp_server_ids": [],
                 "skill_ids": ["backend-coding"],
                 "workflow_pack_ids": ["coding-pack"],
@@ -29972,11 +29980,11 @@ async fn context_packet_includes_managed_agent_scope_runtime_and_policy() {
                 "tools": [
                     "agent_cli.exec",
                     "file.read",
-                    "secret.read",
+                    "sql.query",
                     "semantic_object.fetch",
                     "semantic_link.expand"
                 ],
-                "tool_policy": {"risk": "approval_required", "write_gate": "human_review"},
+                "tool_policy": {"blocked_tools": ["sql.query"]},
                 "skill_ids": ["backend-coding"],
                 "workflow_pack_ids": ["coding-pack"],
                 "remote_computer_profile": {"required": true, "profile": "whiskey-k3s"},
@@ -30035,7 +30043,7 @@ async fn context_packet_includes_managed_agent_scope_runtime_and_policy() {
         vec!["coding-pack".to_string()]
     );
     assert_eq!(packet.semantic_scopes["service_scope"], "mdn-agents-api");
-    assert_eq!(packet.tool_policy["write_gate"], "human_review");
+    assert_eq!(packet.tool_policy["blocked_tools"], json!(["sql.query"]));
     assert_eq!(
         packet.task["last_user_message"],
         "Prepare a scoped backend coding task."
@@ -30049,7 +30057,7 @@ async fn context_packet_includes_managed_agent_scope_runtime_and_policy() {
             && reminder.contains("requires approval")
     }));
     assert!(packet.policy_reminders.iter().any(|reminder| {
-        reminder.contains("secret.read: denied") && reminder.contains("blocked")
+        reminder.contains("sql.query: denied") && reminder.contains("blocked")
     }));
     assert!(packet.freshness_warnings.iter().any(|warning| {
         warning.contains("semantic_scopes missing required keys: memory_scope")
@@ -30209,7 +30217,6 @@ async fn context_packets_are_versioned_persisted_and_include_semantic_objects() 
                     "semantic_object.search",
                     "semantic_link.expand"
                 ],
-                "tool_policy": {"read_only": true},
                 "workflow_pack_ids": ["coding-pack"],
                 "semantic_scopes": {
                     "project_scope": "mdn-agents",
@@ -30638,7 +30645,6 @@ async fn work_item_semantic_projection_feeds_context_packets() {
                 "provider": "openai-compatible",
                 "model": "gpt-5.5-mini",
                 "tools": ["file.read"],
-                "tool_policy": {"read_only": true},
                 "workflow_pack_ids": ["coding-pack"],
                 "semantic_scopes": semantic_scopes,
                 "release_state": "active"
@@ -30812,7 +30818,6 @@ async fn work_item_semantic_projection_does_not_leak_across_partial_scope_match(
                 "provider": "openai-compatible",
                 "model": "gpt-5.5-mini",
                 "tools": ["file.read"],
-                "tool_policy": {"read_only": true},
                 "workflow_pack_ids": ["coding-pack"],
                 "semantic_scopes": agent_scopes,
                 "release_state": "active"
@@ -37288,7 +37293,7 @@ async fn high_risk_tools_fail_closed_on_stale_or_untrusted_semantic_context() {
     .await;
     let session: Session = request_json(
         app.clone(),
-        json_request_with_headers(
+        json_request(
             "POST",
             "/api/sessions",
             json!({
@@ -37296,10 +37301,6 @@ async fn high_risk_tools_fail_closed_on_stale_or_untrusted_semantic_context() {
                 "title": "semantic context gate",
                 "message": "Run a high-risk command only if context is trusted."
             }),
-            &[
-                ("x-mdn-agents-subject", "admin-1"),
-                ("x-mdn-agents-roles", "admin"),
-            ],
         ),
     )
     .await;

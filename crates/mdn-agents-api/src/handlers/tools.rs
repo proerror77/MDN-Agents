@@ -37,7 +37,7 @@ async fn execute_tool(
     authorize_request(
         &state,
         &headers,
-        Permission::SessionsRead,
+        Permission::ToolsExecute,
         "session",
         Some(input.session_id),
     )

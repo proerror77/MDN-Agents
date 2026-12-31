@@ -319,6 +319,7 @@ export async function createLocalMockServer(
         target_ontology: (input["target_ontology"] as string | null) ?? null,
         origin: "api",
         origin_ref: null,
+        created_by: subjectFromReq(req),
         created_at: nowIso(),
         updated_at: nowIso(),
       };
@@ -361,6 +362,7 @@ export async function createLocalMockServer(
         list = list.filter((s) => s.agent_version_id === query["agent_version_id"]);
       }
       if (query["origin"]) list = list.filter((s) => s.origin === query["origin"]);
+      if (query["created_by"]) list = list.filter((s) => s.created_by === query["created_by"]);
       if (query["status"]) list = list.filter((s) => s.status === query["status"]);
       if (query["mode"]) list = list.filter((s) => s.mode === query["mode"]);
       if (query["limit"]) {

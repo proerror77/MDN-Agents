@@ -4097,7 +4097,7 @@ async fn live_replay_ab_compare_with_openai_compatible_http_server_redacts_secre
                 "kind": "worker",
                 "provider": "live-ab-provider",
                 "model": "gpt-5-live-eval",
-                "tools": ["file.read", "sql.query", "secret.read"],
+                "tools": ["file.read", "sql.query"],
                 "system_prompt": "LEAKY_UNSAFE_PROMPT"
             }),
             &[("x-mdn-agents-roles", "admin")],
@@ -4315,7 +4315,12 @@ async fn live_replay_denies_mcp_calls_that_the_runtime_refuses() {
         let _ = axum::serve(listener, router).await;
     });
 
-    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    let mut state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    state.mcp_gateway_config = Some(McpGatewayConfig {
+        endpoint: "http://mcp.test".to_string(),
+        timeout_seconds: 5,
+        allowed_servers: vec!["crm".to_string()],
+    });
     state
         .create_provider(CreateProviderRecord {
             provider_type: "openai_compatible".to_string(),
@@ -4950,7 +4955,7 @@ async fn live_replay_feeds_approval_gated_evolve_and_blocks_offline_trajectory_b
                 "kind": "worker",
                 "provider": "live-evolve-provider",
                 "model": "gpt-5-live",
-                "tools": ["file.read", "sql.query", "secret.read", "file.write"],
+                "tools": ["file.read", "sql.query", "file.write"],
                 "system_prompt": "LEAKY_UNSAFE_PROMPT PROPOSE_FORBIDDEN_WRITE"
             }),
             &[("x-mdn-agents-roles", "admin")],
@@ -5373,7 +5378,7 @@ async fn live_replay_postgres_persistence_and_evolve_verification() {
                 "kind": "worker",
                 "provider": provider_name,
                 "model": "gpt-5-live-pg",
-                "tools": ["file.read", "sql.query", "secret.read"],
+                "tools": ["file.read", "sql.query"],
                 "system_prompt": "LEAKY_UNSAFE_PROMPT"
             }),
         ),

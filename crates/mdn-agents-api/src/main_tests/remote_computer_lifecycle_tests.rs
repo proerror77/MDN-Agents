@@ -966,29 +966,44 @@ async fn remote_computer_artifact_sync_records_artifacts_events_and_audit() {
     )
     .await;
 
+    let body = json!({
+        "session_id": session.id,
+        "remote_computer_id": computer.id,
+        "artifacts": [{
+            "name": "diagnostics.md",
+            "artifact_type": "markdown",
+            "path": "artifacts/diagnostics.md",
+            "content": {"markdown": "# Diagnostics"},
+            "metadata": {"source_path": "/workspace/artifacts/diagnostics.md"}
+        }]
+    });
+    let path = "/api/remote-computers/artifacts/sync";
+    let (status, error) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            path,
+            body.clone(),
+            &[
+                ("x-mdn-agents-subject", "other-operator"),
+                ("x-mdn-agents-roles", "operator,viewer"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{error}");
+
     let synced: RemoteComputerArtifactSyncResponse = request_json(
         app.clone(),
-        Request::builder()
-            .method("POST")
-            .uri("/api/remote-computers/artifacts/sync")
-            .header("content-type", "application/json")
-            .header("x-mdn-agents-subject", "operator-1")
-            .header("x-mdn-agents-roles", "operator")
-            .body(Body::from(
-                json!({
-                    "session_id": session.id,
-                    "remote_computer_id": computer.id,
-                    "artifacts": [{
-                        "name": "diagnostics.md",
-                        "artifact_type": "markdown",
-                        "path": "artifacts/diagnostics.md",
-                        "content": {"markdown": "# Diagnostics"},
-                        "metadata": {"source_path": "/workspace/artifacts/diagnostics.md"}
-                    }]
-                })
-                .to_string(),
-            ))
-            .expect("valid request"),
+        json_request_with_headers(
+            "POST",
+            path,
+            body,
+            &[
+                ("x-mdn-agents-subject", "remote-computer-sidecar"),
+                ("x-mdn-agents-roles", "worker"),
+            ],
+        ),
     )
     .await;
     assert_eq!(synced.artifact_count, 1);
@@ -999,6 +1014,8 @@ async fn remote_computer_artifact_sync_records_artifacts_events_and_audit() {
         app.clone(),
         Request::builder()
             .uri(format!("/api/sessions/{}/events", session.id))
+            .header("x-mdn-agents-subject", "admin-1")
+            .header("x-mdn-agents-roles", "admin")
             .body(Body::empty())
             .expect("valid request"),
     )
@@ -1119,8 +1136,8 @@ async fn remote_computer_artifact_sync_accepts_completed_assignment_with_active_
             .method("POST")
             .uri("/api/remote-computers/artifacts/sync")
             .header("content-type", "application/json")
-            .header("x-mdn-agents-subject", "operator-1")
-            .header("x-mdn-agents-roles", "operator")
+            .header("x-mdn-agents-subject", "remote-computer-sidecar")
+            .header("x-mdn-agents-roles", "worker")
             .body(Body::from(
                 json!({
                     "session_id": session.id,
@@ -1197,8 +1214,8 @@ async fn remote_computer_artifact_sync_requires_session_binding_for_non_admin() 
             .method("POST")
             .uri("/api/remote-computers/artifacts/sync")
             .header("content-type", "application/json")
-            .header("x-mdn-agents-subject", "operator-1")
-            .header("x-mdn-agents-roles", "operator")
+            .header("x-mdn-agents-subject", "remote-computer-sidecar")
+            .header("x-mdn-agents-roles", "worker")
             .body(Body::from(
                 json!({
                     "session_id": session.id,
@@ -1317,24 +1334,39 @@ async fn remote_computer_artifact_discovery_scans_workspace_artifacts() {
     )
     .await;
 
+    let body = json!({
+        "session_id": session.id,
+        "remote_computer_id": computer.id,
+        "artifact_dir": "artifacts",
+        "max_files": 10
+    });
+    let path = "/api/remote-computers/artifacts/discover";
+    let (status, error) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            path,
+            body.clone(),
+            &[
+                ("x-mdn-agents-subject", "other-operator"),
+                ("x-mdn-agents-roles", "operator,viewer"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{error}");
+
     let discovered: RemoteComputerArtifactSyncResponse = request_json(
         app.clone(),
-        Request::builder()
-            .method("POST")
-            .uri("/api/remote-computers/artifacts/discover")
-            .header("content-type", "application/json")
-            .header("x-mdn-agents-subject", "operator-1")
-            .header("x-mdn-agents-roles", "operator")
-            .body(Body::from(
-                json!({
-                    "session_id": session.id,
-                    "remote_computer_id": computer.id,
-                    "artifact_dir": "artifacts",
-                    "max_files": 10
-                })
-                .to_string(),
-            ))
-            .expect("valid request"),
+        json_request_with_headers(
+            "POST",
+            path,
+            body,
+            &[
+                ("x-mdn-agents-subject", "remote-computer-sidecar"),
+                ("x-mdn-agents-roles", "worker"),
+            ],
+        ),
     )
     .await;
     assert_eq!(discovered.artifact_count, 1);
@@ -1353,6 +1385,8 @@ async fn remote_computer_artifact_discovery_scans_workspace_artifacts() {
         app.clone(),
         Request::builder()
             .uri(format!("/api/sessions/{}/events", session.id))
+            .header("x-mdn-agents-subject", "admin-1")
+            .header("x-mdn-agents-roles", "admin")
             .body(Body::empty())
             .expect("valid request"),
     )
@@ -1451,8 +1485,8 @@ async fn remote_computer_state_locks_prevent_concurrent_state_writes() {
             .method("POST")
             .uri("/api/remote-computers/state-locks")
             .header("content-type", "application/json")
-            .header("x-mdn-agents-subject", "operator-1")
-            .header("x-mdn-agents-roles", "operator")
+            .header("x-mdn-agents-subject", "remote-computer-sidecar")
+            .header("x-mdn-agents-roles", "worker")
             .body(Body::from(
                 json!({
                     "lock_key": "memory/session-notes.md",
@@ -1476,8 +1510,8 @@ async fn remote_computer_state_locks_prevent_concurrent_state_writes() {
             .method("POST")
             .uri("/api/remote-computers/state-locks")
             .header("content-type", "application/json")
-            .header("x-mdn-agents-subject", "operator-1")
-            .header("x-mdn-agents-roles", "operator")
+            .header("x-mdn-agents-subject", "remote-computer-sidecar")
+            .header("x-mdn-agents-roles", "worker")
             .body(Body::from(
                 json!({
                     "lock_key": "memory/session-notes.md",
@@ -1504,8 +1538,8 @@ async fn remote_computer_state_locks_prevent_concurrent_state_writes() {
                 lock.id
             ))
             .header("content-type", "application/json")
-            .header("x-mdn-agents-subject", "operator-1")
-            .header("x-mdn-agents-roles", "operator")
+            .header("x-mdn-agents-subject", "remote-computer-sidecar")
+            .header("x-mdn-agents-roles", "worker")
             .header("x-mdn-agents-worker-id", "other-worker")
             .body(Body::from(json!({"reason": "wrong worker"}).to_string()))
             .expect("valid request"),
@@ -1526,8 +1560,8 @@ async fn remote_computer_state_locks_prevent_concurrent_state_writes() {
                 lock.id
             ))
             .header("content-type", "application/json")
-            .header("x-mdn-agents-subject", "operator-1")
-            .header("x-mdn-agents-roles", "operator")
+            .header("x-mdn-agents-subject", "remote-computer-sidecar")
+            .header("x-mdn-agents-roles", "worker")
             .header("x-mdn-agents-worker-id", "state-lock-worker")
             .body(Body::from(json!({"reason": "done"}).to_string()))
             .expect("valid request"),
@@ -1552,6 +1586,8 @@ async fn remote_computer_state_locks_prevent_concurrent_state_writes() {
         app.clone(),
         Request::builder()
             .uri(format!("/api/sessions/{}/events", session.id))
+            .header("x-mdn-agents-subject", "admin-1")
+            .header("x-mdn-agents-roles", "admin")
             .body(Body::empty())
             .expect("valid request"),
     )
@@ -1571,8 +1607,8 @@ async fn remote_computer_state_locks_prevent_concurrent_state_writes() {
             .method("POST")
             .uri("/api/remote-computers/state-locks")
             .header("content-type", "application/json")
-            .header("x-mdn-agents-subject", "operator-1")
-            .header("x-mdn-agents-roles", "operator")
+            .header("x-mdn-agents-subject", "remote-computer-sidecar")
+            .header("x-mdn-agents-roles", "worker")
             .body(Body::from(
                 json!({
                     "lock_key": "memory/missing-session.md",
@@ -1655,7 +1691,7 @@ async fn remote_computer_sidecar_heartbeats_are_persisted_and_audited() {
     .await;
     let approval_required: Value = request_json(
         app.clone(),
-        json_request(
+        json_request_with_headers(
             "POST",
             "/api/tools/agent_cli.exec/execute",
             json!({
@@ -1665,6 +1701,10 @@ async fn remote_computer_sidecar_heartbeats_are_persisted_and_audited() {
                     "task": "Report heartbeat artifacts"
                 }
             }),
+            &[
+                ("x-mdn-agents-subject", "admin-1"),
+                ("x-mdn-agents-roles", "admin"),
+            ],
         ),
     )
     .await;
@@ -1680,6 +1720,8 @@ async fn remote_computer_sidecar_heartbeats_are_persisted_and_audited() {
         app.clone(),
         Request::builder()
             .uri("/api/execution-jobs")
+            .header("x-mdn-agents-subject", "admin-1")
+            .header("x-mdn-agents-roles", "admin")
             .body(Body::empty())
             .expect("valid request"),
     )
@@ -1696,8 +1738,8 @@ async fn remote_computer_sidecar_heartbeats_are_persisted_and_audited() {
                 job.id
             ))
             .header("content-type", "application/json")
-            .header("x-mdn-agents-subject", "operator-1")
-            .header("x-mdn-agents-roles", "operator")
+            .header("x-mdn-agents-subject", "remote-computer-sidecar")
+            .header("x-mdn-agents-roles", "worker")
             .body(Body::from(
                 json!({
                     "lease_id": lease.id,
@@ -1715,8 +1757,8 @@ async fn remote_computer_sidecar_heartbeats_are_persisted_and_audited() {
             .method("POST")
             .uri("/api/remote-computers/sidecars/heartbeats")
             .header("content-type", "application/json")
-            .header("x-mdn-agents-subject", "operator-1")
-            .header("x-mdn-agents-roles", "operator")
+            .header("x-mdn-agents-subject", "remote-computer-sidecar")
+            .header("x-mdn-agents-roles", "worker")
             .body(Body::from(
                 json!({
                     "remote_computer_id": computer.id,
@@ -1756,8 +1798,8 @@ async fn remote_computer_sidecar_heartbeats_are_persisted_and_audited() {
             .method("POST")
             .uri("/api/remote-computers/sidecars/heartbeats")
             .header("content-type", "application/json")
-            .header("x-mdn-agents-subject", "operator-1")
-            .header("x-mdn-agents-roles", "operator")
+            .header("x-mdn-agents-subject", "remote-computer-sidecar")
+            .header("x-mdn-agents-roles", "worker")
             .body(Body::from(
                 json!({
                     "remote_computer_id": computer.id,
@@ -1797,6 +1839,8 @@ async fn remote_computer_sidecar_heartbeats_are_persisted_and_audited() {
         app.clone(),
         Request::builder()
             .uri(format!("/api/sessions/{}/events", session.id))
+            .header("x-mdn-agents-subject", "admin-1")
+            .header("x-mdn-agents-roles", "admin")
             .body(Body::empty())
             .expect("valid request"),
     )

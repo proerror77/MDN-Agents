@@ -95,7 +95,7 @@ async fn list_work_item_manager_agent_plans(
     Path(id): Path<Uuid>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<ManagerAgentPlan>>, AppError> {
-    authorize_request(
+    let principal = crate::request_auth::authorized_resource_principal(
         &state,
         &headers,
         Permission::SessionsRead,
@@ -103,7 +103,10 @@ async fn list_work_item_manager_agent_plans(
         Some(id),
     )
     .await?;
-    Ok(Json(state.list_work_item_manager_agent_plans(id).await?))
+    let visible = visible_session_ids_for_principal(&state, &principal).await?;
+    let mut plans = state.list_work_item_manager_agent_plans(id).await?;
+    plans.retain(|plan| visible.contains(&plan.session_id));
+    Ok(Json(plans))
 }
 
 async fn get_manager_agent_plan(
