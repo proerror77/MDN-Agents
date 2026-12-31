@@ -3049,6 +3049,15 @@ pub(crate) fn tool_descriptors() -> Vec<ToolDescriptor> {
     descriptors
 }
 
+/// Names of the tools that this server runs itself. Any other tool is an MCP tool.
+pub(crate) fn built_in_tool_names() -> BTreeSet<String> {
+    tool_descriptors()
+        .into_iter()
+        .map(|descriptor| descriptor.name.to_string())
+        .chain(default_provider_tool_names())
+        .collect()
+}
+
 pub(crate) async fn authorize_tool_execution(
     state: &AppState,
     headers: &HeaderMap,
@@ -3802,6 +3811,10 @@ pub(crate) async fn execute_tool_invocation_with_id(
 
     let mut policy_decision =
         policy.evaluate_tool_for_agent_version_with_args(name, &input.args, &agent_version);
+    // The rule for an MCP tool sets the risk of its approval. The gate keeps the risk of the tool.
+    let mut gate_risk_level = policy
+        .evaluate_tool_for_agent_version(name, &agent_version)
+        .risk_level;
     let commit_binding = approval_commit_binding_for_session_invocation(
         state,
         input.session_id,
@@ -3813,6 +3826,7 @@ pub(crate) async fn execute_tool_invocation_with_id(
     if commit_binding.is_some() && policy_decision.decision != "denied" {
         policy_decision.decision = "requires_approval";
         policy_decision.risk_level = "critical".to_string();
+        gate_risk_level = "critical".to_string();
         policy_decision.reason =
             "commit_write connector calls require ApprovalCommitToken exact digest binding"
                 .to_string();
@@ -3840,7 +3854,7 @@ pub(crate) async fn execute_tool_invocation_with_id(
         let risk_level = if is_strict_oag_write {
             "high"
         } else {
-            policy_decision.risk_level.as_str()
+            gate_risk_level.as_str()
         };
         evaluate_semantic_context_gate(
             state,

@@ -359,7 +359,7 @@ pub(crate) async fn run_claimed_execution_job(
         let current_policy = state.policy_for_session(job.session_id).await?;
         let session = state.get_session(job.session_id).await?;
         let agent = state.get_agent(session.agent_id).await?;
-        let agent_version = state.agent_version_for_session(job.session_id).await.ok();
+        let agent_version = state.agent_version_for_session(job.session_id).await?;
         let scoped_server = if tool_call.tool_name == "mcp.call" {
             if let Ok(req) = serde_json::from_value::<McpCallRequest>(tool_call.args.clone()) {
                 state
@@ -378,7 +378,7 @@ pub(crate) async fn run_claimed_execution_job(
             &current_policy,
             job.session_id,
             &agent,
-            agent_version.as_ref(),
+            Some(&agent_version),
             &tool_call.tool_name,
             &tool_call.args,
             scoped_server.as_ref(),
@@ -396,6 +396,24 @@ pub(crate) async fn run_claimed_execution_job(
                 json!({"stage": "oag_policy_revalidation"}),
             )
             .await;
+        }
+        // The arguments of `mcp.call` name the MCP tool, and an approver can change them.
+        if tool_call.tool_name == "mcp.call" {
+            let decision = current_policy.evaluate_tool_for_agent_version_with_args(
+                &tool_call.tool_name,
+                &tool_call.args,
+                &agent_version,
+            );
+            if decision.decision == "denied" {
+                return retry_or_fail_started_execution_job(
+                    state,
+                    job,
+                    None,
+                    AppError::forbidden(decision.reason),
+                    json!({"stage": "tool_policy_revalidation"}),
+                )
+                .await;
+            }
         }
     }
     if tool_call.normalized_args_hash.is_some() {
@@ -1323,7 +1341,7 @@ async fn execute_approved_mcp_call(
             teardown_prepared_streamable_http_mcp_call(prepared, bearer_token, &trace).await;
             return Err(err);
         }
-        let token = match crate::consume_valid_approval_commit_token_for_tool_call(
+        let token = match crate::consume_approval_commit_token_if_required(
             state, approval, tool_call,
         )
         .await
@@ -1347,9 +1365,9 @@ async fn execute_approved_mcp_call(
             "approval": "approved",
             "status": "called",
             "transport": MCP_TRANSPORT_STREAMABLE_HTTP,
-            "approval_commit_token_id": token.id,
-            "normalized_args_hash": token.normalized_args_hash,
-            "target_binding": token.target_binding,
+            "approval_commit_token_id": token.as_ref().map(|token| token.id),
+            "normalized_args_hash": token.as_ref().map(|token| &token.normalized_args_hash),
+            "target_binding": token.as_ref().map(|token| &token.target_binding),
             "pinned_ontology": pinned_ontology,
             "pinned_organization_id": pinned_organization_id,
             "secret_refs_resolved_count": secrets.resolved_count,
@@ -1377,8 +1395,8 @@ async fn execute_approved_mcp_call(
                     "pinned_ontology": pinned_ontology,
                     "pinned_organization_id": pinned_organization_id,
                     "approval_id": approval.id,
-                    "approval_commit_token_id": token.id,
-                    "normalized_args_hash": token.normalized_args_hash,
+                    "approval_commit_token_id": token.as_ref().map(|token| token.id),
+                    "normalized_args_hash": token.as_ref().map(|token| &token.normalized_args_hash),
                     "resumed_after_approval": true
                 }),
             ))
@@ -1397,8 +1415,7 @@ async fn execute_approved_mcp_call(
     };
     commit.begin().await?;
     let token =
-        crate::consume_valid_approval_commit_token_for_tool_call(state, approval, tool_call)
-            .await?;
+        crate::consume_approval_commit_token_if_required(state, approval, tool_call).await?;
     let response = state
         .mcp_gateway_client
         .call(config, request)
@@ -1413,9 +1430,9 @@ async fn execute_approved_mcp_call(
     let result = json!({
         "approval": "approved",
         "status": "called",
-        "approval_commit_token_id": token.id,
-        "normalized_args_hash": token.normalized_args_hash,
-        "target_binding": token.target_binding,
+        "approval_commit_token_id": token.as_ref().map(|token| token.id),
+        "normalized_args_hash": token.as_ref().map(|token| &token.normalized_args_hash),
+        "target_binding": token.as_ref().map(|token| &token.target_binding),
         "secret_refs_resolved_count": secret_refs_resolved,
         "result": response.result,
     });
@@ -1436,8 +1453,8 @@ async fn execute_approved_mcp_call(
             json!({
                 "tool": tool_call.tool_name,
                 "approval_id": approval.id,
-                "approval_commit_token_id": token.id,
-                "normalized_args_hash": token.normalized_args_hash,
+                "approval_commit_token_id": token.as_ref().map(|token| token.id),
+                "normalized_args_hash": token.as_ref().map(|token| &token.normalized_args_hash),
                 "resumed_after_approval": true
             }),
         ))
@@ -1456,7 +1473,10 @@ async fn finish_finalizing_execution_job(
     let failed = job.last_error.is_some();
     let committed_known_failure = details["stage"] == "tool_known_failure"
         && reconcile_durable_tool_outcome(state, job).await? == DurableToolOutcome::Failure;
-    let non_retryable_policy_failure = details["stage"] == "oag_policy_revalidation";
+    let non_retryable_policy_failure = matches!(
+        details["stage"].as_str(),
+        Some("oag_policy_revalidation" | "tool_policy_revalidation")
+    );
     let retryable_failure = failed && !committed_known_failure && !non_retryable_policy_failure;
     let terminal_failure = failed && (!retryable_failure || job.attempt_count >= job.max_attempts);
     let queue_backend = state.execution_queue.backend_kind();

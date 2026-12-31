@@ -12,7 +12,7 @@ use crate::store_rows::{
     work_item_review_from_row,
 };
 use crate::{
-    AgentTeammate, AppError, AppState, CreateAgentTeammate, CreateMcpServerRecord,
+    AgentTeammate, AgentVersion, AppError, AppState, CreateAgentTeammate, CreateMcpServerRecord,
     CreateMembership, CreateOrganization, CreateProject, CreateProviderAccess,
     CreateProviderRecord, CreateSquad, CreateSquadMember, CreateTeam, CreateTenantInvitation,
     CreateWorkItem, CreateWorkItemAssignment, CreateWorkItemReview, McpServerRecord, Membership,
@@ -3208,6 +3208,7 @@ impl AppState {
             )));
         }
         let agent = self.get_agent(session.agent_id).await?;
+        let agent_version = self.agent_version_for_session(session_id).await?;
         if let Some(bound_server_id) = session.mcp_server_id {
             let server = self.get_mcp_server_by_id(bound_server_id).await?;
             if server.status != "active" {
@@ -3227,6 +3228,7 @@ impl AppState {
                     "MCP server {server_name} does not match this session's bound MCP server"
                 )));
             }
+            ensure_agent_version_can_use_server(&agent_version, server_name, Some(server.id))?;
             if server.tool_allowlist.iter().any(|tool| tool == tool_name) {
                 return Ok(Some(server));
             }
@@ -3234,7 +3236,31 @@ impl AppState {
                 "MCP tool {tool_name} is not allowed for server {server_name}"
             )));
         }
-        let Some(team_id) = agent.team_id else {
+        let Some(server) = self
+            .mcp_server_for_agent_version(agent.team_id, &agent_version, server_name)
+            .await?
+        else {
+            return Ok(None);
+        };
+        if server.tool_allowlist.iter().any(|tool| tool == tool_name) {
+            Ok(Some(server))
+        } else {
+            Err(AppError::forbidden(format!(
+                "MCP tool {tool_name} is not allowed for server {server_name}"
+            )))
+        }
+    }
+
+    /// The registered server that an agent version calls by this name. An agent without a team has
+    /// no registered servers and uses the static gateway.
+    pub(crate) async fn mcp_server_for_agent_version(
+        &self,
+        team_id: Option<Uuid>,
+        agent_version: &AgentVersion,
+        server_name: &str,
+    ) -> Result<Option<McpServerRecord>, AppError> {
+        let Some(team_id) = team_id else {
+            ensure_agent_version_can_use_server(agent_version, server_name, None)?;
             return Ok(None);
         };
         let servers = self.list_mcp_servers(team_id).await?;
@@ -3246,14 +3272,24 @@ impl AppState {
                 "MCP server {server_name} is not registered for this session team"
             )));
         };
-        if server.tool_allowlist.iter().any(|tool| tool == tool_name) {
-            Ok(Some(server))
-        } else {
-            Err(AppError::forbidden(format!(
-                "MCP tool {tool_name} is not allowed for server {server_name}"
-            )))
-        }
+        ensure_agent_version_can_use_server(agent_version, server_name, Some(server.id))?;
+        Ok(Some(server))
     }
+}
+
+/// An agent version without `mcp_server_ids` can use every active server of its team.
+fn ensure_agent_version_can_use_server(
+    agent_version: &AgentVersion,
+    server_name: &str,
+    server_id: Option<Uuid>,
+) -> Result<(), AppError> {
+    let allowed_ids = &agent_version.mcp_server_ids;
+    if allowed_ids.is_empty() || server_id.is_some_and(|id| allowed_ids.contains(&id)) {
+        return Ok(());
+    }
+    Err(AppError::forbidden(format!(
+        "MCP server {server_name} is not in the mcp_server_ids of this agent version"
+    )))
 }
 
 fn required_text(value: String, field: &str) -> Result<String, AppError> {

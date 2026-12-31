@@ -90,13 +90,9 @@ async fn maybe_issue_approval_commit_token(
         return Ok(None);
     };
     let tool_call = state.get_tool_call(tool_call_id).await?;
-    let Some(task_grant_id) = tool_call.task_grant_id else {
+    let Some(grant) = commit_write_grant(state, &tool_call).await? else {
         return Ok(None);
     };
-    let grant = state.get_task_grant(task_grant_id).await?;
-    if !task_grant_requires_approval_commit_token(&grant, &tool_call.tool_name) {
-        return Ok(None);
-    }
     if state
         .approval_commit_token_for_approval(approval.id)
         .await?
@@ -124,7 +120,7 @@ async fn maybe_issue_approval_commit_token(
             id: Uuid::new_v4(),
             approval_id: approval.id,
             tool_call_id: tool_call.id,
-            task_grant_id,
+            task_grant_id: grant.id,
             session_id: approval.session_id,
             tool_name: tool_call.tool_name.clone(),
             normalized_args_hash: binding.normalized_args_hash,
@@ -175,6 +171,31 @@ async fn maybe_issue_approval_commit_token(
         ))
         .await?;
     Ok(Some(token))
+}
+
+/// The TaskGrant of a `commit_write` call. Only such a call needs a one-time token.
+async fn commit_write_grant(
+    state: &AppState,
+    tool_call: &ToolCall,
+) -> Result<Option<TaskGrant>, AppError> {
+    let Some(task_grant_id) = tool_call.task_grant_id else {
+        return Ok(None);
+    };
+    let grant = state.get_task_grant(task_grant_id).await?;
+    Ok(task_grant_requires_approval_commit_token(&grant, &tool_call.tool_name).then_some(grant))
+}
+
+pub(crate) async fn consume_approval_commit_token_if_required(
+    state: &AppState,
+    approval: &Approval,
+    tool_call: &ToolCall,
+) -> Result<Option<ApprovalCommitToken>, AppError> {
+    if commit_write_grant(state, tool_call).await?.is_none() {
+        return Ok(None);
+    }
+    consume_valid_approval_commit_token_for_tool_call(state, approval, tool_call)
+        .await
+        .map(Some)
 }
 
 pub(crate) async fn consume_valid_approval_commit_token_for_tool_call(
