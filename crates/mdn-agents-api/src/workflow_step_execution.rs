@@ -2284,10 +2284,10 @@ pub(crate) async fn collect_inbound_delta_events(
                     .and_then(Value::as_str)
                     .unwrap_or("unknown")
                     .to_string();
-                let succeeded = event
-                    .payload
-                    .get("status")
-                    .and_then(Value::as_str)
+                // Declined approvals record the decision in the local receipt.
+                let succeeded = event.payload["status"]
+                    .as_str()
+                    .or_else(|| event.payload["content"]["status"].as_str())
                     .map(|status| !matches!(status, "failed" | "denied" | "expired" | "error"))
                     .unwrap_or(true);
                 let content = event
