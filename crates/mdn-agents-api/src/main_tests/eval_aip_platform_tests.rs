@@ -5503,6 +5503,11 @@ async fn proposal_model_omits_quoted_provider_errors_after_resume() {
 }
 
 #[tokio::test]
+async fn proposal_model_omits_a_legacy_error_without_a_stored_status() {
+    Box::pin(exercise_proposal_model("legacy")).await;
+}
+
+#[tokio::test]
 async fn proposal_model_uses_fixed_feedback_for_invalid_json_even_when_cleared() {
     Box::pin(exercise_proposal_model("invalid_json")).await;
 }
@@ -5533,7 +5538,7 @@ async fn exercise_proposal_model(mode: &'static str) {
                 let mut requests = capture.lock().await;
                 requests.push(serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap());
                 if requests.len() == 1 {
-                    if matches!(mode, "http_error" | "resume") {
+                    if matches!(mode, "http_error" | "resume" | "legacy") {
                         fail_next.store(true, Ordering::SeqCst);
                         return (StatusCode::UNPROCESSABLE_ENTITY, "Unexpected value: allowed-answer").into_response();
                     }
@@ -5635,10 +5640,20 @@ async fn exercise_proposal_model(mode: &'static str) {
         "synthesizer_mode":"provider","synthesizer_model":"proposal-2"
     })).await;
     let run_uri = format!("/api/evolve/jobs/{}/run", job["id"].as_str().unwrap());
-    let done = if mode == "resume" {
+    let done = if matches!(mode, "resume" | "legacy") {
         let paused = post(&run_uri, json!({"max_rounds_this_run":1})).await;
         assert_eq!(paused["current_round"], 1);
         assert_eq!(paused["status"], "running");
+        if mode == "legacy" {
+            let mut round: EvolveJobRound =
+                serde_json::from_value(paused["rounds"][0].clone()).unwrap();
+            round
+                .mutation_summary_json
+                .as_object_mut()
+                .unwrap()
+                .retain(|k, _| matches!(k.as_str(), "error" | "synthesizer_kind"));
+            state.update_evolve_job_round(round).await.unwrap();
+        }
         let (status, resumed) = request_value(
             build_router(state.clone()),
             json_request_with_headers("POST", &run_uri, json!({}), &admin),
@@ -5670,7 +5685,7 @@ async fn exercise_proposal_model(mode: &'static str) {
         return;
     }
     assert_eq!(prompts.len(), 2, "{}", done["stop_reason"]);
-    if matches!(mode, "http_error" | "resume" | "invalid_json") {
+    if matches!(mode, "http_error" | "resume" | "legacy" | "invalid_json") {
         assert!(prompts[0].to_string().contains("allowed-answer"));
         assert_eq!(done["rounds"][0]["round_state"], "failed");
         let stored = &done["rounds"][0];
@@ -5683,7 +5698,7 @@ async fn exercise_proposal_model(mode: &'static str) {
                     .contains("not valid JSON")
             );
             assert!(prompts[1].to_string().contains("allowed-answer"));
-            "candidate synthesis failed"
+            "candidate synthesis failed (HTTP 200)"
         } else {
             assert!(
                 stored["selection_reason"]
@@ -5701,7 +5716,11 @@ async fn exercise_proposal_model(mode: &'static str) {
                 "provider error replayed"
             );
             assert!(prompts[1].to_string().contains("ordinary-answer"));
-            "candidate synthesis failed (HTTP 422)"
+            if mode == "legacy" {
+                "candidate synthesis failed"
+            } else {
+                "candidate synthesis failed (HTTP 422)"
+            }
         };
         assert_eq!(feedback["selection_reason"], reason);
         assert_eq!(feedback["constraint_violations"], json!([reason]));
