@@ -966,29 +966,44 @@ async fn remote_computer_artifact_sync_records_artifacts_events_and_audit() {
     )
     .await;
 
+    let body = json!({
+        "session_id": session.id,
+        "remote_computer_id": computer.id,
+        "artifacts": [{
+            "name": "diagnostics.md",
+            "artifact_type": "markdown",
+            "path": "artifacts/diagnostics.md",
+            "content": {"markdown": "# Diagnostics"},
+            "metadata": {"source_path": "/workspace/artifacts/diagnostics.md"}
+        }]
+    });
+    let path = "/api/remote-computers/artifacts/sync";
+    let (status, error) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            path,
+            body.clone(),
+            &[
+                ("x-mdn-agents-subject", "other-operator"),
+                ("x-mdn-agents-roles", "operator,viewer"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{error}");
+
     let synced: RemoteComputerArtifactSyncResponse = request_json(
         app.clone(),
-        Request::builder()
-            .method("POST")
-            .uri("/api/remote-computers/artifacts/sync")
-            .header("content-type", "application/json")
-            .header("x-mdn-agents-subject", "remote-computer-sidecar")
-            .header("x-mdn-agents-roles", "worker")
-            .body(Body::from(
-                json!({
-                    "session_id": session.id,
-                    "remote_computer_id": computer.id,
-                    "artifacts": [{
-                        "name": "diagnostics.md",
-                        "artifact_type": "markdown",
-                        "path": "artifacts/diagnostics.md",
-                        "content": {"markdown": "# Diagnostics"},
-                        "metadata": {"source_path": "/workspace/artifacts/diagnostics.md"}
-                    }]
-                })
-                .to_string(),
-            ))
-            .expect("valid request"),
+        json_request_with_headers(
+            "POST",
+            path,
+            body,
+            &[
+                ("x-mdn-agents-subject", "remote-computer-sidecar"),
+                ("x-mdn-agents-roles", "worker"),
+            ],
+        ),
     )
     .await;
     assert_eq!(synced.artifact_count, 1);
@@ -1319,24 +1334,39 @@ async fn remote_computer_artifact_discovery_scans_workspace_artifacts() {
     )
     .await;
 
+    let body = json!({
+        "session_id": session.id,
+        "remote_computer_id": computer.id,
+        "artifact_dir": "artifacts",
+        "max_files": 10
+    });
+    let path = "/api/remote-computers/artifacts/discover";
+    let (status, error) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            path,
+            body.clone(),
+            &[
+                ("x-mdn-agents-subject", "other-operator"),
+                ("x-mdn-agents-roles", "operator,viewer"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{error}");
+
     let discovered: RemoteComputerArtifactSyncResponse = request_json(
         app.clone(),
-        Request::builder()
-            .method("POST")
-            .uri("/api/remote-computers/artifacts/discover")
-            .header("content-type", "application/json")
-            .header("x-mdn-agents-subject", "remote-computer-sidecar")
-            .header("x-mdn-agents-roles", "worker")
-            .body(Body::from(
-                json!({
-                    "session_id": session.id,
-                    "remote_computer_id": computer.id,
-                    "artifact_dir": "artifacts",
-                    "max_files": 10
-                })
-                .to_string(),
-            ))
-            .expect("valid request"),
+        json_request_with_headers(
+            "POST",
+            path,
+            body,
+            &[
+                ("x-mdn-agents-subject", "remote-computer-sidecar"),
+                ("x-mdn-agents-roles", "worker"),
+            ],
+        ),
     )
     .await;
     assert_eq!(discovered.artifact_count, 1);

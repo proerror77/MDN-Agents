@@ -281,32 +281,218 @@ async fn a_handoff_session_has_the_creator_of_its_source_session() {
     assert!(!can_read(&app, specialist, BOB).await);
 }
 
-#[tokio::test]
-async fn a_person_can_start_a_session_only_for_an_agent_that_they_can_use() {
-    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
-    let app = build_router(state.clone());
+async fn team_for_alice(app: &Router) -> (String, Value) {
     let slug = || format!("session-creator-{}", Uuid::new_v4());
     let body = json!({"name": "Session Org", "slug": slug()});
-    let organization = created(&app, "/api/organizations", body, ADMIN).await;
+    let organization = created(app, "/api/organizations", body, ADMIN).await;
     let base = format!(
         "/api/organizations/{}",
         organization["id"].as_str().expect("id")
     );
     let body = json!({"name": "Session Team", "slug": slug()});
-    let team = created(&app, &format!("{base}/teams"), body, ADMIN).await;
+    let team = created(app, &format!("{base}/teams"), body, ADMIN).await;
     let path = format!(
         "/api/teams/{}/provider-access",
         team["id"].as_str().expect("id")
     );
     let body = json!({"provider_name": "mock", "model_allowlist": ["mock-1"]});
-    created(&app, &path, body, ADMIN).await;
+    created(app, &path, body, ADMIN).await;
     let body = json!({"user_id": "alice", "team_id": team["id"], "role": "operator"});
-    created(&app, &format!("{base}/memberships"), body, ADMIN).await;
+    created(app, &format!("{base}/memberships"), body, ADMIN).await;
 
+    (base, team)
+}
+
+#[tokio::test]
+async fn a_person_can_start_a_session_only_for_an_agent_that_they_can_use() {
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    let app = build_router(state.clone());
+    let (_, team) = team_for_alice(&app).await;
     let agent = create_agent(&app, json!({"team_id": team["id"]})).await;
     let body = json!({"agent_id": agent["id"], "title": "Team work", "message": "Start"});
     let (status, error) = send(&app, "POST", "/api/sessions", body.clone(), BOB).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{error}");
     assert!(state.list_sessions().await.expect("sessions").is_empty());
     created(&app, "/api/sessions", body, ALICE).await;
+}
+
+async fn session_records(app: &Router) -> (Value, Value, Value) {
+    let (base, team) = team_for_alice(app).await;
+    let body = json!({"user_id": "bob", "team_id": team["id"], "role": "operator"});
+    created(app, &format!("{base}/memberships"), body, ADMIN).await;
+    let agent = create_agent(app, json!({"team_id": team["id"]})).await;
+    let body = json!({"agent_id": agent["id"], "title": "Private review"});
+    let session = created(app, "/api/sessions", body, ALICE).await;
+    (session, team, agent)
+}
+
+async fn check_private_record(app: &Router, path: &str, id: &Value) {
+    let item = format!("{path}/{}", id.as_str().unwrap());
+    let viewer = [
+        ("x-mdn-agents-subject", "bob"),
+        ("x-mdn-agents-roles", "operator,viewer"),
+    ];
+    for (headers, allowed) in [(ALICE, true), (&viewer[..], true), (BOB, false)] {
+        let (status, body) = send(app, "GET", &item, Value::Null, headers).await;
+        let listed = ids(app, path, "id", headers).await.contains(id);
+        let expected = if allowed {
+            StatusCode::OK
+        } else {
+            StatusCode::FORBIDDEN
+        };
+        assert_eq!((status, listed), (expected, allowed), "{item}: {body}");
+    }
+}
+
+#[tokio::test]
+async fn session_owned_sources_and_their_objects_follow_the_session() {
+    let app = test_app().await;
+    let (session, _, _) = session_records(&app).await;
+    let source = created(
+        &app,
+        "/api/semantic-sources",
+        json!({
+            "source_type": "memory", "source_uri": "memory://private",
+            "display_name": "Private", "owner_type": "session", "owner_id": session["id"]
+        }),
+        ADMIN,
+    )
+    .await;
+    let object = created(
+        &app,
+        "/api/semantic-objects",
+        json!({
+            "source_id": source["id"], "object_type": "memory", "object_key": "private",
+            "title": "Decision", "summary": "Private to this review"
+        }),
+        ADMIN,
+    )
+    .await;
+    check_private_record(&app, "/api/semantic-sources", &source["id"]).await;
+    check_private_record(&app, "/api/semantic-objects", &object["id"]).await;
+}
+
+#[tokio::test]
+async fn a_session_owned_source_is_only_available_to_the_agent_in_that_session() {
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    let app = build_router(state.clone());
+    let (session, team, agent) = session_records(&app).await;
+    let second = created(
+        &app,
+        "/api/sessions",
+        json!({
+            "agent_id": agent["id"], "title": "Another review"
+        }),
+        ALICE,
+    )
+    .await;
+    let source = created(
+        &app,
+        "/api/semantic-sources",
+        json!({
+            "source_type": "memory", "source_uri": "memory://session",
+            "display_name": "Private", "owner_type": "session", "owner_id": session["id"]
+        }),
+        ADMIN,
+    )
+    .await;
+    let id = |row: &Value| Uuid::parse_str(row["id"].as_str().unwrap()).unwrap();
+    let cache = semantic_source_scope_cache(&state).await.unwrap();
+    for scopes in [None, Some(&cache)] {
+        for (target, visible) in [(&session, true), (&second, false)] {
+            assert_eq!(
+                semantic_fields_visible_to_session_agent(
+                    &state,
+                    Some(id(&source)),
+                    &json!({}),
+                    scopes,
+                    id(target),
+                    Some(id(&team)),
+                    None,
+                )
+                .await
+                .unwrap(),
+                visible
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_semantic_object_keeps_its_session_scope_inside_a_team_source() {
+    let app = test_app().await;
+    let (session, team, _) = session_records(&app).await;
+    let source = created(
+        &app,
+        "/api/semantic-sources",
+        json!({
+            "source_type": "memory", "source_uri": "memory://team",
+            "display_name": "Shared", "owner_type": "team", "owner_id": team["id"]
+        }),
+        ADMIN,
+    )
+    .await;
+    let objects = format!(
+        "/api/semantic-sources/{}/objects",
+        source["id"].as_str().unwrap()
+    );
+    for (key, source_id, scopes) in [
+        (
+            "team-source",
+            source["id"].clone(),
+            json!({"session_id": session["id"]}),
+        ),
+        (
+            "two-keys",
+            Value::Null,
+            json!({"team_id":team["id"], "session_id":session["id"]}),
+        ),
+        ("one-key", Value::Null, json!({"session_id":session["id"]})),
+    ] {
+        let object = created(
+            &app,
+            "/api/semantic-objects",
+            json!({
+                "source_id": source_id, "object_type": "memory", "object_key": key,
+                "title": "Decision", "summary": "Private to this review", "semantic_scopes": scopes
+            }),
+            ADMIN,
+        )
+        .await;
+        check_private_record(&app, "/api/semantic-objects", &object["id"]).await;
+        if !source_id.is_null() {
+            assert!(
+                ids(&app, &objects, "id", ALICE)
+                    .await
+                    .contains(&object["id"])
+            );
+            assert!(!ids(&app, &objects, "id", BOB).await.contains(&object["id"]));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_semantic_link_checks_the_session_at_either_end() {
+    let app = test_app().await;
+    let (session, _, agent) = session_records(&app).await;
+    for (from, to) in [("agent", "session"), ("session", "agent")] {
+        let endpoint = |kind| {
+            if kind == "session" {
+                &session["id"]
+            } else {
+                &agent["id"]
+            }
+        };
+        let link = created(
+            &app,
+            "/api/semantic-links",
+            json!({
+                "from_entity_type": from, "from_entity_id": endpoint(from),
+                "relation_type": "depends_on", "to_entity_type": to, "to_entity_id": endpoint(to)
+            }),
+            ADMIN,
+        )
+        .await;
+        check_private_record(&app, "/api/semantic-links", &link["id"]).await;
+    }
 }

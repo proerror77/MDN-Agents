@@ -444,3 +444,88 @@ async fn postgres_claim_owner_migration_blocks_legacy_claim_replay() {
     assert_eq!(error.status, StatusCode::FORBIDDEN);
     assert_eq!(error.message, "task grant is not active");
 }
+
+#[tokio::test]
+async fn running_due_steps_only_activates_sessions_the_caller_can_run() {
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    let run = queued_workflow_store_run(&state).await;
+    let primary = state.get_session(run.primary_session_id).await.unwrap();
+    let direct = state
+        .create_session_with_scope(
+            CreateSession {
+                agent_id: primary.agent_id,
+                environment_id: None,
+                title: "Alice's review".to_string(),
+                message: None,
+            },
+            None,
+            None,
+            None,
+            crate::types::session::SessionOrigin::direct(Some("alice".to_string())),
+        )
+        .await
+        .unwrap();
+    let due = Utc::now() - chrono::Duration::minutes(1);
+    let mut shared = postgres_workflow_step(run.id, "shared", due);
+    shared.status = "scheduled".to_string();
+    shared.scheduled_at = Some(due);
+    let mut private = postgres_workflow_step(run.id, "private", due);
+    private.status = "scheduled".to_string();
+    private.scheduled_at = Some(due);
+    private.session_id = Some(direct.id);
+    let shared = state.create_workflow_step_run(shared).await.unwrap();
+    let private = state.create_workflow_step_run(private).await.unwrap();
+    let app = build_router(state.clone());
+    let path = format!("/api/workflow-runs/{}/scheduled-steps/run-due", run.id);
+    for (subject, roles, expected) in [
+        ("bob", "operator,viewer", shared.id),
+        ("alice", "operator", private.id),
+    ] {
+        let (status, body) = request_value(
+            app.clone(),
+            json_request_with_headers(
+                "POST",
+                &path,
+                json!({}),
+                &[
+                    ("x-mdn-agents-subject", subject),
+                    ("x-mdn-agents-roles", roles),
+                ],
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body["activated_step_ids"],
+            json!([expected]),
+            "{subject}: {body}"
+        );
+    }
+
+    let private_run = state
+        .create_workflow_run(postgres_workflow_run(
+            run.workflow_definition_id,
+            direct.id,
+            "queued",
+            due,
+        ))
+        .await
+        .unwrap();
+    let (status, body) = request_value(
+        app,
+        json_request_with_headers(
+            "POST",
+            &format!(
+                "/api/workflow-runs/{}/scheduled-steps/run-due",
+                private_run.id
+            ),
+            json!({}),
+            &[
+                ("x-mdn-agents-subject", "bob"),
+                ("x-mdn-agents-roles", "operator,viewer"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+}
