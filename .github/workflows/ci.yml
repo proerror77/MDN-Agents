@@ -117,6 +117,7 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: "22"
+      - run: node --test scripts/verify-three-repo-live-gate.test.mjs
       - name: Check and test the TypeScript SDK
         working-directory: sdk/typescript
         run: |

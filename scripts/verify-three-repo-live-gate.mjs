@@ -215,6 +215,23 @@ async function runNodeTestZeroSkip({ label, cwd, testFile, env }) {
   };
 }
 
+export async function runApolloTests({ apolloDir, apolloDbUrl, runScenario }) {
+  const run = (file) => runNodeTestZeroSkip({
+    label: `MDN-Apollo ${file}`,
+    cwd: apolloDir,
+    testFile: join(apolloDir, file),
+    env: {
+      APOLLO_TEST_DATABASE_URL: apolloDbUrl,
+      MDN_AGENTS_REPO: AGENTS_ROOT,
+      MDN_AGENTS_DIR: AGENTS_ROOT,
+    },
+  });
+  await runScenario("2.2_apollo_real_agents_artifacts_vm_and_k8s_zero_skip", () =>
+    run("tests/apollo-v08-real-agents-artifacts.test.mjs"));
+  await runScenario("2.3_apollo_step1_correctness_suite_zero_skip", () =>
+    run("tests/apollo-v08-step1-correctness.test.mjs"));
+}
+
 function extractMcpToolPayload(toolResultContent) {
   const inner = toolResultContent?.result ?? toolResultContent;
   if (inner?.structuredContent && typeof inner.structuredContent === "object") {
@@ -1618,33 +1635,7 @@ async function main() {
       return res;
     });
 
-    // Scenario 2.2: MDN-Apollo real MDN-Agents artifacts test (ZERO SKIPS!)
-    await runScenario("2.2_apollo_real_agents_artifacts_vm_and_k8s_zero_skip", async () => {
-      const res = await runNodeTestZeroSkip({
-        label: "MDN-Apollo tests/apollo-v08-real-agents-artifacts.test.mjs",
-        cwd: opts.apolloDir,
-        testFile: join(opts.apolloDir, "tests/apollo-v08-real-agents-artifacts.test.mjs"),
-        env: {
-          MDN_AGENTS_REPO: AGENTS_ROOT,
-          MDN_AGENTS_DIR: AGENTS_ROOT,
-        },
-      });
-      return res;
-    });
-
-    // Scenario 2.3: MDN-Apollo Step 1 correctness suite (MDN-Apollo #6 verification, ZERO SKIPS!)
-    await runScenario("2.3_apollo_step1_correctness_suite_zero_skip", async () => {
-      const res = await runNodeTestZeroSkip({
-        label: "MDN-Apollo tests/apollo-v08-step1-correctness.test.mjs",
-        cwd: opts.apolloDir,
-        testFile: join(opts.apolloDir, "tests/apollo-v08-step1-correctness.test.mjs"),
-        env: {
-          MDN_AGENTS_REPO: AGENTS_ROOT,
-          MDN_AGENTS_DIR: AGENTS_ROOT,
-        },
-      });
-      return res;
-    });
+    await runApolloTests({ apolloDir: opts.apolloDir, apolloDbUrl, runScenario });
 
     // Scenario 2.4: Live real packer -> Hub -> Spoke -> VM adapter:
     //   install signed agent + agent-pack, verify on-disk pack digests,
@@ -3135,12 +3126,14 @@ fi
   }
 }
 
-main()
-  .then(() => {
-    process.stdout.write("\n[GATE] ALL 3-REPO LIVE INTEGRATION SCENARIOS PASSED (0 failures, 0 skips).\n");
-    process.exit(0);
-  })
-  .catch((error) => {
-    process.stderr.write(`\n[GATE] 3-REPO LIVE INTEGRATION GATE FAILED:\n${error?.stack || error}\n`);
-    process.exit(1);
-  });
+if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main()
+    .then(() => {
+      process.stdout.write("\n[GATE] ALL 3-REPO LIVE INTEGRATION SCENARIOS PASSED (0 failures, 0 skips).\n");
+      process.exit(0);
+    })
+    .catch((error) => {
+      process.stderr.write(`\n[GATE] 3-REPO LIVE INTEGRATION GATE FAILED:\n${error?.stack || error}\n`);
+      process.exit(1);
+    });
+}

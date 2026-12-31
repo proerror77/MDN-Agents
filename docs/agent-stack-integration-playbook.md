@@ -179,8 +179,10 @@ candidate commits, and point `MDN_EVENT_PAGE_FOUNDRY_DIR` and
 `MDN_CANDIDATE_APOLLO_DIR` to those checkouts. Run `npm ci` in each sibling
 checkout and `npm run build` in both Foundry checkouts. The gate starts its
 own disposable PostgreSQL and Vault containers when run without CI services.
-The gate creates one Apollo database per run. Packer, rollout and Evolve
-Hubs use separate schemas. The report records Hub storage for rollout and Evolve.
+The gate creates one Apollo database per run. In scenarios 2.2 and 2.3 it sets
+`APOLLO_TEST_DATABASE_URL` for the Apollo test processes to that database,
+overriding any inherited value. Packer, rollout and Evolve Hubs use separate
+schemas. The report records Hub storage for rollout and Evolve.
 
 For `node --test scripts/pack-apollo-release.test.mjs` with `MDN_APOLLO_DIR`,
 set `MDN_PACKER_POSTGRES_URL` to a disposable PostgreSQL 17 database.
