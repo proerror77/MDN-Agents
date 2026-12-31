@@ -3322,7 +3322,7 @@ pub(crate) async fn update_workflow_step_after_worker_session(
     record_workflow_step_run_updated(state, run, &updated, &previous_status).await?;
     record_workflow_step_worker_completed(state, run, &updated, worker_id, session_loop_job)
         .await?;
-    if !canceled && previous_status != updated.status {
+    if updated.status != "canceled" && previous_status != updated.status {
         advance_workflow_graph_after_step_update(state, &live_run, &updated).await?;
     }
     Ok(updated)

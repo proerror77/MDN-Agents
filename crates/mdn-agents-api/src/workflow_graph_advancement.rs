@@ -723,9 +723,12 @@ pub(crate) async fn update_workflow_run_status_and_record(
     } else {
         None
     };
-    let updated = state
-        .update_workflow_run_status(run.id, status.to_string(), started_at, completed_at)
-        .await?;
+    let Some(updated) = state
+        .try_update_workflow_run_status(run.id, status.to_string(), started_at, completed_at)
+        .await?
+    else {
+        return state.get_workflow_run(run.id).await;
+    };
     if terminal {
         let grant_status = if workflow_step_status_successful(status) {
             "completed"
