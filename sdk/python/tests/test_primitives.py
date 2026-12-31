@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import unittest
+from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
@@ -88,6 +89,41 @@ class AgentSpecTestCase(unittest.TestCase):
         self.assertEqual(version["model"], "deepseek-chat")
         self.assertEqual(version["runtime_config"], created["runtime_config"])
         self.assertEqual(version["approval_policy"], created["tool_policy"])
+
+    def test_payloads_do_not_share_nested_values(self) -> None:
+        agent = deal_desk(
+            skill_ids=["review"], workflow_pack_ids=["sales"],
+            semantic_scopes={"groups": ["sales"]},
+            remote_computer_profile={"limits": {"files": 1}},
+            approval_policy={"approval_required": [{"tool": "mcp.call", "risk": "high"}]},
+        )
+        created = agent.to_create_agent_payload()
+        version = agent.to_create_version_payload()
+        original = deepcopy((created, version))
+        created["tools"].append("file.write")
+        version["mcp_server_ids"].pop()
+        created["skill_ids"].pop()
+        version["workflow_pack_ids"].append("changed")
+        created["semantic_scopes"]["groups"].pop()
+        version["remote_computer_profile"]["limits"]["files"] = 2
+        created["runtime_config"]["session_interaction"]["states"].pop()
+        version["approval_policy"]["approval_required"][0]["risk"] = "low"
+        self.assertEqual((agent.to_create_agent_payload(), agent.to_create_version_payload()), original)
+        self.assertEqual(agent.published_policy(), original[0]["tool_policy"])
+
+    def test_validates_the_interaction_contract_in_the_published_runtime_config(self) -> None:
+        config = deal_desk().to_create_agent_payload()["runtime_config"]
+        harness = AgentTestHarness(deal_desk(session_interaction=None, runtime_config=config))
+        harness.validate_interaction("quote.adjust", {"amount": 750, "reason": "Approved tier"})
+        with self.assertRaises(MdnValidationError):
+            harness.validate_interaction("quote.adjust", {"amount": -5, "reason": "bad"})
+
+    def test_rechecks_runtime_config_when_the_author_updates_it(self) -> None:
+        config: dict[str, Any] = {}
+        spec = deal_desk(runtime_config=config)
+        config["inputs_schema"] = {}
+        with self.assertRaises(MdnValidationError):
+            spec.to_create_agent_payload()
 
     def test_refuses_a_local_handler_and_says_where_the_logic_belongs(self) -> None:
         with self.assertRaises(MdnValidationError) as raised:

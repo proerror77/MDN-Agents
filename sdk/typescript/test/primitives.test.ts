@@ -76,6 +76,41 @@ describe("defineAgent", () => {
     assert.deepEqual(version.approval_policy, created.tool_policy);
   });
 
+  it("isolates each payload, including nested policy and runtime values", () => {
+    const agent = dealDesk({
+      skillIds: ["review"], workflowPackIds: ["sales"],
+      semanticScopes: { groups: ["sales"] },
+      remoteComputerProfile: { limits: { files: 1 } },
+      approvalPolicy: { approvalRequired: [{ tool: "mcp.call", risk: "high" }] },
+    });
+    const created = agent.toCreateAgentPayload();
+    const version = agent.toCreateVersionPayload();
+    const original = structuredClone({ created, version });
+    created.tools!.push("file.write");
+    version.mcp_server_ids!.pop();
+    created.skill_ids!.pop();
+    version.workflow_pack_ids!.push("changed");
+    (created.semantic_scopes!["groups"] as string[]).pop();
+    (version.remote_computer_profile!["limits"] as { files: number }).files = 2;
+    (created.runtime_config!["session_interaction"] as { states: string[] }).states.pop();
+    (version.approval_policy!["approval_required"] as { risk: string }[])[0]!.risk = "low";
+    assert.deepEqual(agent.toCreateAgentPayload(), original.created);
+    assert.deepEqual(agent.toCreateVersionPayload(), original.version);
+    assert.deepEqual(agent.approvalPolicy, original.created.tool_policy);
+    assert.deepEqual(agent.sessionInteraction, original.created.runtime_config!["session_interaction"]);
+  });
+
+  it("validates the interaction contract in the published runtime configuration", () => {
+    const runtimeConfig = dealDesk().toCreateAgentPayload().runtime_config!;
+    const agent = dealDesk({ sessionInteraction: undefined, runtimeConfig });
+    const harness = new AgentTestHarness(agent);
+    harness.validateInteraction("quote.adjust", { amount: 750, reason: "Approved tier" });
+    assert.throws(
+      () => harness.validateInteraction("quote.adjust", { amount: -5, reason: "bad" }),
+      MdnValidationError,
+    );
+  });
+
   it("refuses a local handler and says where the logic belongs", () => {
     const lookupOrder = { name: "lookup_order", inputSchema: {}, handler: () => ({}) };
     assert.throws(
