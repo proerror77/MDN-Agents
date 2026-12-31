@@ -308,33 +308,34 @@ async fn postgres_session_end() {
     check_delayed_enqueue(true).await;
 }
 
-#[tokio::test]
-async fn cancel_workflow_closes_its_session_approval() {
-    let (state, app, agent) = fixture(false).await;
+async fn start_run(app: &Router, agent: &Agent, graph: Value) -> WorkflowRun {
     let definition: Value = request_json(
         app.clone(),
         post(
             "/api/workflow-definitions",
             json!({
-                "name":"End workflow", "entrypoint":"end-workflow", "release_state":"released",
-                "default_agent_id":agent.id
+                "name":format!("End workflow {}", Uuid::new_v4()), "entrypoint":"end-workflow", "release_state":"released",
+                "default_agent_id":agent.id, "step_graph":graph
             }),
         ),
     )
     .await;
-    let run: WorkflowRun = request_json(
+    request_json(
         app.clone(),
         post(
             "/api/workflow-runs",
             json!({"workflow_definition_id":definition["id"]}),
         ),
     )
-    .await;
+    .await
+}
+
+async fn manual_approval(state: &AppState, session_id: Uuid) -> Approval {
     // A workflow can wait for a human decision without a tool call.
-    let approval = state
+    state
         .insert_approval(Approval {
             id: Uuid::new_v4(),
-            session_id: run.primary_session_id,
+            session_id,
             tool_call_id: None,
             action: "manual.review".into(),
             risk_level: "low".into(),
@@ -347,12 +348,19 @@ async fn cancel_workflow_closes_its_session_approval() {
             decided_at: None,
         })
         .await
-        .unwrap();
-    let _: Value = request_json(
-        app,
-        post(&format!("/api/workflow-runs/{}/cancel", run.id), json!({})),
-    )
-    .await;
+        .unwrap()
+}
+
+fn cancel(run: &WorkflowRun) -> Request<Body> {
+    post(&format!("/api/workflow-runs/{}/cancel", run.id), json!({}))
+}
+
+#[tokio::test]
+async fn cancel_workflow_closes_its_session_approval() {
+    let (state, app, agent) = fixture(false).await;
+    let run = start_run(&app, &agent, json!({})).await;
+    let approval = manual_approval(&state, run.primary_session_id).await;
+    let _: Value = request_json(app, cancel(&run)).await;
     assert_eq!(
         state
             .get_session(run.primary_session_id)
@@ -364,6 +372,127 @@ async fn cancel_workflow_closes_its_session_approval() {
     assert_eq!(
         state.get_approval(approval.id).await.unwrap().status,
         "rejected"
+    );
+}
+
+async fn check_waiting_child(pg: bool) {
+    let (state, app, primary) = fixture(pg).await;
+    let agent: Agent = request_json(app.clone(), post("/api/agents",json!({
+        "name":format!("Child {}", Uuid::new_v4()), "kind":"specialist", "agent_role":"specialist",
+        "provider":"mock", "tools":["file.write","approval.request"]
+    }))).await;
+    let version = state.get_agent_version(agent.id, 1).await.unwrap();
+    let run = start_run(&app, &primary, json!({"steps":[{
+        "key":"child","type":"agent","agent_id":agent.id,"agent_version_id":version.id,"start":true
+    }]})).await;
+    let mut step = state
+        .list_workflow_step_runs(run.id)
+        .await
+        .unwrap()
+        .remove(0);
+    let child = step.session_id.unwrap();
+    assert_ne!(child, run.primary_session_id);
+    let approval = manual_approval(&state, child).await;
+    step.status = "requires_action".into();
+    step.approval_ids = vec![approval.id];
+    step.lease_expires_at = None;
+    state.update_workflow_step_run(step).await.unwrap();
+    let ended: WorkflowRun = request_json(app.clone(), cancel(&run)).await;
+    assert_eq!(ended.status, "cancelled");
+    assert_eq!(
+        state.list_workflow_step_runs(run.id).await.unwrap()[0].status,
+        "cancelled"
+    );
+    assert_eq!(
+        state.get_session(child).await.unwrap().status,
+        SessionStatus::Terminated
+    );
+    assert_eq!(
+        state.get_approval(approval.id).await.unwrap().status,
+        "rejected"
+    );
+    assert_eq!(
+        request_value(app, approve(approval.id)).await.0,
+        StatusCode::CONFLICT
+    );
+}
+
+#[tokio::test]
+async fn cancel_run_ends_waiting_child_session() {
+    check_waiting_child(false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_cancel_run_ends_waiting_child_session() {
+    check_waiting_child(true).await;
+}
+
+#[tokio::test]
+async fn repeated_cancel_repairs_interrupted_cleanup_once() {
+    let (state, app, agent) = fixture(false).await;
+    let run = start_run(&app, &agent, json!({})).await;
+    let id = run.primary_session_id;
+    let approval = manual_approval(&state, id).await;
+    // Fail the approval lookup after the cancellation and session status commit.
+    let StoreBackend::Memory(inner) = &state.store else {
+        unreachable!()
+    };
+    inner
+        .write()
+        .await
+        .approvals
+        .get_mut(&approval.id)
+        .unwrap()
+        .tool_call_id = Some(Uuid::new_v4());
+    let (status, error) = request_value(app.clone(), cancel(&run)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{error}");
+    assert_eq!(
+        state.get_session(id).await.unwrap().status,
+        SessionStatus::Terminated
+    );
+    assert_eq!(
+        state.get_approval(approval.id).await.unwrap().status,
+        "pending"
+    );
+    inner
+        .write()
+        .await
+        .approvals
+        .insert(approval.id, approval.clone());
+    for _ in 0..2 {
+        let ended: WorkflowRun = request_json(app.clone(), cancel(&run)).await;
+        assert_eq!(ended.status, "cancelled");
+    }
+    assert_eq!(
+        state.get_approval(approval.id).await.unwrap().status,
+        "rejected"
+    );
+    assert!(
+        state
+            .list_task_grants_for_workflow_run(run.id)
+            .await
+            .unwrap()
+            .iter()
+            .all(|g| g.status != "active")
+    );
+    let events = state.list_events(id).await.unwrap();
+    for name in ["workflow.run.cancelled", "session.status_terminated"] {
+        assert_eq!(
+            events.iter().filter(|e| e.event_type == name).count(),
+            1,
+            "{name}"
+        );
+    }
+    assert_eq!(
+        state
+            .list_audit_logs(Some(id))
+            .await
+            .unwrap()
+            .iter()
+            .filter(|a| a.action == "workflow.run.cancelled")
+            .count(),
+        1
     );
 }
 
