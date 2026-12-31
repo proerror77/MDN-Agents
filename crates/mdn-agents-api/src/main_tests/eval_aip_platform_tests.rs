@@ -4890,6 +4890,31 @@ async fn expected_source_second_check_error_names_both_types_and_preserves_statu
 }
 
 #[tokio::test]
+async fn expected_source_alone_can_require_a_trajectory_judge_check() {
+    let _env = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let (probe, mock, id, server) = source_probe().await;
+    mock.clearance_allowed.store(false, Ordering::SeqCst);
+    let dataset = probe
+        .case_with_expected(
+            json!({"final_answer":"Answer"}),
+            json!({"mcp_server_id":id,"target_type":"Payroll"}),
+            json!({"kind":"judge","judge_profile":"source-judge"}),
+        )
+        .await;
+    let run = eval_post(
+        &probe.app,
+        &format!("/api/eval/datasets/{dataset}/runs"),
+        json!({"agent_id":probe.agent,"execution_mode":"trajectory_replay","judge_profile":"source-judge"}),
+    )
+    .await;
+    assert!(probe.calls.lock().unwrap().is_empty());
+    let check = &run["details"]["cases"][0]["details"]["clearance_check"];
+    assert_eq!(check["target_types"], json!(["Payroll"]));
+    assert_eq!(check["allowed"], false);
+    server.abort();
+}
+
+#[tokio::test]
 async fn expected_source_counts_for_both_kinds_of_trial_judge() {
     let _env = env_lock().lock().unwrap_or_else(|e| e.into_inner());
     let (probe, mock, id, server) = source_probe().await;
