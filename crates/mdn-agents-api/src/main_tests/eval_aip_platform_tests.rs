@@ -4852,15 +4852,12 @@ async fn proposal_model_only_receives_case_text_with_its_own_clearance() {
         "synthesizer_mode":"provider","synthesizer_model":"proposal-2"
     })).await;
     let done = post(
-        &format!(
-            "/api/evolve/jobs/{}/run",
-            job["job"]["id"].as_str().unwrap()
-        ),
+        &format!("/api/evolve/jobs/{}/run", job["id"].as_str().unwrap()),
         json!({}),
     )
     .await;
     let prompts = prompts.lock().await;
-    assert_eq!(prompts.len(), 2, "{}", done["job"]["stop_reason"]);
+    assert_eq!(prompts.len(), 2, "{}", done["stop_reason"]);
     assert_eq!(prompts[1]["prior_rounds"].as_array().unwrap().len(), 1);
     for prompt in prompts.iter() {
         let sent = prompt.to_string();
