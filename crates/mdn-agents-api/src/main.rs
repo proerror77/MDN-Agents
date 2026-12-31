@@ -88,7 +88,6 @@ mod handlers;
 mod http_shell;
 mod mcp_circuit_breaker;
 mod mcp_gateway;
-#[cfg(test)]
 mod model_clearance;
 mod native_connectors;
 mod oag_policy;

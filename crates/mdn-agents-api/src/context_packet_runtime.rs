@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use crate::model_clearance::ModelClearance;
 use crate::*;
 
 pub(crate) fn merge_semantic_scopes(base: &Value, override_scopes: &Value) -> Value {
@@ -2758,6 +2759,14 @@ impl ToolExecutor for McpCallTool {
             .as_ref()
             .filter(|server| is_streamable_http_transport(&server.transport))
         {
+            let clearance = ModelClearance::for_call(
+                state,
+                input.session_id,
+                tool_call.id,
+                server,
+                &request.tool,
+            )
+            .await?;
             let server_cfg = StreamableHttpMcpServerConfig::from_config(&server.config)?;
             let pinned_ontology = server_cfg.pinned_ontology.clone();
             let pinned_organization_id = server_cfg.pinned_organization_id.clone();
@@ -2780,15 +2789,15 @@ impl ToolExecutor for McpCallTool {
             )
             .await?;
             let response =
-                execute_prepared_streamable_http_mcp_call(prepared, bearer_token, &trace).await?;
-            return Ok(json!({
+                execute_prepared_streamable_http_mcp_call(prepared, bearer_token, &trace).await;
+            let response = clearance.admit(state, response).await?;
+            return Ok(response.into_tool_result(json!({
                 "status": "called",
                 "transport": MCP_TRANSPORT_STREAMABLE_HTTP,
                 "pinned_ontology": pinned_ontology,
                 "pinned_organization_id": pinned_organization_id,
                 "secret_refs_resolved_count": secrets.resolved_count,
-                "result": response.result,
-            }));
+            })));
         }
         let config = state
             .mcp_gateway_config

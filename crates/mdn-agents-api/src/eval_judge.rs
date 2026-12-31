@@ -432,14 +432,7 @@ pub(crate) async fn resolve_eval_judge_runtime(
                 json!(api_key_ref_configured),
             );
         }
-        let clearance_provider = provider
-            .config
-            .get("clearance_provider")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&provider.name)
-            .to_string();
+        let clearance_provider = provider.clearance_provider().to_string();
         return Ok(ResolvedEvalJudgeRuntime {
             mode: ResolvedEvalJudgeMode::ExternalHttp(EvalJudgeConfig {
                 endpoint,

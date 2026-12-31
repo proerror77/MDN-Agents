@@ -1,7 +1,23 @@
 //! Classification of Foundry data and the clearance of the model that reads it.
+//!
+//! Foundry labels an MCP result with the classification of all data that the call read, and it
+//! says which classification a model may see. Everything in a session can reach the model of its
+//! agent. So MDN-Agents compares the two before a result enters the session. See
+//! `docs/model-clearance.md`.
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use crate::{
+    AgentVersion, AppError, AppState, McpServerRecord, ProviderRecord,
+    eval_foundry_trial::check_foundry_model_clearance,
+    mcp_gateway::McpCallResponse,
+    oag_policy::{
+        OagViolation, execution_lane_for_agent, is_foundry_pinned_mcp_server, record_violation,
+    },
+    policy::{ExecutionLane, OagMode},
+};
 
 /// The key of the label in `_meta` of an MCP result.
 pub(crate) const CLASSIFICATION_META_KEY: &str = "mdn.foundry/classification";
@@ -25,14 +41,270 @@ pub(crate) struct Classification {
 
 impl Classification {
     /// A valid label of the contract `mdn-classification-v1`. `None`: the classification is unknown.
-    pub(crate) fn from_label(_label: &Value) -> Option<Self> {
-        None
+    pub(crate) fn from_label(label: &Value) -> Option<Self> {
+        // serde also reads a struct from an array.
+        if !label.is_object() {
+            return None;
+        }
+        let label = Self::deserialize(label).ok()?;
+        let valid_name = |name: &String| {
+            (1..=80).contains(&name.len())
+                && name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"_.:-".contains(&byte))
+        };
+        let valid = label.compartments.len() <= 100
+            && label.compartments.is_sorted_by(|a, b| a < b)
+            && label.compartments.iter().all(valid_name);
+        valid.then_some(label)
     }
 
     /// A clearance covers data up to its sensitivity and only in its compartments.
-    pub(crate) fn covers(&self, _data: &Self) -> bool {
-        false
+    pub(crate) fn covers(&self, data: &Self) -> bool {
+        data.sensitivity <= self.sensitivity
+            && data
+                .compartments
+                .iter()
+                .all(|name| self.compartments.contains(name))
     }
+}
+
+/// An error that an MCP tool reports can contain the data that the tool read.
+impl AppError {
+    pub(crate) fn with_classification(mut self, label: Option<Classification>) -> Self {
+        let details = self.structured_details.get_or_insert_with(|| json!({}));
+        details["classification"] = json!(label);
+        self
+    }
+
+    fn classification(&self) -> Option<Classification> {
+        Classification::from_label(self.structured_details.as_ref()?.get("classification")?)
+    }
+
+    /// Replaces the text of the server. Status, code and retry information stay.
+    fn with_withheld_text(mut self, message: String) -> Self {
+        let label = self.classification();
+        let retryable = self
+            .structured_details
+            .take()
+            .and_then(|details| details.get("retryable").cloned());
+        self.message = message;
+        self.structured_details = Some(json!({ "classification": label, "retryable": retryable }));
+        self
+    }
+}
+
+const CLEARANCE_MISSING: &str = "oag_model_clearance_missing";
+const LABEL_MISSING: &str = "oag_result_label_missing";
+const ABOVE_CLEARANCE: &str = "oag_result_above_model_clearance";
+
+/// Decides if the result of one MCP call may enter the session. `None`: the check is off.
+pub(crate) struct ModelClearance(Option<Check>);
+
+struct Check {
+    mode: OagMode,
+    session_id: Uuid,
+    tool_call_id: Uuid,
+    lane: ExecutionLane,
+    server: String,
+    tool: String,
+    /// Provider and model, as Foundry knows them.
+    model: String,
+    /// Foundry labels its results. Other servers do not.
+    is_foundry: bool,
+    /// The error says why there is no clearance.
+    clearance: Result<Classification, String>,
+}
+
+impl ModelClearance {
+    /// Asks Foundry what the model of the session may see. In strict mode a missing clearance is an
+    /// error, so the call does not run.
+    pub(crate) async fn for_call(
+        state: &AppState,
+        session_id: Uuid,
+        tool_call_id: Uuid,
+        server: &McpServerRecord,
+        tool: &str,
+    ) -> Result<Self, AppError> {
+        let policy = state.policy_for_session(session_id).await?;
+        let mode = policy.effective_oag_policy().model_clearance;
+        if mode == OagMode::Off {
+            return Ok(Self(None));
+        }
+        let version = state.agent_version_for_session(session_id).await?;
+        let agent = state.get_agent(version.agent_id).await?;
+        let provider = state.provider_by_name(&version.provider).await?;
+        let (provider_name, model) = match &provider {
+            Some(provider) => (
+                provider.clearance_provider(),
+                model_name(provider, &version),
+            ),
+            None => (version.provider.as_str(), version.model.as_str()),
+        };
+        let is_foundry = is_foundry_pinned_mcp_server(server);
+        let clearance = if !is_foundry {
+            Err(AppError::forbidden(format!(
+                "MCP server {} has no pinned ontology, so Foundry cannot confirm a model clearance",
+                server.name
+            )))
+        } else if provider.is_none() {
+            Err(AppError::forbidden(format!(
+                "provider {provider_name} is not registered, so its model has no clearance"
+            ))
+            .with_known_execution_outcome())
+        } else {
+            foundry_clearance(state, server.id, provider_name, model).await
+        };
+        let check = Check {
+            mode,
+            session_id,
+            tool_call_id,
+            lane: execution_lane_for_agent(&agent, Some(&version))?,
+            server: server.name.clone(),
+            tool: tool.to_string(),
+            model: format!("{provider_name}/{model}"),
+            is_foundry,
+            clearance: match &clearance {
+                Ok(clearance) => Ok(clearance.clone()),
+                Err(error) => Err(error.message.clone()),
+            },
+        };
+        match clearance {
+            Err(error) if is_foundry && mode == OagMode::Strict => {
+                check
+                    .record(state, CLEARANCE_MISSING, &error.message, None)
+                    .await;
+                Err(error)
+            }
+            _ => Ok(Self(Some(check))),
+        }
+    }
+
+    /// Lets a result, or the text of an error, enter the session if the clearance covers its label.
+    pub(crate) async fn admit(
+        self,
+        state: &AppState,
+        response: Result<McpCallResponse, AppError>,
+    ) -> Result<McpCallResponse, AppError> {
+        let Some(check) = self.0 else {
+            return response;
+        };
+        let label = match &response {
+            Ok(response) => response.classification.clone(),
+            Err(error) => error.classification(),
+        };
+        let Some((code, reason)) = check.objection(label.as_ref()) else {
+            return response;
+        };
+        check.record(state, code, &reason, label.as_ref()).await;
+        if check.mode == OagMode::Audit {
+            return response;
+        }
+        match response {
+            Ok(response) => Ok(McpCallResponse {
+                result: Value::Null,
+                withheld: Some(format!(
+                    "The call ran, but its result is withheld: {reason}"
+                )),
+                ..response
+            }),
+            Err(error) => Err(error.with_withheld_text(format!(
+                "MCP tool {} failed, and the text of the error is withheld: {reason}",
+                check.tool
+            ))),
+        }
+    }
+}
+
+impl Check {
+    fn objection(&self, label: Option<&Classification>) -> Option<(&'static str, String)> {
+        match (&self.clearance, label) {
+            (_, None) if !self.is_foundry => None,
+            (Err(reason), _) => Some((CLEARANCE_MISSING, reason.clone())),
+            (Ok(_), None) => Some((
+                LABEL_MISSING,
+                format!(
+                    "it has no valid classification label, so model {} may not see it",
+                    self.model
+                ),
+            )),
+            (Ok(clearance), Some(label)) => (!clearance.covers(label)).then(|| {
+                (
+                    ABOVE_CLEARANCE,
+                    format!(
+                        "its classification is above the clearance of model {}",
+                        self.model
+                    ),
+                )
+            }),
+        }
+    }
+
+    async fn record(
+        &self,
+        state: &AppState,
+        code: &'static str,
+        reason: &str,
+        label: Option<&Classification>,
+    ) {
+        let violation = OagViolation {
+            code,
+            reason: reason.to_string(),
+            lane: self.lane,
+            details: json!({
+                "mcp_server": self.server,
+                "mcp_tool": self.tool,
+                "model": self.model,
+                "clearance": self.clearance.as_ref().ok(),
+                "classification": label,
+            }),
+        };
+        record_violation(
+            state,
+            self.mode,
+            Some(self.session_id),
+            "system",
+            "tool_call",
+            Some(self.tool_call_id),
+            "mcp_call",
+            &violation,
+        )
+        .await;
+    }
+}
+
+fn model_name<'a>(provider: &'a ProviderRecord, version: &'a AgentVersion) -> &'a str {
+    match version.model.trim() {
+        "" => provider.default_model.as_deref().unwrap_or_default(),
+        model => model,
+    }
+}
+
+/// `clearedModels` lists each model that may see the ontology, with its clearance.
+async fn foundry_clearance(
+    state: &AppState,
+    server_id: Uuid,
+    provider: &str,
+    model: &str,
+) -> Result<Classification, AppError> {
+    let decision = check_foundry_model_clearance(state, server_id, provider, model, None, None)
+        .await
+        .map_err(|mut error| {
+            error.message = format!("the model clearance check failed: {}", error.message);
+            error
+        })?;
+    decision.raw_response["clearedModels"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|entry| entry["provider"] == provider && entry["model"] == model)
+        .and_then(|entry| Classification::deserialize(&entry["clearance"]).ok())
+        .ok_or_else(|| {
+            AppError::forbidden(format!(
+                "Foundry has no clearance for model {provider}/{model}"
+            ))
+            .with_known_execution_outcome()
+        })
 }
 
 #[cfg(test)]

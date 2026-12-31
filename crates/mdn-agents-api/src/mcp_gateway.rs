@@ -30,6 +30,7 @@ use crate::{
     mcp_circuit_breaker::{
         CircuitBreakerPermit, WarmMcpCircuitBreakerConfig, global_warm_mcp_circuit_breaker,
     },
+    model_clearance::{CLASSIFICATION_META_KEY, Classification},
 };
 
 pub(crate) const MCP_TRANSPORT_STREAMABLE_HTTP: &str = "streamable_http";
@@ -347,10 +348,28 @@ pub(crate) struct McpCallRequest {
     pub(crate) verify_live_foundry: Option<bool>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[allow(dead_code)]
 pub(crate) struct McpCallResponse {
     pub(crate) result: Value,
+    /// The label from `_meta` of the result. `None`: the classification is unknown.
+    #[serde(skip)]
+    pub(crate) classification: Option<Classification>,
+    /// Why the model may not see `result`, which is null then.
+    #[serde(skip)]
+    pub(crate) withheld: Option<String>,
+}
+
+impl McpCallResponse {
+    /// Adds the data and its label to the other fields of a tool result.
+    pub(crate) fn into_tool_result(self, mut fields: Value) -> Value {
+        fields["classification"] = json!(self.classification);
+        fields["result"] = self.result;
+        if let Some(reason) = self.withheld {
+            fields["withheld"] = json!(reason);
+        }
+        fields
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -2494,9 +2513,9 @@ impl StreamableHttpMcpSession {
                         bearer_token,
                         applied_limit,
                     ) {
-                        Ok(normalized) => {
+                        Ok(response) => {
                             permit.record_success();
-                            return Ok(McpCallResponse { result: normalized });
+                            return Ok(response);
                         }
                         Err(tool_err) => {
                             permit.record_non_tripping_outcome();
@@ -2543,6 +2562,7 @@ impl StreamableHttpMcpSession {
                                 applied_limit,
                                 &structured,
                             ),
+                            ..Default::default()
                         });
                     }
                     return Err(structured.into_app_error(Some(tool_name)));
@@ -2741,6 +2761,7 @@ pub(crate) async fn execute_prepared_streamable_http_mcp_call(
                             prepared.applied_limit,
                             &structured,
                         ),
+                        ..Default::default()
                     });
                 }
                 return Err(structured.into_app_error(Some(&prepared.tool)));
@@ -2765,11 +2786,11 @@ pub(crate) async fn execute_prepared_streamable_http_mcp_call(
 
     match extract_mcp_tool_call_result(&prepared.tool, result, bearer_token, prepared.applied_limit)
     {
-        Ok(normalized) => {
+        Ok(response) => {
             if let Some(p) = permit.take() {
                 p.record_success();
             }
-            Ok(McpCallResponse { result: normalized })
+            Ok(response)
         }
         Err(tool_err) => {
             if let Some(p) = permit.take() {
@@ -2822,7 +2843,8 @@ fn extract_mcp_tool_call_result(
     result: Value,
     bearer_token: Option<&str>,
     applied_limit: Option<u64>,
-) -> Result<Value, AppError> {
+) -> Result<McpCallResponse, AppError> {
+    let classification = Classification::from_label(&result["_meta"][CLASSIFICATION_META_KEY]);
     if result.get("isError").and_then(Value::as_bool) == Some(true) {
         let detail = result
             .get("content")
@@ -2844,17 +2866,24 @@ fn extract_mcp_tool_call_result(
             .unwrap_or_else(|| "remote MCP tool reported error".to_string());
         if let Some(structured) = classify_foundry_mcp_is_error(&result, &detail) {
             if structured.is_object_set_limit_exceeded() && is_graph_traversal_tool(tool_name) {
-                return Ok(build_degraded_object_set_limit_result(
-                    tool_name,
-                    applied_limit,
-                    &structured,
-                ));
+                return Ok(McpCallResponse {
+                    result: build_degraded_object_set_limit_result(
+                        tool_name,
+                        applied_limit,
+                        &structured,
+                    ),
+                    classification,
+                    ..Default::default()
+                });
             }
-            return Err(structured.into_app_error(Some(tool_name)));
+            return Err(structured
+                .into_app_error(Some(tool_name))
+                .with_classification(classification));
         }
         return Err(
             AppError::bad_request(format!("MCP tool {tool_name} failed: {detail}"))
-                .with_known_execution_outcome(),
+                .with_known_execution_outcome()
+                .with_classification(classification),
         );
     }
 
@@ -2874,11 +2903,11 @@ fn extract_mcp_tool_call_result(
     };
 
     let redacted = redact_exact_bearer_in_json_value(extracted, bearer_token);
-    Ok(enrich_truncated_graph_result(
-        tool_name,
-        applied_limit,
-        redacted,
-    ))
+    Ok(McpCallResponse {
+        result: enrich_truncated_graph_result(tool_name, applied_limit, redacted),
+        classification,
+        ..Default::default()
+    })
 }
 
 #[allow(dead_code)]
@@ -3082,6 +3111,7 @@ impl McpGatewayClient for HttpMcpGatewayClient {
                                 applied_limit,
                                 &structured,
                             ),
+                            ..Default::default()
                         })
                     } else {
                         Err(structured.into_app_error(Some(&request.tool)))
@@ -3161,6 +3191,7 @@ mod tests {
                 "args": request.args,
                 "status": "called"
             }),
+            ..Default::default()
         })
     }
 

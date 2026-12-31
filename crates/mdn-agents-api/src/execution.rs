@@ -24,6 +24,7 @@ use crate::mcp_gateway::{
     is_streamable_http_transport, prepare_streamable_http_mcp_call,
     teardown_prepared_streamable_http_mcp_call,
 };
+use crate::model_clearance::ModelClearance;
 use crate::process_control::{
     configure_process_group, signal_process_group_term, terminate_process_group,
 };
@@ -1316,6 +1317,22 @@ async fn execute_approved_mcp_call(
         .as_ref()
         .filter(|server| is_streamable_http_transport(&server.transport))
     {
+        let clearance = match ModelClearance::for_call(
+            state,
+            approval.session_id,
+            tool_call.id,
+            server,
+            &request.tool,
+        )
+        .await
+        {
+            // A known answer is the outcome of this call. Without this step the worker would retry it.
+            Err(err) if err.execution_outcome_known => {
+                commit.begin().await?;
+                return Err(err);
+            }
+            clearance => clearance?,
+        };
         let server_cfg = StreamableHttpMcpServerConfig::from_config(&server.config)?;
         let pinned_ontology = server_cfg.pinned_ontology.clone();
         let pinned_organization_id = server_cfg.pinned_organization_id.clone();
@@ -1360,8 +1377,9 @@ async fn execute_approved_mcp_call(
                 } else {
                     err
                 }
-            })?;
-        let result = json!({
+            });
+        let response = clearance.admit(state, response).await?;
+        let result = response.into_tool_result(json!({
             "approval": "approved",
             "status": "called",
             "transport": MCP_TRANSPORT_STREAMABLE_HTTP,
@@ -1371,8 +1389,7 @@ async fn execute_approved_mcp_call(
             "pinned_ontology": pinned_ontology,
             "pinned_organization_id": pinned_organization_id,
             "secret_refs_resolved_count": secrets.resolved_count,
-            "result": response.result,
-        });
+        }));
         commit
             .append_tool_outcome(tool_call, "tool.result", result.clone(), true)
             .await?;

@@ -25513,6 +25513,7 @@ impl McpGatewayClient for RecordingMcpGatewayClient {
                 "args": request.args,
                 "status": "called"
             }),
+            ..Default::default()
         })
     }
 
