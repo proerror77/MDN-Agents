@@ -272,14 +272,29 @@ async fn assert_failed_start(state: &AppState) {
     assert_eq!(counts(state, run.id).await, before);
 }
 
+enum InterruptedStart {
+    RunFailed,
+    SessionClosed,
+    ThreadEventWritten,
+}
+
 async fn assert_interrupted_initialization_cleanup(state: &AppState) {
+    for stop in [
+        InterruptedStart::RunFailed,
+        InterruptedStart::SessionClosed,
+        InterruptedStart::ThreadEventWritten,
+    ] {
+        Box::pin(assert_interrupted_start(state, stop)).await;
+    }
+}
+
+async fn assert_interrupted_start(state: &AppState, stop: InterruptedStart) {
     let app = build_router(state.clone());
     let body = definition(&app, &create_agent(&app, json!({})).await, json!({})).await;
     let key = Uuid::new_v4().to_string();
     let first = keyed(&app, &body, &key).await.1;
     let run = id(&first["id"]);
     let session = id(&first["primary_session_id"]);
-    // The process stopped just after the conditional failure write.
     let saved = state
         .update_workflow_run_status(run, "initializing".into(), None, None)
         .await
@@ -289,6 +304,35 @@ async fn assert_interrupted_initialization_cleanup(state: &AppState) {
         .await
         .unwrap()
         .unwrap();
+    // Stop after the status transaction, or after just the thread event.
+    let thread = ensure_primary_session_thread(state, session).await.unwrap();
+    if !matches!(stop, InterruptedStart::RunFailed) {
+        state
+            .close_active_task_grants_for_workflow_run(run, "cancelled")
+            .await
+            .unwrap();
+        let (_, changed) = state
+            .set_session_and_primary_thread_status(
+                session,
+                thread.id,
+                SessionStatus::Failed,
+                "failed",
+            )
+            .await
+            .unwrap();
+        if matches!(stop, InterruptedStart::ThreadEventWritten) {
+            state
+                .append_event(
+                    "system",
+                    Some(thread.id),
+                    session,
+                    "thread.status_changed",
+                    session_thread_event_payload(&changed.unwrap()),
+                )
+                .await
+                .unwrap();
+        }
+    }
     let (one, two) = tokio::join!(keyed(&app, &body, &key), keyed(&app, &body, &key));
     for (status, replay) in [one, two] {
         assert_eq!(status, StatusCode::OK, "{replay}");
@@ -306,6 +350,15 @@ async fn assert_interrupted_initialization_cleanup(state: &AppState) {
         events
             .iter()
             .filter(|e| e.event_type == "session.status_failed")
+            .count(),
+        1
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e.actor_id == Some(thread.id)
+                && e.event_type == "thread.status_changed"
+                && e.payload["status"] == "failed")
             .count(),
         1
     );
