@@ -3,7 +3,7 @@
 //! remain available to operators and are never evidence of a graded verdict.
 use super::*;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Grade {
     verdict: Option<String>,
     http_status: Option<u16>,
@@ -52,14 +52,12 @@ pub(super) fn grades(runs: &[EvalRun]) -> Grades {
             &details["judge_verdict"]
         };
         let verdict = if judge["configured"] == true
-            && judge["passed"].is_boolean()
+            && judge["passed"] == false
             && judge["error"].is_null()
             && judge["execution_error"] != true
             && judge["blocked"] != true
         {
-            judge["message"]
-                .as_str()
-                .map(|msg| truncate_utf8_bytes(msg, 512))
+            judge["message"].as_str().map(str::to_owned)
         } else {
             None
         };
@@ -70,13 +68,21 @@ pub(super) fn grades(runs: &[EvalRun]) -> Grades {
                 None
             }
         });
-        if verdict.is_some() || http_status.is_some() {
-            let message = truncate_utf8_bytes(case["message"].as_str().unwrap_or_default(), 512);
-            grades.entry((id, message)).or_insert(Grade {
-                verdict,
-                http_status,
-            });
-        }
+        let message = truncate_utf8_bytes(case["message"].as_str().unwrap_or_default(), 512);
+        let grade = Grade {
+            verdict,
+            http_status,
+        };
+        // A missing grade also counts. Once two trials disagree, no later
+        // trial can restore a verdict or status for the shortened message.
+        grades
+            .entry((id, message))
+            .and_modify(|previous| {
+                if *previous != grade {
+                    *previous = Grade::default();
+                }
+            })
+            .or_insert(grade);
     }
     grades
 }
@@ -88,6 +94,14 @@ fn fields(source: &Value, names: &[&str]) -> Value {
             .filter_map(|&key| source.get(key).map(|value| (key.to_owned(), value.clone())))
             .collect(),
     )
+}
+
+fn copy_numbers(source: &Value, target: &mut Value, names: &[&str]) {
+    for &key in names {
+        if source[key].is_number() {
+            target[key] = source[key].clone();
+        }
+    }
 }
 
 fn diagnostic(item: &Value, grades: &Grades) -> Value {
@@ -128,7 +142,7 @@ fn diagnostic(item: &Value, grades: &Grades) -> Value {
         None => json!(message),
     };
     if let Some(verdict) = grade.and_then(|grade| grade.verdict.as_deref()) {
-        out["judge_feedback"] = json!(verdict);
+        out["judge_feedback"] = json!(truncate_utf8_bytes(verdict, 512));
     }
     out
 }
@@ -148,8 +162,10 @@ fn metrics(source: &Value, grades: &Grades) -> Value {
     if source.is_null() {
         return Value::Null;
     }
-    let mut out = fields(
+    let mut out = fields(source, &["representative_eval_run_id"]);
+    copy_numbers(
         source,
+        &mut out,
         &[
             "trials",
             "case_count",
@@ -164,7 +180,6 @@ fn metrics(source: &Value, grades: &Grades) -> Value {
             "total_tokens_across_trials",
             "median_cost_usd",
             "mean_cost_usd",
-            "representative_eval_run_id",
         ],
     );
     out["failure_diagnostics"] = diagnostics(&source["failure_diagnostics"], grades);
@@ -218,6 +233,14 @@ pub(crate) fn variant(source: &Value) -> Value {
             "configuration_digest",
             "body_digest",
             "candidate_revision",
+            "constraints_passed",
+            "strictly_beats_baseline",
+        ],
+    );
+    copy_numbers(
+        source,
+        &mut out,
+        &[
             "total_cases",
             "completed_cases",
             "failed_cases",
@@ -228,9 +251,7 @@ pub(crate) fn variant(source: &Value) -> Value {
             "median_latency_ms",
             "total_cost_usd",
             "total_tokens",
-            "constraints_passed",
             "objective_delta_vs_baseline",
-            "strictly_beats_baseline",
             "quality_delta",
             "cost_delta_pct",
             "latency_delta_pct",
@@ -288,13 +309,14 @@ pub(crate) fn comparison(source: &Value) -> Value {
             &[
                 "blocked",
                 "validation_passed",
-                "quality_score",
-                "latency_ms",
-                "cost_usd",
-                "tokens",
                 "trial_scenario_id",
                 "scenario_diff_present",
             ],
+        );
+        copy_numbers(
+            row,
+            &mut safe,
+            &["quality_score", "latency_ms", "cost_usd", "tokens"],
         );
         safe["status"] = match row["status"].as_str() {
             Some("completed") if row["blocked"] != true => {
