@@ -5,6 +5,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 #[derive(Clone)]
 struct MockFoundryEvalMcpState {
     clearance_allowed: Arc<AtomicBool>,
+    driver_supported: Arc<AtomicBool>,
+    fail_check: Arc<AtomicBool>,
     clearance_calls: Arc<AtomicUsize>,
     clearance_requests: Arc<tokio::sync::Mutex<Vec<Value>>>,
     trial_calls: Arc<AtomicUsize>,
@@ -25,6 +27,8 @@ impl MockFoundryEvalMcpState {
     fn new() -> Self {
         Self {
             clearance_allowed: Arc::new(AtomicBool::new(true)),
+            driver_supported: Arc::new(AtomicBool::new(true)),
+            fail_check: Arc::default(),
             clearance_calls: Arc::new(AtomicUsize::new(0)),
             clearance_requests: Arc::default(),
             trial_calls: Arc::new(AtomicUsize::new(0)),
@@ -119,7 +123,11 @@ async fn spawn_mock_foundry_eval_mcp_server(
                                 "ontology_check_model_clearance" => {
                                     mcp_state.clearance_calls.fetch_add(1, Ordering::SeqCst);
                                     mcp_state.clearance_requests.lock().await.push(args.clone());
+                                    if mcp_state.fail_check.load(Ordering::SeqCst) {
+                                        return (StatusCode::SERVICE_UNAVAILABLE, "private check response").into_response();
+                                    }
                                     let allowed = mcp_state.clearance_allowed.load(Ordering::SeqCst);
+                                    let driver = mcp_state.driver_supported.load(Ordering::SeqCst);
                                     let provider = args
                                         .get("provider")
                                         .and_then(Value::as_str)
@@ -132,8 +140,8 @@ async fn spawn_mock_foundry_eval_mcp_server(
                                         "provider": provider,
                                         "model": model,
                                         "cleared": allowed,
-                                        "driverSupported": true,
-                                        "allowed": allowed,
+                                        "driverSupported": driver,
+                                        "allowed": allowed && driver,
                                         "reason": if allowed { Value::Null } else { json!("model_not_cleared_for_classification") },
                                         "policyDigest": "1111111111111111111111111111111111111111111111111111111111111111",
                                         "ontology": "SupplyChain",
@@ -1586,6 +1594,23 @@ async fn eval_builtin_provider_llm_judge_and_mandatory_foundry_clearance_gate() 
         detail.cases[0].judge_rationale.as_deref(),
         Some("Meets accuracy and governance rubric.")
     );
+
+    // Agents hosts the judge. Foundry can clear it without having a driver for it.
+    mcp_state.driver_supported.store(false, Ordering::SeqCst);
+    let (status, answer) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("/api/eval/datasets/{}/runs", dataset.id),
+            json!({ "agent_id": agent.id }),
+            &[("x-mdn-agents-roles", "admin")],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(judge_llm_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(answer["status"], "completed");
+    mcp_state.driver_supported.store(true, Ordering::SeqCst);
 
     // B. Uncleared model -> MUST fail closed BEFORE calling built-in provider judge!
     mcp_state.clearance_allowed.store(false, Ordering::SeqCst);
@@ -4654,7 +4679,7 @@ async fn live_replay_checks_the_candidate_before_any_model_call_even_without_a_j
     }
     assert_eq!(foundry.clearance_calls.load(Ordering::SeqCst), 3);
     foundry.clearance_allowed.store(true, Ordering::SeqCst);
-    let _ = run("final_answer", input).await;
+    let _ = run("final_answer", input.clone()).await;
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     {
         let requests = foundry.clearance_requests.lock().await;
@@ -4666,8 +4691,60 @@ async fn live_replay_checks_the_candidate_before_any_model_call_even_without_a_j
             assert_eq!(request["classification"]["sensitivity"], "CONFIDENTIAL");
         }
     }
-    let _ = run("final_answer", json!({"prompt":"Hello"})).await;
+    foundry.driver_supported.store(false, Ordering::SeqCst);
+    let _ = run("final_answer", input).await;
     assert_eq!(calls.load(Ordering::SeqCst), 2);
-    assert_eq!(foundry.clearance_calls.load(Ordering::SeqCst), 4);
+    let _ = run("final_answer", json!({"prompt":"Hello"})).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    assert_eq!(foundry.clearance_calls.load(Ordering::SeqCst), 5);
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_failed_eval_clearance_check_reports_status_and_code_without_server_text() {
+    use crate::eval_judge::{FoundryClearanceContext, check_eval_model_clearance};
+
+    let _env = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
+    let foundry = MockFoundryEvalMcpState::new();
+    let (url, server) = spawn_mock_foundry_eval_mcp_server(foundry.clone()).await;
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    let app = build_router(state.clone());
+    let id = register_test_foundry_mcp_server(&app, "eval-check-errors", &url).await;
+    let check = async |mcp_server_id| {
+        let context = FoundryClearanceContext {
+            mcp_server_id,
+            classification: None,
+            target_type: None,
+            trigger_reason: "foundry_case_data".into(),
+        };
+        let (reason, evidence) =
+            check_eval_model_clearance(&state, &context, "test", "selected-model")
+                .await
+                .unwrap_err();
+        assert!(!reason.contains("private check response"));
+        assert!(!evidence.to_string().contains("private check response"));
+        assert_eq!(evidence["allowed"], false);
+        evidence
+    };
+    let missing = check(None).await;
+    assert_eq!(missing["http_status"], 400);
+    assert_eq!(missing["error_code"], "MISSING_MCP_SERVER_ID");
+    let unknown = check(Some(Uuid::new_v4())).await;
+    assert_eq!(unknown["http_status"], 404);
+    assert_eq!(unknown["error_code"], "MCP_SERVER_NOT_FOUND");
+    foundry.fail_check.store(true, Ordering::SeqCst);
+    let failed = check(Some(id)).await;
+    assert!(failed["http_status"].is_number(), "{failed}");
+    assert_eq!(failed["error_code"], "CLEARANCE_CHECK_FAILED");
+    let team = state.get_mcp_server_by_id(id).await.unwrap().team_id;
+    state
+        .update_mcp_server_tool_allowlist(team, id, vec!["query_ontology".into()])
+        .await
+        .unwrap();
+    let denied = check(Some(id)).await;
+    assert_eq!(denied["http_status"], 403);
+    assert_eq!(denied["error_code"], "MCP_TOOL_NOT_ALLOWED");
+    assert_eq!(foundry.clearance_calls.load(Ordering::SeqCst), 1);
     server.abort();
 }
