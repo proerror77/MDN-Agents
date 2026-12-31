@@ -736,7 +736,7 @@ impl AppState {
     pub(crate) async fn workflow_run_for_key(
         &self,
         key: &WorkflowStartKey,
-    ) -> Result<Option<WorkflowRun>, AppError> {
+    ) -> Result<Option<(WorkflowRun, String)>, AppError> {
         let tenant = self.current_tenant_id();
         let (run, digest) = match &self.store {
             StoreBackend::Memory(inner) => {
@@ -767,13 +767,7 @@ impl AppState {
                 (workflow_run_from_row(row)?, digest)
             }
         };
-        if digest != key.digest {
-            return Err(AppError::conflict(
-                "Idempotency-Key already used with a different workflow request",
-            )
-            .with_error_code("idempotency_key_reused"));
-        }
-        Ok(Some(run))
+        Ok(Some((run, digest)))
     }
 
     pub(crate) async fn create_workflow_run(

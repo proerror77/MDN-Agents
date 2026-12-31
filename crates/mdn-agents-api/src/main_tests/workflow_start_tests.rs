@@ -558,7 +558,7 @@ async fn assert_late_start(state: &AppState, outcome: DuringStart, graph: Value)
             .unwrap()
             .ok_or_else(|| AppError::conflict("workflow initialization has already ended"));
         assert!(initialized.is_err());
-        let receipt = finish_workflow_start(state, &saved, initialized)
+        let receipt = finish_workflow_start(state, &saved, Some(root.id), initialized)
             .await
             .unwrap()
             .0;
@@ -616,7 +616,7 @@ async fn assert_late_start(state: &AppState, outcome: DuringStart, graph: Value)
     assert_eq!(terminal["status"], expected);
     // The first request resumes after the retry or cancellation has finished.
     let result = start_granted_workflow_run(state, &saved, &definition, &session, &root).await;
-    let result = finish_workflow_start(state, &saved, result).await;
+    let result = finish_workflow_start(state, &saved, Some(root.id), result).await;
     if cancelling {
         set_managed_session_status(
             state,

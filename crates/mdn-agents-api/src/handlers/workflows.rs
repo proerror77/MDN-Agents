@@ -1044,33 +1044,17 @@ async fn fail_workflow_initialization(
         Some(failed) => (failed, true),
         None => (state.get_workflow_run(run.id).await?, false),
     };
-    if ended.started_at.is_some()
-        || !matches!(ended.status.as_str(), "failed" | "cancelled" | "canceled")
-    {
-        // A successful save can lose its response. Never undo a live start.
-        return Ok((ended, changed));
-    }
-    state
-        .close_active_task_grants_for_workflow_run(ended.id, "cancelled")
-        .await?;
-    let session = state.get_session(ended.primary_session_id).await?;
-    let open = !matches!(
-        session.status,
-        SessionStatus::Terminated | SessionStatus::Failed
-    );
-    let failed = ended.status == "failed";
-    // Close last. An open session tells a retry that cleanup was interrupted.
-    if open {
-        let (status, message) = if failed {
-            (SessionStatus::Failed, "workflow run initialization failed")
-        } else {
-            (SessionStatus::Terminated, "workflow run cancelled")
-        };
+    // Only failed starts own this cleanup. A cancelled run can still have
+    // a leased step even when the run itself has no start time.
+    if ended.status == "failed" && ended.started_at.is_none() {
+        state
+            .close_active_task_grants_for_workflow_run(ended.id, "cancelled")
+            .await?;
         crate::set_managed_session_status_with_event(
             state,
-            session.id,
-            status,
-            message,
+            ended.primary_session_id,
+            SessionStatus::Failed,
+            "workflow run initialization failed",
             Some(crate::deterministic_record_id(
                 ended.id,
                 "workflow-start-session-ended",
@@ -1109,17 +1093,22 @@ async fn replay_workflow_start(
     let Some(key) = key else {
         return Ok(None);
     };
-    let Some(mut run) = state.workflow_run_for_key(key).await? else {
+    let Some((mut run, digest)) = state.workflow_run_for_key(key).await? else {
         return Ok(None);
     };
     // The definition can now point to another agent. A replay reads the
     // original run and may also finish its cleanup.
     let session = state.get_session(run.primary_session_id).await?;
     authorize_start_agent(state, principal, session.agent_id).await?;
+    if digest != key.digest {
+        return Err(AppError::conflict(
+            "Idempotency-Key already used with a different workflow request",
+        )
+        .with_error_code("idempotency_key_reused"));
+    }
     let stale =
         run.status == "initializing" && run.created_at < Utc::now() - chrono::Duration::minutes(5);
-    let interrupted = run.started_at.is_none()
-        && matches!(run.status.as_str(), "failed" | "cancelled" | "canceled");
+    let interrupted = run.started_at.is_none() && run.status == "failed";
     if stale || interrupted {
         (run, _) =
             fail_workflow_initialization(state, &run, "workflow initialization timed out").await?;
@@ -1322,30 +1311,55 @@ async fn start_workflow_run(
                 .ok_or_else(|| AppError::internal("workflow start winner is missing"));
         }
     };
-    let initialized = async {
-        let root_grant =
-            issue_root_task_grant_for_workflow_run(&state, &run, &definition, &session).await?;
-        start_granted_workflow_run(&state, &run, &definition, &session, &root_grant).await
-    }
-    .await;
-    finish_workflow_start(&state, &run, initialized).await
+    let grant = issue_root_task_grant_for_workflow_run(&state, &run, &definition, &session).await;
+    let issued_root = grant.as_ref().ok().map(|grant| grant.id);
+    let initialized = match grant {
+        Ok(root) => start_granted_workflow_run(&state, &run, &definition, &session, &root).await,
+        Err(error) => Err(error),
+    };
+    finish_workflow_start(&state, &run, issued_root, initialized).await
 }
 
 pub(crate) async fn finish_workflow_start(
     state: &AppState,
     run: &WorkflowRun,
+    issued_root: Option<Uuid>,
     initialized: Result<WorkflowRun, AppError>,
 ) -> Result<Json<WorkflowRun>, AppError> {
     let run = match initialized {
         Ok(run) => run,
         Err(error) => {
-            let (_, changed) = fail_workflow_initialization(state, run, &error.message).await?;
-            if !changed {
+            let (stored, changed) =
+                fail_workflow_initialization(state, run, &error.message).await?;
+            if changed {
+                return Err(error);
+            }
+            // The operator owns cancellation. Only retire the root we issued
+            // and its initial graph grants. A replay never takes this path.
+            if matches!(stored.status.as_str(), "cancelled" | "canceled")
+                && let Some(root) = issued_root
+            {
+                for grant in state.list_task_grants_for_workflow_run(stored.id).await? {
+                    if grant.status == "active"
+                        && (grant.id == root
+                            || (grant.parent_grant_id == Some(root)
+                                && grant.workflow_step_run_id.is_some()
+                                && grant.source_handoff_id.is_none()
+                                && grant.issuer_subject == "system"))
+                    {
+                        state
+                            .update_task_grant_status(grant.id, "cancelled")
+                            .await?;
+                    }
+                }
+            }
+            if matches!(stored.status.as_str(), "failed" | "cancelled" | "canceled") {
                 return Err(AppError::conflict(
                     "workflow initialization has already ended",
                 ));
             }
-            return Err(error);
+            // A step advanced the run, or the final commit lost its response.
+            stored
         }
     };
     state

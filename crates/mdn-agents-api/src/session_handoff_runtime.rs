@@ -929,10 +929,62 @@ pub(crate) async fn set_managed_session_status_with_event(
     let terminal = matches!(status, SessionStatus::Terminated | SessionStatus::Failed);
     let thread = ensure_primary_session_thread(state, session_id).await?;
     let thread_status = managed_thread_status_for_session(&status);
-    let (session, updated_thread) = state
-        .set_session_and_primary_thread_status(session_id, thread.id, status, thread_status)
-        .await?;
-    if let Some(updated_thread) = updated_thread {
+    let current = if event_id.is_some() {
+        Some(state.get_session(session_id).await?)
+    } else {
+        None
+    };
+    let (session, updated_thread) = match current {
+        Some(previous) if previous.status == status => (previous, None),
+        Some(previous)
+            if matches!(
+                previous.status,
+                SessionStatus::Failed | SessionStatus::Terminated
+            ) =>
+        {
+            return Ok(previous);
+        }
+        _ => {
+            state
+                .set_session_and_primary_thread_status(session_id, thread.id, status, thread_status)
+                .await?
+        }
+    };
+    if let Some(id) = event_id {
+        // A start can stop after committing both statuses or after publishing
+        // just the thread event. Older thread events have random IDs.
+        let prior = if updated_thread.is_none() {
+            state.list_events(session_id).await?
+        } else {
+            Vec::new()
+        };
+        if !prior.iter().any(|e| {
+            e.actor_id == Some(thread.id)
+                && e.event_type == "thread.status_changed"
+                && e.payload["status"] == thread_status
+        }) {
+            let updated = match updated_thread {
+                Some(updated) => updated,
+                None => state.get_session_thread(thread.id).await?,
+            };
+            state
+                .append_event_once(
+                    deterministic_record_id(id, "workflow-start-thread-ended", &[]),
+                    "system",
+                    Some(thread.id),
+                    session_id,
+                    "thread.status_changed",
+                    session_thread_event_payload(&updated),
+                )
+                .await?;
+        }
+        if prior
+            .iter()
+            .any(|e| e.event_type == managed_session_status_event(&session.status))
+        {
+            return Ok(session);
+        }
+    } else if let Some(updated_thread) = updated_thread {
         state
             .append_event(
                 "system",

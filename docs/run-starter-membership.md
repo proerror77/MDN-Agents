@@ -23,9 +23,9 @@ For example, grant the service access to one project in one team. Replace both I
 
 Send one `Idempotency-Key` of 1–200 visible ASCII characters (no spaces). Use a different key for each intended run. Ordinary callers may omit the header.
 
-The tenant and subject own the key. After both permission checks, a matching retry returns the same run in its current state with HTTP 200, even after withdrawal. Input defaults and JSON field order do not change the digest. Reusing a key for a different request returns HTTP 409 with code `idempotency_key_reused`. A refusal before the save reserves no key.
+The tenant and subject own the key. The API checks permission to start and access to the current default agent before looking up the key. It then checks the original session agent before comparing the request. A matching retry returns the run in its current state with HTTP 200, even after withdrawal. Input defaults and JSON field order do not change the digest. Reusing a key for a different request returns HTTP 409 with code `idempotency_key_reused`. A refusal before the save reserves no key.
 
-Concurrent inserts create one run. A losing request closes its provisional session. A failed start retains its key. A retry ends an initialization older than five minutes as failed and closes its grants and session. Check the audit before starting again with a fresh key. Keys persist with the run in PostgreSQL. The memory store lasts only for the life of the process.
+Concurrent inserts create one run. A losing request closes its provisional session. A failed start retains its key. A retry ends an initialization older than five minutes as failed and closes its grants and session. A retry of a cancelled run leaves its session and any worker lease alone. Use the cancellation route to finish cancellation. Check the audit before starting again with a fresh key. Keys persist with the run in PostgreSQL. The memory store lasts only for the life of the process.
 
 ## Rollback
 
