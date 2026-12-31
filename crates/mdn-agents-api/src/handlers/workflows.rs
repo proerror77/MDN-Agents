@@ -1328,10 +1328,18 @@ async fn start_workflow_run(
         start_granted_workflow_run(&state, &run, &definition, &session, &root_grant).await
     }
     .await;
+    finish_workflow_start(&state, &run, initialized).await
+}
+
+pub(crate) async fn finish_workflow_start(
+    state: &AppState,
+    run: &WorkflowRun,
+    initialized: Result<WorkflowRun, AppError>,
+) -> Result<Json<WorkflowRun>, AppError> {
     let run = match initialized {
         Ok(run) => run,
         Err(error) => {
-            let (_, changed) = fail_workflow_initialization(&state, &run, &error.message).await?;
+            let (_, changed) = fail_workflow_initialization(state, run, &error.message).await?;
             if !changed {
                 return Err(AppError::conflict(
                     "workflow initialization has already ended",
@@ -1344,7 +1352,7 @@ async fn start_workflow_run(
         .append_event(
             "system",
             Some(run.id),
-            session.id,
+            run.primary_session_id,
             "workflow.run.created",
             json!({
                 "workflow_run_id": run.id,
@@ -1363,7 +1371,7 @@ async fn start_workflow_run(
         .await?;
     state
         .append_audit_log(new_audit_log(
-            Some(session.id),
+            Some(run.primary_session_id),
             "system",
             Some(run.id),
             "workflow_run.created",

@@ -219,6 +219,9 @@ async fn replay_requires_scope_on_the_original_agent_after_a_default_change() {
     assert_eq!(keyed(&app, &body, "new").await.0, StatusCode::OK);
     let before = counts(&state, run).await;
     assert_eq!(keyed(&app, &body, "move").await.0, StatusCode::FORBIDDEN);
+    let mut changed = body.clone();
+    changed["title"] = json!("Changed");
+    assert_eq!(keyed(&app, &changed, "move").await.0, StatusCode::FORBIDDEN);
     assert_eq!(counts(&state, run).await, before);
 }
 
@@ -382,7 +385,87 @@ async fn retry_finishes_interrupted_initialization_cleanup_once() {
     .await;
 }
 
-async fn assert_late_start(state: &AppState, cancel: bool, graph: Value) {
+async fn assert_cancelled_claim(state: &AppState, delegated: bool) {
+    let app = build_router(state.clone());
+    let options = if delegated {
+        json!({"execution_strategy":"delegated_runtime", "runtime_adapter":"pi", "runtime_mode":"normal"})
+    } else {
+        json!({})
+    };
+    let body = definition(&app, &create_agent(&app, json!({})).await, options).await;
+    let key = Uuid::new_v4().to_string();
+    let (status, first) = keyed(&app, &body, &key).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    let run = id(&first["id"]);
+    let session = id(&first["primary_session_id"]);
+    let mut step = state.list_workflow_step_runs(run).await.unwrap().remove(0);
+    let now = Utc::now();
+    step.status = "running".into();
+    step.claimed_by_worker = Some("claimed-worker".into());
+    step.claim_owner_version = crate::WORKFLOW_STEP_CLAIM_OWNER_VERSION;
+    step.lease_expires_at = Some(now + chrono::Duration::minutes(3));
+    step.started_at = Some(now);
+    let claimed = state
+        .claim_workflow_step_run_if_available(step, now)
+        .await
+        .unwrap();
+    let (status, ended) = send(
+        &app,
+        "POST",
+        &format!("{RUNS}/{run}/cancel"),
+        json!({}),
+        ALICE,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{ended}");
+    assert_eq!(ended["status"], "cancelled");
+    assert!(ended["started_at"].is_null());
+    if delegated {
+        assert_eq!(ended["delegation_status"], "cancel_requested");
+    }
+    let active = state.get_session(session).await.unwrap().status;
+    assert!(!matches!(
+        active,
+        SessionStatus::Terminated | SessionStatus::Failed
+    ));
+    let before = counts(state, run).await;
+    let (status, replay) = keyed(&app, &body, &key).await;
+    assert_eq!(status, StatusCode::OK, "{replay}");
+    assert_eq!(replay, ended);
+    assert_eq!(state.get_session(session).await.unwrap().status, active);
+    let after = state.get_workflow_step_run(claimed.id).await.unwrap();
+    assert_eq!(after.status, "running");
+    assert_eq!(after.claimed_by_worker, claimed.claimed_by_worker);
+    assert_eq!(after.lease_expires_at, claimed.lease_expires_at);
+    assert_eq!(counts(state, run).await, before);
+}
+
+#[tokio::test]
+async fn replay_leaves_a_cancelled_managed_claim_alone() {
+    assert_cancelled_claim(
+        &test_state_with_worker(Arc::new(InlineExecutionWorker)),
+        false,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn replay_leaves_a_cancelled_delegated_claim_alone() {
+    assert_cancelled_claim(
+        &test_state_with_worker(Arc::new(InlineExecutionWorker)),
+        true,
+    )
+    .await;
+}
+
+enum DuringStart {
+    Timeout,
+    Cancel,
+    Cancelling,
+    StepAdvanced,
+}
+
+async fn assert_late_start(state: &AppState, outcome: DuringStart, graph: Value) {
     use super::workflow_store_postgres_tests::postgres_workflow_run;
     use crate::handlers::workflows::{start_granted_workflow_run, workflow_start_key};
     let app = build_router(state.clone());
@@ -440,7 +523,83 @@ async fn assert_late_start(state: &AppState, cancel: bool, graph: Value) {
     let root = issue_root_task_grant_for_workflow_run(state, &saved, &definition, &session)
         .await
         .unwrap();
-    let (status, terminal) = if cancel {
+    use crate::handlers::workflows::finish_workflow_start;
+    if matches!(outcome, DuringStart::StepAdvanced) {
+        let linked = state
+            .update_workflow_run_root_task_grant(saved.id, root.id)
+            .await
+            .unwrap();
+        let step = materialize_workflow_graph_step(
+            state,
+            &definition,
+            &linked,
+            &session,
+            &root,
+            &definition.step_graph["steps"][0],
+        )
+        .await
+        .unwrap();
+        let (status, reply) = send(
+            &app,
+            "PATCH",
+            &format!("/api/workflow-step-runs/{}", step.id),
+            json!({"status":"running"}),
+            ADMIN,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        assert_eq!(
+            state.get_workflow_run(saved.id).await.unwrap().status,
+            "running"
+        );
+        let initialized = state
+            .finish_workflow_initialization(&linked, Ok("queued"))
+            .await
+            .unwrap()
+            .ok_or_else(|| AppError::conflict("workflow initialization has already ended"));
+        assert!(initialized.is_err());
+        let receipt = finish_workflow_start(state, &saved, initialized)
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(receipt.id, saved.id);
+        assert_eq!(receipt.status, "running");
+        assert_eq!(
+            state.get_task_grant(root.id).await.unwrap().status,
+            "active"
+        );
+        assert_eq!(
+            state
+                .list_events(session.id)
+                .await
+                .unwrap()
+                .iter()
+                .filter(|e| e.event_type == "workflow.run.created")
+                .count(),
+            1
+        );
+        assert_eq!(
+            state
+                .list_audit_logs(Some(session.id))
+                .await
+                .unwrap()
+                .iter()
+                .filter(|a| a.action == "workflow_run.created")
+                .count(),
+            1
+        );
+        return;
+    }
+    let cancel = !matches!(outcome, DuringStart::Timeout);
+    let cancelling = matches!(outcome, DuringStart::Cancelling);
+    if cancelling {
+        // The operator saved the cancellation but has not ended the session yet.
+        state
+            .request_workflow_run_cancellation(saved.id)
+            .await
+            .unwrap();
+    }
+    let (status, terminal) = if cancel && !cancelling {
         send(
             &app,
             "POST",
@@ -457,6 +616,29 @@ async fn assert_late_start(state: &AppState, cancel: bool, graph: Value) {
     assert_eq!(terminal["status"], expected);
     // The first request resumes after the retry or cancellation has finished.
     let result = start_granted_workflow_run(state, &saved, &definition, &session, &root).await;
+    let result = finish_workflow_start(state, &saved, result).await;
+    if cancelling {
+        set_managed_session_status(
+            state,
+            session.id,
+            SessionStatus::Terminated,
+            "workflow run cancelled",
+        )
+        .await
+        .unwrap();
+    }
+    if cancel {
+        assert_eq!(
+            state
+                .list_events(session.id)
+                .await
+                .unwrap()
+                .iter()
+                .filter(|e| e.event_type == "session.status_terminated")
+                .count(),
+            1
+        );
+    }
     let stored = state.get_workflow_run(saved.id).await.unwrap();
     assert_eq!(stored.status, expected);
     assert_eq!(result.unwrap_err().status, StatusCode::CONFLICT);
@@ -510,7 +692,12 @@ async fn assert_delayed_starts(state: &AppState) {
             json!({}),
             json!({"steps":[{"key":"first","type":"agent","start":true}]}),
         ] {
-            Box::pin(assert_late_start(state, cancel, graph)).await;
+            let outcome = if cancel {
+                DuringStart::Cancel
+            } else {
+                DuringStart::Timeout
+            };
+            Box::pin(assert_late_start(state, outcome, graph)).await;
         }
     }
 }
@@ -519,6 +706,44 @@ async fn assert_delayed_starts(state: &AppState) {
 async fn late_initialization_cannot_queue_work_or_leave_active_grants() {
     let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
     assert_delayed_starts(&state).await;
+}
+
+fn first_graph() -> Value {
+    json!({"steps":[{"key":"first","type":"agent","start":true}]})
+}
+
+#[tokio::test]
+async fn first_caller_returns_the_run_advanced_by_a_step() {
+    assert_late_start(
+        &test_state_with_worker(Arc::new(InlineExecutionWorker)),
+        DuringStart::StepAdvanced,
+        first_graph(),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn cancellation_owns_the_session_end_during_initialization() {
+    assert_late_start(
+        &test_state_with_worker(Arc::new(InlineExecutionWorker)),
+        DuringStart::Cancelling,
+        first_graph(),
+    )
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_replay_preserves_worker_claims_and_the_first_outcome() {
+    let state =
+        in_another_tenant(workflow_store_postgres_tests::postgres_workflow_store_state().await)
+            .await;
+    for delegated in [false, true] {
+        Box::pin(assert_cancelled_claim(&state, delegated)).await;
+    }
+    for outcome in [DuringStart::StepAdvanced, DuringStart::Cancelling] {
+        Box::pin(assert_late_start(&state, outcome, first_graph())).await;
+    }
 }
 
 async fn assert_stale_initialization(state: &AppState) {
