@@ -5,6 +5,7 @@ use axum::{
     routing::{get, patch, post},
 };
 use chrono::Utc;
+use serde::Serialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -21,7 +22,8 @@ use crate::{
     mcp_config_without_rollout_metadata,
     mcp_gateway::{
         StreamableHttpMcpServerConfig, StreamableHttpMcpTraceContext,
-        discover_streamable_http_mcp_tools, is_streamable_http_transport,
+        discover_streamable_http_mcp_tools, discovered_tool_annotations_from_server,
+        is_ontology_mutating_mcp_tool, is_streamable_http_transport,
     },
     mcp_pending_rollout, mcp_server_deployment_controller_configured,
     mcp_server_deployment_controller_required, mcp_server_health,
@@ -93,13 +95,36 @@ pub(crate) fn router() -> Router<AppState> {
         )
 }
 
+#[derive(Serialize)]
+struct ListedMcpServer {
+    #[serde(flatten)]
+    server: McpServerRecord,
+    /// Tools of the allowlist that can change data. A tool that the server does not know counts.
+    write_tools: Vec<String>,
+}
+
 async fn list_mcp_servers(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
     headers: HeaderMap,
-) -> Result<Json<Vec<McpServerRecord>>, AppError> {
+) -> Result<Json<Vec<ListedMcpServer>>, AppError> {
     authorize_request(&state, &headers, Permission::Admin, "team", Some(id)).await?;
-    Ok(Json(state.list_mcp_servers(id).await?))
+    let servers = state.list_mcp_servers(id).await?.into_iter().map(|server| {
+        let can_change_data = |tool: &&String| {
+            let annotations = discovered_tool_annotations_from_server(&server, tool);
+            is_ontology_mutating_mcp_tool(tool, annotations.as_ref(), true)
+        };
+        ListedMcpServer {
+            write_tools: server
+                .tool_allowlist
+                .iter()
+                .filter(can_change_data)
+                .cloned()
+                .collect(),
+            server,
+        }
+    });
+    Ok(Json(servers.collect()))
 }
 
 async fn create_mcp_server(

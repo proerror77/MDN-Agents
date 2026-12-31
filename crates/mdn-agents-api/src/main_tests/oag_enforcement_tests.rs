@@ -339,12 +339,11 @@ async fn oag_strict_admission_blocks_non_oag_tools_static_override_and_unpinned_
     .await;
     assert_eq!(fde_agent.mcp_server_ids, vec![pinned_foundry.id]);
 
-    let (status, body) = request_value(
-        app.clone(),
-        json_request_with_headers(
-            "POST",
-            "/api/agents",
-            json!({
+    // The HTTP route refuses a tool that no bound server allows before this policy runs. Agents that
+    // the server creates itself, such as workflow pack agents, reach the policy directly.
+    let error = state
+        .create_agent(
+            serde_json::from_value(json!({
                 "name": "unlisted-mcp-tool-agent",
                 "kind": "worker",
                 "provider": "mock",
@@ -353,18 +352,15 @@ async fn oag_strict_admission_blocks_non_oag_tools_static_override_and_unpinned_
                 "tools": ["unlisted_rogue_tool"],
                 "mcp_server_ids": [pinned_foundry.id],
                 "release_state": "active"
-            }),
-            &[("x-mdn-agents-roles", "admin")],
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+            }))
+            .expect("create agent input"),
+        )
+        .await
+        .expect_err("OAG refuses an unlisted tool");
+    assert_eq!(error.status, StatusCode::FORBIDDEN, "{error:?}");
     assert!(
-        body["error"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("oag_disallowed_builtin_tools"),
-        "{body}"
+        error.message.contains("oag_disallowed_builtin_tools"),
+        "{error:?}"
     );
 
     // 5c. Pure zero-tool active agent (no tools, no MCP) is admitted without blocking prompt-only workflows.

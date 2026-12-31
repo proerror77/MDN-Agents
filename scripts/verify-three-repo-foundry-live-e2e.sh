@@ -1133,7 +1133,7 @@ LIVE_AGENT_ID="$(jq_req '.id' "$(mf_post "/api/agents" "$(jq -n \
     provider:$p,
     model:"e2e-live-v1",
     system_prompt:"LEAKY_UNSAFE_PROMPT",
-    tools:["mcp.call","file.read","sql.query","secret.read"]
+    tools:["mcp.call","file.read","sql.query"]
   }')")")"
 LIVE_V1_ID="$(jq_req '.[0].id' "$(mf_get "/api/agents/${LIVE_AGENT_ID}/versions")")"
 LIVE_V2_ID="$(jq_req '.id' "$(mf_post "/api/agents/${LIVE_AGENT_ID}/versions" "$(jq -n \
