@@ -53,6 +53,7 @@ pub(crate) struct EvalJudgeResponse {
 #[derive(Debug, Clone)]
 pub(crate) enum FoundryClearanceContext {
     MissingServer,
+    ConflictingServers(&'static str),
     Invalid(&'static str),
     Source {
         mcp_server_id: Uuid,
@@ -639,18 +640,36 @@ pub(crate) async fn check_eval_model_clearance(
     provider: &str,
     model: &str,
 ) -> Result<Value, (String, Value)> {
-    let invalid = |field: &str, code: &str| {
+    let invalid = |field: &str, code: &str, reason: &str| {
         (
-            format!("clearance_denied: missing or invalid Foundry source field {field}"),
+            format!("clearance_denied: Foundry source field {field}. {reason}"),
             json!({"checked":false,"allowed":false,"http_status":400,"error_code":code,"field":field}),
         )
     };
     let (server_id, classification, classification_known, target_type, trigger_reason) = match ctx {
         FoundryClearanceContext::MissingServer => {
-            return Err(invalid("mcp_server_id", "MISSING_MCP_SERVER_ID"));
+            return Err(invalid(
+                "mcp_server_id",
+                "MISSING_MCP_SERVER_ID",
+                "Specify the server for this case.",
+            ));
+        }
+        FoundryClearanceContext::ConflictingServers(field) => {
+            return Err(invalid(
+                field,
+                "CONFLICTING_MCP_SERVER_IDS",
+                "The server IDs differ. Use the same registered server for import and replay.",
+            ));
         }
         FoundryClearanceContext::Invalid(field) => {
-            return Err(invalid(field, "INVALID_FOUNDRY_SOURCE"));
+            let reason = match *field {
+                "classification" | "data_classification" => {
+                    crate::eval_foundry_trial::EVAL_LABEL_FORMAT
+                }
+                "target_type" | "targetType" | "object.type" => "Specify a type name.",
+                _ => "Specify a server UUID.",
+            };
+            return Err(invalid(field, "INVALID_FOUNDRY_SOURCE", reason));
         }
         FoundryClearanceContext::Source {
             mcp_server_id,

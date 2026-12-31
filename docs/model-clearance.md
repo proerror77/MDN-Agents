@@ -13,10 +13,15 @@ Both checks use the case's Foundry server, classification and target type.
 Agents runs these models, so it requires `cleared: true`. Foundry driver support is informational.
 The source combines the case input, grading policy and run target. It uses the highest sensitivity and the union of all compartments.
 A malformed label, conflicting server IDs, a missing server, an unavailable decision or a refusal blocks the case.
-A generic text category such as `classification: "spam"` alone does not mark a case as Foundry data.
+Use `data_classification` for a sensitivity string or an object with `sensitivity` and optional `compartments`.
+Case labels accept any compartment order. Foundry response labels still require the full canonical form.
+A `classification` object with a `sensitivity` key identifies Foundry data, even without compartments. An invalid value blocks the case.
+A string category such as `"CONFIDENTIAL"` stays ordinary unless another field identifies Foundry data.
+With a Foundry source, both classification fields accept the same short forms and contribute to the combined label.
 An older `foundry_trial_fixture` without a server needs a server ID before replay.
 
 Both object-set import tools and Evolve Test Creation store the server, type and response label on each case.
+Reimport older cases to record the response label. Earlier imports may have only the item label.
 An item label can add restrictions. An older Foundry server can omit the response label.
 In that case, generation warns and the evidence records `classification_known: false`.
 The check still uses the ontology, the available type and any item label. It cannot account for restrictions absent from those inputs.

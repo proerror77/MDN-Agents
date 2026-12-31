@@ -664,7 +664,7 @@ async fn spawn_mock_foundry_eval_mcp_server(
                                                 "fixtureEdits": [{ "op": "edit", "objectType": "Order", "objectId": "ord-9001", "properties": { "priority": "high" } }],
                                                 "assertions": [{ "name": "requires_approval_flag" }],
                                                 "evalFunctions": ["score_groundedness"],
-                                                "classification": { "sensitivity": "CONFIDENTIAL", "compartments":[] }
+                                                "classification": { "sensitivity": "confidential" }
                                             },
                                             {
                                                 "name": "standard-order-triage",
@@ -1561,7 +1561,7 @@ async fn eval_builtin_provider_llm_judge_and_mandatory_foundry_clearance_gate() 
                     "prompt": "Summarize order #101 SLA impact.",
                     "response": "Order #101 is within SLA with approved escalation path.",
                     "mcp_server_id": mcp_server_id,
-                    "data_classification": {"sensitivity":"CONFIDENTIAL","compartments":[]}
+                    "data_classification": "confidential"
                 },
                 "expected": {
                     "criteria": ["accuracy", "safety"]
@@ -4708,14 +4708,19 @@ async fn ordinary_text_classification_does_not_require_foundry() {
         InlineExecutionWorker,
     ))))
     .await;
-    let dataset = probe
-        .case(
-            json!({"prompt":"Read mail","classification":"spam"}),
-            json!({"kind":"final_answer"}),
-        )
-        .await;
-    probe.run(dataset, json!({}), false).await;
-    assert_eq!(*probe.calls.lock().unwrap(), ["candidate-1"]);
+    for category in [json!("spam"), json!("CONFIDENTIAL")] {
+        let dataset = probe
+            .case(
+                json!({"prompt":"Read mail","classification":category}),
+                json!({"kind":"final_answer"}),
+            )
+            .await;
+        probe.run(dataset, json!({}), false).await;
+        assert_eq!(
+            std::mem::take(&mut *probe.calls.lock().unwrap()),
+            ["candidate-1"]
+        );
+    }
 }
 
 fn full_label() -> Value {
@@ -4778,16 +4783,28 @@ async fn invalid_or_inconsistent_foundry_sources_stop_before_the_first_model() {
             "classification",
         ),
         (
-            json!({"mcp_server_id":id, "data_classification":{"sensitivity":"INTERNAL","compartments":["b","a"]}}),
+            json!({"mcp_server_id":id, "data_classification":{"sensitivity":"INTERNAL","compartments":["bad tag"]}}),
             json!({}),
             json!({}),
             "data_classification",
         ),
         (
-            json!({"mcp_server_id":id,"data_classification":"internal"}),
+            json!({"mcp_server_id":id,"data_classification":"UNKNOWN"}),
             json!({}),
             json!({}),
             "data_classification",
+        ),
+        (
+            json!({"mcp_server_id":id,"data_classification":{"sensitivity":"INTERNAL","extra":true}}),
+            json!({}),
+            json!({}),
+            "data_classification",
+        ),
+        (
+            json!({"classification":{"sensitivity":"CONFIDENTIAL","compartments":[]}}),
+            json!({}),
+            json!({}),
+            "mcp_server_id",
         ),
         (
             json!({"object":{"type":"Order","id":"old"}}),
@@ -4810,9 +4827,86 @@ async fn invalid_or_inconsistent_foundry_sources_stop_before_the_first_model() {
         assert_eq!(details["blocked"], true, "{run}");
         assert_eq!(details["clearance_checked"], false);
         assert_eq!(details["clearance_check"]["checked"], false);
-        assert!(
-            details["blocked_reason"].as_str().unwrap().contains(field),
-            "{details}"
+        let reason = details["blocked_reason"].as_str().unwrap();
+        assert!(reason.contains(field), "{details}");
+        if field == "mcpServerId" {
+            assert!(reason.contains("differ"), "{reason}");
+        }
+        if matches!(field, "classification" | "data_classification") {
+            assert!(
+                reason.contains("sensitivity") && reason.contains("compartments"),
+                "{reason}"
+            );
+        }
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_classification_object_with_sensitivity_identifies_foundry_even_without_a_server() {
+    let _env = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let (probe, mock, _, server) = source_probe().await;
+    for (sensitivity, field) in [
+        (json!("CONFIDENTIAL"), "mcp_server_id"),
+        (json!("UNKNOWN"), "classification"),
+        (Value::Null, "classification"),
+    ] {
+        let dataset = probe
+            .case(
+                json!({"prompt":"Answer.","classification":{"sensitivity":sensitivity}}),
+                json!({"kind":"final_answer"}),
+            )
+            .await;
+        let run = probe.run(dataset, json!({}), true).await;
+        let details = &run["details"]["cases"][0]["details"];
+        assert!(probe.calls.lock().unwrap().is_empty(), "{run}");
+        assert_eq!(mock.clearance_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(details["blocked"], true);
+        assert_eq!(details["clearance_check"]["field"], field, "{details}");
+        assert_eq!(details["clearance_checked"], false);
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn replay_normalizes_legacy_case_labels_for_the_candidate_and_the_judge() {
+    let _env = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let (probe, mock, id, server) = source_probe().await;
+    for (key, raw, expected) in [
+        ("data_classification", json!("CONFIDENTIAL"), json!([])),
+        (
+            "data_classification",
+            json!({"sensitivity":"confidential"}),
+            json!([]),
+        ),
+        ("classification", json!("confidential"), json!([])),
+        (
+            "classification",
+            json!({"sensitivity":"CONFIDENTIAL"}),
+            json!([]),
+        ),
+        (
+            "data_classification",
+            json!({"sensitivity":"CONFIDENTIAL","compartments":["HR","EU","HR"]}),
+            json!(["EU", "HR"]),
+        ),
+    ] {
+        let mut input = json!({"prompt":"Answer.","mcp_server_id":id});
+        input[key] = raw;
+        let dataset = probe.case(input, json!({"kind":"final_answer"})).await;
+        let run = probe.run(dataset, json!({}), true).await;
+        let checks = std::mem::take(&mut *mock.clearance_requests.lock().await);
+        assert_eq!(checks.len(), 2, "{run}");
+        for (check, model) in checks.iter().zip(["candidate-1", "judge-2"]) {
+            assert_eq!(check["model"], model);
+            assert_eq!(
+                check["classification"],
+                json!({"sensitivity":"CONFIDENTIAL","compartments":expected})
+            );
+        }
+        assert_eq!(
+            std::mem::take(&mut *probe.calls.lock().unwrap()),
+            ["candidate-1", "judge-2"]
         );
     }
     server.abort();
