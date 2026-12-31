@@ -284,6 +284,101 @@ async fn check_race(pg: bool) {
     );
 }
 
+async fn check_repeat_end(pg: bool) {
+    let (state, app, agent) = fixture(pg).await;
+    let id = session(&app, &agent).await;
+    let pending = manual_approval(&state, id).await;
+    let thread = ensure_primary_session_thread(&state, id).await.unwrap();
+    // Simulate a stop after the terminal transaction but before either event.
+    let (ended, _) = state
+        .set_session_and_primary_thread_status(id, thread.id, SessionStatus::Failed, "failed")
+        .await
+        .unwrap();
+    for reason in ["run ended", "retry"] {
+        set_managed_session_status(&state, id, SessionStatus::Failed, reason)
+            .await
+            .unwrap();
+    }
+    let other =
+        set_managed_session_status(&state, id, SessionStatus::Terminated, "different result")
+            .await
+            .unwrap();
+    assert_eq!(other.status, SessionStatus::Failed);
+    assert_eq!(
+        state.get_approval(pending.id).await.unwrap().status,
+        "rejected"
+    );
+    let events = state.list_events(id).await.unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e.event_type == "thread.status_changed"
+                && e.actor_id == Some(thread.id)
+                && e.payload["status"] == "failed")
+            .count(),
+        1
+    );
+    let failed: Vec<_> = events
+        .iter()
+        .filter(|e| e.event_type == "session.status_failed")
+        .collect();
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0].payload["reason"], "run ended");
+    assert!(
+        !events
+            .iter()
+            .any(|e| e.event_type == "session.status_terminated")
+    );
+    assert_eq!(other.updated_at, ended.updated_at);
+}
+
+#[tokio::test]
+async fn repeat_end_restores_missing_events_and_keeps_the_first_terminal_status() {
+    check_repeat_end(false).await;
+}
+
+#[tokio::test]
+async fn repeat_interrupt_reuses_the_first_event_and_finishes_cleanup() {
+    let (state, app, agent) = fixture(false).await;
+    let id = session(&app, &agent).await;
+    let held = manual_approval(&state, id).await;
+    let StoreBackend::Memory(inner) = &state.store else {
+        unreachable!()
+    };
+    inner
+        .write()
+        .await
+        .approvals
+        .get_mut(&held.id)
+        .unwrap()
+        .tool_call_id = Some(Uuid::new_v4());
+    assert_eq!(
+        request_value(app.clone(), interrupt(id)).await.0,
+        StatusCode::NOT_FOUND
+    );
+    inner.write().await.approvals.insert(held.id, held.clone());
+    let retry: Vec<SessionEvent> = request_json(app.clone(), interrupt(id)).await;
+    let repeated: Vec<SessionEvent> = request_json(app, interrupt(id)).await;
+    assert_eq!(retry[0].id, repeated[0].id);
+    assert_eq!(
+        state.get_approval(held.id).await.unwrap().status,
+        "rejected"
+    );
+    let events = state.list_events(id).await.unwrap();
+    for name in [
+        "user.interrupt",
+        "session.interrupted",
+        "session.status_terminated",
+        "approval.rejected",
+    ] {
+        assert_eq!(
+            events.iter().filter(|e| e.event_type == name).count(),
+            1,
+            "{name}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn interrupt_closes_only_pending_and_queued_work() {
     check_interruption(false).await;
@@ -302,6 +397,7 @@ async fn approval_and_interrupt_do_not_leave_work_queued() {
 #[tokio::test]
 #[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
 async fn postgres_session_end() {
+    check_repeat_end(true).await;
     check_interruption(true).await;
     check_decisions(true).await;
     check_race(true).await;
