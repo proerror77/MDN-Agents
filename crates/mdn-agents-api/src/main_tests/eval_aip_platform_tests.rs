@@ -5839,6 +5839,10 @@ async fn exercise_proposal_model(mode: &'static str) {
             let fail_next = fail_next.clone();
             async move {
                 if body["model"] == "judge-2" {
+                    if body.to_string().contains("ordinary-answer") {
+                        let verdict=json!({"passed":false,"score":0.2,"rationale":"ordinary rubric feedback"});
+                        return Json(json!({"choices":[{"message":{"content":verdict.to_string()}}]})).into_response();
+                    }
                     return (StatusCode::UNPROCESSABLE_ENTITY,"JUDGE_TYPED_422").into_response();
                 }
                 if body["model"] == "under-test" {
@@ -6107,6 +6111,10 @@ async fn exercise_proposal_model(mode: &'static str) {
                 "baseline quoted {marker}"
             );
             assert!(!next.contains(marker), "resume quoted {marker}");
+            if mode == "judge_422" {
+                assert!(prompts[0].to_string().contains("ordinary rubric feedback"));
+                assert!(next.contains("ordinary rubric feedback"));
+            }
         } else {
             assert!(next.contains("ordinary-answer"));
             if mode == "creation" {
