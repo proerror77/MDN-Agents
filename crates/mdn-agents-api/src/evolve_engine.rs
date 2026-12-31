@@ -1396,16 +1396,17 @@ impl EvolveCandidateSynthesizer for DeterministicDiagnosticSynthesizer {
 pub(crate) struct ProviderEvolveCandidateSynthesizer;
 
 impl ProviderEvolveCandidateSynthesizer {
-    /// Filter the outgoing copy only. The same case can occur in multiple rounds and
-    /// in the aggregate failure list. Reuse its decision for this proposal request.
+    /// Filter only the outgoing copy. Share a decision across cases with the
+    /// same source for this proposal, then count each reduced case once.
     async fn limit_diagnostics(
         state: &AppState,
         ctx: &EvolveSynthesisContext,
         provider: &str,
         model: &str,
         payload: &mut Value,
-    ) {
+    ) -> usize {
         let mut decisions = HashMap::new();
+        let mut reduced = BTreeSet::new();
         let mut limit_round = async |round: &mut Value| {
             for path in [
                 "/per_case_diagnostics",
@@ -1418,10 +1419,18 @@ impl ProviderEvolveCandidateSynthesizer {
                     let case_id = item["case_id"]
                         .as_str()
                         .and_then(|id| Uuid::parse_str(id).ok());
-                    let allowed =
-                        match case_id.and_then(|id| ctx.case_clearances.get_key_value(&id)) {
-                            Some((_, None)) => true,
-                            Some((id, Some(context))) => match decisions.entry(*id) {
+                    let allowed = match case_id.and_then(|id| ctx.case_clearances.get(&id)) {
+                        Some(None) => true,
+                        Some(Some(
+                            context @ FoundryClearanceContext::Source {
+                                mcp_server_id,
+                                classification,
+                                target_type,
+                                ..
+                            },
+                        )) => {
+                            let key = (mcp_server_id, classification, target_type);
+                            match decisions.entry(key) {
                                 std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
                                 std::collections::hash_map::Entry::Vacant(entry) => {
                                     let cleared =
@@ -1430,10 +1439,12 @@ impl ProviderEvolveCandidateSynthesizer {
                                             .is_ok();
                                     *entry.insert(cleared)
                                 }
-                            },
-                            None => false,
-                        };
+                            }
+                        }
+                        _ => false,
+                    };
                     if !allowed && let Some(fields) = item.as_object_mut() {
+                        reduced.extend(case_id);
                         fields.retain(|name, _| {
                             matches!(
                                 name.as_str(),
@@ -1456,6 +1467,7 @@ impl ProviderEvolveCandidateSynthesizer {
                 limit_round(round).await;
             }
         }
+        reduced.len()
     }
 
     async fn resolve_synthesizer_provider(
@@ -1728,7 +1740,7 @@ STRICT RULES:\n\
             "prior_rounds": ctx.prior_rounds,
             "remaining_token_budget": ctx.remaining_token_budget,
         });
-        Self::limit_diagnostics(
+        let reduced = Self::limit_diagnostics(
             state,
             ctx,
             provider.clearance_provider(),
@@ -1736,6 +1748,19 @@ STRICT RULES:\n\
             &mut payload,
         )
         .await;
+        if reduced > 0 {
+            state
+                .append_audit_log(new_audit_log(
+                    None,
+                    "system",
+                    None,
+                    "eval.evolve_feedback_reduced",
+                    "evolve_job",
+                    Some(ctx.job_id),
+                    json!({"round_number":ctx.round_number,"reduced_case_count":reduced}),
+                ))
+                .await?;
+        }
         let user_payload = serde_json::to_string(&payload)?;
 
         let est_input_tokens =

@@ -497,7 +497,7 @@ fn present(value: &Value) -> bool {
 
 pub(crate) const EVAL_LABEL_FORMAT: &str = "Use PUBLIC, INTERNAL, CONFIDENTIAL or RESTRICTED as a string, or an object with sensitivity and optional compartments (up to 100 names).";
 
-fn join_source_labels<'a>(
+pub(crate) fn join_source_labels<'a>(
     mut label: Option<Classification>,
     sources: impl IntoIterator<Item = &'a Value>,
 ) -> Result<Option<Classification>, &'static str> {

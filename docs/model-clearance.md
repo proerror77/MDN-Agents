@@ -29,9 +29,14 @@ If the check fails, the evidence records its status and error code without serve
 These checks apply independently of the session policy.
 
 AIP Evolve checks the proposal model separately before sending case diagnostics.
-Each proposal checks a marked case once, including copies in earlier rounds and aggregate failure lists.
+A proposal checks each combination of server, label and target type once, across all cases and rounds.
 If the model lacks clearance, the check fails or the case is unavailable, only the case kind, pass state and numeric measures remain.
 The job continues. Stored diagnostics stay intact.
+When feedback is reduced, `eval.evolve_feedback_reduced` records the round and the number of distinct affected cases without case text.
+
+Before each specialist turn, Evolve Fleet combines the run label with all case labels in its dataset.
+It checks the highest sensitivity and the union of compartments alongside the target type.
+An invalid label stops the turn. Without case labels, the existing run and type checks still apply.
 
 ## Modes
 
@@ -80,4 +85,5 @@ An older MDN-Agents refuses a policy with `model_clearance`. Before a rollback, 
 - The check uses the provider and model of the agent version. MDN-Agents does not know which model an external runtime, such as a coding CLI, really uses.
 - Foundry objects that the semantic source sync stores have no label.
 - Text that a model writes has no label, for example a handoff to an agent with another model.
+- `DeterministicDiagnosticSynthesizer` can copy required and forbidden terms from a case into a candidate prompt. Other models can receive that prompt without a label.
 - Cases generated or captured from sessions or workflow runs can include Foundry data in prompts or summaries without a Foundry marker. Such cases do not trigger a check.

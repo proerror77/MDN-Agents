@@ -174,6 +174,34 @@ async fn call_model(
     Ok((envelope, prompt, completion))
 }
 
+/// A turn can quote any case in the dataset, including prior diagnostics.
+/// Test Creation can add the dataset after the first turn.
+async fn specialist_classification(
+    state: &AppState,
+    run: &EvolveFleetRun,
+) -> Result<Option<String>, AppError> {
+    let Some(dataset_id) = run.eval_dataset_id else {
+        return Ok(run.data_classification.clone());
+    };
+    let cases = state.list_eval_cases(dataset_id).await?;
+    let sources = cases
+        .iter()
+        .flat_map(|case| [&case.input, &case.grading_policy]);
+    let invalid = || AppError::forbidden("invalid specialist case classification");
+    let Some(mut label) =
+        crate::eval_foundry_trial::join_source_labels(None, sources).map_err(|_| invalid())?
+    else {
+        return Ok(run.data_classification.clone());
+    };
+    if let Some(raw) = run.data_classification.as_deref() {
+        let value = serde_json::from_str(raw).unwrap_or_else(|_| json!(raw));
+        label = crate::model_clearance::Classification::from_eval_input(&value)
+            .and_then(|run_label| run_label.join(label))
+            .ok_or_else(invalid)?;
+    }
+    Ok(Some(serde_json::to_string(&label)?))
+}
+
 // Keep only the latest result from each role, not raw customer inputs or model reasoning.
 // All decisions are advisory until independently checked by the deterministic coordinator.
 #[derive(Default)]
@@ -227,6 +255,7 @@ impl Collaboration {
         if relation && (target_type.is_none() || self.related_type.is_none()) {
             return Err(AppError::forbidden("missing relation clearance scope"));
         }
+        let classification = specialist_classification(state, run).await?;
         // Preserve the existing untyped clearance check for ordinary runs.
         for scope in std::iter::once(target_type).chain(self.related_type.as_deref().map(Some)) {
             let clearance = check_foundry_model_clearance(
@@ -234,7 +263,7 @@ impl Collaboration {
                 server,
                 &model.provider,
                 &model.name,
-                run.data_classification.as_deref(),
+                classification.as_deref(),
                 scope,
                 Some(specialist.specialist_session_id),
             )
