@@ -992,7 +992,7 @@ async fn cancel_workflow_run(
     Ok(Json(updated))
 }
 
-fn workflow_start_key(
+pub(crate) fn workflow_start_key(
     headers: &HeaderMap,
     principal: &Principal,
     input: &CreateWorkflowRun,
@@ -1084,6 +1084,32 @@ async fn replay_workflow_start(
             fail_workflow_initialization(state, &run, "workflow initialization timed out").await?;
     }
     Ok(Some(Json(run)))
+}
+
+pub(crate) async fn initialize_saved_workflow_run(
+    state: &AppState,
+    run: WorkflowRun,
+    definition: &WorkflowDefinition,
+    session: &crate::Session,
+) -> Result<WorkflowRun, AppError> {
+    let initialized = async {
+        let root_grant =
+            issue_root_task_grant_for_workflow_run(state, &run, definition, session).await?;
+        let linked_run = state
+            .update_workflow_run_root_task_grant(run.id, root_grant.id)
+            .await?;
+        materialize_workflow_graph_start_steps(state, definition, &linked_run, session, &root_grant)
+            .await
+    }
+    .await;
+    let run = match initialized {
+        Ok(run) => run,
+        Err(error) => {
+            let _ = fail_workflow_initialization(state, &run, &error.message).await;
+            return Err(error);
+        }
+    };
+    Ok(run)
 }
 
 async fn create_workflow_run(
@@ -1273,29 +1299,7 @@ async fn start_workflow_run(
                 .ok_or_else(|| AppError::internal("workflow start winner is missing"));
         }
     };
-    let initialized = async {
-        let root_grant =
-            issue_root_task_grant_for_workflow_run(&state, &run, &definition, &session).await?;
-        let linked_run = state
-            .update_workflow_run_root_task_grant(run.id, root_grant.id)
-            .await?;
-        materialize_workflow_graph_start_steps(
-            &state,
-            &definition,
-            &linked_run,
-            &session,
-            &root_grant,
-        )
-        .await
-    }
-    .await;
-    let run = match initialized {
-        Ok(run) => run,
-        Err(error) => {
-            let _ = fail_workflow_initialization(&state, &run, &error.message).await;
-            return Err(error);
-        }
-    };
+    let run = initialize_saved_workflow_run(&state, run, &definition, &session).await?;
     state
         .append_event(
             "system",

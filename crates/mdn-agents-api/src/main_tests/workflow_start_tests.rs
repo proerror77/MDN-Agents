@@ -321,6 +321,141 @@ async fn retry_finishes_interrupted_initialization_cleanup_once() {
     .await;
 }
 
+async fn assert_late_start(state: &AppState, cancel: bool, graph: Value) {
+    use super::workflow_store_postgres_tests::postgres_workflow_run;
+    use crate::handlers::workflows::{initialize_saved_workflow_run, workflow_start_key};
+    let app = build_router(state.clone());
+    let agent = create_agent(&app, json!({})).await;
+    let body = definition(&app, &agent, json!({"step_graph":graph})).await;
+    let definition = state
+        .get_workflow_definition(id(&body["workflow_definition_id"]))
+        .await
+        .unwrap();
+    let session = state
+        .create_workflow_session(
+            CreateSession {
+                agent_id: definition.default_agent_id,
+                environment_id: None,
+                title: "Delayed start".into(),
+                message: None,
+            },
+            definition.id,
+            None,
+        )
+        .await
+        .unwrap();
+    ensure_primary_session_thread(state, session.id)
+        .await
+        .unwrap();
+    let key = Uuid::new_v4().to_string();
+    let request = json_request_with_headers(
+        "POST",
+        RUNS,
+        body.clone(),
+        &[ALICE[0], ALICE[1], (KEY, &key)],
+    );
+    let principal = crate::workflow_start_principal(state, request.headers())
+        .await
+        .unwrap();
+    let indexed = workflow_start_key(
+        request.headers(),
+        &principal,
+        &serde_json::from_value(body.clone()).unwrap(),
+    )
+    .unwrap()
+    .unwrap();
+    let saved = postgres_workflow_run(
+        definition.id,
+        session.id,
+        "initializing",
+        Utc::now() - chrono::Duration::minutes(6),
+    );
+    let saved = state
+        .insert_workflow_run(saved, Some(&indexed))
+        .await
+        .unwrap()
+        .unwrap();
+    let (status, terminal) = if cancel {
+        send(
+            &app,
+            "POST",
+            &format!("{RUNS}/{}/cancel", saved.id),
+            json!({}),
+            ALICE,
+        )
+        .await
+    } else {
+        keyed(&app, &body, &key).await
+    };
+    assert_eq!(status, StatusCode::OK, "{terminal}");
+    let expected = if cancel { "cancelled" } else { "failed" };
+    assert_eq!(terminal["status"], expected);
+    // The first request resumes after the retry or cancellation has finished.
+    let result = initialize_saved_workflow_run(state, saved.clone(), &definition, &session).await;
+    let stored = state.get_workflow_run(saved.id).await.unwrap();
+    assert_eq!(stored.status, expected);
+    assert_eq!(result.unwrap_err().status, StatusCode::CONFLICT);
+    assert!(
+        state
+            .list_workflow_step_runs(saved.id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let grants = state
+        .list_task_grants_for_workflow_run(saved.id)
+        .await
+        .unwrap();
+    assert!(
+        grants.iter().all(|g| g.status == "cancelled"),
+        "late grant stayed active"
+    );
+    assert_eq!(
+        state.get_session(session.id).await.unwrap().status,
+        if cancel {
+            SessionStatus::Terminated
+        } else {
+            SessionStatus::Failed
+        }
+    );
+    let logs = state.list_audit_logs(Some(session.id)).await.unwrap();
+    assert_eq!(
+        logs.iter()
+            .filter(|log| log.action == "workflow_run.initialization_failed")
+            .count(),
+        usize::from(!cancel)
+    );
+    // If the late starter itself crashes just after issuing a grant, a retry repairs it.
+    let late = issue_root_task_grant_for_workflow_run(state, &saved, &definition, &session)
+        .await
+        .unwrap();
+    assert_eq!(keyed(&app, &body, &key).await.1["status"], expected);
+    assert_eq!(
+        state.get_task_grant(late.id).await.unwrap().status,
+        "cancelled"
+    );
+    let before = counts(state, saved.id).await;
+    assert_eq!(keyed(&app, &body, &key).await.1["status"], expected);
+    assert_eq!(counts(state, saved.id).await, before);
+}
+
+async fn assert_delayed_starts(state: &AppState) {
+    for cancel in [false, true] {
+        for graph in [
+            json!({}),
+            json!({"steps":[{"key":"first","type":"agent","start":true}]}),
+        ] {
+            Box::pin(assert_late_start(state, cancel, graph)).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn late_initialization_cannot_queue_work_or_leave_active_grants() {
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    assert_delayed_starts(&state).await;
+}
+
 async fn assert_stale_initialization(state: &AppState) {
     let app = build_router(state.clone());
     let agent = create_agent(&app, json!({})).await;
@@ -414,6 +549,7 @@ async fn postgres_keyed_workflow_starts() {
     assert_failed_start(&state).await;
     assert_stale_initialization(&state).await;
     assert_interrupted_initialization_cleanup(&state).await;
+    assert_delayed_starts(&state).await;
 }
 
 const SERVICE: &str = "workflow-start-test";
