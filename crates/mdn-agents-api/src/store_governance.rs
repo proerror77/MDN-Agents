@@ -17,8 +17,8 @@ use crate::{
     CreateProviderRecord, CreateSquad, CreateSquadMember, CreateTeam, CreateTenantInvitation,
     CreateWorkItem, CreateWorkItemAssignment, CreateWorkItemReview, McpServerChange,
     McpServerRecord, Membership, Organization, Project, ProviderAccess, ProviderRecord, Role,
-    Squad, SquadMember, Team, TenantInvitation, UpdateProviderAccess, WorkItem,
-    WorkItemActivityEntry, WorkItemAssignment, WorkItemReview,
+    Squad, SquadMember, Team, TenantInvitation, UpdateMcpServerRecord, UpdateProviderAccess,
+    WorkItem, WorkItemActivityEntry, WorkItemAssignment, WorkItemReview,
 };
 
 impl AppState {
@@ -3105,21 +3105,22 @@ impl AppState {
                 .await?
                 .ok_or_else(|| AppError::not_found("mcp server not found"))?;
                 let mut current = mcp_server_from_row(row)?;
-                apply_mcp_server_change(&mut current, expected, change)?;
-                sqlx::query(
-                    "UPDATE mcp_servers
+                if apply_mcp_server_change(&mut current, expected, change)? {
+                    sqlx::query(
+                        "UPDATE mcp_servers
                      SET transport = $1, config = $2, tool_allowlist = $3, status = $4
                      WHERE tenant_id = $5 AND team_id = $6 AND id = $7",
-                )
-                .bind(&current.transport)
-                .bind(&current.config)
-                .bind(serde_json::json!(current.tool_allowlist))
-                .bind(&current.status)
-                .bind(self.current_tenant_id())
-                .bind(expected.team_id)
-                .bind(expected.id)
-                .execute(&mut *tx)
-                .await?;
+                    )
+                    .bind(&current.transport)
+                    .bind(&current.config)
+                    .bind(serde_json::json!(current.tool_allowlist))
+                    .bind(&current.status)
+                    .bind(self.current_tenant_id())
+                    .bind(expected.team_id)
+                    .bind(expected.id)
+                    .execute(&mut *tx)
+                    .await?;
+                }
                 tx.commit().await?;
                 Ok(current)
             }
@@ -3400,36 +3401,45 @@ fn membership_role_name(role: Role) -> &'static str {
     }
 }
 
-// Only probe output is independent of the caller's snapshot. Schedule settings
-// and nested rollout snapshots are part of the configuration being checked.
-fn take_mcp_health_result(config: &mut Value) -> serde_json::Map<String, Value> {
-    let mut result = serde_json::Map::new();
-    if let Some(map) = config.as_object_mut()
-        && let Some(health) = map.get_mut("health_check").and_then(Value::as_object_mut)
-    {
-        for key in [
-            "last_checked_at",
-            "last_healthy",
-            "last_status",
-            "last_issues",
-        ] {
-            if let Some(value) = health.remove(key) {
-                result.insert(key.to_owned(), value);
+// Copy only probe output. The schedule and any nested rollout snapshots
+// belong to the configuration the caller checked.
+fn copy_mcp_probe_result(source: &Value, target: &mut Value) {
+    let Some(result) = source.get("health_check").and_then(Value::as_object) else {
+        return;
+    };
+    let Some(config) = target.as_object_mut() else {
+        return;
+    };
+    for key in [
+        "last_checked_at",
+        "last_healthy",
+        "last_status",
+        "last_issues",
+    ] {
+        if let Some(value) = result.get(key) {
+            // With a top-level interval the first probe creates health_check.
+            if let Some(health) = config
+                .entry("health_check")
+                .or_insert_with(|| Value::Object(Default::default()))
+                .as_object_mut()
+            {
+                health.insert(key.to_owned(), value.clone());
             }
-        }
-        // A legacy top-level interval creates this object on the first probe.
-        if health.is_empty() {
-            map.remove("health_check");
+        } else if let Some(health) = config
+            .get_mut("health_check")
+            .and_then(Value::as_object_mut)
+        {
+            health.remove(key);
         }
     }
-    result
 }
 
+// Return false if another probe has already recorded the result for this interval.
 fn apply_mcp_server_change(
     current: &mut McpServerRecord,
     expected: &McpServerRecord,
-    change: McpServerChange<'_>,
-) -> Result<(), AppError> {
+    mut change: McpServerChange<'_>,
+) -> Result<bool, AppError> {
     let conflict = || {
         AppError::conflict("MCP server changed. Read the server again and repeat the change.")
             .with_error_code("mcp_server_changed")
@@ -3440,25 +3450,29 @@ fn apply_mcp_server_change(
     {
         return Err(conflict());
     }
-    let concurrent_result = if current.config == expected.config {
-        None
-    } else {
-        let mut before = expected.config.clone();
-        let mut now = current.config.clone();
-        take_mcp_health_result(&mut before);
-        let result = take_mcp_health_result(&mut now);
-        if before != now {
+    if current.config != expected.config {
+        let mut comparable = expected.config.clone();
+        copy_mcp_probe_result(&current.config, &mut comparable);
+        if comparable != current.config {
             return Err(conflict());
         }
-        Some(result)
-    };
+        match &mut change {
+            McpServerChange::Probe(..) => return Ok(false),
+            McpServerChange::Edit(UpdateMcpServerRecord {
+                config: Some(config),
+                ..
+            })
+            | McpServerChange::Rollout { config, .. } => {
+                copy_mcp_probe_result(&current.config, config)
+            }
+            McpServerChange::Edit(_) | McpServerChange::ReplaceHealthCheck(_) => {}
+        }
+    }
 
-    let replace_health = matches!(change, McpServerChange::ReplaceHealthCheck(_));
     match change {
         McpServerChange::Probe(health, checked_at) => {
             current.config =
                 crate::mcp_server_config_with_health_result(&current.config, health, checked_at);
-            return Ok(());
         }
         McpServerChange::Edit(input) | McpServerChange::ReplaceHealthCheck(input) => {
             if let Some(transport) = input.transport {
@@ -3483,19 +3497,5 @@ fn apply_mcp_server_change(
             current.status = status;
         }
     }
-    if !replace_health && let Some(result) = concurrent_result {
-        take_mcp_health_result(&mut current.config);
-        if !result.is_empty() {
-            if let Some(health) = current
-                .config
-                .get_mut("health_check")
-                .and_then(Value::as_object_mut)
-            {
-                health.extend(result);
-            } else {
-                current.config["health_check"] = Value::Object(result);
-            }
-        }
-    }
-    Ok(())
+    Ok(true)
 }
