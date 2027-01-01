@@ -1771,6 +1771,11 @@ async fn update_workflow_step_run(
     let run = state.get_workflow_run(current.workflow_run_id).await?;
     let session_id = authorize_workflow_step_session(&state, &headers, &current, &run).await?;
 
+    if run.workflow_definition_id.is_none() {
+        return Err(AppError::bad_request(
+            "direct handoffs run on the session queue",
+        ));
+    }
     if workflow_step_run_is_handoff_approval_blocked(&current) {
         return Err(AppError::forbidden(
             "approval-gated workflow handoffs cannot be updated through the workflow step API",
