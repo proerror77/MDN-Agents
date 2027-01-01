@@ -507,13 +507,7 @@ fn delegation(role: &str, target: &Value) -> Value {
     }]}}})
 }
 
-async fn assign(
-    app: &Router,
-    source: Uuid,
-    target: &Value,
-    plan: Uuid,
-    reuse: Option<Uuid>,
-) -> (Uuid, Uuid) {
+async fn accepted_handoff(app: &Router, source: Uuid, target: &Value, plan: Uuid) -> Uuid {
     let handoff = created(
         app,
         &format!("/api/sessions/{source}/agent-handoffs"),
@@ -533,6 +527,18 @@ async fn assign(
         ADMIN,
     )
     .await;
+    handoff
+}
+
+async fn assign(
+    app: &Router,
+    source: Uuid,
+    target: &Value,
+    plan: Uuid,
+    reuse: Option<Uuid>,
+) -> (Uuid, Uuid) {
+    let handoff = accepted_handoff(app, source, target, plan).await;
+    let base = format!("/api/agent-handoffs/{handoff}");
     let body = if let Some(session) = reuse {
         json!({"specialist_session_id":session})
     } else {
@@ -579,6 +585,23 @@ async fn legacy_session(state: &AppState, agent: &Value, person: &str) -> Uuid {
     session.id
 }
 
+async fn review_plan(app: &Router, root: Uuid, middle: &Value) -> Uuid {
+    let plan=created(app,&format!("/api/sessions/{root}/manager-plans"),json!({
+        "specialist_agent_id":middle["id"],"task_intake":{"goal":"Review"},
+        "decomposition":{"steps":["review"]},"specialist_selection":{"selected_agent_id":middle["id"]},
+        "risk_classification":"low"
+    }),ALICE).await;
+    let plan = id(&plan["id"]);
+    created(
+        app,
+        &format!("/api/manager-plans/{plan}/review"),
+        json!({"status":"approved","review":{"status":"approved"}}),
+        ADMIN,
+    )
+    .await;
+    plan
+}
+
 async fn check_handoff_unit(state: AppState, case: HandoffCase) {
     let app = build_router(state.clone());
     let last = create_agent(&app, json!({"agent_role":"specialist"})).await;
@@ -592,19 +615,7 @@ async fn check_handoff_unit(state: AppState, case: HandoffCase) {
     )
     .await;
     let root = id(&source["id"]);
-    let plan=created(&app,&format!("/api/sessions/{root}/manager-plans"),json!({
-        "specialist_agent_id":middle["id"],"task_intake":{"goal":"Review"},
-        "decomposition":{"steps":["review"]},"specialist_selection":{"selected_agent_id":middle["id"]},
-        "risk_classification":"low"
-    }),ALICE).await;
-    let plan = id(&plan["id"]);
-    created(
-        &app,
-        &format!("/api/manager-plans/{plan}/review"),
-        json!({"status":"approved","review":{"status":"approved"}}),
-        ADMIN,
-    )
-    .await;
+    let plan = review_plan(&app, root, &middle).await;
     let reuse = match case {
         HandoffCase::Reuse => Some(legacy_session(&state, &middle, "bob").await),
         HandoffCase::ReuseByStarter => Some(legacy_session(&state, &middle, "alice").await),
@@ -685,6 +696,46 @@ async fn check_handoff_unit(state: AppState, case: HandoffCase) {
         assert_eq!(session_person(&state, session).await, Value::Null);
     }
     check_loss(&state, root, instructed, route).await;
+    let run = workflow_run_for_session(&state, root)
+        .await
+        .unwrap()
+        .unwrap();
+    let expected = match case {
+        HandoffCase::Complete => "completed",
+        HandoffCase::Message => {
+            set_managed_session_status(&state, child, SessionStatus::Failed, "specialist failed")
+                .await
+                .unwrap();
+            "failed"
+        }
+        HandoffCase::Nested => {
+            set_managed_session_status(&state, root, SessionStatus::Terminated, "manager stopped")
+                .await
+                .unwrap();
+            for grant in state
+                .list_task_grants_for_workflow_run(run.id)
+                .await
+                .unwrap()
+            {
+                assert_eq!(grant.status, "cancelled");
+            }
+            "cancelled"
+        }
+        _ => unreachable!(),
+    };
+    let steps = state.list_workflow_step_runs(run.id).await.unwrap();
+    assert_eq!(
+        steps.len(),
+        if matches!(case, HandoffCase::Nested) {
+            2
+        } else {
+            1
+        }
+    );
+    for step in steps {
+        assert_eq!(step.status, expected);
+        assert!(step.completed_at.is_some());
+    }
 }
 
 #[tokio::test]
@@ -776,4 +827,250 @@ async fn reusing_the_starters_other_session_clears_both_units_at_assignment() {
 async fn postgres_reusing_the_starters_other_session_clears_both_units_at_assignment() {
     let state = workflow_store_postgres_tests::postgres_workflow_store_state().await;
     Box::pin(check_handoff_unit(state, HandoffCase::ReuseByStarter)).await;
+}
+
+async fn check_assignment_ownership(state: &AppState, defined: bool) {
+    let app = build_router(state.clone());
+    let target = create_agent(&app, json!({"agent_role":"specialist"})).await;
+    let manager = create_agent(&app, delegation("manager", &target)).await;
+    let root = if defined {
+        let run = created(
+            &app,
+            "/api/workflow-runs",
+            workflow(&app, &manager).await,
+            ALICE,
+        )
+        .await;
+        id(&run["primary_session_id"])
+    } else {
+        let source = created(
+            &app,
+            "/api/sessions",
+            json!({"agent_id": manager["id"]}),
+            ALICE,
+        )
+        .await;
+        id(&source["id"])
+    };
+    let plan = review_plan(&app, root, &target).await;
+    let handoff = accepted_handoff(&app, root, &target, plan).await;
+    let path = format!("/api/agent-handoffs/{handoff}/assignment");
+    let direct = created(
+        &app,
+        "/api/sessions",
+        json!({"agent_id":target["id"]}),
+        ALICE,
+    )
+    .await;
+    let other = created(
+        &app,
+        "/api/workflow-runs",
+        workflow(&app, &target).await,
+        BOB,
+    )
+    .await;
+    let run = workflow_run_for_session(state, root)
+        .await
+        .unwrap()
+        .unwrap();
+    for candidate in [id(&direct["id"]), id(&other["primary_session_id"])] {
+        let person = session_person(state, candidate).await;
+        let before = state.list_events(root).await.unwrap().len();
+        let existing = state.list_events(candidate).await.unwrap().len();
+        let (status, error) = send(
+            &app,
+            "POST",
+            &path,
+            json!({"specialist_session_id":candidate}),
+            ALICE,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{error}");
+        assert_eq!(error["code"], "specialist_session_in_other_run");
+        assert!(
+            state
+                .get_agent_handoff_assignment_for_handoff(handoff)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(state.list_events(root).await.unwrap().len(), before);
+        assert_eq!(state.list_events(candidate).await.unwrap().len(), existing);
+        assert_eq!(session_person(state, root).await, "alice");
+        assert_eq!(session_person(state, candidate).await, person);
+    }
+
+    let same = legacy_session(state, &target, "alice").await;
+    let mut step =
+        workflow_store_postgres_tests::postgres_workflow_step(run.id, "existing", Utc::now());
+    step.session_id = Some(same);
+    state.create_workflow_step_run(step).await.unwrap();
+    let assigned = created(&app, &path, json!({"specialist_session_id":same}), ALICE).await;
+    assert_eq!(assigned["specialist_session_id"], json!(same));
+    assert_eq!(
+        workflow_run_for_session(state, same)
+            .await
+            .unwrap()
+            .unwrap()
+            .id,
+        run.id
+    );
+}
+
+async fn check_native_specialist(state: &AppState) {
+    let app = build_router(state.clone());
+    let specialist = create_agent(&app, json!({
+        "agent_role":"specialist","tools":["file.read"],"semantic_scopes":{"domain_scope":"finance"}
+    })).await;
+    let mut spec = delegation("manager", &specialist);
+    spec["tools"] = json!(["approval.request"]);
+    spec["semantic_scopes"] = json!({"domain_scope":"legal"});
+    let manager = create_agent(&app, spec).await;
+    let source = created(
+        &app,
+        "/api/sessions",
+        json!({"agent_id":manager["id"]}),
+        ALICE,
+    )
+    .await;
+    let root = id(&source["id"]);
+    let plan = review_plan(&app, root, &specialist).await;
+    let (handoff, child) = assign(&app, root, &specialist, plan, None).await;
+    let (run, parent) = active_task_grant_for_session(state, root)
+        .await
+        .unwrap()
+        .unwrap();
+    let (owner, grant) = active_task_grant_for_session(state, child)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(owner.id, run.id);
+    assert_eq!(grant.parent_grant_id, Some(parent.id));
+    let step = state
+        .get_workflow_step_run(grant.workflow_step_run_id.unwrap())
+        .await
+        .unwrap();
+    assert_eq!(step.handoff_id, Some(handoff));
+    assert_eq!(step.session_id, Some(child));
+    let assignment = state
+        .get_agent_handoff_assignment_for_handoff(handoff)
+        .await
+        .unwrap()
+        .unwrap();
+    let jobs = state
+        .list_session_loop_jobs_for_session(child)
+        .await
+        .unwrap();
+    assert_eq!(jobs.len(), 1);
+    crate::session_handoff_runtime::start_assigned_handoff_work(state, &assignment, false)
+        .await
+        .unwrap();
+    for (uri, body) in [
+        (
+            format!("/api/workflow-step-runs/{}/claim", step.id),
+            json!({"agent_id":specialist["id"]}),
+        ),
+        (
+            format!("/api/workflow-runs/{}/scheduled-steps/run-due", run.id),
+            json!({}),
+        ),
+    ] {
+        let (status, body) = send(&app, "POST", &uri, body, ALICE).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri} {body}");
+    }
+    let after = state
+        .list_session_loop_jobs_for_session(child)
+        .await
+        .unwrap();
+    assert_eq!(after.len(), 1);
+    assert_eq!(jobs[0].id, after[0].id);
+    for uri in [
+        "/api/task-board".into(),
+        format!("/api/agents/{}/inbox", id(&specialist["id"])),
+    ] {
+        let (status, body) = send(&app, "GET", &uri, Value::Null, ADMIN).await;
+        assert_eq!(status, StatusCode::OK, "{uri} {body}");
+        assert!(!body.to_string().contains(&run.id.to_string()));
+        assert!(!body.to_string().contains(&step.id.to_string()));
+    }
+    let context = build_harness_context(state, child, None, None)
+        .await
+        .unwrap();
+    assert_eq!(context.task_grant_id, Some(grant.id));
+    assert!(
+        context
+            .provider_tool_names
+            .iter()
+            .any(|name| name == "file.read")
+    );
+    assert!(
+        !context
+            .provider_tool_names
+            .iter()
+            .any(|name| name == "approval.request")
+    );
+    let packet = state
+        .get_context_packet(context.context_packet_id.unwrap())
+        .await
+        .unwrap();
+    assert_eq!(packet.semantic_scopes["domain_scope"], "finance");
+    let result = created(
+        &app,
+        "/api/tools/file.read/execute",
+        json!({"session_id":child, "args":{"path":"README.md"}}),
+        ALICE,
+    )
+    .await;
+    assert!(result.get("files").is_some(), "{result}");
+    for id in [grant.id, parent.id] {
+        assert_eq!(state.get_task_grant(id).await.unwrap().tool_calls_used, 1);
+    }
+    created(
+        &app,
+        &format!("/api/workflow-runs/{}/cancel", run.id),
+        json!({}),
+        ALICE,
+    )
+    .await;
+    assert_eq!(
+        state.get_workflow_step_run(step.id).await.unwrap().status,
+        "cancelled"
+    );
+    assert_eq!(
+        state.get_session(child).await.unwrap().status,
+        SessionStatus::Terminated
+    );
+    for id in [grant.id, parent.id] {
+        assert_eq!(state.get_task_grant(id).await.unwrap().status, "cancelled");
+    }
+}
+
+#[tokio::test]
+async fn direct_specialist_uses_one_native_job_and_its_own_version() {
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    Box::pin(check_native_specialist(&state)).await;
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_direct_specialist_uses_one_native_job_and_its_own_version() {
+    let state = workflow_store_postgres_tests::postgres_workflow_store_state().await;
+    Box::pin(check_native_specialist(&state)).await;
+}
+
+#[tokio::test]
+async fn handoff_may_reuse_only_unassigned_or_same_run_sessions() {
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    for defined in [false, true] {
+        Box::pin(check_assignment_ownership(&state, defined)).await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_handoff_may_reuse_only_unassigned_or_same_run_sessions() {
+    let state = workflow_store_postgres_tests::postgres_workflow_store_state().await;
+    for defined in [false, true] {
+        Box::pin(check_assignment_ownership(&state, defined)).await;
+    }
 }
