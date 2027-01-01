@@ -130,6 +130,22 @@ class ProgramTests(unittest.TestCase):
         """, timeout=3, MDN_AGENTS_AGENT_TASK="write")
         self.assertEqual(events, [{"type": "turn.started"}])
 
+    def test_handler_can_catch_a_replayed_approval_and_read_the_decision(self):
+        handler = """
+            try:
+                ctx.bridge.invoke_delegated_tool("forge_tool_file_write", {}, idempotency_key="write-once")
+            except RuntimeError as error:
+                assert "resume events" in str(error)
+                return ctx.resume.delta_events[0]["decision"]
+            raise AssertionError("expected approval")
+        """
+        self.program(handler, MDN_AGENTS_AGENT_TASK="write")
+        events, _ = self.program(
+            handler, MDN_AGENTS_AGENT_TASK="write",
+            MDN_AGENTS_RESUME_DELTA_EVENTS='[{"kind":"approval_decision","decision":"rejected"}]',
+        )
+        self.assertEqual(events[-1].get("final_message"), "rejected")
+
     def test_subgrant_tokens_are_masked_in_the_reference_answer_and_error(self):
         grant = """
             import json

@@ -89,6 +89,30 @@ test("program stops inside the adapter on approval and needs a control-plane cli
   }
 });
 
+test("a handler can catch a replayed approval and read the decision", async () => {
+  const server = await createLocalMockServer({ approvalRequiredBridgeTools: ["forge_tool_file_write"] });
+  try {
+    const handler = `
+      try {
+        await bridge.invokeDelegatedTool("forge_tool_file_write", {}, {idempotencyKey: "write-once"});
+      } catch (error) {
+        if (!error.message.includes("resume events")) throw error;
+        return resume.deltaEvents[0].decision;
+      }
+      throw Error("expected approval");`;
+    const input = { MDN_AGENTS_AGENT_TASK: "write" };
+    const parked = await run(server, handler, input);
+    assert.equal(parked.code, 0, parked.stderr);
+    const resumed = await run(server, handler, {
+      ...input, MDN_AGENTS_RESUME_DELTA_EVENTS: '[{"kind":"approval_decision","decision":"rejected"}]',
+    });
+    assert.equal(resumed.code, 0, resumed.stderr);
+    assert.equal(resumed.events.at(-1).final_message, "rejected");
+  } finally {
+    await server.close();
+  }
+});
+
 test("program masks subgrant tokens in the reference, answer and error", async () => {
   const server = await createLocalMockServer();
   try {
