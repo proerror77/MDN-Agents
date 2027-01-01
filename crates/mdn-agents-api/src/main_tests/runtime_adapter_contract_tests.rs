@@ -712,6 +712,27 @@ async fn cancelling_poll_pending_mixed_step_interrupts_remote_turn() {
     check_pending_cancel("native_steps").await;
 }
 
+#[tokio::test]
+async fn cancelling_rearmed_mixed_step_clears_resumable_status() {
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    state.seed_demo_agent().await.unwrap();
+    let run = create_delegated_runtime_test_run_with_graph(
+        build_router(state.clone()),
+        "codex_app_server",
+        "Cancel between an approval decision and the next claim.",
+        "native_steps",
+        json!({"steps":[{"key":"resume","type":"delegated_runtime","start":true}]}),
+    )
+    .await;
+    let id = serde_json::from_value(run["id"].clone()).unwrap();
+    state
+        .update_workflow_run_delegation_state(id, Some("resumable".into()), None, None)
+        .await
+        .unwrap();
+    let (cancelled, _, _) = state.request_workflow_run_cancellation(id).await.unwrap();
+    assert_eq!(cancelled.delegation_status.as_deref(), Some("cancelled"));
+}
+
 async fn check_pending_cancel(strategy: &str) {
     let codex_client = Arc::new(RecordingCodexAppServerClient::with_poll_statuses(vec![
         "running",
