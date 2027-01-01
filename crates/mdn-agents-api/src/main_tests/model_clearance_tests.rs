@@ -1923,15 +1923,31 @@ async fn check_direct_foundry_tools(state: AppState) {
     )
     .await;
     staff.id = serde_json::from_value(direct["id"].clone()).unwrap();
-    let context = staff.context().await;
-    let grant = context.task_grant_id.expect("direct Foundry session grant");
-    assert!(context.provider_tool_names.iter().any(|t| t == "mcp.call"));
+    // A manual call can arrive before the first provider turn has bound a packet.
+    let (_, initial) = active_task_grant_for_session(&staff.state, staff.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(initial.context_packet_id.is_none());
     let (status, body) = staff
         .call("query_ontology", read(label("INTERNAL", &[])))
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["result"]["items"][0]["note"], SALARY, "{body}");
     assert_eq!(staff.foundry.calls("query_ontology"), 1);
+    let context = staff.context().await;
+    let grant = context.task_grant_id.expect("direct Foundry session grant");
+    assert!(context.provider_tool_names.iter().any(|t| t == "mcp.call"));
+    assert_eq!(grant, initial.id);
+    assert_eq!(
+        staff
+            .state
+            .get_task_grant(grant)
+            .await
+            .unwrap()
+            .tool_calls_used,
+        1
+    );
     let (status, body) = staff.call("restricted_read", json!({})).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
     assert_eq!(staff.foundry.calls("restricted_read"), 0);
