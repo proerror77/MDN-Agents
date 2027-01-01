@@ -3,7 +3,6 @@ use crate::budget_ledger_runtime::{InternalBudgetReservation, estimate_provider_
 use crate::eval_foundry_trial::join_trial_sources;
 use crate::eval_live_replay::{EVAL_ALLOWED_HOSTS_ENV, authorize_live_eval_provider_api_key};
 use crate::eval_runtime::redact_eval_secret_value;
-use crate::model_clearance::Classification;
 use std::time::Duration;
 
 const OUTPUT_LIMIT: i64 = 4096;
@@ -180,28 +179,18 @@ pub(super) fn suite_sources(
     cases: &[crate::EvalCase],
     server_id: Uuid,
 ) -> Result<(Option<Classification>, BTreeSet<String>), AppError> {
-    let mut label: Option<Classification> = None;
-    let mut types = BTreeSet::new();
+    let mut sources = WorkflowSources::default();
     for (index, case) in cases.iter().enumerate() {
-        let invalid = |field| {
-            AppError::bad_request(format!(
-                "validation case '{}' has an invalid or conflicting {field}",
-                trial_case_name(case, index),
-            ))
-        };
-        let (case_label, case_types) =
-            crate::eval_foundry_trial::fleet_case_source(case, server_id).map_err(invalid)?;
-        types.extend(case_types);
-        if let Some(next) = case_label {
-            label = Some(match label {
-                None => next,
-                Some(current) => current
-                    .join(next)
-                    .ok_or_else(|| invalid("classification"))?,
-            });
-        }
+        sources
+            .include_specialist_case(case, server_id)
+            .map_err(|reason| {
+                AppError::bad_request(format!(
+                    "validation case '{}': {reason}",
+                    trial_case_name(case, index),
+                ))
+            })?;
     }
-    Ok((label, types))
+    Ok((sources.label, sources.types))
 }
 
 /// A turn can quote any case and any earlier verified trial (also via upstream).
@@ -209,7 +198,7 @@ async fn specialist_sources(
     state: &AppState,
     run: &EvolveFleetRun,
     receipts: &ReceiptSources,
-) -> Result<(Option<String>, BTreeSet<String>), AppError> {
+) -> Result<(Option<Classification>, BTreeSet<String>), AppError> {
     let (label, mut types) = if let Some(dataset_id) = run.eval_dataset_id {
         let cases = state.list_eval_cases(dataset_id).await?;
         suite_sources(&cases, run.target.mcp_server_id)?
@@ -217,18 +206,10 @@ async fn specialist_sources(
         (None, BTreeSet::new())
     };
     types.extend(receipts.types.iter().cloned());
-    let (label, _) = join_trial_sources(label, &[receipts.label.as_ref()], [])
+    let run_label = run_classification(run)?;
+    let (label, _) = join_trial_sources(label, &[run_label.as_ref(), receipts.label.as_ref()], [])
         .map_err(|_| AppError::forbidden("invalid specialist classification"))?;
-    let Some(mut label) = label else {
-        return Ok((run.data_classification.clone(), types));
-    };
-    if let Some(raw) = run.data_classification.as_deref() {
-        let value = serde_json::from_str(raw).unwrap_or_else(|_| json!(raw));
-        label = Classification::from_eval_input(&value)
-            .and_then(|run_label| run_label.join(label))
-            .ok_or_else(|| AppError::forbidden("invalid specialist classification"))?;
-    }
-    Ok((Some(serde_json::to_string(&label)?), types))
+    Ok((label, types))
 }
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
@@ -341,7 +322,7 @@ impl Collaboration {
                 server,
                 provider.clearance_provider(),
                 &model.name,
-                classification.as_deref(),
+                classification.as_ref(),
                 scope,
                 Some(specialist.specialist_session_id),
             )

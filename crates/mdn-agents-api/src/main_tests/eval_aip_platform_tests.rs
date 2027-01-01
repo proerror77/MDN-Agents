@@ -5041,6 +5041,8 @@ async fn workflow_trial_joins_only_the_inputs_policy_and_target_of_this_call() {
         json!({"sensitivity":"internal","compartments":["Ops"]}),
     )
     .await;
+    drop(probe);
+    drop(_env);
     let requests = mock.captured_trial_requests.lock().await;
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0]["cases"].as_array().unwrap().len(), 2);
@@ -5055,6 +5057,7 @@ async fn workflow_trial_joins_only_the_inputs_policy_and_target_of_this_call() {
 async fn workflow_trial_blocks_invalid_sources_before_sending_case_text() {
     let _env = env_lock().lock().unwrap_or_else(|e| e.into_inner());
     let (probe, mock, id, server) = source_probe().await;
+    let mut results = Vec::new();
     for (source, field) in [
         (
             json!({"data_classification":"UNKNOWN"}),
@@ -5065,8 +5068,15 @@ async fn workflow_trial_blocks_invalid_sources_before_sending_case_text() {
         let dataset = probe
             .case(json!({"inputs":{"text":"withheld"}}), source)
             .await;
-        let run = workflow_trial(&probe, dataset, id, Value::Null).await;
-        assert_eq!(mock.trial_calls.load(Ordering::SeqCst), 0);
+        results.push((
+            workflow_trial(&probe, dataset, id, Value::Null).await,
+            field,
+        ));
+    }
+    drop(probe);
+    drop(_env);
+    assert_eq!(mock.trial_calls.load(Ordering::SeqCst), 0);
+    for (run, field) in results {
         let details = &run["details"]["cases"][0]["details"];
         assert_eq!(details["blocked"], true, "{run}");
         assert!(
@@ -5097,6 +5107,8 @@ async fn workflow_trial_omits_unlabelled_field_and_preserves_mixed_case_outcomes
     )
     .await;
     let run = workflow_trial(&probe, dataset, id, Value::Null).await;
+    drop(probe);
+    drop(_env);
     let requests = mock.captured_trial_requests.lock().await;
     assert_eq!(requests.len(), 1);
     assert!(requests[0].get("classification").is_none());
