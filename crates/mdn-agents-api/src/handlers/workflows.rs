@@ -912,11 +912,10 @@ async fn cancel_workflow_run(
         .revoke_runtime_bridge_tokens_for_run(updated.id, "workflow_run_cancelled")
         .await;
     let remote_cancel_pending =
-        has_running_step && updated.execution_strategy == "delegated_runtime";
+        has_running_step && updated.delegation_status.as_deref() == Some("cancel_requested");
     if newly_cancelled {
         let mut remote_interrupt_state: Option<String> = None;
-        if !has_running_step
-            && updated.execution_strategy == "delegated_runtime"
+        if updated.delegation_status.as_deref() == Some("cancelled")
             && updated.runtime_adapter.as_deref() == Some("codex_app_server")
             && let Some(external_ref) = updated.external_run_ref.as_deref()
             && let Some(config) = state.codex_app_server_config.as_ref()

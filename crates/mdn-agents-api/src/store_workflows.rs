@@ -438,7 +438,8 @@ pub(crate) fn memory_delegated_step_for_session(
         .values()
         .filter_map(|step| {
             let run = store.workflow_runs.get(&step.workflow_run_id)?;
-            if run.execution_strategy != "delegated_runtime"
+            if (run.execution_strategy != "delegated_runtime"
+                && step.step_type != "delegated_runtime")
                 || matches!(run.status.as_str(), "completed" | "failed" | "cancelled")
                 || step.session_id.unwrap_or(run.primary_session_id) != session_id
             {
@@ -1227,13 +1228,20 @@ impl AppState {
         match &self.store {
             StoreBackend::Memory(inner) => {
                 let mut store = inner.write().await;
-                let has_active_running_step = store.workflow_step_runs.values().any(|step| {
+                // A delegated step between polls still needs cancellation, but
+                // only a worker holding a live lease can finish it asynchronously.
+                let mut has_active_running_step = false;
+                let mut delegated_lease = None;
+                for step in store.workflow_step_runs.values().filter(|step| {
                     step.workflow_run_id == id
                         && matches!(step.status.as_str(), "running" | "waiting_approval")
-                        && step
-                            .lease_expires_at
-                            .is_some_and(|expires_at| expires_at > now)
-                });
+                }) {
+                    let leased = step.lease_expires_at.is_some_and(|expiry| expiry > now);
+                    has_active_running_step |= leased;
+                    if step.step_type == "delegated_runtime" {
+                        *delegated_lease.get_or_insert(false) |= leased;
+                    }
+                }
                 let run = store
                     .workflow_runs
                     .get_mut(&id)
@@ -1249,7 +1257,10 @@ impl AppState {
                 run.status = "cancelled".to_string();
                 run.completed_at = Some(now);
                 if run.execution_strategy == "delegated_runtime" {
-                    run.delegation_status = Some(if has_active_running_step {
+                    delegated_lease = Some(has_active_running_step);
+                }
+                if let Some(leased) = delegated_lease {
+                    run.delegation_status = Some(if leased {
                         "cancel_requested".to_string()
                     } else {
                         "cancelled".to_string()
@@ -1293,22 +1304,21 @@ impl AppState {
                     .await?
                     .ok_or_else(|| AppError::not_found("workflow run not found"))?;
                 let current = workflow_run_from_row(row)?;
-                let has_active_running_step: bool = sqlx::query_scalar(
-                    "SELECT EXISTS (
-                        SELECT 1
-                        FROM workflow_step_runs
-                        WHERE tenant_id = $1
-                          AND workflow_run_id = $2
-                          AND status IN ('running', 'waiting_approval')
-                          AND lease_expires_at IS NOT NULL
-                          AND lease_expires_at > $3
-                    )",
-                )
-                .bind(tenant_id)
-                .bind(id)
-                .bind(now)
-                .fetch_one(&mut *tx)
-                .await?;
+                let (has_active_running_step, mut delegated_lease): (bool, Option<bool>) =
+                    sqlx::query_as(
+                        "SELECT COALESCE(bool_or(lease_expires_at > $3), false),
+                                bool_or(COALESCE(lease_expires_at > $3, false))
+                                    FILTER (WHERE step_type = 'delegated_runtime')
+                         FROM workflow_step_runs
+                         WHERE tenant_id = $1
+                           AND workflow_run_id = $2
+                           AND status IN ('running', 'waiting_approval')",
+                    )
+                    .bind(tenant_id)
+                    .bind(id)
+                    .bind(now)
+                    .fetch_one(&mut *tx)
+                    .await?;
                 if matches!(current.status.as_str(), "cancelled" | "canceled") {
                     tx.commit().await?;
                     return Ok((current, false, has_active_running_step));
@@ -1318,8 +1328,11 @@ impl AppState {
                         "terminal workflow run cannot be cancelled",
                     ));
                 }
-                let next_delegation_status = if current.execution_strategy == "delegated_runtime" {
-                    Some(if has_active_running_step {
+                if current.execution_strategy == "delegated_runtime" {
+                    delegated_lease = Some(has_active_running_step);
+                }
+                let next_delegation_status = if let Some(leased) = delegated_lease {
+                    Some(if leased {
                         "cancel_requested".to_string()
                     } else {
                         "cancelled".to_string()
@@ -1695,7 +1708,7 @@ impl AppState {
                       AND run.id = step.workflow_run_id
                      WHERE step.tenant_id = $1
                        AND COALESCE(step.session_id, run.primary_session_id) = $2
-                       AND run.execution_strategy = 'delegated_runtime'
+                       AND (run.execution_strategy = 'delegated_runtime' OR step.step_type = 'delegated_runtime')
                        AND run.status NOT IN ('completed', 'failed', 'cancelled')
                        AND (
                            step.status IN ('running', 'waiting_approval')
