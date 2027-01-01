@@ -265,7 +265,10 @@ async fn mock_evolve_foundry_mcp(
                         && !(args["targetType"] == "Payroll"
                             && matches!(
                                 mode.as_str(),
-                                "suite_marked_type" | "suite_object" | "suite_row_type"
+                                "suite_marked_type"
+                                    | "suite_object"
+                                    | "suite_inputs_object"
+                                    | "suite_row_type"
                             ))
                         && !(args["classification"]["sensitivity"] == "RESTRICTED"
                             && matches!(
@@ -319,13 +322,16 @@ async fn mock_evolve_foundry_mcp(
                     for v in &variants {
                         let vname = v["name"].as_str().unwrap_or("baseline");
                         let is_base = vname == "baseline";
-                        let eff_model = if is_base {
+                        let mut eff_model = if is_base {
                             json!({ "provider": "deepseek", "name": "deepseek-chat" })
                         } else {
                             v.pointer("/llm/model").cloned().unwrap_or_else(
                                 || json!({ "provider": "deepseek", "name": "deepseek-chat" }),
                             )
                         };
+                        if !is_base && mode == "wrong_provider_case" {
+                            eff_model["provider"] = json!("DeepSeek");
+                        }
                         let var_cfg_digest = if is_base {
                             "a".repeat(64)
                         } else {
@@ -1625,7 +1631,12 @@ async fn evolve_fleet_stale_base_apply_failure_and_resume_rebase_loop() {
     foundry_handle.abort();
 }
 
-async fn run_classified_suite(mode: &str) -> (Value, Vec<(String, Value)>) {
+async fn run_classified_suite(
+    mode: &str,
+    pay: Value,
+    first_model: &str,
+    execution: Value,
+) -> (Value, Vec<(String, Value)>) {
     let _env = env_lock().lock().unwrap_or_else(|e| e.into_inner());
     let _hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
     let (addr, foundry, handle) = spawn_mock_evolve_foundry(3, true, mode).await;
@@ -1649,7 +1660,7 @@ async fn run_classified_suite(mode: &str) -> (Value, Vec<(String, Value)>) {
         ),
         (
             "pay",
-            json!({"object":{"type":"Payroll","id":"p1"}}),
+            pay,
             json!({"data_classification":{"sensitivity":"CONFIDENTIAL","compartments":["HR"]}}),
         ),
         (
@@ -1660,7 +1671,7 @@ async fn run_classified_suite(mode: &str) -> (Value, Vec<(String, Value)>) {
     ] {
         let mut input = input;
         input["name"] = json!(name);
-        input["inputs"] = json!({"text":name});
+        input["inputs"]["text"] = json!(name);
         state
             .create_eval_case(
                 dataset.id,
@@ -1683,14 +1694,14 @@ async fn run_classified_suite(mode: &str) -> (Value, Vec<(String, Value)>) {
         "target":{"mcp_server_id":server.id,"workflow_id":"OutreachFollowUpProposalWorkflow","base_revision":3},
         "goal":{"kind":"reduce_cost","text":"Reduce cost"},
         "validation":{"kind":"suite","dataset_id":dataset.id,"count":2},
-        "limits":{"allowed_models":[{"provider":"deepseek","name":"limited-model"},{"provider":"deepseek","name":"deepseek-flash"}],
+        "limits":{"allowed_models":[{"provider":"deepseek","name":first_model},{"provider":"deepseek","name":"deepseek-flash"}],
             "allowed_prompt_fields":["systemPrompt"],"max_cases":3,"max_iterations":1,"max_spend_usd":5.0},
         "data_classification":json!({"sensitivity":"internal","compartments":["Ops"]}).to_string()
     }), &headers)).await;
     let path = format!("/api/evolve/runs/{}/execute", run["id"].as_str().unwrap());
     let detail = request_json(
         app,
-        json_request_with_headers("POST", &path, json!({}), &headers),
+        json_request_with_headers("POST", &path, execution, &headers),
     )
     .await;
     let calls = foundry.calls.lock().await.clone();
@@ -1700,7 +1711,12 @@ async fn run_classified_suite(mode: &str) -> (Value, Vec<(String, Value)>) {
 
 #[tokio::test]
 async fn fleet_trial_checks_every_model_for_selected_types_with_the_wire_label() {
-    let (_, calls) = run_classified_suite("normal").await;
+    let pay = json!({
+        "object":{"type":"Payroll","id":"p1"},
+        "inputs":{"object":{"type":"OtherInput","id":"i1"}},
+        "evidence":[{"object":{"type":"OtherEvidence","id":"e1"},"revision":1}]
+    });
+    let (_, calls) = run_classified_suite("normal", pay, "limited-model", json!({})).await;
     let trial = &calls
         .iter()
         .find(|(tool, _)| tool == "ontology_trial_workflow_step")
@@ -1728,9 +1744,14 @@ async fn fleet_trial_checks_every_model_for_selected_types_with_the_wire_label()
     );
 }
 
-#[tokio::test]
-async fn fleet_trial_stops_when_only_the_second_case_type_denies_the_baseline() {
-    let (detail, calls) = run_classified_suite("deny_baseline_payroll").await;
+async fn assert_payroll_stops_baseline(pay: Value) {
+    let (detail, calls) =
+        run_classified_suite("deny_baseline_payroll", pay, "limited-model", json!({})).await;
+    assert!(calls.iter().any(|(tool, args)| {
+        tool == "ontology_check_model_clearance"
+            && args["model"] == "deepseek-chat"
+            && args["targetType"] == "Payroll"
+    }));
     assert!(
         !calls
             .iter()
@@ -1743,6 +1764,72 @@ async fn fleet_trial_stops_when_only_the_second_case_type_denies_the_baseline() 
             .unwrap()
             .contains("baseline model deepseek/deepseek-chat failed Foundry check_model_clearance")
     );
+}
+
+#[tokio::test]
+async fn fleet_trial_stops_when_only_the_second_case_type_denies_the_baseline() {
+    assert_payroll_stops_baseline(json!({"object":{"type":"Payroll","id":"p1"}})).await;
+}
+
+#[tokio::test]
+async fn fleet_trial_checks_inputs_object_before_evidence() {
+    assert_payroll_stops_baseline(json!({
+        "inputs":{"object":{"type":"Payroll","id":"p1"}},
+        "evidence":[{"object":{"type":"CustomerLead","id":"lead-1"},"revision":1}]
+    }))
+    .await;
+}
+
+#[tokio::test]
+async fn fleet_trial_checks_first_evidence_object() {
+    assert_payroll_stops_baseline(json!({
+        "evidence":[{"object":{"type":"Payroll","id":"p1"},"revision":1}]
+    }))
+    .await;
+}
+
+#[tokio::test]
+async fn fleet_trial_does_not_look_past_an_untyped_binding() {
+    let pay = json!({
+        "inputs":{"object":{"$ref":"record"}},
+        "evidence":[{"object":{"type":"Payroll","id":"p1"},"revision":1}]
+    });
+    let (_, calls) =
+        run_classified_suite("deny_baseline_payroll", pay, "limited-model", json!({})).await;
+    assert!(
+        calls
+            .iter()
+            .any(|(tool, _)| tool == "ontology_trial_workflow_step")
+    );
+    assert!(!calls.iter().any(|(tool, args)| {
+        tool == "ontology_check_model_clearance" && args["targetType"] == "Payroll"
+    }));
+}
+
+#[tokio::test]
+async fn fleet_trial_sends_the_exact_cleared_pair_for_each_override() {
+    let pay = json!({"object":{"type":"Payroll","id":"p1"}});
+    let execution = json!({"candidate_overrides":[
+        {"name":"model-case","model":{"provider":"deepseek","name":"limited-model"}},
+        {"name":"provider-case","model":{"provider":"DeepSeek","name":"deepseek-flash"}}
+    ]});
+    let (detail, calls) = run_classified_suite("normal", pay, "Limited-Model", execution).await;
+    let (_, trial) = calls
+        .iter()
+        .find(|(tool, _)| tool == "ontology_trial_workflow_step")
+        .unwrap();
+    assert_eq!(trial["variants"].as_array().unwrap().len(), 3);
+    for (index, name) in [(1, "Limited-Model"), (2, "deepseek-flash")] {
+        let model = &trial["variants"][index]["llm"]["model"];
+        assert_eq!(model, &json!({"provider":"deepseek","name":name}));
+        assert!(calls.iter().any(|(tool, args)| {
+            tool == "ontology_check_model_clearance"
+                && args["targetType"] == "Payroll"
+                && args["provider"] == model["provider"]
+                && args["model"] == model["name"]
+        }));
+    }
+    assert!(detail["run"]["foundry_receipt_id"].is_string());
 }
 
 #[tokio::test]
@@ -2927,6 +3014,7 @@ async fn evolve_fleet_closed_loop_pack_binding_receipt_tamper_staging_mismatch_a
         ("duplicate_cell", "duplicate cell"),
         ("dropped_on_exhaustion", "omitted result"),
         ("wrong_effective_model", "effectiveModel"),
+        ("wrong_provider_case", "effectiveModel.provider"),
         ("wrong_baseline_flag", "isBaseline"),
         ("wrong_base_config", "baseConfigDigest"),
         ("wrong_revision", "candidateRevision"),
@@ -3694,6 +3782,11 @@ async fn fleet_specialists_require_the_type_of_an_unmarked_object() {
 }
 
 #[tokio::test]
+async fn fleet_specialists_require_the_type_of_inputs_object() {
+    Box::pin(exercise_fleet_model_turns("suite_inputs_object")).await;
+}
+
+#[tokio::test]
 async fn fleet_specialists_require_each_type_on_the_same_server() {
     Box::pin(exercise_fleet_model_turns("suite_marked_type")).await;
 }
@@ -3809,6 +3902,10 @@ async fn exercise_fleet_model_turns_in(mode: &str, mut state: AppState) {
             "suite_expected_category" => policy["mcp_server_id"] = json!(server.id),
             "suite_confidential" => input["classification"] = json!("confidential"),
             "suite_object" => input["object"]["type"] = json!("Payroll"),
+            "suite_inputs_object" => {
+                input.as_object_mut().unwrap().remove("object");
+                input["inputs"]["object"] = json!({"type":"Payroll","id":"p1"});
+            }
             "suite_marked_type" | "suite_join" => {
                 input["mcp_server_id"] = json!(server.id);
                 input["target_type"] = json!("Payroll");
@@ -4078,7 +4175,10 @@ async fn exercise_fleet_model_turns_in(mode: &str, mut state: AppState) {
             assert_eq!(inputs.len(), 1);
             assert_eq!(inputs[0]["role"], "analysis");
             assert!(!json!(*inputs).to_string().contains("other-origin"));
-        } else if matches!(mode, "suite_marked_type" | "suite_object") {
+        } else if matches!(
+            mode,
+            "suite_marked_type" | "suite_object" | "suite_inputs_object"
+        ) {
             assert_eq!(status, StatusCode::FORBIDDEN, "{status}");
             assert_eq!(detail["error"], "specialist model failed Foundry clearance");
             assert!(inputs.is_empty());
