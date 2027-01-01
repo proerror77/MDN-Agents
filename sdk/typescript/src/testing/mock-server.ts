@@ -61,6 +61,29 @@ const DEFAULT_TENANT_ID = "11111111-1111-4111-8111-111111111111";
 const DEFAULT_TEAM_ID = "22222222-2222-4222-8222-222222222222";
 const ALLOWED_BRIDGE_TOOL_SET = new Set<string>(ALLOWED_BRIDGE_TOOLS);
 
+function canonicalJson(value: JsonValue): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  const fields = Object.keys(value).sort().map(
+    (key) => `${JSON.stringify(key)}:${canonicalJson(value[key]!)}`,
+  );
+  return `{${fields.join(",")}}`;
+}
+
+async function bridgeCallKey(
+  attemptId: string, tokenId: string, rpcId: JsonValue | undefined, params: JsonObject,
+): Promise<string> {
+  for (const field of ["_meta", "arguments"]) {
+    const key = (params[field] as JsonObject | undefined)?.["idempotency_key"];
+    if (typeof key === "string" && key.trim()) return key.trim();
+  }
+  const call = canonicalJson({ name: params["name"]!, arguments: params["arguments"] ?? {} });
+  const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(call));
+  const digest = Array.from(new Uint8Array(hash), (b) => b.toString(16).padStart(2, "0")).join("");
+  const id = rpcId == null ? crypto.randomUUID() : JSON.stringify(rpcId);
+  return `attempt:${attemptId}:token:${tokenId}:call:${id}:${digest}`;
+}
+
 export async function createLocalMockServer(
   options: LocalMockServerOptions = {},
 ): Promise<LocalMockServer> {
@@ -80,7 +103,10 @@ export async function createLocalMockServer(
   const sessionToolCalls = new Map<string, ToolCall[]>();
   const sessionAuditLogs = new Map<string, AuditLog[]>();
   const approvals = new Map<string, Approval>();
-  const bridgePackets = new Map<string, string>([[bridgeToken, crypto.randomUUID()]]);
+  const bridgeAttemptId = crypto.randomUUID();
+  const bridgeTokens = new Map([
+    [bridgeToken, { id: crypto.randomUUID(), packetId: crypto.randomUUID() }],
+  ]);
   const bridgeIdempotency = new Map<string, JsonObject>();
   const evalDatasets = new Map<string, EvalDataset>();
   const evalCases = new Map<string, EvalCase[]>();
@@ -566,10 +592,11 @@ export async function createLocalMockServer(
     if (pathname.startsWith("/api/runtime-bridge/")) {
       const authHeader = headerStr(req, "authorization") ?? "";
       const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
-      const packetId = bridgePackets.get(token);
-      if (!token.startsWith("mf_rtb_") || !packetId) {
+      const bridge = bridgeTokens.get(token);
+      if (!token.startsWith("mf_rtb_") || !bridge) {
         return sendJson(res, 401, { error: "runtime bridge requires valid mf_rtb_ token" });
       }
+      const { packetId } = bridge;
 
       if (method === "POST" && pathname === "/api/runtime-bridge/mcp") {
         const rpc = (body ?? {}) as {
@@ -599,7 +626,7 @@ export async function createLocalMockServer(
                 session_id: [...sessions.keys()][0] ?? crypto.randomUUID(),
                 task_grant_id: crypto.randomUUID(),
                 context_packet_id: packetId,
-                attempt_id: crypto.randomUUID(),
+                attempt_id: bridgeAttemptId,
                 adapter_name: "sdk_adapter",
               },
             },
@@ -625,8 +652,6 @@ export async function createLocalMockServer(
           const params = rpc.params ?? {};
           const name = String(params["name"] ?? "");
           const args = (params["arguments"] as JsonObject | undefined) ?? {};
-          const meta = (params["_meta"] as JsonObject | undefined) ?? {};
-          const idemKey = String(meta["idempotency_key"] ?? `rpc:${String(rpc.id ?? "")}`);
 
           if (!ALLOWED_BRIDGE_TOOL_SET.has(name)) {
             return sendJson(res, 200, {
@@ -639,6 +664,7 @@ export async function createLocalMockServer(
             });
           }
 
+          const idemKey = await bridgeCallKey(bridgeAttemptId, bridge.id, rpc.id, params);
           if (bridgeIdempotency.has(idemKey)) {
             const cached: JsonObject = { ...bridgeIdempotency.get(idemKey)!, idempotent_replay: true };
             return sendJson(res, 200, {
@@ -776,7 +802,8 @@ export async function createLocalMockServer(
         const input = (body ?? {}) as JsonObject;
         const childToken = `mf_rtb_sub_${crypto.randomUUID().slice(0, 8)}`;
         const contextPacketId = crypto.randomUUID();
-        bridgePackets.set(childToken, contextPacketId);
+        const childId = crypto.randomUUID();
+        bridgeTokens.set(childToken, { id: childId, packetId: contextPacketId });
         return sendJson(res, 200, {
           status: "issued",
           context_packet_id: contextPacketId,
@@ -787,12 +814,12 @@ export async function createLocalMockServer(
             max_tool_calls: input["max_tool_calls"] ?? 5,
           },
           bridge_token: {
-            id: crypto.randomUUID(),
-            parent_bridge_token_id: crypto.randomUUID(),
+            id: childId,
+            parent_bridge_token_id: bridge.id,
             context_packet_id: contextPacketId,
             token: childToken,
             expires_at: nowIso(),
-            attempt_id: crypto.randomUUID(),
+            attempt_id: bridgeAttemptId,
           },
         });
       }

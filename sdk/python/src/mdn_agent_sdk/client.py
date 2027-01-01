@@ -119,7 +119,6 @@ class MdnRuntimeBridgeClient:
         self._bridge_token = _assert_bridge_token(bridge_token)
         self._tenant_id = tenant_id
         self._timeout_sec = timeout_sec
-        self._rpc_counter = 1
 
     def initialize(self) -> dict[str, Any]:
         return self._call_mcp_rpc("initialize", {})
@@ -210,9 +209,7 @@ class MdnRuntimeBridgeClient:
         *,
         rpc_id: str | int | None = None,
     ) -> dict[str, Any]:
-        req_id = rpc_id if rpc_id is not None else self._rpc_counter
-        if rpc_id is None:
-            self._rpc_counter += 1
+        req_id = rpc_id if rpc_id is not None else str(uuid.uuid4())
         envelope = self._post_json(
             "/api/runtime-bridge/mcp",
             {
