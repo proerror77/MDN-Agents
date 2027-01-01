@@ -1,5 +1,5 @@
-// Minimal ambient type definitions for Node 22+ built-in modules used exclusively
-// by the local test harness (`src/testing/mock-server.ts`) and `test/*.test.ts`.
+// Minimal ambient type definitions for Node 22+ built-in modules used by SDK programs,
+// the local test harness (`src/testing/mock-server.ts`) and `test/*.test.ts`.
 // Keeping `"types": []` in `tsconfig.json` ensures zero dependency on `node_modules`
 // for `tsc --noEmit` while never polluting consumer workspaces.
 
@@ -88,4 +88,28 @@ declare module "node:assert/strict" {
     message?: string | Error,
   ): Promise<void>;
   export function fail(message?: string | Error): never;
+}
+
+declare module "node:child_process" {
+  export function execFile(
+    file: string, args: string[], options: { env: Record<string, string>; timeout: number },
+    callback: (err: { code?: string | number } | null, stdout: string, stderr: string) => void,
+  ): void;
+}
+declare module "node:process" {
+  export const execPath: string;
+  export const env: Record<string, string | undefined>;
+  export function exit(code: number): never;
+  interface OutputStream { write(data: string, callback?: () => void): boolean }
+  export const stdout: OutputStream;
+  export const stderr: OutputStream;
+}
+declare module "node:os" {
+  export function tmpdir(): string;
+}
+declare module "node:fs" {
+  export function readFileSync(path: string, encoding: "utf8"): string;
+  export function mkdtempSync(prefix: string): string;
+  export function rmSync(path: string, options: { recursive: boolean }): void;
+  export function writeFileSync(path: string, value: string): void;
 }

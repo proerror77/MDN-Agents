@@ -58,6 +58,7 @@ class LocalMockMdnServer:
         self.session_audit_logs: dict[str, list[dict[str, Any]]] = {}
         self.approvals: dict[str, dict[str, Any]] = {}
         self.bridge_tokens: set[str] = {bridge_token}
+        self._bridge_packets = {bridge_token: str(uuid.uuid4())}
         self.bridge_idempotency: dict[str, dict[str, Any]] = {}
         self.eval_datasets: dict[str, dict[str, Any]] = {}
         self.eval_cases: dict[str, list[dict[str, Any]]] = {}
@@ -585,6 +586,16 @@ class LocalMockMdnServer:
                                 "id": rpc_id,
                                 "result": {
                                     "protocolVersion": "2025-03-26",
+                                    "capabilities": {"tools": {"listChanged": False}},
+                                    "bridgeContext": {
+                                        "workflow_run_id": str(uuid.uuid4()),
+                                        "workflow_step_run_id": str(uuid.uuid4()),
+                                        "session_id": next(iter(self.sessions), str(uuid.uuid4())),
+                                        "task_grant_id": str(uuid.uuid4()),
+                                        "context_packet_id": self._bridge_packets[tok],
+                                        "attempt_id": str(uuid.uuid4()),
+                                        "adapter_name": "sdk_program",
+                                    },
                                     "serverInfo": {"name": "mdn-agents-runtime-bridge", "version": "0.3.0"},
                                 },
                             },
@@ -633,7 +644,11 @@ class LocalMockMdnServer:
                                 },
                             )
                         if tname == "forge_context_read":
-                            payload = {"status": "completed", "rendered_context": {"role": "specialist"}}
+                            payload = {
+                                "status": "completed",
+                                "context_packet_id": self._bridge_packets[tok],
+                                "rendered_context": {"role": "specialist"},
+                            }
                             return self._send_json(
                                 handler,
                                 200,
@@ -734,6 +749,7 @@ class LocalMockMdnServer:
                     child_tok = f"mf_rtb_sub_{uuid.uuid4().hex[:8]}"
                     self.bridge_tokens.add(child_tok)
                     cpid = str(uuid.uuid4())
+                    self._bridge_packets[child_tok] = cpid
                     return self._send_json(
                         handler,
                         200,

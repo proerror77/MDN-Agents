@@ -292,6 +292,25 @@ const RUNTIME_ADAPTER_REGISTRY: &[RuntimeAdapterDescriptor] = &[
         },
     },
     RuntimeAdapterDescriptor {
+        name: "sdk_program",
+        workflow_delegation_allowed: true,
+        cli_executable: true,
+        requires_managed_gate: true,
+        // The worker checks the operator's exact path list at each launch.
+        allowed_commands: &[],
+        log_mode: RuntimeAdapterLogMode::GenericJsonl,
+        supports_turn_metadata: true,
+        capabilities: RuntimeCapabilitySet {
+            streaming_events: true,
+            pre_action_interception: PreActionInterceptionMode::McpBridge,
+            native_resume: true,
+            active_cancel: true,
+            subagent_grant_attenuation: true,
+            structured_output: false,
+            supports_remote_computer: false,
+        },
+    },
+    RuntimeAdapterDescriptor {
         name: "gemini",
         workflow_delegation_allowed: true,
         cli_executable: true,
@@ -404,7 +423,7 @@ impl RuntimeAdapterRegistry {
             })
             .ok_or_else(|| {
                 AppError::bad_request(
-                    "runtime_adapter must be codex_app_server, codex_cli, claude_code, pi, grok_cli, gemini, opencode, aider, or hosted",
+                    "runtime_adapter must be codex_app_server, codex_cli, claude_code, pi, grok_cli, sdk_program, gemini, opencode, aider, or hosted",
                 )
             })
     }
