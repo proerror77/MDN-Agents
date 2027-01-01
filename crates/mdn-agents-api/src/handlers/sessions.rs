@@ -322,18 +322,18 @@ async fn create_session(
     let names_person = crate::header_value(&headers, "x-mdn-agents-subject")
         .is_some_and(|subject| !subject.trim().is_empty());
     let created_by = names_person.then_some(principal.subject_id);
-    let session = state
-        .insert_scoped_session(
+    let (session, run) = state
+        .insert_direct_session(
             &input.session,
             input.mode,
             input.mcp_server_id,
             input.target_ontology,
-            crate::types::session::SessionOrigin::direct(created_by),
+            created_by,
         )
         .await?;
     let initialized: Result<(), AppError> = async {
         // In PostgreSQL inserting user.message wakes a worker immediately.
-        crate::start_direct_session_run(&state, &session).await?;
+        crate::issue_direct_session_grant(&state, &run, &session).await?;
         ensure_primary_session_thread(&state, session.id).await?;
         let message = input.session.message.filter(|m| !m.trim().is_empty());
         if let Some(event) = state.append_session_start_events(&session, message).await? {

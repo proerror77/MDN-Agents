@@ -68,6 +68,8 @@ mod codex_app_server_tests;
 mod core_gaps_tests;
 #[path = "main_tests/critical_risk_tests.rs"]
 mod critical_risk_tests;
+#[path = "main_tests/direct_session_lifecycle_tests.rs"]
+mod direct_session_lifecycle_tests;
 #[path = "main_tests/direct_session_tests.rs"]
 mod direct_session_tests;
 #[path = "main_tests/environment_tests.rs"]
@@ -6746,19 +6748,16 @@ async fn assert_manager_handoff_assignment_origin(reuse: bool) {
         ),
     )
     .await;
-    let manager_session: Session = request_json(
-        app.clone(),
-        json_request(
-            "POST",
-            "/api/sessions",
-            json!({
-                "agent_id": manager.id,
-                "title": "manager assignment execution",
-                "message": "Assign execution path work."
-            }),
-        ),
-    )
-    .await;
+    // The environment mismatch and reuse cases both need a pre-run source.
+    let manager_session = state
+        .create_session(CreateSession {
+            agent_id: manager.id,
+            environment_id: None,
+            title: "manager assignment execution".into(),
+            message: Some("Assign execution path work.".into()),
+        })
+        .await
+        .unwrap();
     let plan: ManagerAgentPlan = request_json(
             app.clone(),
             json_request(

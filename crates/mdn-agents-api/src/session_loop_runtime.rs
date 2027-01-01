@@ -1659,7 +1659,7 @@ pub(crate) async fn apply_provider_completion_with_step(
             SessionStatus::Terminated | SessionStatus::Failed
         )
     {
-        cleanup_remote_computer_session_runtimes(state, session.id, summary).await?;
+        close_completed_session_work(state, session.id, summary).await?;
     }
     Ok(session)
 }
@@ -3592,8 +3592,10 @@ pub(crate) async fn run_session_loop_inner(
         None => None,
     };
     let explicit_grant_cost_budget = explicit_definition_cost_budget
-        || active_task_grant.as_ref().is_some_and(|(_, grant)| {
-            grant.parent_grant_id.is_some()
+        || active_task_grant.as_ref().is_some_and(|(run, grant)| {
+            // Direct specialists inherit the remainder of the default budget.
+            run.workflow_definition_id.is_some()
+                && grant.parent_grant_id.is_some()
                 && grant
                     .max_cost_usd_micros
                     .is_some_and(|limit| limit < policy_defaults.max_cost_usd_micros)

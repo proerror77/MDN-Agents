@@ -382,11 +382,9 @@ async fn assign_agent_handoff_event(
         .await?;
         // Check ownership before the initialization lock, thread repair or any
         // instruction that could clear the person of either unit.
-        if let Some(other) = crate::workflow_run_for_session(&state, session_id).await?
-            && crate::workflow_run_for_session(&state, handoff.source_session_id)
-                .await?
-                .is_none_or(|source| source.id != other.id)
-        {
+        let source = crate::workflow_run_for_session(&state, handoff.source_session_id).await?;
+        let other = crate::workflow_run_for_session(&state, session_id).await?;
+        if source.map(|run| run.id) != other.map(|run| run.id) {
             return Err(
                 AppError::conflict("specialist session belongs to another run")
                     .with_error_code("specialist_session_in_other_run"),
@@ -646,7 +644,10 @@ async fn assign_agent_handoff_event_locked(
                     source_agent_id: handoff.source_agent_id,
                     target_agent_id: handoff.target_agent_id,
                     semantic_scopes: if direct {
-                        specialist_version.semantic_scopes.clone()
+                        crate::intersect_semantic_scopes(
+                            &specialist_version.semantic_scopes,
+                            &handoff.semantic_scopes,
+                        )
                     } else {
                         handoff.semantic_scopes.clone()
                     },
@@ -916,6 +917,7 @@ async fn escalate_agent_handoff_event(
         .await?
         && assignment.request_digest.is_some()
         && assignment.audit_trace_id.is_none()
+        && !crate::ended_workflow_specialist(&state, &assignment).await?
     {
         return Err(AppError::conflict(
             "agent handoff assignment initialization in progress",

@@ -1033,6 +1033,51 @@ async fn set_managed_session_status_inner(
     Ok(session)
 }
 
+pub(crate) async fn close_completed_session_work(
+    state: &AppState,
+    session_id: Uuid,
+    reason: &str,
+) -> Result<(), AppError> {
+    if workflow_run_for_session(state, session_id)
+        .await?
+        .is_some_and(|run| run.workflow_definition_id.is_none())
+    {
+        return close_session_work(state, session_id, reason).await;
+    }
+    cleanup_remote_computer_session_runtimes(state, session_id, reason).await?;
+    Ok(())
+}
+
+async fn end_direct_specialists(state: &AppState, session_id: Uuid) -> Result<(), AppError> {
+    let Some(run) = workflow_run_for_session(state, session_id).await? else {
+        return Ok(());
+    };
+    if run.workflow_definition_id.is_some() {
+        return Ok(());
+    }
+    // Walk assignments, including ones whose step never committed. Re-enter
+    // terminal children too, so a retry repairs interrupted cleanup below them.
+    let mut first_error = None;
+    for assignment in state
+        .list_agent_handoff_assignments(Some(session_id))
+        .await?
+    {
+        if assignment.source_session_id == session_id
+            && assignment.specialist_session_id != run.primary_session_id
+            && let Err(error) = set_managed_session_status(
+                state,
+                assignment.specialist_session_id,
+                SessionStatus::Terminated,
+                "source session ended",
+            )
+            .await
+        {
+            first_error.get_or_insert(error);
+        }
+    }
+    first_error.map_or(Ok(()), Err)
+}
+
 pub(crate) async fn close_session_work(
     state: &AppState,
     session_id: Uuid,
@@ -1043,11 +1088,12 @@ pub(crate) async fn close_session_work(
     let jobs = crate::handlers::execution_jobs::cancel_queued_session_jobs(state, session_id).await;
     let calls = state.deny_waiting_session_calls(session_id).await;
     let runtimes = cleanup_remote_computer_session_runtimes(state, session_id, reason).await;
+    let children = end_direct_specialists(state, session_id).await;
     approvals?;
     jobs?;
     calls?;
     runtimes?;
-    Ok(())
+    children
 }
 
 pub(crate) fn session_thread_event_payload(thread: &SessionThread) -> Value {
@@ -2201,12 +2247,7 @@ async fn finalize_completed_handoff_projections(
 ) -> Result<AgentHandoffEvent, AppError> {
     if let Some(session_id) = completion.specialist_session_id {
         if completion.source_tool_call_id.is_some() {
-            cleanup_remote_computer_session_runtimes(
-                state,
-                session_id,
-                "specialist handoff completed",
-            )
-            .await?;
+            close_completed_session_work(state, session_id, "specialist handoff completed").await?;
         } else if completion.result.is_some() || handoff.result_schema.is_some() {
             if session_accepts_worker_execution(state, session_id).await? {
                 set_managed_session_status(
@@ -2217,12 +2258,8 @@ async fn finalize_completed_handoff_projections(
                 )
                 .await?;
             } else {
-                cleanup_remote_computer_session_runtimes(
-                    state,
-                    session_id,
-                    "handoff completed by parent",
-                )
-                .await?;
+                close_completed_session_work(state, session_id, "handoff completed by parent")
+                    .await?;
             }
         }
     }
@@ -2461,6 +2498,19 @@ fn intersect_external_effects(
     ))
 }
 
+// Once the specialist has ended, an unfinished assignment cannot be resumed.
+// The store still refuses transitions while an initializer holds the lock.
+pub(crate) async fn ended_workflow_specialist(
+    state: &AppState,
+    assignment: &AgentHandoffAssignment,
+) -> Result<bool, AppError> {
+    let session = state.get_session(assignment.specialist_session_id).await?;
+    Ok(
+        session.status.is_terminal()
+            && workflow_run_for_session(state, session.id).await?.is_some(),
+    )
+}
+
 pub(crate) async fn transition_agent_handoff_event(
     state: AppState,
     id: Uuid,
@@ -2541,6 +2591,7 @@ pub(crate) async fn transition_agent_handoff_event(
         .await?
         && assignment.request_digest.is_some()
         && assignment.audit_trace_id.is_none()
+        && (next_status != "failed" || !ended_workflow_specialist(&state, &assignment).await?)
     {
         return Err(AppError::conflict(
             "agent handoff assignment initialization in progress",

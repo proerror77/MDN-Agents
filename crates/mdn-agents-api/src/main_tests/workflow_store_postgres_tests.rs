@@ -566,8 +566,8 @@ async fn postgres_session_run_lookup_is_bounded_and_prefers_the_primary_session(
     );
     assert_eq!(
         queries.swap(0, Ordering::SeqCst),
-        2,
-        "a miss never enumerates runs"
+        3,
+        "a miss checks primary, step and handoff origin without enumerating runs"
     );
     let owner = workflow_run_for_session(&state, primary.primary_session_id)
         .await

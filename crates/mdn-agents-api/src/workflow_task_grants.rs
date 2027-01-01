@@ -6,40 +6,42 @@ use uuid::Uuid;
 
 use crate::*;
 
-pub(crate) async fn start_direct_session_run(
-    state: &AppState,
-    session: &Session,
-) -> Result<(), AppError> {
+pub(crate) fn direct_session_run(session: &Session) -> WorkflowRun {
     let now = session.created_at;
     let input_payload = empty_json_object();
-    let run = state
-        .create_workflow_run(WorkflowRun {
-            id: Uuid::new_v4(),
-            workflow_definition_id: None,
-            pack_installation_id: None,
-            source_event_id: None,
-            source_work_item_id: None,
-            source_schedule_id: None,
-            status: "running".into(),
-            primary_session_id: session.id,
-            root_task_grant_id: None,
-            input_digest: workflow_input_digest(&input_payload),
-            input_payload,
-            execution_strategy: "native_steps".into(),
-            runtime_adapter: None,
-            runtime_mode: None,
-            delegation_status: None,
-            external_run_ref: None,
-            runtime_event_cursor: None,
-            runtime_envelope: empty_json_object(),
-            started_at: Some(now),
-            completed_at: None,
-            audit_trace_id: None,
-            created_at: now,
-            updated_at: now,
-        })
-        .await?;
-    let grant = issue_root_task_grant(state, &run, None, session).await?;
+    WorkflowRun {
+        id: Uuid::new_v4(),
+        workflow_definition_id: None,
+        pack_installation_id: None,
+        source_event_id: None,
+        source_work_item_id: None,
+        source_schedule_id: None,
+        status: "running".into(),
+        primary_session_id: session.id,
+        root_task_grant_id: None,
+        input_digest: workflow_input_digest(&input_payload),
+        input_payload,
+        execution_strategy: "native_steps".into(),
+        runtime_adapter: None,
+        runtime_mode: None,
+        delegation_status: None,
+        external_run_ref: None,
+        runtime_event_cursor: None,
+        runtime_envelope: empty_json_object(),
+        started_at: Some(now),
+        completed_at: None,
+        audit_trace_id: None,
+        created_at: now,
+        updated_at: now,
+    }
+}
+
+pub(crate) async fn issue_direct_session_grant(
+    state: &AppState,
+    run: &WorkflowRun,
+    session: &Session,
+) -> Result<(), AppError> {
+    let grant = issue_root_task_grant(state, run, None, session).await?;
     state
         .update_workflow_run_root_task_grant(run.id, grant.id)
         .await?;
@@ -766,7 +768,25 @@ pub(crate) async fn workflow_run_for_session(
     state: &AppState,
     session_id: Uuid,
 ) -> Result<Option<WorkflowRun>, AppError> {
-    state.workflow_run_for_session(session_id).await
+    if let Some(run) = state.workflow_run_for_session(session_id).await? {
+        return Ok(Some(run));
+    }
+    // The assignment and specialist commit before the step and grant. Its
+    // source already owns a run (or is a standalone, pre-run session).
+    let session = match state.get_session(session_id).await {
+        Ok(session) => session,
+        Err(error) if error.status == axum::http::StatusCode::NOT_FOUND => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if session.origin != crate::types::session::SessionOriginKind::Handoff {
+        return Ok(None);
+    }
+    let source = session
+        .origin_ref
+        .as_deref()
+        .and_then(|id| id.parse().ok())
+        .ok_or_else(|| AppError::internal("handoff session has no valid source"))?;
+    state.workflow_run_for_session(source).await
 }
 
 async fn session_grant_in_run(

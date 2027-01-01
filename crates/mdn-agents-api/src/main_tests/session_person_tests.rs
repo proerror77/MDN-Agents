@@ -1,7 +1,7 @@
 use super::session_creator_tests::{ADMIN, ALICE, BOB, create_agent, created, send};
 use super::*;
 
-fn id(value: &Value) -> Uuid {
+pub(super) fn id(value: &Value) -> Uuid {
     Uuid::parse_str(value.as_str().unwrap()).unwrap()
 }
 
@@ -500,14 +500,19 @@ async fn check_step_instructions(state: AppState, output: bool) {
     }
 }
 
-fn delegation(role: &str, target: &Value) -> Value {
+pub(super) fn delegation(role: &str, target: &Value) -> Value {
     json!({"agent_role":role,"runtime_config":{"handoffs":{"allowed_targets":[{
         "target_agent_id":target["id"],"intents":["review"],"schema_versions":["handoff.v1"],
         "risk_levels":["low"],"approval_required":false
     }]}}})
 }
 
-async fn accepted_handoff(app: &Router, source: Uuid, target: &Value, plan: Uuid) -> Uuid {
+pub(super) async fn accepted_handoff(
+    app: &Router,
+    source: Uuid,
+    target: &Value,
+    plan: Uuid,
+) -> Uuid {
     let handoff = created(
         app,
         &format!("/api/sessions/{source}/agent-handoffs"),
@@ -530,7 +535,7 @@ async fn accepted_handoff(app: &Router, source: Uuid, target: &Value, plan: Uuid
     handoff
 }
 
-async fn assign(
+pub(super) async fn assign(
     app: &Router,
     source: Uuid,
     target: &Value,
@@ -558,7 +563,7 @@ enum HandoffCase {
 
 // Existing units from before direct runs can still be reused. A shared
 // specialist may have a different person from the assigning operator.
-async fn legacy_session(state: &AppState, agent: &Value, person: &str) -> Uuid {
+pub(super) async fn legacy_session(state: &AppState, agent: &Value, person: &str) -> Uuid {
     let mut origin = crate::types::session::SessionOrigin::api();
     origin.acts_for = Some(person.into());
     let session = state
@@ -585,7 +590,7 @@ async fn legacy_session(state: &AppState, agent: &Value, person: &str) -> Uuid {
     session.id
 }
 
-async fn review_plan(app: &Router, root: Uuid, middle: &Value) -> Uuid {
+pub(super) async fn review_plan(app: &Router, root: Uuid, middle: &Value) -> Uuid {
     let plan=created(app,&format!("/api/sessions/{root}/manager-plans"),json!({
         "specialist_agent_id":middle["id"],"task_intake":{"goal":"Review"},
         "decomposition":{"steps":["review"]},"specialist_selection":{"selected_agent_id":middle["id"]},
@@ -607,14 +612,18 @@ async fn check_handoff_unit(state: AppState, case: HandoffCase) {
     let last = create_agent(&app, json!({"agent_role":"specialist"})).await;
     let middle = create_agent(&app, delegation("specialist", &last)).await;
     let manager = create_agent(&app, delegation("manager", &middle)).await;
-    let source = created(
-        &app,
-        "/api/sessions",
-        json!({"agent_id":manager["id"],"title":"Review"}),
-        ALICE,
-    )
-    .await;
-    let root = id(&source["id"]);
+    let root = if matches!(case, HandoffCase::Reuse | HandoffCase::ReuseByStarter) {
+        legacy_session(&state, &manager, "alice").await
+    } else {
+        let source = created(
+            &app,
+            "/api/sessions",
+            json!({"agent_id":manager["id"],"title":"Review"}),
+            ALICE,
+        )
+        .await;
+        id(&source["id"])
+    };
     let plan = review_plan(&app, root, &middle).await;
     let reuse = match case {
         HandoffCase::Reuse => Some(legacy_session(&state, &middle, "bob").await),
@@ -873,7 +882,11 @@ async fn check_assignment_ownership(state: &AppState, defined: bool) {
         .await
         .unwrap()
         .unwrap();
-    for candidate in [id(&direct["id"]), id(&other["primary_session_id"])] {
+    for candidate in [
+        legacy_session(state, &target, "bob").await,
+        id(&direct["id"]),
+        id(&other["primary_session_id"]),
+    ] {
         let person = session_person(state, candidate).await;
         let before = state.list_events(root).await.unwrap().len();
         let existing = state.list_events(candidate).await.unwrap().len();
@@ -1061,7 +1074,7 @@ async fn postgres_direct_specialist_uses_one_native_job_and_its_own_version() {
 }
 
 #[tokio::test]
-async fn handoff_may_reuse_only_unassigned_or_same_run_sessions() {
+async fn handoff_may_reuse_only_same_run_sessions() {
     let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
     for defined in [false, true] {
         Box::pin(check_assignment_ownership(&state, defined)).await;
@@ -1070,7 +1083,7 @@ async fn handoff_may_reuse_only_unassigned_or_same_run_sessions() {
 
 #[tokio::test]
 #[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
-async fn postgres_handoff_may_reuse_only_unassigned_or_same_run_sessions() {
+async fn postgres_handoff_may_reuse_only_same_run_sessions() {
     let state = workflow_store_postgres_tests::postgres_workflow_store_state().await;
     for defined in [false, true] {
         Box::pin(check_assignment_ownership(&state, defined)).await;

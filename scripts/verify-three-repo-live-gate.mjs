@@ -39,6 +39,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { verifyNativeEventPages } from "./lib/three-repo-live-gate-foundry-pages.mjs";
+import { verifyFoundryRuleRuns } from "./lib/three-repo-live-gate-foundry-runs.mjs";
 
 const execFileAsync = promisify(execFile);
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -579,7 +580,7 @@ async function main() {
   const opts = parseCliArgs(process.argv.slice(2));
 
   // The original release matrix remains runnable locally. CI also requires the
-  // separate, unreleased provider under test and must never omit its scenario.
+  // separate Foundry candidate for the event page and rule start scenarios.
   const eventDir = process.env.MDN_EVENT_PAGE_FOUNDRY_DIR;
   const eventSha = process.env.MDN_EVENT_PAGE_FOUNDRY_SHA;
   if (process.env.CI === "true" || eventDir || eventSha) {
@@ -687,6 +688,7 @@ async function main() {
 
   let foundryProc = null;
   let apiProc = null;
+  let starterApiProc = null;
   let evolveApiProc = null;
   let worker1Proc = null;
   let worker2Proc = null;
@@ -747,6 +749,7 @@ async function main() {
     await stopChild(worker2Proc, "mdn-agents-worker-2");
     await stopChild(worker1Proc, "mdn-agents-worker-1");
     await stopChild(evolveApiProc, "mdn-agents-api-evolve");
+    await stopChild(starterApiProc, "mdn-agents-api-starter");
     await stopChild(apiProc, "mdn-agents-api");
     await stopChild(foundryProc, "foundry-runtime");
     if (llmStub) {
@@ -985,6 +988,7 @@ async function main() {
       "MDN_AGENTS_DEV_ADMIN_TOKEN",
       "MDN_AGENTS_WORKER_TOKEN",
       "MDN_AGENTS_EXECUTION_MODE",
+      "MDN_AGENTS_TRUSTED_INGRESS_TOKEN",
       "MDN_AGENTS_TRUST_X_MDN_AGENTS_SUBJECT",
       "MDN_AGENTS_TRUST_X_MDN_AGENTS_TENANT_ID",
       "MDN_AGENTS_TENANT_ROUTING_MODE",
@@ -1012,29 +1016,26 @@ async function main() {
       MDN_AGENTS_GATE_LLM_API_KEY: llmApiKey,
     });
 
-    apiProc = spawn(opts.agentsApiBin, [], {
-      cwd: AGENTS_ROOT,
-      env: apiEnv,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    apiProc.stdout.on("data", (d) => apiLogChunks.push(d.toString("utf8")));
-    apiProc.stderr.on("data", (d) => apiLogChunks.push(d.toString("utf8")));
-
-    let apiReady = false;
-    for (let i = 0; i < 120; i += 1) {
-      if (apiProc.exitCode !== null) {
-        throw new Error(`mdn-agents-api exited early (${apiProc.exitCode}):\n${apiLogChunks.join("")}`);
-      }
-      try {
-        const h = await fetch(`${apiBaseUrl}/healthz`);
-        if (h.ok) {
-          apiReady = true;
-          break;
-        }
-      } catch {}
-      await delay(250);
+    function spawnApi(env, logs) {
+      const proc = spawn(opts.agentsApiBin, [], { cwd: AGENTS_ROOT, env, stdio: ["ignore", "pipe", "pipe"] });
+      proc.stdout.on("data", (d) => logs.push(d.toString("utf8")));
+      proc.stderr.on("data", (d) => logs.push(d.toString("utf8")));
+      return proc;
     }
-    assert.ok(apiReady, `mdn-agents-api timed out on /healthz:\n${apiLogChunks.join("")}`);
+    async function waitForApi(proc, baseUrl, logs) {
+      for (let i = 0; i < 120; i += 1) {
+        if (proc.exitCode !== null || proc.signalCode !== null) {
+          throw new Error(`mdn-agents-api exited early (${proc.exitCode ?? proc.signalCode}):\n${logs.join("")}`);
+        }
+        try {
+          if ((await fetch(`${baseUrl}/healthz`)).ok) return;
+        } catch {}
+        await delay(250);
+      }
+      assert.fail(`mdn-agents-api timed out on /healthz:\n${logs.join("")}`);
+    }
+    apiProc = spawnApi(apiEnv, apiLogChunks);
+    await waitForApi(apiProc, apiBaseUrl, apiLogChunks);
 
     const apiReq = async (method, path, body, { subject = "gate-admin", roles = "admin", headers = {} } = {}) => {
       const res = await fetch(`${apiBaseUrl}${path}`, {
@@ -1627,6 +1628,32 @@ async function main() {
           return path;
         },
       }));
+      await runScenario("1.7_foundry_rule_starts_one_agent_run", async () => {
+        const addr = `127.0.0.1:${await getFreePort()}`;
+        const ingressToken = randomBytes(32).toString("hex");
+        const logs = [];
+        const pg = new PgClient({ connectionString: agentsDbUrl });
+        starterApiProc = spawnApi({
+          ...apiEnv,
+          MDN_AGENTS_ADDR: addr,
+          MDN_AGENTS_INSECURE_DEV_AUTH: "false",
+          MDN_AGENTS_TRUST_X_MDN_AGENTS_SUBJECT: "true",
+          MDN_AGENTS_TRUSTED_INGRESS_TOKEN: ingressToken,
+        }, logs);
+        try {
+          const starterApi = "http://" + addr;
+          await waitForApi(starterApiProc, starterApi, logs);
+          await pg.connect();
+          return await verifyFoundryRuleRuns({
+            foundryDir: eventDir, databaseUrl: foundryDbUrl,
+            apiReq, orgId, teamId, agentId, starterApi, ingressToken, pg,
+          });
+        } finally {
+          await stopChild(starterApiProc, "mdn-agents-api-starter");
+          starterApiProc = null;
+          await pg.end();
+        }
+      });
     }
     await stopChild(apiProc, "mdn-agents-api");
     apiProc = null;
@@ -2418,6 +2445,7 @@ fi
         "MDN_AGENTS_DEV_ADMIN_TOKEN",
         "MDN_AGENTS_WORKER_TOKEN",
         "MDN_AGENTS_EXECUTION_MODE",
+        "MDN_AGENTS_TRUSTED_INGRESS_TOKEN",
         "MDN_AGENTS_TRUST_X_MDN_AGENTS_SUBJECT",
         "MDN_AGENTS_TRUST_X_MDN_AGENTS_TENANT_ID",
         "MDN_AGENTS_TENANT_ROUTING_MODE",

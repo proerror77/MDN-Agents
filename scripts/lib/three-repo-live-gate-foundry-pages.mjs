@@ -61,10 +61,11 @@ function eventOntology(addProcessLogs) {
   return doc;
 }
 
-export async function withFoundryEventPages({ foundryDir, databaseUrl, foundryToken }, openSession, verify) {
+// Each candidate scenario gets a fresh schema and its own order process log.
+export async function withFoundryOrders({ foundryDir, databaseUrl }, verify) {
   const url = new URL(databaseUrl);
   if (url.protocol !== "postgres:" || !["127.0.0.1", "localhost"].includes(url.hostname) || url.password !== "synthetic-only") {
-    throw new Error("Event-page fixtures require disposable loopback Postgres with synthetic credentials");
+    throw new Error("Foundry fixtures require disposable loopback Postgres with synthetic credentials");
   }
   const load = (module) => import(pathToFileURL(resolve(foundryDir, "dist/engine", module + ".js")).href);
   const { Database } = await load("packages/runtime/database");
@@ -73,17 +74,8 @@ export async function withFoundryEventPages({ foundryDir, databaseUrl, foundryTo
   const { Access, setGrants, businessGrants } = await load("packages/runtime/access");
   const { addProcessLogs } = await load("packages/ontology/process-definition");
   const { Objects } = await load("packages/runtime/objects");
-  const { Tasks } = await load("packages/runtime/tasks");
-  const { MachineryExecution } = await load("packages/runtime/machinery-execution");
-  const { MachineryWatchPlanner } = await load("packages/runtime/machinery-watch");
-  const { ChangeSubscriptions } = await load("packages/runtime/change-subscriptions");
-  const { InboundListeners } = await load("packages/runtime/inbound-listeners");
-  const { MdnAgentsSessionBridge } = await load("packages/runtime/agents-session-bridge");
-  const { readConfig } = await load("packages/core/config");
-  const { createHostApp } = await load("apps/gateway/host");
 
   const db = new Database(databaseUrl, "eigos_event_gate_" + randomUUID().replaceAll("-", ""));
-  let server;
   try {
     await db.initialize();
     const principal = {
@@ -96,6 +88,28 @@ export async function withFoundryEventPages({ foundryDir, databaseUrl, foundryTo
       new Map([["Items", { async assertCurrent() {}, async apply() { throw new Error("Unexpected projection"); } }]]));
     await setGrants(db, principal.owner, [{ resource: doc.id, permission: "manage_definition" }]);
     const model = await metadata.publish(doc, runtime, await Access.load(db, principal));
+    return await verify({ load, db, principal, doc, metadata, runtime, model, Access, Objects, businessGrants, setGrants });
+  } finally {
+    try { await db.query("DROP SCHEMA IF EXISTS " + db.schema + " CASCADE"); } finally { await db.close(); }
+  }
+}
+
+export function withFoundryEventPages(fixture, openSession, verify) {
+  return withFoundryOrders(fixture, orders => runEventPages(orders, fixture, openSession, verify));
+}
+
+async function runEventPages(orders, { foundryDir, databaseUrl, foundryToken }, openSession, verify) {
+  const { load, db, principal, doc, metadata, runtime, model, Access, Objects, businessGrants, setGrants } = orders;
+  const { Tasks } = await load("packages/runtime/tasks");
+  const { MachineryExecution } = await load("packages/runtime/machinery-execution");
+  const { MachineryWatchPlanner } = await load("packages/runtime/machinery-watch");
+  const { ChangeSubscriptions } = await load("packages/runtime/change-subscriptions");
+  const { InboundListeners } = await load("packages/runtime/inbound-listeners");
+  const { MdnAgentsSessionBridge } = await load("packages/runtime/agents-session-bridge");
+  const { readConfig } = await load("packages/core/config");
+  const { createHostApp } = await load("apps/gateway/host");
+  let server;
+  try {
     await setGrants(db, principal.owner, [
       ...businessGrants(model, true),
       { resource: doc.id + "/datasource/Items", permission: "ingest_source" },
@@ -180,7 +194,6 @@ export async function withFoundryEventPages({ foundryDir, databaseUrl, foundryTo
       server.closeAllConnections();
       await new Promise((done) => server.close(done));
     }
-    try { await db.query("DROP SCHEMA IF EXISTS " + db.schema + " CASCADE"); } finally { await db.close(); }
   }
 }
 
