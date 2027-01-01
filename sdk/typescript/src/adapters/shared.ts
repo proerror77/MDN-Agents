@@ -38,8 +38,8 @@ export const AUTHORITATIVE_OVERRIDE_KEYS = new Set<string>([
 const ALLOWED_BRIDGE_TOOL_SET = new Set<string>(ALLOWED_BRIDGE_TOOLS);
 
 export interface GovernedBridgeAdapterConfig {
-  /** Control-plane client used for governed session events and versioned interactions. */
-  client: MdnAgentClient;
+  /** Optional control-plane client for submitContextItem only. */
+  client?: MdnAgentClient;
   /** Governed session ID bound to this external SDK loop. */
   sessionId: string;
   /** Scoped `mf_rtb_` runtime bridge client (fail-closed: required for all tool execution). */
@@ -128,7 +128,7 @@ export function sanitizeToolArgs(args: unknown): JsonObject {
 export class GovernedThirdPartyBridgeCore {
   readonly adapterName: string;
   readonly sessionId: string;
-  private readonly client: MdnAgentClient;
+  private readonly client?: MdnAgentClient;
   private readonly bridge: MdnRuntimeBridgeClient;
   private readonly toolMap: Map<string, string>;
   private readonly externalRunRef?: string;
@@ -281,6 +281,9 @@ export class GovernedThirdPartyBridgeCore {
     expectedRevision: number,
     requestId?: string,
   ): Promise<SessionEvent> {
+    if (!this.client) {
+      throw new MdnBridgePolicyError("submitContextItem requires a control-plane client");
+    }
     return await this.client.submitInteraction(this.sessionId, {
       event_name: eventName,
       expected_revision: expectedRevision,

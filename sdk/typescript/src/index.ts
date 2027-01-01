@@ -1,3 +1,5 @@
+export { runGovernedProgram, type GovernedProgramContext } from "./program.ts";
+
 export {
   MdnAgentError,
   MdnBridgePolicyError,

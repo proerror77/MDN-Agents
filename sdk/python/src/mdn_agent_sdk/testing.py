@@ -585,6 +585,16 @@ class LocalMockMdnServer:
                                 "id": rpc_id,
                                 "result": {
                                     "protocolVersion": "2025-03-26",
+                                    "capabilities": {"tools": {"listChanged": False}},
+                                    "bridgeContext": {
+                                        "workflow_run_id": str(uuid.uuid4()),
+                                        "workflow_step_run_id": str(uuid.uuid4()),
+                                        "session_id": next(iter(self.sessions), str(uuid.uuid4())),
+                                        "task_grant_id": str(uuid.uuid4()),
+                                        "context_packet_id": str(uuid.uuid4()),
+                                        "attempt_id": str(uuid.uuid4()),
+                                        "adapter_name": "sdk_program",
+                                    },
                                     "serverInfo": {"name": "mdn-agents-runtime-bridge", "version": "0.3.0"},
                                 },
                             },
