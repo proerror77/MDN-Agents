@@ -318,10 +318,13 @@ async fn check_signing(state: &AppState, session: Uuid, delegated: bool) {
         "../../../../contracts/on-behalf-of/mdn-on-behalf-of-v1.json"
     ))
     .unwrap();
-    let cfg = crate::mcp_gateway::StreamableHttpMcpServerConfig::from_config(&json!({
-        "endpoint":"http://127.0.0.1/mcp","auth_secret_ref":"vault:test#bearer",
-        "on_behalf_of":{"key_id":v["keyId"],"signing_key_ref":"vault:test#signing"}
-    }))
+    let cfg = crate::mcp_gateway::StreamableHttpMcpServerConfig::from_config_with_lookup(
+        &json!({
+            "endpoint":"http://127.0.0.1/mcp","auth_secret_ref":"vault:test#bearer",
+            "on_behalf_of":{"key_id":v["keyId"],"signing_key_ref":"vault:test#signing"}
+        }),
+        &|key| (key == "MDN_AGENTS_MCP_ALLOWED_HOSTS").then(|| "127.0.0.1".to_owned()),
+    )
     .unwrap();
     let secrets = crate::ResolvedMcpRuntimeSecrets {
         resolved_count: 2,
@@ -594,7 +597,7 @@ async fn check_handoff_unit(state: AppState, case: HandoffCase) {
     let (handoff, child) = assign(&app, root, &middle, plan, reuse).await;
     if let Some(other) = reuse {
         assert_eq!(other, child);
-        for session in [other, root] {
+        for session in [root, other] {
             assert_eq!(session_person(&state, session).await, Value::Null);
             check_loss(
                 &state,
