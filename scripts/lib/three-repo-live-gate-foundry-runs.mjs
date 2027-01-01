@@ -34,15 +34,20 @@ export async function startStarterIngress({ starterApi, ingressToken, bearer }) 
       });
       const bytes = Buffer.from(await upstream.arrayBuffer());
       if (post) {
-        const { id, code } = JSON.parse(bytes);
-        Object.assign(attempt, { status: upstream.status, id, code });
+        attempt.status = upstream.status;
+        // A refusal can lack a JSON code. Preserve the original status and bytes.
+        let reply;
+        try { reply = JSON.parse(bytes); } catch {}
+        attempt.id = reply?.id;
+        attempt.code = reply?.code;
         // Only sever the downstream connection after receiving the full Agents reply.
         if (dropNext) {
           dropNext = false;
           return res.destroy();
         }
       }
-      res.writeHead(upstream.status, { "content-type": "application/json" }).end(bytes);
+      const type = upstream.headers.get("content-type");
+      res.writeHead(upstream.status, type ? { "content-type": type } : {}).end(bytes);
     } catch {
       res.writeHead(502).end();
     }
