@@ -259,21 +259,22 @@ macro_rules! both_stores {
     ($memory:ident, $postgres:ident, $test:ident $(, $arg:expr)*) => {
         #[tokio::test]
         async fn $memory() {
-            let _lock=env_lock().lock().unwrap_or_else(|e|e.into_inner());
-            let fixture=Fixture::start(test_state_with_worker(Arc::new(InlineExecutionWorker))).await;
-            Box::pin($test(&fixture $(,$arg)*)).await;
+            let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+            let fixture = Fixture::start(test_state_with_worker(Arc::new(InlineExecutionWorker))).await;
+            Box::pin($test(&fixture $(, $arg)*)).await;
         }
         #[tokio::test]
         #[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
         async fn $postgres() {
-            let _lock=env_lock().lock().unwrap_or_else(|e|e.into_inner());
-            let fixture=Fixture::start(workflow_store_postgres_tests::postgres_workflow_store_state().await).await;
-            Box::pin($test(&fixture $(,$arg)*)).await;
+            let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+            let fixture = Fixture::start(workflow_store_postgres_tests::postgres_workflow_store_state().await).await;
+            Box::pin($test(&fixture $(, $arg)*)).await;
         }
     }
 }
 
 async fn health_change(f: &Fixture, field: &str) {
+    let other = f.server("Second", false).await;
     let s = f.server("First", field == "policy").await;
     let (suffix, body) = match field {
         "policy" => {
@@ -303,14 +304,15 @@ async fn health_change(f: &Fixture, field: &str) {
             .is_none()
     );
     assert_eq!(run["skipped_count"], 1);
-    assert_eq!(run["due_count"], 0);
+    assert_eq!(run["due_count"], 1);
+    assert_eq!(run["results"][0]["server_id"], json!(other.id));
     assert_eq!(run["conflicts"][0]["server_id"], json!(s.id));
     assert_eq!(run["conflicts"][0]["code"], "mcp_server_changed");
     let retry = f.run("health/run-due").await;
     assert_eq!(retry["due_count"], 1);
     assert!(f.read(s.id).await.config["health_check"]["last_checked_at"].is_string());
     if field == "policy" {
-        assert_eq!(f.peer.probes.load(Ordering::SeqCst), 2);
+        assert_eq!(f.peer.probes.load(Ordering::SeqCst), 3);
     }
 }
 both_stores!(
@@ -336,6 +338,41 @@ both_stores!(
     postgres_health_disabled,
     health_change,
     "disabled"
+);
+
+async fn overlapping_probes(f: &Fixture) {
+    let s = f.server("First", false).await;
+    // The second run saves its result while the first is still waiting.
+    let mut latest = Value::Null;
+    let first = f
+        .held(f.run("health/run-due"), async {
+            let second = f.run("health/run-due").await;
+            assert_eq!(second["healthy_count"], 1);
+            latest = f.read(s.id).await.config["health_check"].clone();
+        })
+        .await;
+    assert_eq!(first["healthy_count"], 1);
+    assert!(first.get("conflicts").is_none());
+    assert_eq!(f.read(s.id).await.config["health_check"], latest);
+}
+both_stores!(late_probe, postgres_late_probe, overlapping_probes);
+
+async fn empty_schedule(f: &Fixture) {
+    // Adding an empty section changes the record but supplies no probe result.
+    let s = f.server("First", false).await;
+    let mut config = s.config.clone();
+    config.as_object_mut().unwrap().remove("health_check");
+    let before = f.save(&s, config.clone()).await.unwrap();
+    config["health_check"] = json!({});
+    f.patch(s.id, "", json!({"config":config})).await;
+    let err = f.save(&before, before.config.clone()).await.unwrap_err();
+    assert_eq!(err.error_code.as_deref(), Some("mcp_server_changed"));
+    assert_eq!(f.read(s.id).await.config["health_check"], json!({}));
+}
+both_stores!(
+    empty_health_section,
+    postgres_empty_health_section,
+    empty_schedule
 );
 
 async fn health_and_patch(f: &Fixture) {
@@ -499,13 +536,20 @@ async fn scheduled(f: &Fixture, expire: bool) {
     } else {
         first.id
     };
+    let mut replacement = first.config.clone();
+    replacement["pinned_ontology"] = json!("Products");
     let run = f
         .held(
             f.run("rollouts/run-due"),
-            f.patch(changed, "", json!({"tool_allowlist":["search"]})),
+            f.patch(
+                changed,
+                "",
+                json!({"config":replacement,"tool_allowlist":["search"]}),
+            ),
         )
         .await;
     let after = f.read(changed).await;
+    assert_eq!(after.config["pinned_ontology"], "Products");
     assert_eq!(after.tool_allowlist, ["search"]);
     assert_eq!(
         after.config["pending_rollout"]["status"], "pending",
