@@ -91,7 +91,9 @@ The owner can read the run by ID. Direct runs stay out of workflow lists, the ta
 With release enforcement, the session pins an independently promoted agent version for the configured release
 environment. A workflow pack promotion alone does not qualify. If the request omits `environment_id`, exactly
 one enabled, active environment must match. With several matches, choose one explicitly. With no match, or no
-promoted version, the API returns 403 before creating the session. Withdrawing the release stops the next turn.
+promoted version, the API returns 403 before creating the session. A worker must serve the matching
+environment's pool or ID. Otherwise the message waits in the queue.
+Withdrawing the release stops the next turn and every new tool call. A call that is already running finishes.
 Builder preview uses the released version under enforcement. Test drafts where enforcement is off.
 
 The pinned version determines which tools and Foundry servers the session may use. The grant disallows
