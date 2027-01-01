@@ -6856,7 +6856,7 @@ mod tests {
         let channel_filter = body.get("channel").and_then(Value::as_str);
         let stage_filter = body.get("stage").and_then(Value::as_str);
 
-        // Mirrors real MDN-Apollo `fleet.mjs:1457-1459`: wave eligibility filters by `entry.desired.solution === solution`.
+        // Apollo's `pg-fleet.mjs` limits a wave to installations whose desired solution matches the request.
         let installations = hub.installations.lock().await;
         let targets: Vec<Value> = installations
             .iter()
@@ -8726,7 +8726,7 @@ mod tests {
                 None,
                 None,
             ));
-        // Real MDN-Apollo (`fleet.mjs:840, 1390`) stores `archiveDigest = planDigest` on plan-scoped Change Requests!
+        // Apollo's `pg-fleet.mjs` uses `planDigest` when a change request omits `archiveDigest`.
         let multi_step_plan_digest =
             "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
         hub.change_requests.lock().await.push(json!({

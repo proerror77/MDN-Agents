@@ -121,9 +121,14 @@ or patched through the workflow API. Each specialist uses its own version's tool
 shared by that version and the handoff. It inherits the remaining budget. Incomplete provider pricing uses
 conservative rates under the default budget. Usage charges both the specialist and its parent.
 
-A final reply leaves the grant open for the next message. Policy budgets cover the whole conversation.
+A direct session holds one task. A plain reply leaves the session and grant open for another message.
+The model gets the context packet and the latest user message, truncated to at most 32 KiB.
+Earlier chat turns are omitted. The model can still see recent tool results.
+Policy budgets cover the whole conversation.
 Runtime starts at session creation, including time between turns. Raise `max_runtime_seconds` above the default
-600 seconds for longer conversations. A successful root `complete_task` completes the run and root grant.
+600 seconds for longer conversations. A root `complete_task` with status `completed` ends the session
+and completes the run and root grant. A later `POST /api/sessions/{id}/messages` stores the message
+but returns 400 without starting a turn.
 Failure marks the run failed and cancels active grants. Interruption cancels both. Cancelling the run ends
 the session. Ending any direct session also ends its descendants and closes their pending work.
 An unfinished specialist's grant is cancelled with its step. A delivered result keeps its completed status.

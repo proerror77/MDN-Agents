@@ -18,6 +18,7 @@ Each check uses the highest sensitivity and the union of all compartments from i
 Every distinct type in `target_type`, `targetType`, `object.type` or `targetObject.type` counts.
 Null and blank types are absent. Other non-string types block the model call.
 Agents asks Foundry once per type, or once without a type if there are none.
+If a case names a type missing from the ontology, Foundry rejects the check and the model gets no clearance.
 All decisions must allow the model. The first refusal or failed check stops dispatch.
 The evidence lists the types checked in `target_types`.
 A malformed label, conflicting server IDs or a missing server also blocks dispatch.

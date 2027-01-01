@@ -444,7 +444,7 @@ impl EvolveDeliveryMode {
 }
 
 /// Strict 6-key canonical `snake_case` Evolve provenance wire contract aligned 100% with
-/// `MDN-Apollo` PR #14 (`evolve-provenance.mjs` / `signing.mjs` / `spoke-rs`).
+/// `MDN-Apollo` PR #14 (`evolve-provenance.mjs` / `signing.mjs`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ApolloEvolveProvenance {
