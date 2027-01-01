@@ -29,7 +29,7 @@ impl WorkflowStartKey {
     }
 }
 
-const WORKFLOW_RUN_COLUMNS: &str = "id, workflow_definition_id, pack_installation_id, source_event_id, source_work_item_id, source_schedule_id, status, primary_session_id, root_task_grant_id, input_payload, input_digest, execution_strategy, runtime_adapter, runtime_mode, delegation_status, external_run_ref, runtime_event_cursor, runtime_envelope, started_at, completed_at, audit_trace_id, created_at, updated_at, started_by";
+const WORKFLOW_RUN_COLUMNS: &str = "id, workflow_definition_id, pack_installation_id, source_event_id, source_work_item_id, source_schedule_id, status, primary_session_id, root_task_grant_id, input_payload, input_digest, execution_strategy, runtime_adapter, runtime_mode, delegation_status, external_run_ref, runtime_event_cursor, runtime_envelope, started_at, completed_at, audit_trace_id, created_at, updated_at";
 
 const WORKFLOW_STEP_RUN_COLUMNS: &str = "id, workflow_run_id, step_key, step_type, agent_id, agent_version_id, session_id, thread_id, handoff_id, task_grant_id, environment_id, status, input_payload, output_payload, artifact_ids, approval_ids, tool_call_ids, claimed_by_worker, claim_owner_version, lease_expires_at, context_packet_id, external_run_ref, runtime_event_cursor, resume_after_event_seq, active_attempt_id, started_at, completed_at, scheduled_at, created_at, updated_at";
 
@@ -54,7 +54,7 @@ pub(crate) async fn lock_wake_rows(
         .ok_or_else(denied)?,
     )?;
     let session = crate::store_rows::session_from_row(sqlx::query(
-                    "SELECT id, agent_id, agent_version_id, environment_id, title, status, fde_mode, mcp_server_id, target_ontology, origin, origin_ref, created_by, created_at, updated_at, acts_for
+                    "SELECT id, agent_id, agent_version_id, environment_id, title, status, fde_mode, mcp_server_id, target_ontology, origin, origin_ref, created_by, created_at, updated_at, acts_for, acts_for_session_id
                      FROM sessions WHERE tenant_id = $1 AND id = $2 FOR SHARE"
                 ).bind(tenant).bind(session_id).fetch_optional(&mut *conn).await?.ok_or_else(denied)?)?;
     let grant = task_grant_from_row(
@@ -803,8 +803,8 @@ impl AppState {
                 sqlx::query(&format!(
                     "INSERT INTO workflow_runs
                         (id, tenant_id, workflow_definition_id, pack_installation_id, source_event_id, source_work_item_id, source_schedule_id, status, primary_session_id, root_task_grant_id, input_payload, input_digest, execution_strategy, runtime_adapter, runtime_mode, delegation_status, external_run_ref, runtime_event_cursor, runtime_envelope, started_at, completed_at, audit_trace_id, created_at, updated_at,
-                         idempotency_subject, idempotency_key, idempotency_digest, started_by)
-                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28)
+                         idempotency_subject, idempotency_key, idempotency_digest)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27)
                      ON CONFLICT (tenant_id, idempotency_subject, idempotency_key)
                          WHERE idempotency_key IS NOT NULL DO NOTHING
                      RETURNING {WORKFLOW_RUN_COLUMNS}"
@@ -836,7 +836,6 @@ impl AppState {
                 .bind(key.map(|k| &k.subject))
                 .bind(key.map(|k| &k.key))
                 .bind(key.map(|k| &k.digest))
-                .bind(&run.started_by)
                 .fetch_optional(pool)
                 .await?
                 .map(workflow_run_from_row)
@@ -855,7 +854,7 @@ impl AppState {
             }
             StoreBackend::Postgres(pool) => {
                 let rows = sqlx::query(
-                    "SELECT id, workflow_definition_id, pack_installation_id, source_event_id, source_work_item_id, source_schedule_id, status, primary_session_id, root_task_grant_id, input_payload, input_digest, execution_strategy, runtime_adapter, runtime_mode, delegation_status, external_run_ref, runtime_event_cursor, runtime_envelope, started_at, completed_at, audit_trace_id, created_at, updated_at, started_by
+                    "SELECT id, workflow_definition_id, pack_installation_id, source_event_id, source_work_item_id, source_schedule_id, status, primary_session_id, root_task_grant_id, input_payload, input_digest, execution_strategy, runtime_adapter, runtime_mode, delegation_status, external_run_ref, runtime_event_cursor, runtime_envelope, started_at, completed_at, audit_trace_id, created_at, updated_at
                      FROM workflow_runs
                      WHERE tenant_id = $1
                      ORDER BY created_at DESC",
@@ -879,7 +878,7 @@ impl AppState {
                 .ok_or_else(|| AppError::not_found("workflow run not found")),
             StoreBackend::Postgres(pool) => {
                 let row = sqlx::query(
-                    "SELECT id, workflow_definition_id, pack_installation_id, source_event_id, source_work_item_id, source_schedule_id, status, primary_session_id, root_task_grant_id, input_payload, input_digest, execution_strategy, runtime_adapter, runtime_mode, delegation_status, external_run_ref, runtime_event_cursor, runtime_envelope, started_at, completed_at, audit_trace_id, created_at, updated_at, started_by
+                    "SELECT id, workflow_definition_id, pack_installation_id, source_event_id, source_work_item_id, source_schedule_id, status, primary_session_id, root_task_grant_id, input_payload, input_digest, execution_strategy, runtime_adapter, runtime_mode, delegation_status, external_run_ref, runtime_event_cursor, runtime_envelope, started_at, completed_at, audit_trace_id, created_at, updated_at
                      FROM workflow_runs
                      WHERE tenant_id = $1 AND id = $2",
                 )
@@ -914,7 +913,7 @@ impl AppState {
                     "UPDATE workflow_runs
                      SET root_task_grant_id = $3, updated_at = now()
                      WHERE tenant_id = $1 AND id = $2
-                     RETURNING id, workflow_definition_id, pack_installation_id, source_event_id, source_work_item_id, source_schedule_id, status, primary_session_id, root_task_grant_id, input_payload, input_digest, execution_strategy, runtime_adapter, runtime_mode, delegation_status, external_run_ref, runtime_event_cursor, runtime_envelope, started_at, completed_at, audit_trace_id, created_at, updated_at, started_by",
+                     RETURNING id, workflow_definition_id, pack_installation_id, source_event_id, source_work_item_id, source_schedule_id, status, primary_session_id, root_task_grant_id, input_payload, input_digest, execution_strategy, runtime_adapter, runtime_mode, delegation_status, external_run_ref, runtime_event_cursor, runtime_envelope, started_at, completed_at, audit_trace_id, created_at, updated_at",
                 )
                 .bind(self.current_tenant_id())
                 .bind(id)

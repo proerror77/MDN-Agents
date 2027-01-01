@@ -13320,7 +13320,6 @@ async fn workflow_step_key_reservation_is_atomic() {
     let now = Utc::now();
     state
         .create_workflow_run(WorkflowRun {
-            started_by: None,
             id: workflow_run_id,
             workflow_definition_id: Uuid::new_v4(),
             pack_installation_id: None,
@@ -18956,7 +18955,6 @@ async fn workflow_memory_writeback_requires_task_grant_writeback_permission() {
         .expect("session");
     let run = state
         .create_workflow_run(WorkflowRun {
-            started_by: None,
             id: Uuid::new_v4(),
             workflow_definition_id: definition.id,
             pack_installation_id: None,
@@ -24814,6 +24812,7 @@ async fn worker_task_board_and_execution_authorization_follow_step_session_scope
     let hidden_agent_id = hidden_agent.id;
     let visible_session = Session {
         acts_for: None,
+        acts_for_session_id: None,
         id: Uuid::new_v4(),
         agent_id: visible_agent.id,
         agent_version_id: None,
@@ -24831,6 +24830,7 @@ async fn worker_task_board_and_execution_authorization_follow_step_session_scope
     };
     let hidden_session = Session {
         acts_for: None,
+        acts_for_session_id: None,
         id: Uuid::new_v4(),
         agent_id: hidden_agent.id,
         agent_version_id: None,
@@ -24925,7 +24925,6 @@ async fn worker_task_board_and_execution_authorization_follow_step_session_scope
         .expect("workflow definition");
     let run = state
         .create_workflow_run(WorkflowRun {
-            started_by: None,
             id: Uuid::new_v4(),
             workflow_definition_id: definition.id,
             pack_installation_id: None,

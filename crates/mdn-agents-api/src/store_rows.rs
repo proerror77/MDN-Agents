@@ -81,6 +81,7 @@ pub(crate) fn session_from_row(row: PgRow) -> Result<Session, AppError> {
     }
     Ok(Session {
         acts_for: row.try_get("acts_for")?,
+        acts_for_session_id: row.try_get("acts_for_session_id")?,
         id: row.try_get("id")?,
         agent_id: row.try_get("agent_id")?,
         agent_version_id: row.try_get("agent_version_id")?,
@@ -596,7 +597,6 @@ pub(crate) fn workflow_definition_from_row(row: PgRow) -> Result<WorkflowDefinit
 
 pub(crate) fn workflow_run_from_row(row: PgRow) -> Result<WorkflowRun, AppError> {
     Ok(WorkflowRun {
-        started_by: row.try_get("started_by")?,
         id: row.try_get("id")?,
         workflow_definition_id: row.try_get("workflow_definition_id")?,
         pack_installation_id: row.try_get("pack_installation_id")?,

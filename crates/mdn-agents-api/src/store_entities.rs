@@ -21,8 +21,8 @@ pub(super) async fn insert_session_row<'e>(
     session: &Session,
 ) -> Result<(), AppError> {
     sqlx::query(
-        "INSERT INTO sessions (id, tenant_id, agent_id, agent_version_id, environment_id, title, status, fde_mode, mcp_server_id, target_ontology, origin, origin_ref, created_by, created_at, updated_at, acts_for)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)",
+        "INSERT INTO sessions (id, tenant_id, agent_id, agent_version_id, environment_id, title, status, fde_mode, mcp_server_id, target_ontology, origin, origin_ref, created_by, created_at, updated_at, acts_for, acts_for_session_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)",
     )
     .bind(session.id)
     .bind(tenant_id)
@@ -40,6 +40,7 @@ pub(super) async fn insert_session_row<'e>(
     .bind(session.created_at)
     .bind(session.updated_at)
     .bind(&session.acts_for)
+    .bind(session.acts_for_session_id)
     .execute(executor)
     .await?;
     Ok(())
@@ -1051,7 +1052,7 @@ impl AppState {
             }
             StoreBackend::Postgres(pool) => {
                 let rows = sqlx::query(
-                    "SELECT id, agent_id, agent_version_id, environment_id, title, status, fde_mode, mcp_server_id, target_ontology, origin, origin_ref, created_by, created_at, updated_at, acts_for
+                    "SELECT id, agent_id, agent_version_id, environment_id, title, status, fde_mode, mcp_server_id, target_ontology, origin, origin_ref, created_by, created_at, updated_at, acts_for, acts_for_session_id
                      FROM sessions
                      WHERE tenant_id = $1
                      ORDER BY created_at DESC, id DESC",
@@ -1511,7 +1512,7 @@ impl AppState {
                     "UPDATE sessions
                      SET fde_mode = $1, updated_at = $2
                      WHERE tenant_id = $3 AND id = $4
-                     RETURNING id, agent_id, agent_version_id, environment_id, title, status, fde_mode, mcp_server_id, target_ontology, origin, origin_ref, created_by, created_at, updated_at, acts_for",
+                     RETURNING id, agent_id, agent_version_id, environment_id, title, status, fde_mode, mcp_server_id, target_ontology, origin, origin_ref, created_by, created_at, updated_at, acts_for, acts_for_session_id",
                 )
                 .bind(&profile.id)
                 .bind(updated_at)
@@ -1573,6 +1574,7 @@ impl AppState {
     ) -> Result<Session, AppError> {
         let created_by = origin.created_by.clone();
         let acts_for = origin.acts_for.clone();
+        let acts_for_session_id = origin.acts_for_session_id;
         let (origin_kind, origin_ref) = origin.into_parts();
         let target_ontology = crate::readonly_wake::target(
             self.current_tenant_id(),
@@ -1583,6 +1585,7 @@ impl AppState {
         let now = Utc::now();
         let session = Session {
             acts_for,
+            acts_for_session_id,
             id: Uuid::new_v4(),
             agent_id: input.agent_id,
             agent_version_id: Some(agent_version.id),
@@ -1794,7 +1797,7 @@ impl AppState {
                 .ok_or_else(|| AppError::not_found("session not found")),
             StoreBackend::Postgres(pool) => {
                 let row = sqlx::query(
-                    "SELECT id, agent_id, agent_version_id, environment_id, title, status, fde_mode, mcp_server_id, target_ontology, origin, origin_ref, created_by, created_at, updated_at, acts_for
+                    "SELECT id, agent_id, agent_version_id, environment_id, title, status, fde_mode, mcp_server_id, target_ontology, origin, origin_ref, created_by, created_at, updated_at, acts_for, acts_for_session_id
                      FROM sessions
                      WHERE tenant_id = $1 AND id = $2",
                 )

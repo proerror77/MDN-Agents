@@ -1246,7 +1246,7 @@ async fn start_workflow_run(
         title,
         message: None,
     };
-    let started_by = if starter {
+    let acts_for = if starter {
         None
     } else {
         crate::session_person::named_subject(&headers)
@@ -1256,7 +1256,7 @@ async fn start_workflow_run(
             session_input,
             definition.id,
             workflow_definition_agent_version_id(&definition, definition.default_agent_id)?,
-            started_by.clone(),
+            acts_for,
         )
         .await?;
     if let Err(error) = ensure_primary_session_thread(&state, session.id).await {
@@ -1273,7 +1273,6 @@ async fn start_workflow_run(
     let run = match state
         .insert_workflow_run(
             WorkflowRun {
-                started_by,
                 id: Uuid::new_v4(),
                 workflow_definition_id: definition.id,
                 pack_installation_id: definition.pack_installation_id,
@@ -1742,7 +1741,7 @@ async fn update_workflow_step_run(
 ) -> Result<Json<WorkflowStepRun>, AppError> {
     let current = state.get_workflow_step_run(id).await?;
     let run = state.get_workflow_run(current.workflow_run_id).await?;
-    authorize_workflow_step_session(&state, &headers, &current, &run).await?;
+    let session_id = authorize_workflow_step_session(&state, &headers, &current, &run).await?;
 
     if workflow_step_run_is_handoff_approval_blocked(&current) {
         return Err(AppError::forbidden(
@@ -1848,6 +1847,13 @@ async fn update_workflow_step_run(
         if let Some(evidence) = next.output_payload.get("worker_execution") {
             fields.insert("worker_execution".into(), evidence.clone());
         }
+        Box::pin(crate::session_person::before_instruction(
+            &state,
+            session_id,
+            &headers,
+            "/api/workflow-step-runs/{id}",
+        ))
+        .await?;
         next.output_payload = output_payload;
     }
     if let Some(artifact_ids) = input.artifact_ids {

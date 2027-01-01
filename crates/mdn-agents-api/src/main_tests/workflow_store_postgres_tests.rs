@@ -24,7 +24,6 @@ pub(super) fn postgres_workflow_run(
     now: DateTime<Utc>,
 ) -> WorkflowRun {
     WorkflowRun {
-        started_by: None,
         id: Uuid::new_v4(),
         workflow_definition_id,
         pack_installation_id: None,

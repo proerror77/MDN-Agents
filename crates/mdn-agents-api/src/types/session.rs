@@ -20,9 +20,12 @@ pub(crate) struct Session {
     /// The person who created the session directly. Workflow, Evolve and older sessions have none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) created_by: Option<String>,
-    /// The person this session currently acts for, independently of visibility.
+    /// Only the root stores the person. Visibility still follows created_by.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) acts_for: Option<String>,
+    /// Step and handoff sessions point directly to their root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) acts_for_session_id: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -72,6 +75,7 @@ pub(crate) struct SessionOrigin {
     reference: Option<String>,
     pub(crate) created_by: Option<String>,
     pub(crate) acts_for: Option<String>,
+    pub(crate) acts_for_session_id: Option<Uuid>,
 }
 
 impl SessionOrigin {
@@ -97,6 +101,13 @@ impl SessionOrigin {
             acts_for,
             reference: Some(definition_id.to_string()),
             ..Self::default()
+        }
+    }
+
+    pub(crate) fn workflow_step(definition_id: Uuid, root: Option<Uuid>) -> Self {
+        Self {
+            acts_for_session_id: root,
+            ..Self::workflow(definition_id, None)
         }
     }
 

@@ -2453,6 +2453,7 @@ async fn dispatch_specialist_node(
     let specialist_session_id = Uuid::new_v4();
     let specialist_session = Session {
         acts_for: None,
+        acts_for_session_id: None,
         id: specialist_session_id,
         agent_id: resolved.agent.id,
         agent_version_id: Some(resolved.agent_version_id),

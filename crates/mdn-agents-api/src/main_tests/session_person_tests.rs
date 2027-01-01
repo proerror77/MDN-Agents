@@ -23,14 +23,9 @@ async fn workflow(app: &Router, agent: &Value) -> Value {
 }
 
 async fn session_person(state: &AppState, session_id: Uuid) -> Value {
-    let row = serde_json::to_value(state.get_session(session_id).await.unwrap()).unwrap();
-    let root = &row["acts_for_session_id"];
-    if root.is_null() {
-        row["acts_for"].clone()
-    } else {
-        serde_json::to_value(state.get_session(id(root)).await.unwrap()).unwrap()["acts_for"]
-            .clone()
-    }
+    let session = state.get_session(session_id).await.unwrap();
+    let root = session.acts_for_session_id.unwrap_or(session.id);
+    json!(state.get_session(root).await.unwrap().acts_for)
 }
 
 async fn check_instructions(state: &AppState) {

@@ -1,7 +1,7 @@
-//! A session only loses its person. Authority never follows a later request.
+//! Each unit of work has one root. Only the root can carry a person.
 use crate::store_events::{POSTGRES_SESSION_EVENT_CHANNEL, session_event_notify_payload};
 use crate::store_workflow_pack_lifecycle::insert_audit_log_tx;
-use crate::{AppError, AppState, SessionEvent, StoreBackend, new_audit_log};
+use crate::{AppError, AppState, Role, Session, SessionEvent, StoreBackend, new_audit_log};
 use axum::http::HeaderMap;
 use chrono::Utc;
 use serde_json::json;
@@ -16,20 +16,86 @@ pub(crate) fn named_subject(headers: &HeaderMap) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Call after authorizing the request, before publishing an instruction. A concurrent
-/// writer may already have detached the session. Only the first one records the change.
+/// Keep the link even after a person is cleared so later steps see the reason.
+/// Background and legacy sessions never had a person and need no link.
+pub(crate) async fn child_root(
+    state: &AppState,
+    source: &Session,
+) -> Result<Option<Uuid>, AppError> {
+    if let Some(root) = source.acts_for_session_id {
+        return Ok(Some(root));
+    }
+    Ok((source.acts_for.is_some() || was_cleared(state, source.id).await?).then_some(source.id))
+}
+
+/// A child always points directly to a root in the current tenant. A missing
+/// root cannot confer authority. Other store errors must stop the call.
+pub(crate) async fn resolve(
+    state: &AppState,
+    id: Uuid,
+) -> Result<(Uuid, Option<String>), AppError> {
+    let session = state.get_session(id).await?;
+    let Some(root) = session.acts_for_session_id else {
+        return Ok((id, session.acts_for));
+    };
+    match state.get_session(root).await {
+        Ok(root_session) => Ok((root, root_session.acts_for)),
+        Err(err) if err.status == axum::http::StatusCode::NOT_FOUND => Ok((root, None)),
+        Err(err) => Err(err),
+    }
+}
+
+/// Check after authorizing the request and before storing the instruction.
 pub(crate) async fn before_instruction(
     state: &AppState,
     id: Uuid,
     headers: &HeaderMap,
     route: &str,
 ) -> Result<(), AppError> {
-    let actor = named_subject(headers);
-    let person = state.get_session(id).await?.acts_for;
-    if person.is_none() || person == actor {
+    let (root, person) = resolve(state, id).await?;
+    if person.is_none() || person == named_subject(headers) {
         return Ok(());
     }
-    let details = json!({"subject": actor, "route":route});
+    let principal = crate::principal_from_request(state, headers).await?;
+    if principal.roles.as_slice() == [Role::Worker] {
+        return Ok(());
+    }
+    clear(state, root, id, headers, route).await
+}
+
+/// Reuse connects two existing units. Check the caller in both before
+/// comparing the people that remain, including when only one has a person.
+pub(crate) async fn before_reuse(
+    state: &AppState,
+    source: Uuid,
+    specialist: Uuid,
+    headers: &HeaderMap,
+) -> Result<(), AppError> {
+    let route = "/api/agent-handoffs/{id}/assignment";
+    before_instruction(state, source, headers, route).await?;
+    before_instruction(state, specialist, headers, route).await?;
+    let (source_root, left) = resolve(state, source).await?;
+    let (specialist_root, right) = resolve(state, specialist).await?;
+    if left != right {
+        if left.is_some() {
+            clear(state, source_root, source, headers, route).await?;
+        }
+        if right.is_some() {
+            clear(state, specialist_root, specialist, headers, route).await?;
+        }
+    }
+    Ok(())
+}
+
+// Only the first writer clears the root and records the change.
+async fn clear(
+    state: &AppState,
+    id: Uuid,
+    instructed_session_id: Uuid,
+    headers: &HeaderMap,
+    route: &str,
+) -> Result<(), AppError> {
+    let details = json!({"subject": named_subject(headers), "route":route, "instructed_session_id":instructed_session_id});
     let audit = new_audit_log(
         Some(id),
         "user",

@@ -6,6 +6,7 @@ async fn execution_cancel_converges_assignment_lease_and_repeated_call() {
     let now = Utc::now();
     let session = Session {
         acts_for: None,
+        acts_for_session_id: None,
         id: Uuid::new_v4(),
         agent_id: Uuid::new_v4(),
         agent_version_id: None,

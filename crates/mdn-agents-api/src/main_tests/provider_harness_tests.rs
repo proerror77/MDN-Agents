@@ -174,7 +174,6 @@ pub(super) async fn persisted_harness_task_grant(state: &AppState, session: &Ses
         .expect("create provider harness workflow definition");
     let run = state
         .create_workflow_run(WorkflowRun {
-            started_by: None,
             id: Uuid::new_v4(),
             workflow_definition_id: definition.id,
             pack_installation_id: None,

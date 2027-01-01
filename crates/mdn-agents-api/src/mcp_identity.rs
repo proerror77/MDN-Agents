@@ -123,11 +123,11 @@ impl<'a> McpIdentity<'a> {
         let Some(policy) = &cfg.on_behalf_of else {
             return Ok(Self::Service(token));
         };
-        let person = state.get_session(session_id).await?.acts_for;
+        let (root, person) = crate::session_person::resolve(state, session_id).await?;
         let resolved = match person.as_deref() {
             None if policy.without_person == WithoutPerson::Service => Ok(Self::Service(token)),
             None => {
-                let reason = if crate::session_person::was_cleared(state, session_id).await? {
+                let reason = if crate::session_person::was_cleared(state, root).await? {
                     "This session lost its person through another instruction. Start a new session."
                 } else {
                     "This session never had a person. Start a new session."
