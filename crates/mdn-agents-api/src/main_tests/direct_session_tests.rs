@@ -1,4 +1,4 @@
-use super::session_creator_tests::{ALICE, create_agent, created};
+use super::session_creator_tests::{ALICE, BOB, create_agent, created, send};
 use super::*;
 
 async fn check_direct_session_start(state: AppState) {
@@ -20,6 +20,47 @@ async fn check_direct_session_start(state: AppState) {
     assert_eq!(run.root_task_grant_id, Some(grant.id));
     assert_eq!(run.execution_strategy, "native_steps");
     assert!(json!(run)["workflow_definition_id"].is_null());
+    let defaults = state.policy_for_session(id).await.unwrap().defaults;
+    assert_eq!(grant.max_turns, Some(defaults.max_turns));
+    assert_eq!(grant.max_tool_calls, Some(defaults.max_tool_calls));
+    assert_eq!(
+        grant.max_runtime_seconds,
+        Some(defaults.max_runtime_seconds)
+    );
+    assert_eq!(
+        grant.max_cost_usd_micros,
+        Some(defaults.max_cost_usd_micros)
+    );
+    assert_eq!(
+        grant.external_effects,
+        default_task_grant_external_effects()
+    );
+    assert_ne!(grant.connector_scope["mode"], "commit_write");
+    assert_eq!(session["created_by"], "alice");
+    assert_eq!(session["acts_for"], "alice");
+    assert!(session["acts_for_session_id"].is_null());
+    let path = format!("/api/workflow-runs/{}", run.id);
+    let (status, body) = send(&app, "GET", &path, Value::Null, ALICE).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["root_task_grant_id"], json!(grant.id));
+    for (method, uri) in [
+        ("GET", path.clone()),
+        ("GET", format!("{path}/steps")),
+        ("GET", format!("{path}/task-grants")),
+        ("GET", format!("/api/task-grants/{}", grant.id)),
+        ("POST", format!("{path}/cancel")),
+    ] {
+        let (status, body) = send(&app, method, &uri, json!({}), BOB).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{uri} {body}");
+    }
+    let (status, rows) = send(&app, "GET", "/api/workflow-runs", Value::Null, ALICE).await;
+    assert_eq!(status, StatusCode::OK, "{rows}");
+    assert!(
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["id"] != json!(run.id))
+    );
     let events = state.list_events(id).await.unwrap();
     let issued = events
         .iter()
@@ -44,4 +85,196 @@ async fn direct_session_has_a_grant_before_its_first_message() {
 async fn postgres_direct_session_has_a_grant_before_its_first_message() {
     let state = workflow_store_postgres_tests::postgres_workflow_store_state().await;
     Box::pin(check_direct_session_start(state)).await;
+}
+
+async fn check_direct_end(state: AppState) {
+    let app = build_router(state.clone());
+    let agent = create_agent(&app, json!({})).await;
+    for (cause, session_status, run_status, grant_status) in [
+        ("complete", "terminated", "completed", "completed"),
+        ("interrupt", "terminated", "cancelled", "cancelled"),
+        ("failure", "failed", "failed", "cancelled"),
+        ("cancel", "terminated", "cancelled", "cancelled"),
+    ] {
+        let session = created(
+            &app,
+            "/api/sessions",
+            json!({"agent_id":agent["id"]}),
+            ALICE,
+        )
+        .await;
+        let id = serde_json::from_value(session["id"].clone()).unwrap();
+        let (run, grant) = active_task_grant_for_session(&state, id)
+            .await
+            .unwrap()
+            .expect("active root");
+        match cause {
+            "complete" => {
+                apply_provider_completion(&state, id, Some(grant.id), "completed", "Done")
+                    .await
+                    .unwrap();
+            }
+            "interrupt" => {
+                created(
+                    &app,
+                    &format!("/api/sessions/{id}/events"),
+                    json!({"events":[{"type":"user.interrupt","payload":{}}]}),
+                    ALICE,
+                )
+                .await;
+            }
+            "cancel" => {
+                created(
+                    &app,
+                    &format!("/api/workflow-runs/{}/cancel", run.id),
+                    json!({}),
+                    ALICE,
+                )
+                .await;
+            }
+            _ => {
+                set_managed_session_status(&state, id, SessionStatus::Failed, "failure")
+                    .await
+                    .unwrap();
+            }
+        }
+        let ended = state.get_session(id).await.unwrap();
+        assert_eq!(ended.status.as_str(), session_status, "{cause}");
+        let saved_run = state.get_workflow_run(run.id).await.unwrap();
+        let saved_grant = state.get_task_grant(grant.id).await.unwrap();
+        assert_eq!(saved_run.status, run_status, "{cause}");
+        assert!(saved_run.completed_at.is_some());
+        assert_eq!(saved_grant.status, grant_status, "{cause}");
+        set_managed_session_status(&state, id, SessionStatus::Terminated, "retry")
+            .await
+            .unwrap();
+        assert_eq!(
+            json!(state.get_workflow_run(run.id).await.unwrap()),
+            json!(saved_run)
+        );
+        assert_eq!(
+            json!(state.get_task_grant(grant.id).await.unwrap()),
+            json!(saved_grant)
+        );
+    }
+}
+
+#[tokio::test]
+async fn direct_session_end_closes_run_and_grants_once() {
+    Box::pin(check_direct_end(test_state_with_worker(Arc::new(
+        InlineExecutionWorker,
+    ))))
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_direct_session_end_closes_run_and_grants_once() {
+    let state = workflow_store_postgres_tests::postgres_workflow_store_state().await;
+    Box::pin(check_direct_end(state)).await;
+}
+
+async fn check_direct_turns(mut state: AppState) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let _guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let mut policy = PolicyConfig::default();
+    policy.defaults.max_turns = 2;
+    state.policy = runtime_policy(policy);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (addr, server) = wave1_budgets_and_brakes_tests::spawn_mock_openai_server(
+        Arc::default(),
+        calls.clone(),
+        json!({
+            "choices":[{"message":{"content":"Turn finished","tool_calls":[]}}],
+            "usage":{"prompt_tokens":50,"completion_tokens":20,"total_tokens":70}
+        }),
+    )
+    .await;
+    let _base = EnvVarGuard::set("MDN_AGENTS_PROVIDER_BASE_URL", &format!("http://{addr}"));
+    let _key = EnvVarGuard::set("MDN_AGENTS_PROVIDER_API_KEY", "test-env-key");
+    let app = build_router(state.clone());
+    let agent = create_agent(&app, json!({})).await;
+    let session = created(
+        &app,
+        "/api/sessions",
+        json!({"agent_id":agent["id"],"message":"First"}),
+        ALICE,
+    )
+    .await;
+    let id = serde_json::from_value(session["id"].clone()).unwrap();
+    let (run, grant) = active_task_grant_for_session(&state, id)
+        .await
+        .unwrap()
+        .expect("active root");
+    for turn in 1..=2 {
+        if turn == 2 {
+            created(
+                &app,
+                &format!("/api/sessions/{id}/messages"),
+                json!({"message":"Second"}),
+                ALICE,
+            )
+            .await;
+        }
+        run_next_session_loop_job(app.clone(), id, "direct-worker").await;
+        let (active_run, active) = active_task_grant_for_session(&state, id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((active_run.id, active.id), (run.id, grant.id));
+        assert_eq!(active.turns_used, turn);
+        assert_eq!(
+            state.get_session(id).await.unwrap().status,
+            SessionStatus::Idle
+        );
+        let events = state.list_events(id).await.unwrap();
+        let request = events
+            .iter()
+            .rev()
+            .find(|e| e.event_type == "llm.request")
+            .unwrap();
+        assert_eq!(request.payload["context"]["task_grant_id"], json!(grant.id));
+        assert!(
+            events
+                .iter()
+                .any(|e| e.event_type == "agent.final" && e.seq > request.seq)
+        );
+    }
+    created(
+        &app,
+        &format!("/api/sessions/{id}/messages"),
+        json!({"message":"Third"}),
+        ALICE,
+    )
+    .await;
+    let (status, body) = run_next_session_loop_job_value(app, id, "direct-worker").await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"], "task grant turn budget exhausted");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        state.get_session(id).await.unwrap().status,
+        SessionStatus::Failed
+    );
+    assert_eq!(
+        state.get_workflow_run(run.id).await.unwrap().status,
+        "failed"
+    );
+    assert_eq!(state.get_task_grant(grant.id).await.unwrap().turns_used, 2);
+    server.abort();
+}
+
+#[tokio::test]
+async fn direct_final_messages_keep_one_grant_and_turn_budget() {
+    Box::pin(check_direct_turns(test_state_with_worker(Arc::new(
+        InlineExecutionWorker,
+    ))))
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_direct_final_messages_keep_one_grant_and_turn_budget() {
+    let state = workflow_store_postgres_tests::postgres_workflow_store_state().await;
+    Box::pin(check_direct_turns(state)).await;
 }

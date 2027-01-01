@@ -529,3 +529,50 @@ async fn running_due_steps_only_activates_sessions_the_caller_can_run() {
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
 }
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_session_run_lookup_is_bounded_and_prefers_the_primary_session() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mut state = postgres_workflow_store_state().await;
+    let primary = queued_workflow_store_run(&state).await;
+    let other = queued_workflow_store_run(&state).await;
+    let mut step = postgres_workflow_step(other.id, "reuse", Utc::now());
+    step.session_id = Some(primary.primary_session_id);
+    state.create_workflow_step_run(step).await.unwrap();
+
+    // Each statement in the lookup goes through the pool. Count checkouts on
+    // a single warm connection so concurrent tests cannot affect the count.
+    let queries = Arc::new(AtomicUsize::new(0));
+    let observed = queries.clone();
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .before_acquire(move |_, _| {
+            observed.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(true) })
+        })
+        .connect(&std::env::var("MDN_AGENTS_TEST_POSTGRES_URL").unwrap())
+        .await
+        .unwrap();
+    drop(pool.acquire().await.unwrap());
+    state.store = StoreBackend::Postgres(pool);
+    queries.store(0, Ordering::SeqCst);
+    assert!(
+        workflow_run_for_session(&state, Uuid::new_v4())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        queries.swap(0, Ordering::SeqCst),
+        2,
+        "a miss never enumerates runs"
+    );
+    let owner = workflow_run_for_session(&state, primary.primary_session_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(owner.id, primary.id);
+    assert_eq!(queries.load(Ordering::SeqCst), 1);
+}

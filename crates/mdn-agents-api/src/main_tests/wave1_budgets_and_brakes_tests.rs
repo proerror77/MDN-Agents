@@ -415,7 +415,7 @@ steps:
     );
 }
 
-async fn spawn_mock_openai_server(
+pub(super) async fn spawn_mock_openai_server(
     captured_bodies: Arc<tokio::sync::Mutex<Vec<Value>>>,
     call_counter: Arc<AtomicUsize>,
     response_body: Value,
