@@ -113,7 +113,7 @@ pub(crate) struct UpdateWorkflowDefinition {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct WorkflowRun {
     pub(crate) id: Uuid,
-    pub(crate) workflow_definition_id: Uuid,
+    pub(crate) workflow_definition_id: Option<Uuid>,
     pub(crate) pack_installation_id: Option<Uuid>,
     pub(crate) source_event_id: Option<Uuid>,
     pub(crate) source_work_item_id: Option<Uuid>,

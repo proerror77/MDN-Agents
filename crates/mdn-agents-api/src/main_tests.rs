@@ -68,6 +68,10 @@ mod codex_app_server_tests;
 mod core_gaps_tests;
 #[path = "main_tests/critical_risk_tests.rs"]
 mod critical_risk_tests;
+#[path = "main_tests/direct_session_lifecycle_tests.rs"]
+mod direct_session_lifecycle_tests;
+#[path = "main_tests/direct_session_tests.rs"]
+mod direct_session_tests;
 #[path = "main_tests/environment_tests.rs"]
 mod environment_tests;
 #[path = "main_tests/eval_aip_platform_tests.rs"]
@@ -96,6 +100,8 @@ mod model_clearance_tests;
 mod oag_enforcement_tests;
 #[path = "main_tests/policy_runtime_tests.rs"]
 mod policy_runtime_tests;
+#[path = "main_tests/released_direct_session_tests.rs"]
+mod released_direct_session_tests;
 #[path = "main_tests/session_creator_tests.rs"]
 mod session_creator_tests;
 #[path = "main_tests/session_end_tests.rs"]
@@ -4551,37 +4557,6 @@ async fn active_production_environment_requires_release_channel_binding() {
 }
 
 #[tokio::test]
-async fn production_direct_session_requires_governed_workflow() {
-    let _env = env_lock().lock().expect("env lock");
-    let _provider_runtime = EnvVarGuard::set("MDN_AGENTS_PROVIDER_RUNTIME_ENV", "production");
-    let _release_enforcement = EnvVarGuard::set("MDN_AGENTS_AGENT_RELEASE_ENFORCEMENT", "required");
-    let _release_environment =
-        EnvVarGuard::set("MDN_AGENTS_AGENT_RELEASE_ENVIRONMENT", "production");
-    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
-    state.seed_demo_agent().await.expect("seed demo agent");
-    let app = build_router(state);
-
-    let (status, error) = request_value(
-        app,
-        json_request_with_headers(
-            "POST",
-            "/api/sessions",
-            json!({
-                "agent_id": "11111111-1111-4111-8111-111111111111",
-                "title": "ungoverned production session"
-            }),
-            &[("x-mdn-agents-roles", "admin")],
-        ),
-    )
-    .await;
-
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    assert!(error["error"].as_str().is_some_and(|message| {
-        message.contains("WorkflowRun") && message.contains("TaskGrant")
-    }));
-}
-
-#[tokio::test]
 async fn production_rejects_direct_agent_release_promotion() {
     let _env = env_lock().lock().expect("env lock");
     let _provider_runtime = EnvVarGuard::set("MDN_AGENTS_PROVIDER_RUNTIME_ENV", "production");
@@ -6705,7 +6680,9 @@ async fn handoff_reuse_preserves_existing_api_session_origin() {
 async fn assert_manager_handoff_assignment_origin(reuse: bool) {
     use crate::types::session::SessionOriginKind;
 
-    let app = test_app().await;
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    state.seed_demo_agent().await.unwrap();
+    let app = build_router(state.clone());
     let runtime_profile: AgentRuntimeProfile = request_json(
         app.clone(),
         json_request_with_headers(
@@ -6776,19 +6753,16 @@ async fn assert_manager_handoff_assignment_origin(reuse: bool) {
         ),
     )
     .await;
-    let manager_session: Session = request_json(
-        app.clone(),
-        json_request(
-            "POST",
-            "/api/sessions",
-            json!({
-                "agent_id": manager.id,
-                "title": "manager assignment execution",
-                "message": "Assign execution path work."
-            }),
-        ),
-    )
-    .await;
+    // The environment mismatch and reuse cases both need a pre-run source.
+    let manager_session = state
+        .create_session(CreateSession {
+            agent_id: manager.id,
+            environment_id: None,
+            title: "manager assignment execution".into(),
+            message: Some("Assign execution path work.".into()),
+        })
+        .await
+        .unwrap();
     let plan: ManagerAgentPlan = request_json(
             app.clone(),
             json_request(
@@ -6868,19 +6842,16 @@ async fn assert_manager_handoff_assignment_origin(reuse: bool) {
             .expect("valid request"),
     )
     .await;
-    let mismatched_session: Session = request_json(
-        app.clone(),
-        json_request(
-            "POST",
-            "/api/sessions",
-            json!({
-                "agent_id": specialist.id,
-                "environment_id": environments.first().expect("seeded environment").id,
-                "title": "wrong environment specialist session"
-            }),
-        ),
-    )
-    .await;
+    // Exercise the environment check on a pre-existing session without a run.
+    let mismatched_session = state
+        .create_session(CreateSession {
+            agent_id: specialist.id,
+            environment_id: Some(environments.first().expect("seeded environment").id),
+            title: "wrong environment specialist session".into(),
+            message: None,
+        })
+        .await
+        .unwrap();
     let (mismatch_status, mismatch_error) = request_value(
         app.clone(),
         json_request(
@@ -6945,15 +6916,21 @@ async fn assert_manager_handoff_assignment_origin(reuse: bool) {
         "origin_ref": Uuid::new_v4()
     });
     let reused = if reuse {
-        let existing: Session = request_json(
-            app.clone(),
-            json_request(
-                "POST",
-                "/api/sessions",
-                json!({"agent_id": specialist.id, "title": "Existing specialist", "mode": "ontology_assistant"}),
-            ),
-        )
-        .await;
+        let existing = state
+            .create_session_with_scope(
+                CreateSession {
+                    agent_id: specialist.id,
+                    environment_id: None,
+                    title: "Existing specialist".into(),
+                    message: None,
+                },
+                Some("ontology_assistant".into()),
+                None,
+                None,
+                crate::types::session::SessionOrigin::api(),
+            )
+            .await
+            .unwrap();
         assignment_input["specialist_session_id"] = json!(existing.id);
         Some(existing)
     } else {
@@ -11365,7 +11342,7 @@ async fn workflow_pack_install_stage_and_release_are_gate_checked_and_audited() 
         .await
         .expect("workflow run persists");
     let persisted_definition = state
-        .get_workflow_definition(persisted_run.workflow_definition_id)
+        .get_workflow_definition(persisted_run.workflow_definition_id.unwrap())
         .await
         .expect("workflow definition persists");
     assert!(
@@ -13337,7 +13314,7 @@ async fn workflow_step_key_reservation_is_atomic() {
     state
         .create_workflow_run(WorkflowRun {
             id: workflow_run_id,
-            workflow_definition_id: Uuid::new_v4(),
+            workflow_definition_id: Some(Uuid::new_v4()),
             pack_installation_id: None,
             source_event_id: None,
             source_work_item_id: None,
@@ -16914,7 +16891,7 @@ async fn workflow_run_initialization_failure_is_fail_closed() {
     .await;
     let failed_run = runs
         .iter()
-        .find(|run| run.workflow_definition_id == definition.id)
+        .find(|run| run.workflow_definition_id == Some(definition.id))
         .expect("failed initialization must retain a diagnostic workflow run");
     assert_eq!(failed_run.status, "failed");
     assert_eq!(failed_run.root_task_grant_id, None);
@@ -19021,7 +18998,7 @@ async fn workflow_memory_writeback_requires_task_grant_writeback_permission() {
     let run = state
         .create_workflow_run(WorkflowRun {
             id: Uuid::new_v4(),
-            workflow_definition_id: definition.id,
+            workflow_definition_id: Some(definition.id),
             pack_installation_id: None,
             source_event_id: None,
             source_work_item_id: None,
@@ -24990,7 +24967,7 @@ async fn worker_task_board_and_execution_authorization_follow_step_session_scope
     let run = state
         .create_workflow_run(WorkflowRun {
             id: Uuid::new_v4(),
-            workflow_definition_id: definition.id,
+            workflow_definition_id: Some(definition.id),
             pack_installation_id: None,
             source_event_id: None,
             source_work_item_id: Some(hidden_work_item.id),

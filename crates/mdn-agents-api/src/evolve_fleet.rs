@@ -2502,6 +2502,7 @@ async fn dispatch_specialist_node(
                 updated_at: now,
             },
             Some(&specialist_session),
+            false,
         )
         .await?;
 

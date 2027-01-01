@@ -144,7 +144,7 @@ impl Environment {
             && release_environment.is_none_or(|expected| {
                 self.worker_queue_binding["release_environment"]
                     .as_str()
-                    .is_some_and(|actual| actual.eq_ignore_ascii_case(expected))
+                    .is_some_and(|actual| actual.trim().eq_ignore_ascii_case(expected))
             })
     }
 }
@@ -3234,6 +3234,16 @@ where
         .map_err(|error| format!("json decode failed: {error}"))
 }
 
+fn post_error(path: &str, status: u16, body: &str) -> String {
+    if path == "/api/sessions"
+        && let Ok(value) = serde_json::from_str::<Value>(body)
+        && let Some(reason) = value["error"].as_str().filter(|reason| !reason.is_empty())
+    {
+        return format!("{status}: {reason}");
+    }
+    format!("{status}: {body}")
+}
+
 pub async fn api_post<T, B>(path: &str, body: &B) -> Result<T, String>
 where
     T: for<'de> Deserialize<'de>,
@@ -3255,7 +3265,7 @@ where
     if !response.ok() {
         let status = response.status();
         let body = response.text().await.unwrap_or_default();
-        return Err(format!("{status}: {body}"));
+        return Err(post_error(path, status, &body));
     }
     response
         .json::<T>()
@@ -4159,6 +4169,23 @@ pub fn create_workflow_task_body(
 #[cfg(test)]
 mod task_flow_tests {
     use super::*;
+
+    #[test]
+    fn session_launch_surfaces_the_server_reason_and_preserves_plain_errors() {
+        let error = r#"{"error":"agent has no promoted release for environment production"}"#;
+        assert_eq!(
+            post_error("/api/sessions", 403, error),
+            "403: agent has no promoted release for environment production"
+        );
+        assert_eq!(
+            post_error("/api/sessions", 503, "unavailable"),
+            "503: unavailable"
+        );
+        assert_eq!(
+            post_error("/api/agents", 403, error),
+            format!("403: {error}")
+        );
+    }
 
     #[test]
     fn task_board_reads_native_workflow_step_contract_with_null_work_item() {

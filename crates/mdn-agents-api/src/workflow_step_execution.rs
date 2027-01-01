@@ -877,6 +877,11 @@ pub(crate) async fn claim_workflow_step_run(
     input: ClaimWorkflowStepRun,
 ) -> Result<ClaimWorkflowStepRunResponse, AppError> {
     let session_id = authorize_workflow_step_session(state, headers, &current, &run).await?;
+    if run.workflow_definition_id.is_none() {
+        return Err(AppError::bad_request(
+            "direct handoffs run on the session queue",
+        ));
+    }
     if let Some(reason) = workflow_run_execution_denial(&run.status) {
         return Err(AppError::forbidden(reason));
     }
@@ -3050,9 +3055,10 @@ pub(crate) async fn workflow_step_keeps_session_open(
     if run.primary_session_id != session_id || run.root_task_grant_id != Some(grant_id) {
         return Ok(false);
     }
-    let definition = state
-        .get_workflow_definition(run.workflow_definition_id)
-        .await?;
+    let Some(definition_id) = run.workflow_definition_id else {
+        return Ok(false);
+    };
+    let definition = state.get_workflow_definition(definition_id).await?;
     Ok(workflow_graph_step_keys(&definition.step_graph)?.len() > 1)
 }
 
@@ -3147,6 +3153,16 @@ pub(crate) async fn resume_recorded_workflow_completion(
             session.status,
             SessionStatus::Terminated | SessionStatus::Failed
         ) {
+            // A direct root can commit complete_task and lose its worker before cleanup.
+            if workflow_run_for_session(state, session.id)
+                .await?
+                .is_some_and(|run| {
+                    run.workflow_definition_id.is_none() && run.primary_session_id == session.id
+                })
+            {
+                let reason = call.args["summary"].as_str().unwrap_or("task completed");
+                close_session_work(state, session.id, reason).await?;
+            }
             return Ok(Some(session));
         }
         if !workflow_step_keeps_session_open(state, job.session_id, call.task_grant_id).await? {
@@ -3493,6 +3509,11 @@ pub(crate) async fn activate_due_workflow_steps_for_run(
     checked_at: DateTime<Utc>,
     visible_session_ids: Option<&HashSet<Uuid>>,
 ) -> Result<WorkflowScheduledStepActivationRun, AppError> {
+    if run.workflow_definition_id.is_none() {
+        return Err(AppError::bad_request(
+            "direct sessions have no scheduled steps",
+        ));
+    }
     let mut scheduled_steps = state
         .list_workflow_step_runs(run.id)
         .await?

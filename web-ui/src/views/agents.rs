@@ -3,7 +3,7 @@ use crate::api::{Agent, Session, ToolCall, WorkerJob, api_get};
 use crate::components::{
     ApprovalRows, FlowMeter, JsonPreview, KeyMetrics, Panel, Rows, RuntimePipeline, VersionBlock,
 };
-use crate::state::{ConsoleData, UiLang};
+use crate::state::{ConsoleData, UiLang, View};
 use crate::{
     compact_json, is_active_status, label_or, orbit_point, position_style, session_title, short_id,
     status_tone,
@@ -77,30 +77,11 @@ pub(crate) struct AgentsProps {
 pub(crate) fn AgentsView(props: &AgentsProps) -> Html {
     let data = &props.data;
     let lang = props.lang;
-    let runnable_agents = data
-        .agents
-        .data
-        .iter()
-        .filter(|agent| agent.is_runnable())
-        .collect::<Vec<_>>();
-    let runnable_environments = data
-        .environments
-        .data
-        .iter()
-        .filter(|environment| environment.is_runnable_for_release(data.agent_release_environment()))
-        .collect::<Vec<_>>();
-    let selected_agent_id = runnable_agents
-        .iter()
-        .find(|agent| agent.id == props.selected_agent_id)
-        .or_else(|| runnable_agents.first())
-        .map(|agent| agent.id.clone())
-        .unwrap_or_default();
-    let selected_environment_id = runnable_environments
-        .iter()
-        .find(|environment| environment.id == props.selected_environment_id)
-        .map(|environment| environment.id.clone())
-        .unwrap_or_default();
-    let direct_session_launch_allowed = data.direct_session_launch_allowed();
+    let launch = data.direct_session_options(
+        View::Agents,
+        &props.selected_agent_id,
+        &props.selected_environment_id,
+    );
     let selected_session_id = use_state(|| {
         data.sessions
             .data
@@ -225,35 +206,25 @@ pub(crate) fn AgentsView(props: &AgentsProps) -> Html {
                 <ManagerObservationRail data={data.clone()} lang={lang} />
             </Panel>
             <Panel title={lang.text("Task Launcher", "任务启动器")}>
-                if direct_session_launch_allowed {
+                if launch.allowed {
                 <div class="taskbar">
                     <label>
                         <span>{ lang.text("Agent", "智能体") }</span>
                         <select
                             id="managed-agent-select"
                             name="managed-agent-select"
-                            value={selected_agent_id}
+                            value={launch.agent_id.to_owned()}
                             onchange={props.on_agent.clone()}
                         >
-                            { for runnable_agents.iter().map(|agent| html! {
-                                <option value={agent.id.clone()}>{ format!("{} / {}", agent.name, label_or(&agent.agent_role, "agent")) }</option>
+                            if launch.agent_id.is_empty() {
+                                <option value="" disabled=true selected=true>{ lang.text("Choose an agent", "请选择智能体") }</option>
+                            }
+                            { for launch.agents.iter().map(|agent| html! {
+                                <option value={agent.id.clone()} selected={agent.id == launch.agent_id}>{ format!("{} / {}", agent.name, label_or(&agent.agent_role, "agent")) }</option>
                             }) }
                         </select>
                     </label>
-                    <label>
-                        <span>{ lang.text("Environment", "环境") }</span>
-                        <select
-                            id="managed-agent-environment"
-                            name="managed-agent-environment"
-                            value={selected_environment_id}
-                            onchange={props.on_environment.clone()}
-                        >
-                            <option value="">{ lang.text("Default environment", "默认环境") }</option>
-                            { for runnable_environments.iter().map(|environment| html! {
-                                <option value={environment.id.clone()}>{ format!("{} / {}", environment.name, label_or(&environment.status, "status")) }</option>
-                            }) }
-                        </select>
-                    </label>
+                    { crate::components::session_environment_select(&launch, "managed-agent-environment", lang, props.on_environment.clone()) }
                     <input
                         id="managed-agent-task-title"
                         name="managed-agent-task-title"
@@ -268,14 +239,13 @@ pub(crate) fn AgentsView(props: &AgentsProps) -> Html {
                         placeholder={lang.text("Describe the task for the selected agent", "描述要交给所选智能体的任务")}
                         oninput={props.on_task_message.clone()}
                     />
-                    <button disabled={runnable_agents.is_empty()} onclick={props.on_start_task.clone()}>{ lang.text("Start task", "启动任务") }</button>
-                    <small>{ lang.text(
-                        "Starts a task with the selected agent and environment.",
-                        "使用所选智能体和环境启动任务。"
-                    ) }</small>
+                    <button disabled={!launch.can_start} onclick={props.on_start_task.clone()}>{ lang.text("Start task", "启动任务") }</button>
+                    if launch.agents.is_empty() {
+                        <small>{ lang.text("No runnable agent is available.", "暂无可运行的智能体。") }</small>
+                    }
                 </div>
                 } else {
-                    <p>{ lang.text("Choose a published capability to submit a task and follow its progress.", "选择已发布的能力，提交任务并查看进展。") }</p>
+                    <p>{ data.direct_session_unavailable_reason(lang) }</p>
                     <button onclick={props.on_start_task.clone()}>{ lang.text("Open tasks", "前往任务") }</button>
                 }
             </Panel>

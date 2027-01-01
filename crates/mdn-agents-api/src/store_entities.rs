@@ -98,10 +98,12 @@ fn apply_effective_agent_release_state(agent: &mut Agent, releases: &[crate::Age
         .iter()
         .filter(|release| release.agent_id == agent.id && release.status == "promoted")
         .collect::<Vec<_>>();
+    let enforced = agent_release_enforcement_required();
     let target_promoted = promoted.iter().any(|release| {
-        target_environment
-            .as_ref()
-            .is_none_or(|environment| release.environment.eq_ignore_ascii_case(environment))
+        (!enforced || crate::store_releases::agent_release_is_independent(release))
+            && target_environment
+                .as_ref()
+                .is_none_or(|environment| release.environment.eq_ignore_ascii_case(environment))
     });
     if target_promoted {
         agent.release_state = "active".to_string();
@@ -1385,6 +1387,61 @@ impl AppState {
         target_ontology: Option<String>,
         origin: SessionOrigin,
     ) -> Result<Session, AppError> {
+        let session = self
+            .prepare_scoped_session(&input, mode, mcp_server_id, target_ontology, origin)
+            .await?;
+        self.persist_session(&session).await?;
+        self.append_session_start_events(&session, input.message)
+            .await?;
+        Ok(session)
+    }
+
+    // Publish the session and its run together. Until the next write issues
+    // the grant, both the tool route and the session loop refuse work.
+    pub(crate) async fn insert_direct_session(
+        &self,
+        input: &CreateSession,
+        mode: Option<String>,
+        mcp_server_id: Option<Uuid>,
+        target_ontology: Option<String>,
+        created_by: Option<String>,
+    ) -> Result<(Session, crate::WorkflowRun), AppError> {
+        let session = self
+            .prepare_scoped_session(
+                input,
+                mode,
+                mcp_server_id,
+                target_ontology,
+                SessionOrigin::direct(created_by),
+            )
+            .await?;
+        let run = crate::direct_session_run(&session);
+        match &self.store {
+            StoreBackend::Memory(inner) => {
+                let mut store = inner.write().await;
+                store.sessions.insert(session.id, session.clone());
+                store.workflow_runs.insert(run.id, run.clone());
+            }
+            StoreBackend::Postgres(pool) => {
+                let mut tx = pool.begin().await?;
+                insert_session_row(&mut *tx, self.current_tenant_id(), &session).await?;
+                self.insert_workflow_run_row(&mut *tx, &run, None)
+                    .await?
+                    .ok_or_else(|| AppError::internal("unkeyed workflow insert returned no row"))?;
+                tx.commit().await?;
+            }
+        }
+        Ok((session, run))
+    }
+
+    async fn prepare_scoped_session(
+        &self,
+        input: &CreateSession,
+        mode: Option<String>,
+        mcp_server_id: Option<Uuid>,
+        target_ontology: Option<String>,
+        origin: SessionOrigin,
+    ) -> Result<Session, AppError> {
         let validated_mode = crate::validate_optional_fde_mode(mode.as_deref())?.map(|m| m.id);
         let validated_ontology = target_ontology
             .as_deref()
@@ -1437,7 +1494,7 @@ impl AppState {
             effective_ontology.as_deref(),
         )
         .await?;
-        self.persist_session(
+        self.build_session(
             input,
             agent_version,
             validated_mode,
@@ -1445,7 +1502,6 @@ impl AppState {
             effective_ontology,
             origin,
         )
-        .await
     }
 
     pub(crate) async fn create_workflow_session(
@@ -1485,8 +1541,11 @@ impl AppState {
             None,
         )
         .await?;
-        self.persist_session(input, agent_version, None, None, None, origin)
-            .await
+        let session = self.build_session(&input, agent_version, None, None, None, origin)?;
+        self.persist_session(&session).await?;
+        self.append_session_start_events(&session, input.message)
+            .await?;
+        Ok(session)
     }
 
     pub(crate) async fn update_session_mode(
@@ -1563,9 +1622,9 @@ impl AppState {
         Ok(agent_version)
     }
 
-    async fn persist_session(
+    fn build_session(
         &self,
-        input: CreateSession,
+        input: &CreateSession,
         agent_version: AgentVersion,
         mode: Option<String>,
         mcp_server_id: Option<Uuid>,
@@ -1583,24 +1642,27 @@ impl AppState {
             target_ontology,
         )?;
         let now = Utc::now();
-        let session = Session {
+        Ok(Session {
             acts_for,
             acts_for_session_id,
             id: Uuid::new_v4(),
             agent_id: input.agent_id,
             agent_version_id: Some(agent_version.id),
             environment_id: input.environment_id,
-            title: input.title,
+            title: input.title.clone(),
             status: SessionStatus::Idle,
             origin: origin_kind,
             origin_ref,
             created_by,
-            mode: mode.clone(),
+            mode,
             mcp_server_id,
             target_ontology,
             created_at: now,
             updated_at: now,
-        };
+        })
+    }
+
+    async fn persist_session(&self, session: &Session) -> Result<(), AppError> {
         match &self.store {
             StoreBackend::Memory(inner) => {
                 inner
@@ -1610,9 +1672,17 @@ impl AppState {
                     .insert(session.id, session.clone());
             }
             StoreBackend::Postgres(pool) => {
-                insert_session_row(pool, self.current_tenant_id(), &session).await?;
+                insert_session_row(pool, self.current_tenant_id(), session).await?;
             }
         }
+        Ok(())
+    }
+
+    pub(crate) async fn append_session_start_events(
+        &self,
+        session: &Session,
+        message: Option<String>,
+    ) -> Result<Option<crate::SessionEvent>, AppError> {
         if let Some(environment_id) = session.environment_id {
             self.append_event(
                 "system",
@@ -1623,16 +1693,42 @@ impl AppState {
             )
             .await?;
         }
-        if let Some(message) = input.message {
-            let payload = if let Some(ref active_mode) = session.mode {
-                json!({ "message": message, "mode": active_mode })
-            } else {
-                json!({ "message": message })
-            };
-            self.append_event("user", None, session.id, "user.message", payload)
-                .await?;
+        let Some(message) = message else {
+            return Ok(None);
+        };
+        crate::append_user_message_event_with_mode(
+            self,
+            session.id,
+            message,
+            session.mode.as_deref(),
+        )
+        .await
+        .map(Some)
+    }
+
+    pub(crate) async fn default_direct_session_environment_id(&self) -> Result<Uuid, AppError> {
+        let target = production_agent_release_environment()?;
+        let mut matching = self
+            .list_environments()
+            .await?
+            .into_iter()
+            .filter(|environment| {
+                environment.status == "enabled"
+                    && environment.release_state == "active"
+                    && environment_release_environment(environment)
+                        .is_ok_and(|actual| actual == target)
+            });
+        let environment = matching.next().ok_or_else(|| {
+            AppError::forbidden(format!(
+                "no enabled and active environment matches release environment {target}"
+            ))
+        })?;
+        if matching.next().is_some() {
+            return Err(AppError::forbidden(format!(
+                "multiple environments match release environment {target}, specify environment_id"
+            )));
         }
-        Ok(session)
+        Ok(environment.id)
     }
 
     async fn governed_runtime_environment(

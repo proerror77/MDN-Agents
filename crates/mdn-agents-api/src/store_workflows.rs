@@ -253,6 +253,24 @@ pub(crate) fn task_grant_tool_call_reservation_denial_with_defaults(
     )
 }
 
+// Match tool start and interruption: take the session before the run. Waiting
+// for the session foreign key at INSERT time would invert this order.
+pub(crate) async fn lock_grant_session(
+    conn: &mut sqlx::PgConnection,
+    tenant_id: Uuid,
+    session_id: Uuid,
+) -> Result<crate::SessionStatus, AppError> {
+    let status: String = sqlx::query_scalar(
+        "SELECT status FROM sessions WHERE tenant_id = $1 AND id = $2 FOR UPDATE",
+    )
+    .bind(tenant_id)
+    .bind(session_id)
+    .fetch_optional(conn)
+    .await?
+    .ok_or_else(|| AppError::not_found("session not found"))?;
+    crate::SessionStatus::try_from(status.as_str())
+}
+
 pub(crate) fn ensure_memory_parent_lineage_allows_subgrant(
     store: &mut crate::store_backend::MemoryStore,
     parent_grant_id: Uuid,
@@ -809,8 +827,10 @@ impl AppState {
             StoreBackend::Memory(inner) => {
                 let mut store = inner.write().await;
                 if let Some(key) = key {
-                    let std::collections::hash_map::Entry::Vacant(entry) =
-                        store.workflow_start_keys.entry(key.index(self.current_tenant_id())) else {
+                    let std::collections::hash_map::Entry::Vacant(entry) = store
+                        .workflow_start_keys
+                        .entry(key.index(self.current_tenant_id()))
+                    else {
                         return Ok(None);
                     };
                     entry.insert((run.id, key.digest.clone()));
@@ -818,55 +838,117 @@ impl AppState {
                 store.workflow_runs.insert(run.id, run.clone());
                 Ok(Some(run))
             }
+            StoreBackend::Postgres(pool) => self.insert_workflow_run_row(pool, &run, key).await,
+        }
+    }
+
+    pub(super) async fn insert_workflow_run_row<'e>(
+        &self,
+        executor: impl sqlx::PgExecutor<'e>,
+        run: &WorkflowRun,
+        key: Option<&WorkflowStartKey>,
+    ) -> Result<Option<WorkflowRun>, AppError> {
+        sqlx::query(&format!(
+            "INSERT INTO workflow_runs
+                (id, tenant_id, workflow_definition_id, pack_installation_id, source_event_id, source_work_item_id, source_schedule_id, status, primary_session_id, root_task_grant_id, input_payload, input_digest, execution_strategy, runtime_adapter, runtime_mode, delegation_status, external_run_ref, runtime_event_cursor, runtime_envelope, started_at, completed_at, audit_trace_id, created_at, updated_at,
+                 idempotency_subject, idempotency_key, idempotency_digest)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27)
+             ON CONFLICT (tenant_id, idempotency_subject, idempotency_key)
+                 WHERE idempotency_key IS NOT NULL DO NOTHING
+             RETURNING {WORKFLOW_RUN_COLUMNS}"
+        ))
+        .bind(run.id)
+        .bind(self.current_tenant_id())
+        .bind(run.workflow_definition_id)
+        .bind(run.pack_installation_id)
+        .bind(run.source_event_id)
+        .bind(run.source_work_item_id)
+        .bind(run.source_schedule_id)
+        .bind(&run.status)
+        .bind(run.primary_session_id)
+        .bind(run.root_task_grant_id)
+        .bind(&run.input_payload)
+        .bind(&run.input_digest)
+        .bind(&run.execution_strategy)
+        .bind(&run.runtime_adapter)
+        .bind(&run.runtime_mode)
+        .bind(&run.delegation_status)
+        .bind(&run.external_run_ref)
+        .bind(&run.runtime_event_cursor)
+        .bind(&run.runtime_envelope)
+        .bind(run.started_at)
+        .bind(run.completed_at)
+        .bind(run.audit_trace_id)
+        .bind(run.created_at)
+        .bind(run.updated_at)
+        .bind(key.map(|k| &k.subject))
+        .bind(key.map(|k| &k.key))
+        .bind(key.map(|k| &k.digest))
+        .fetch_optional(executor)
+        .await?
+        .map(workflow_run_from_row)
+        .transpose()
+    }
+
+    pub(crate) async fn workflow_run_for_session(
+        &self,
+        session_id: uuid::Uuid,
+    ) -> Result<Option<WorkflowRun>, AppError> {
+        match &self.store {
+            StoreBackend::Memory(inner) => {
+                let store = inner.read().await;
+                Ok(store
+                    .workflow_runs
+                    .values()
+                    .filter(|run| run.primary_session_id == session_id)
+                    .max_by_key(|run| run.created_at)
+                    .or_else(|| {
+                        store
+                            .workflow_step_runs
+                            .values()
+                            .filter(|step| step.session_id == Some(session_id))
+                            .filter_map(|step| store.workflow_runs.get(&step.workflow_run_id))
+                            .max_by_key(|run| run.created_at)
+                    })
+                    .cloned())
+            }
             StoreBackend::Postgres(pool) => {
-                sqlx::query(&format!(
-                    "INSERT INTO workflow_runs
-                        (id, tenant_id, workflow_definition_id, pack_installation_id, source_event_id, source_work_item_id, source_schedule_id, status, primary_session_id, root_task_grant_id, input_payload, input_digest, execution_strategy, runtime_adapter, runtime_mode, delegation_status, external_run_ref, runtime_event_cursor, runtime_envelope, started_at, completed_at, audit_trace_id, created_at, updated_at,
-                         idempotency_subject, idempotency_key, idempotency_digest)
-                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27)
-                     ON CONFLICT (tenant_id, idempotency_subject, idempotency_key)
-                         WHERE idempotency_key IS NOT NULL DO NOTHING
-                     RETURNING {WORKFLOW_RUN_COLUMNS}"
-                ))
-                .bind(run.id)
-                .bind(self.current_tenant_id())
-                .bind(run.workflow_definition_id)
-                .bind(run.pack_installation_id)
-                .bind(run.source_event_id)
-                .bind(run.source_work_item_id)
-                .bind(run.source_schedule_id)
-                .bind(&run.status)
-                .bind(run.primary_session_id)
-                .bind(run.root_task_grant_id)
-                .bind(&run.input_payload)
-                .bind(&run.input_digest)
-                .bind(&run.execution_strategy)
-                .bind(&run.runtime_adapter)
-                .bind(&run.runtime_mode)
-                .bind(&run.delegation_status)
-                .bind(&run.external_run_ref)
-                .bind(&run.runtime_event_cursor)
-                .bind(&run.runtime_envelope)
-                .bind(run.started_at)
-                .bind(run.completed_at)
-                .bind(run.audit_trace_id)
-                .bind(run.created_at)
-                .bind(run.updated_at)
-                .bind(key.map(|k| &k.subject))
-                .bind(key.map(|k| &k.key))
-                .bind(key.map(|k| &k.digest))
-                .fetch_optional(pool)
-                .await?
-                .map(workflow_run_from_row)
-                .transpose()
+                // A primary session takes precedence even if an older assignment
+                // also used it as a specialist. Both lookups are indexed.
+                for predicate in [
+                    "primary_session_id = $2",
+                    "id IN (SELECT workflow_run_id FROM workflow_step_runs
+                            WHERE tenant_id = $1 AND session_id = $2)",
+                ] {
+                    let row = sqlx::query(&format!(
+                        "SELECT {WORKFLOW_RUN_COLUMNS} FROM workflow_runs
+                         WHERE tenant_id = $1 AND {predicate} ORDER BY created_at DESC LIMIT 1"
+                    ))
+                    .bind(self.current_tenant_id())
+                    .bind(session_id)
+                    .fetch_optional(pool)
+                    .await?;
+                    if let Some(row) = row {
+                        return workflow_run_from_row(row).map(Some);
+                    }
+                }
+                Ok(None)
             }
         }
     }
 
+    // Workflow lists and scheduler sweeps never enumerate direct conversations.
     pub(crate) async fn list_workflow_runs(&self) -> Result<Vec<WorkflowRun>, AppError> {
         match &self.store {
             StoreBackend::Memory(inner) => {
-                let mut runs: Vec<_> = inner.read().await.workflow_runs.values().cloned().collect();
+                let mut runs: Vec<_> = inner
+                    .read()
+                    .await
+                    .workflow_runs
+                    .values()
+                    .filter(|run| run.workflow_definition_id.is_some())
+                    .cloned()
+                    .collect();
                 runs.sort_by_key(|run| run.created_at);
                 runs.reverse();
                 Ok(runs)
@@ -875,7 +957,7 @@ impl AppState {
                 let rows = sqlx::query(
                     "SELECT id, workflow_definition_id, pack_installation_id, source_event_id, source_work_item_id, source_schedule_id, status, primary_session_id, root_task_grant_id, input_payload, input_digest, execution_strategy, runtime_adapter, runtime_mode, delegation_status, external_run_ref, runtime_event_cursor, runtime_envelope, started_at, completed_at, audit_trace_id, created_at, updated_at
                      FROM workflow_runs
-                     WHERE tenant_id = $1
+                     WHERE tenant_id = $1 AND workflow_definition_id IS NOT NULL
                      ORDER BY created_at DESC",
                 )
                 .bind(self.current_tenant_id())
@@ -2022,6 +2104,14 @@ impl AppState {
                     return Err(AppError::forbidden("workflow run is not executable"));
                 }
                 if let Some(handoff_id) = step.handoff_id {
+                    if let Some(id) = step.session_id
+                        && store
+                            .sessions
+                            .get(&id)
+                            .is_none_or(|s| s.status.is_terminal())
+                    {
+                        return Err(AppError::conflict("specialist session is terminal"));
+                    }
                     let handoff = store
                         .agent_handoff_events
                         .get(&handoff_id)
@@ -2067,6 +2157,13 @@ impl AppState {
             }
             StoreBackend::Postgres(pool) => {
                 let mut tx = pool.begin().await?;
+                if let (Some(_), Some(id)) = (step.handoff_id, step.session_id)
+                    && lock_grant_session(&mut tx, self.current_tenant_id(), id)
+                        .await?
+                        .is_terminal()
+                {
+                    return Err(AppError::conflict("specialist session is terminal"));
+                }
                 let run_status: String = sqlx::query_scalar(
                     "SELECT status
                      FROM workflow_runs
@@ -3102,6 +3199,9 @@ impl AppState {
             }
             StoreBackend::Postgres(pool) => {
                 let mut tx = pool.begin().await?;
+                if let Some(id) = grant.session_id.or(grant.grantee_session_id) {
+                    lock_grant_session(&mut tx, self.current_tenant_id(), id).await?;
+                }
                 let (run_status, root_task_grant_id): (String, Option<Uuid>) = sqlx::query_as(
                     "SELECT status, root_task_grant_id
                      FROM workflow_runs

@@ -3,13 +3,191 @@ use chrono::Utc;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::store_backend::StoreBackend;
+use crate::store_backend::{MemoryStore, StoreBackend};
 use crate::store_events::{POSTGRES_SESSION_EVENT_CHANNEL, session_event_notify_payload};
 use crate::store_rows::{session_from_row, session_thread_from_row};
 use crate::{
     AppError, AppState, AuditLog, Session, SessionEvent, SessionStatus, SessionThread, ToolCall,
     managed_session_status_event, new_audit_log, session_thread_event_payload,
 };
+
+// The session row is locked by both status writers. Only complete_task
+// distinguishes successful termination from interruption.
+fn direct_run_outcome(session: &Session, completed: bool) -> Option<(&'static str, &'static str)> {
+    match session.status {
+        SessionStatus::Terminated if completed => Some(("completed", "completed")),
+        SessionStatus::Failed => Some(("failed", "cancelled")),
+        SessionStatus::Terminated => Some(("cancelled", "cancelled")),
+        _ => None,
+    }
+}
+
+fn end_direct_run(store: &mut MemoryStore, session: &Session, completed: bool) {
+    let Some((status, grant_status)) = direct_run_outcome(session, completed) else {
+        return;
+    };
+    let ended = store
+        .workflow_runs
+        .values_mut()
+        .find(|run| {
+            run.primary_session_id == session.id
+                && run.workflow_definition_id.is_none()
+                && crate::workflow_run_status_allows_execution(&run.status)
+        })
+        .map(|run| {
+            run.status = status.into();
+            run.completed_at = Some(session.updated_at);
+            run.updated_at = session.updated_at;
+            run.id
+        });
+    // A successful specialist completion is delivered with its result by
+    // commit_agent_handoff_completion_atomically. Only abandon unfinished work.
+    for step in store.workflow_step_runs.values_mut() {
+        let abandoned = !completed
+            && step.session_id == Some(session.id)
+            && store
+                .workflow_runs
+                .get(&step.workflow_run_id)
+                .is_some_and(|run| run.workflow_definition_id.is_none());
+        if (Some(step.workflow_run_id) == ended || abandoned)
+            && !crate::workflow_step_status_terminal(&step.status)
+        {
+            step.status = if abandoned && status == "failed" {
+                "failed"
+            } else {
+                "cancelled"
+            }
+            .into();
+            step.completed_at = Some(session.updated_at);
+            step.updated_at = session.updated_at;
+            if let Some(grant) = step
+                .task_grant_id
+                .and_then(|id| store.task_grants.get_mut(&id))
+                && grant.status == "active"
+            {
+                grant.status = "cancelled".into();
+                grant.updated_at = session.updated_at;
+            }
+        }
+    }
+    if let Some(id) = ended {
+        for grant in store
+            .task_grants
+            .values_mut()
+            .filter(|g| g.workflow_run_id == id && g.status == "active")
+        {
+            grant.status = match grant.workflow_step_run_id {
+                None => grant_status,
+                Some(step_id)
+                    if store
+                        .workflow_step_runs
+                        .get(&step_id)
+                        .is_some_and(|step| step.status == "completed") =>
+                {
+                    "completed"
+                }
+                Some(_) => "cancelled",
+            }
+            .into();
+            grant.updated_at = session.updated_at;
+        }
+    }
+}
+
+// Both writers hold the session. Lock the direct run before any tool-call
+// foreign key can lock its grant. Assignments may commit while we wait, so
+// read grants in a second statement and match the cost writer's child-first order.
+async fn lock_direct_session_end(
+    conn: &mut sqlx::PgConnection,
+    tenant_id: Uuid,
+    session_id: Uuid,
+) -> Result<(), AppError> {
+    let Some((run_id, root)) = sqlx::query_as::<_, (Uuid, bool)>(
+        "SELECT id, primary_session_id = $2 FROM workflow_runs
+         WHERE tenant_id = $1 AND workflow_definition_id IS NULL
+           AND (primary_session_id = $2 OR id IN (
+               SELECT workflow_run_id FROM workflow_step_runs
+               WHERE tenant_id = $1 AND session_id = $2))
+         FOR UPDATE",
+    )
+    .bind(tenant_id)
+    .bind(session_id)
+    .fetch_optional(&mut *conn)
+    .await?
+    else {
+        return Ok(());
+    };
+    sqlx::query(
+        "WITH RECURSIVE lineage(id, depth) AS (
+            SELECT id, 0 FROM task_grants
+            WHERE tenant_id = $1 AND workflow_run_id = $2 AND parent_grant_id IS NULL
+            UNION ALL
+            SELECT g.id, l.depth + 1 FROM task_grants g
+            JOIN lineage l ON l.id = g.parent_grant_id
+            WHERE g.tenant_id = $1 AND g.workflow_run_id = $2
+         )
+         SELECT g.id FROM task_grants g JOIN lineage l ON l.id = g.id
+         WHERE g.tenant_id = $1
+           AND ($3 OR g.session_id = $4 OR g.grantee_session_id = $4
+               OR g.id IN (SELECT task_grant_id FROM workflow_step_runs
+                           WHERE tenant_id = $1 AND workflow_run_id = $2 AND session_id = $4))
+         ORDER BY l.depth DESC, g.id FOR UPDATE OF g",
+    )
+    .bind(tenant_id)
+    .bind(run_id)
+    .bind(root)
+    .bind(session_id)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+async fn end_direct_run_pg(
+    conn: &mut sqlx::PgConnection,
+    tenant_id: Uuid,
+    session: &Session,
+    completed: bool,
+) -> Result<(), AppError> {
+    let Some((status, grant_status)) = direct_run_outcome(session, completed) else {
+        return Ok(());
+    };
+    sqlx::query(
+        "WITH ended AS (
+            UPDATE workflow_runs SET status = $3, completed_at = $4, updated_at = $4
+            WHERE tenant_id = $1 AND primary_session_id = $2 AND workflow_definition_id IS NULL
+              AND status IN ('running', 'queued', 'requires_action')
+            RETURNING id
+         ), closed_steps AS (
+            UPDATE workflow_step_runs s
+            SET status = CASE WHEN s.session_id = $2 AND $3 = 'failed'
+                              THEN 'failed' ELSE 'cancelled' END,
+                completed_at = $4, updated_at = $4
+            WHERE s.tenant_id = $1 AND s.status IN ('queued', 'requires_action', 'scheduled', 'running', 'waiting_approval')
+              AND (s.workflow_run_id IN (SELECT id FROM ended)
+                   OR ($3 <> 'completed' AND s.session_id = $2 AND EXISTS (
+                       SELECT 1 FROM workflow_runs r
+                       WHERE r.tenant_id = $1 AND r.id = s.workflow_run_id
+                         AND r.workflow_definition_id IS NULL)))
+            RETURNING s.task_grant_id
+         )
+         UPDATE task_grants g
+         SET status = CASE WHEN g.workflow_step_run_id IS NULL THEN $5
+                           WHEN EXISTS (SELECT 1 FROM workflow_step_runs s
+                                WHERE s.tenant_id = $1 AND s.id = g.workflow_step_run_id
+                                  AND s.status = 'completed') THEN 'completed'
+                           ELSE 'cancelled' END, updated_at = $4
+         WHERE tenant_id = $1 AND status = 'active'
+           AND (workflow_run_id IN (SELECT id FROM ended) OR id IN (SELECT task_grant_id FROM closed_steps))",
+    )
+    .bind(tenant_id)
+    .bind(session.id)
+    .bind(status)
+    .bind(session.updated_at)
+    .bind(grant_status)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
 
 fn provider_completion_event(
     id: Uuid,
@@ -195,6 +373,7 @@ impl AppState {
                     thread.updated_at = updated_at;
                     Some(thread.clone())
                 };
+                end_direct_run(&mut store, &session, false);
                 Ok((session, updated_thread))
             }
             StoreBackend::Postgres(pool) => {
@@ -213,6 +392,9 @@ impl AppState {
                 if !may_update(&current.status)? {
                     tx.commit().await?;
                     return Ok((current, None));
+                }
+                if session_status.is_terminal() {
+                    lock_direct_session_end(&mut tx, self.current_tenant_id(), session_id).await?;
                 }
                 let session_row = sqlx::query(
                     "UPDATE sessions
@@ -257,6 +439,7 @@ impl AppState {
                 }
                 let session = session_from_row(session_row)?;
                 let updated_thread = thread_row.map(session_thread_from_row).transpose()?;
+                end_direct_run_pg(&mut tx, self.current_tenant_id(), &session, false).await?;
                 tx.commit().await?;
                 Ok((session, updated_thread))
             }
@@ -392,6 +575,7 @@ impl AppState {
                 }
                 store.tool_calls.insert(tool_call.id, tool_call.clone());
                 store.audit_logs.insert(audit.id, audit);
+                end_direct_run(&mut store, &session, completion_status == "completed");
                 Ok((tool_call, session, events))
             }
             StoreBackend::Postgres(pool) => {
@@ -419,6 +603,9 @@ impl AppState {
                     return Err(AppError::bad_request(
                         "session is terminal and cannot complete again",
                     ));
+                }
+                if session_status.is_terminal() {
+                    lock_direct_session_end(&mut tx, tenant_id, tool_call.session_id).await?;
                 }
                 if let Some(revision) = observed_revision {
                     let latest = sqlx::query_scalar::<_, i64>(
@@ -589,6 +776,13 @@ impl AppState {
                 .bind(&audit.details)
                 .bind(audit.created_at)
                 .execute(&mut *tx)
+                .await?;
+                end_direct_run_pg(
+                    &mut tx,
+                    tenant_id,
+                    &session,
+                    completion_status == "completed",
+                )
                 .await?;
                 tx.commit().await?;
                 Ok((tool_call, session, events))

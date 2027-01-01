@@ -202,27 +202,33 @@ pub(crate) async fn build_context_packet_for_task_grant(
     );
 
     let generated_at = Utc::now();
+    // Direct sessions get their context from the pinned version or handoff.
+    // Keep run and grant evidence in source_refs and task_grant_authority,
+    // outside the prompt budget for the conversation's semantic objects.
+    let defined_run = context_workflow_run
+        .as_ref()
+        .filter(|run| run.workflow_definition_id.is_some());
+    let defined_grant = defined_run.and(context_task_grant.as_ref());
     let context_layers = context_packet_layer_projection(
         &session,
         &context_agent_version,
         runtime_profile.as_ref(),
-        context_workflow_run.as_ref(),
-        context_task_grant.as_ref(),
+        defined_run,
+        defined_grant,
     );
     let task = json!({
         "title": session.title,
         "status": session.status.as_str(),
-        "objective": context_task_grant.as_ref().map(|grant| grant.objective.as_str()),
-        "workflow_run_id": context_workflow_run.as_ref().map(|run| run.id),
-        "workflow_step_run_id": context_task_grant.as_ref().and_then(|grant| grant.workflow_step_run_id),
+        "objective": defined_grant.map(|grant| grant.objective.as_str()),
+        "workflow_run_id": defined_run.map(|run| run.id),
+        "workflow_step_run_id": defined_grant.and_then(|grant| grant.workflow_step_run_id),
         "last_user_message": last_user_message,
         "event_count": events.len(),
         "created_at": session.created_at,
         "updated_at": session.updated_at,
     });
     let policy_reminders = build_context_policy_reminders(&policy, &context_agent_version);
-    let tool_policy = context_task_grant
-        .as_ref()
+    let tool_policy = defined_grant
         .map(|grant| {
             json!({
                 "agent_version_policy": agent_version.approval_policy.clone(),
@@ -240,7 +246,7 @@ pub(crate) async fn build_context_packet_for_task_grant(
         "policy_reminder_count": policy_reminders.len(),
         "freshness_warning_count": freshness_warnings.len(),
         "semantic_scope_keys": semantic_scope_keys(&effective_semantic_scopes),
-        "effective_context_source": if context_task_grant.is_some() {
+        "effective_context_source": if defined_grant.is_some() {
             "task_grant"
         } else if handoff_assignment_context.is_some() {
             "agent_handoff_assignment"
@@ -1697,7 +1703,17 @@ pub(crate) async fn evaluate_semantic_context_gate(
     let mut evaluated_object_count = 0usize;
     let mut blockers = Vec::new();
     let referenced_object_ids = semantic_object_ref_ids_from_tool_args(&input.args);
-    if let Some(grant) = task_grant {
+    // Direct tools can run before the first provider turn binds a packet.
+    // Until then, check live agent scope below. A defined workflow still
+    // requires its packet, and a bound grant always uses that snapshot.
+    if let Some(grant) = task_grant
+        && (grant.context_packet_id.is_some()
+            || state
+                .get_workflow_run(grant.workflow_run_id)
+                .await?
+                .workflow_definition_id
+                .is_some())
+    {
         let Some(context_packet_id) = grant.context_packet_id else {
             return Ok(Some(json!({
                 "status": "blocked",
@@ -2096,47 +2112,63 @@ fn parse_optional_gate_uuid_array_field(obj: &Value, field: &str) -> Result<Vec<
     }
 }
 
+// Before a direct session's first turn, the read route can have generated
+// a snapshot but cannot bind a grant. Only that grant's own snapshots are
+// usable in this window. A bound grant always identifies exactly one packet.
+async fn verified_tool_packet(
+    state: &AppState,
+    session_id: Uuid,
+    grant: Option<&TaskGrant>,
+    packet_id: Uuid,
+) -> Result<ContextPacket, AppError> {
+    let outside =
+        || AppError::forbidden("context_packet_id is outside the active TaskGrant boundary");
+    let mut unbound = None;
+    if let Some(grant) = grant {
+        match grant.context_packet_id {
+            Some(bound) if bound != packet_id => return Err(outside()),
+            Some(_) => {}
+            None => {
+                if state
+                    .get_workflow_run(grant.workflow_run_id)
+                    .await?
+                    .workflow_definition_id
+                    .is_some()
+                {
+                    return Err(outside());
+                }
+                unbound = Some(grant.id);
+            }
+        }
+    }
+    let packet = state.get_context_packet(packet_id).await?;
+    if packet.session_id != session_id {
+        return Err(AppError::forbidden(
+            "context_packet_id does not belong to this session",
+        ));
+    }
+    if let Some(id) = unbound
+        && packet.replay_summary["task_grant_authority"]["task_grant_id"] != json!(id)
+    {
+        return Err(outside());
+    }
+    Ok(packet)
+}
+
 async fn resolve_verified_context_packet_for_pre_action_gate(
     state: &AppState,
     session_id: Uuid,
     task_grant: Option<&TaskGrant>,
     explicit_packet_id: Option<Uuid>,
 ) -> Result<Option<ContextPacket>, AppError> {
-    if let Some(grant) = task_grant {
-        match (grant.context_packet_id, explicit_packet_id) {
-            (Some(bound_id), Some(explicit_id)) if bound_id != explicit_id => {
-                return Err(AppError::forbidden(
-                    "context_packet_id is outside the active TaskGrant boundary",
-                ));
-            }
-            (Some(bound_id), _) => {
-                let pkt = state.get_context_packet(bound_id).await?;
-                if pkt.session_id != session_id {
-                    return Err(AppError::forbidden(
-                        "context_packet_id does not belong to this session",
-                    ));
-                }
-                return Ok(Some(pkt));
-            }
-            (None, Some(_)) => {
-                return Err(AppError::forbidden(
-                    "context_packet_id is outside the active TaskGrant boundary",
-                ));
-            }
-            (None, None) => return Ok(None),
-        }
-    }
-    if let Some(packet_id) = explicit_packet_id {
-        let pkt = state.get_context_packet(packet_id).await?;
-        if pkt.session_id != session_id {
-            return Err(AppError::forbidden(
-                "context_packet_id does not belong to this session",
-            ));
-        }
-        Ok(Some(pkt))
-    } else {
-        Ok(None)
-    }
+    let Some(packet_id) =
+        explicit_packet_id.or_else(|| task_grant.and_then(|g| g.context_packet_id))
+    else {
+        return Ok(None);
+    };
+    verified_tool_packet(state, session_id, task_grant, packet_id)
+        .await
+        .map(Some)
 }
 
 pub(crate) async fn evaluate_pre_action_dependency_gate_for_tool(
@@ -2973,30 +3005,13 @@ pub(crate) async fn context_packet_and_grant_for_tool_invocation(
         &["context_packet_id"],
         "semantic tools require context_packet_id",
     )?;
-    let packet = state.get_context_packet(context_packet_id).await?;
-    if packet.session_id != input.session_id {
-        return Err(AppError::forbidden(
-            "context_packet_id does not belong to this session",
-        ));
-    }
-    if let Some(task_grant_id) = input.task_grant_id {
-        let grant = state.get_task_grant(task_grant_id).await?;
-        match grant.context_packet_id {
-            Some(bound_packet_id) if bound_packet_id == packet.id => {}
-            Some(_) => {
-                return Err(AppError::forbidden(
-                    "context_packet_id is outside the active TaskGrant boundary",
-                ));
-            }
-            None => {
-                return Err(AppError::forbidden(
-                    "semantic tools require a TaskGrant-bound context_packet_id",
-                ));
-            }
-        }
-        return Ok((packet, Some(grant)));
-    }
-    Ok((packet, None))
+    let grant = match input.task_grant_id {
+        Some(id) => Some(state.get_task_grant(id).await?),
+        None => None,
+    };
+    let packet =
+        verified_tool_packet(state, input.session_id, grant.as_ref(), context_packet_id).await?;
+    Ok((packet, grant))
 }
 
 pub(crate) fn uuid_tool_arg(
@@ -3805,7 +3820,7 @@ pub(crate) async fn execute_tool_invocation(
 pub(crate) async fn execute_tool_invocation_with_id(
     state: &AppState,
     name: &str,
-    input: ExecuteTool,
+    mut input: ExecuteTool,
     origin: ToolInvocationOrigin,
 ) -> Result<(Uuid, Value), AppError> {
     let session = state.get_session(input.session_id).await?;
@@ -3817,6 +3832,7 @@ pub(crate) async fn execute_tool_invocation_with_id(
             "terminal session cannot accept new tool calls",
         ));
     }
+    state.ensure_session_runnable(session.id).await?;
     let agent_version = state.agent_version_for_session(input.session_id).await?;
     if crate::readonly_wake::configured(&agent_version) {
         return Err(AppError::forbidden(
@@ -3857,6 +3873,7 @@ pub(crate) async fn execute_tool_invocation_with_id(
     .await?;
 
     let task_grant = preview_task_grant_for_tool_invocation(state, name, &input).await?;
+    input.task_grant_id = task_grant.as_ref().map(|grant| grant.id);
     if task_grant.is_none() {
         let elapsed_seconds = Utc::now()
             .signed_duration_since(session.created_at)

@@ -622,44 +622,20 @@ fn App() -> Html {
 
     let start_task = {
         let active_view = active_view.clone();
-        let agents = data.agents.data.clone();
-        let environments = data.environments.data.clone();
-        let agent_release_environment = data.agent_release_environment().map(str::to_string);
-        let direct_session_launch_allowed = data.direct_session_launch_allowed();
-        let task_title = task_title.clone();
-        let task_message = task_message.clone();
-        let task_agent_id = task_agent_id.clone();
-        let task_environment_id = task_environment_id.clone();
+        let options =
+            data.direct_session_options(View::Agents, &task_agent_id, &task_environment_id);
+        let allowed = options.allowed;
+        let request = options.request(&task_title, &task_message);
         let mutation_status = mutation_status.clone();
         Callback::from(move |_| {
-            if !direct_session_launch_allowed {
+            if !allowed {
                 persist_active_view(View::Workflows);
                 active_view.set(View::Workflows);
                 return;
             }
-            let selected_agent_id = agents
-                .iter()
-                .find(|agent| agent.is_runnable() && agent.id == *task_agent_id)
-                .or_else(|| agents.iter().find(|agent| agent.is_runnable()))
-                .map(|agent| agent.id.clone())
-                .unwrap_or_default();
-            if selected_agent_id.trim().is_empty() {
-                mutation_status.set("Start task failed: no agent is available.".to_string());
+            let Some(body) = request.clone() else {
                 return;
-            }
-            let environment_id = environments
-                .iter()
-                .find(|environment| {
-                    environment.is_runnable_for_release(agent_release_environment.as_deref())
-                        && environment.id == *task_environment_id
-                })
-                .map(|environment| environment.id.as_str());
-            let body = create_session_body(
-                &selected_agent_id,
-                environment_id,
-                &task_title,
-                &task_message,
-            );
+            };
             let mutation_status = mutation_status.clone();
             spawn_local(async move {
                 mutation_status.set("Starting task session...".to_string());
