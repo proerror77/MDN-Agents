@@ -64,6 +64,9 @@ class ProgramBridge extends MdnRuntimeBridgeClient {
   override async invokeDelegatedTool(...args: Parameters<MdnRuntimeBridgeClient["invokeDelegatedTool"]>) {
     const result = await super.invokeDelegatedTool(...args);
     if (result.status === "approval_required" || result.action_directive === "suspend_and_await_resume") {
+      if (result.idempotent_replay) {
+        throw new Error("This call was already decided. Read the result from the resume events.");
+      }
       return finish();
     }
     return result;

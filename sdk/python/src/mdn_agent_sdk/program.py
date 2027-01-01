@@ -82,6 +82,8 @@ class _ProgramBridge(MdnRuntimeBridgeClient):
         result = super().invoke_delegated_tool(*args, **kwargs)
         if (result["status"] == "approval_required"
                 or result["action_directive"] == "suspend_and_await_resume"):
+            if result["idempotent_replay"]:
+                raise RuntimeError("This call was already decided. Read the result from the resume events.")
             _finish(0)
         return result
 
