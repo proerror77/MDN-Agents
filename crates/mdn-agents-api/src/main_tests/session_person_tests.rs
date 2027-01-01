@@ -5,7 +5,7 @@ fn id(value: &Value) -> Uuid {
     Uuid::parse_str(value.as_str().unwrap()).unwrap()
 }
 
-async fn workflow(app: &Router, agent: &Value) -> Value {
+pub(super) async fn workflow(app: &Router, agent: &Value) -> Value {
     let definition = created(
         app,
         "/api/workflow-definitions",

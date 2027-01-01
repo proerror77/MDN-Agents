@@ -343,3 +343,86 @@ async fn postgres_direct_grant_failure_ends_the_session_before_dispatch() {
     ))
     .await;
 }
+
+async fn check_packet_boundary(state: AppState) {
+    let app = build_router(state.clone());
+    let agent = create_agent(&app, json!({})).await;
+    let direct = created(
+        &app,
+        "/api/sessions",
+        json!({"agent_id":agent["id"]}),
+        ALICE,
+    )
+    .await;
+    let workflow = created(
+        &app,
+        "/api/workflow-runs",
+        session_person_tests::workflow(&app, &agent).await,
+        ALICE,
+    )
+    .await;
+    let agent = state
+        .get_agent(serde_json::from_value(agent["id"].clone()).unwrap())
+        .await
+        .unwrap();
+    let direct_id: Uuid = serde_json::from_value(direct["id"].clone()).unwrap();
+    let defined_id: Uuid = serde_json::from_value(workflow["primary_session_id"].clone()).unwrap();
+    for (session_id, bind) in [(defined_id, false), (direct_id, false), (direct_id, true)] {
+        if bind {
+            build_harness_context(&state, session_id, None, None)
+                .await
+                .unwrap();
+        }
+        let (_, grant) = active_task_grant_for_session(&state, session_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(grant.context_packet_id.is_some(), bind);
+        let gate = evaluate_semantic_context_gate(
+            &state,
+            &agent,
+            Some(&grant),
+            &ExecuteTool {
+                session_id,
+                task_grant_id: Some(grant.id),
+                args: json!({"semantic_object_id":Uuid::new_v4()}),
+            },
+            "high",
+            "require_approval",
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        if session_id == direct_id && !bind {
+            assert_eq!(gate["boundary"], "agent_semantic_scope");
+        } else {
+            assert_eq!(gate["boundary"], "task_grant_context_packet");
+            assert_eq!(gate["status"], "blocked");
+            assert_eq!(
+                gate["blockers"][0]["reasons"][0],
+                if bind {
+                    "outside_context_packet"
+                } else {
+                    "missing_context_packet"
+                }
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn only_unbound_direct_grants_use_live_semantic_scope() {
+    Box::pin(check_packet_boundary(test_state_with_worker(Arc::new(
+        InlineExecutionWorker,
+    ))))
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_only_unbound_direct_grants_use_live_semantic_scope() {
+    Box::pin(check_packet_boundary(
+        workflow_store_postgres_tests::postgres_workflow_store_state().await,
+    ))
+    .await;
+}
