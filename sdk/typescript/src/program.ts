@@ -75,7 +75,8 @@ export async function runGovernedProgram(
   handler: (context: GovernedProgramContext) => string | Promise<string>,
 ): Promise<never> {
   const token = env.MDN_AGENTS_BRIDGE_TOKEN?.trim();
-  const redact = (value: string) => token ? value.replaceAll(token, "[REDACTED]") : value;
+  const redact = (value: string) => (token ? value.replaceAll(token, "[REDACTED]") : value)
+    .replace(/mf_rtb_[A-Za-z0-9_.-]+/g, "[REDACTED]");
   const emit = (event: JsonObject) => stdout.write(JSON.stringify(event) + "\n");
   try {
     const bridgeToken = required("MDN_AGENTS_BRIDGE_TOKEN");

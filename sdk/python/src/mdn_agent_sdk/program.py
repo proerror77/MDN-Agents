@@ -7,6 +7,7 @@ from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
+import re
 import sys
 from typing import Any, NoReturn
 
@@ -90,7 +91,9 @@ def run_governed_program(handler: Callable[[GovernedProgramContext], str]) -> No
     token = os.environ.get("MDN_AGENTS_BRIDGE_TOKEN", "").strip()
 
     def redact(value: str) -> str:
-        return value.replace(token, "[REDACTED]") if token else value
+        if token:
+            value = value.replace(token, "[REDACTED]")
+        return re.sub(r"mf_rtb_[A-Za-z0-9_.-]+", "[REDACTED]", value)
 
     def emit(**event: str) -> None:
         print(json.dumps(event), flush=True)
