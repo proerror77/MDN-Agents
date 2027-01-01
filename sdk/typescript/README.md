@@ -110,6 +110,7 @@ Start a run with `POST /api/workflow-runs` and the returned `workflow_definition
 The worker checks the exact command and empty profile environment at each start.
 Each attempt lasts at most 900 seconds. The handler receives `task`, `step`, `bridge` and optional `resume`.
 Return a non-empty string. Reserve stdout for SDK events. Keep credentials out of logs.
+The program exits immediately, so finish cleanup before returning the answer or calling a tool that may need approval.
 
 Call `setExternalRunRef` before a tool call if you need a resume reference.
 On `approval_required` the program exits successfully and the step waits.

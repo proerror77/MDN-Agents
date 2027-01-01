@@ -89,6 +89,8 @@ class ProgramTests(unittest.TestCase):
             ('return "done"', 0, ""),
             ('raise ValueError("failed")', 1, "failed"),
             ("sys.exit(17)", 17, ""),
+            ("sys.exit()", 0, ""),
+            ('sys.exit(os.environ["MDN_AGENTS_BRIDGE_TOKEN"])', 1, "[REDACTED]"),
         ):
             with self.subTest(statement=statement):
                 events, stderr = self.program(f"""
@@ -98,7 +100,7 @@ class ProgramTests(unittest.TestCase):
                     {statement}
                 """, code, timeout=3, MDN_AGENTS_AGENT_TASK="finish")
                 expected = [{"type": "turn.started"}]
-                if code == 0:
+                if statement.startswith("return"):
                     expected.append({"type": "turn.completed", "final_message": "done"})
                 self.assertEqual(events, expected)
                 self.assertEqual(stderr.strip(), error)

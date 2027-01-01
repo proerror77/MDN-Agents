@@ -67,12 +67,21 @@ def _resume_input() -> ProgramResume | None:
     )
 
 
+def _finish(code: int) -> NoReturn:
+    # SystemExit only stops the calling thread. Never wait for vendor SDK threads.
+    try:
+        sys.stdout.flush()
+        sys.stderr.flush()
+    finally:
+        os._exit(code)
+
+
 class _ProgramBridge(MdnRuntimeBridgeClient):
     def invoke_delegated_tool(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
         result = super().invoke_delegated_tool(*args, **kwargs)
         if (result["status"] == "approval_required"
                 or result["action_directive"] == "suspend_and_await_resume"):
-            raise SystemExit(0)
+            _finish(0)
         return result
 
 
@@ -115,7 +124,12 @@ def run_governed_program(handler: Callable[[GovernedProgramContext], str]) -> No
         if not isinstance(answer, str) or not answer.strip():
             raise ValueError("Expected a non-empty final answer")
         emit(type="turn.completed", final_message=redact(answer))
-    except Exception as error:
+    except (Exception, SystemExit) as error:
+        if isinstance(error, SystemExit):
+            if error.code is None:
+                _finish(0)
+            if isinstance(error.code, int):
+                _finish(error.code)
         print(redact(str(error)), file=sys.stderr)
-        raise SystemExit(1) from None
-    raise SystemExit(0)
+        _finish(1)
+    _finish(0)

@@ -112,7 +112,9 @@ Use that agent’s ID in `POST /api/workflow-definitions`.
 Start a run with `POST /api/workflow-runs` and the returned `workflow_definition_id`.
 The worker checks the exact command and empty profile environment at each start.
 Each attempt lasts at most 900 seconds. The handler receives `ctx.task`, `ctx.step`, `ctx.bridge` and optional `ctx.resume`.
+Use a regular synchronous function as the handler. For an async SDK, call `asyncio.run` inside it.
 Return a non-empty string. Reserve stdout for SDK events. Keep credentials out of logs.
+The program exits immediately, so finish cleanup before returning the answer or calling a tool that may need approval.
 
 Call `ctx.set_external_run_ref` before a tool call if you need a resume reference.
 On `approval_required` the program exits successfully and the step waits.
