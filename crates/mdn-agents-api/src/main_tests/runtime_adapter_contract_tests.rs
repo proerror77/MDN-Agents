@@ -714,7 +714,17 @@ async fn cancelling_poll_pending_mixed_step_interrupts_remote_turn() {
 
 #[tokio::test]
 async fn cancelling_rearmed_mixed_step_clears_resumable_status() {
-    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    check_rearmed_cancel(test_state_with_worker(Arc::new(InlineExecutionWorker))).await;
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_cancelling_rearmed_mixed_step_clears_resumable_status() {
+    check_rearmed_cancel(workflow_store_postgres_tests::postgres_workflow_store_state().await)
+        .await;
+}
+
+async fn check_rearmed_cancel(state: AppState) {
     state.seed_demo_agent().await.unwrap();
     let run = create_delegated_runtime_test_run_with_graph(
         build_router(state.clone()),
