@@ -6,48 +6,103 @@ use uuid::Uuid;
 
 use crate::*;
 
+pub(crate) async fn start_direct_session_run(
+    state: &AppState,
+    session: &Session,
+) -> Result<(), AppError> {
+    let now = session.created_at;
+    let input_payload = empty_json_object();
+    let run = state
+        .create_workflow_run(WorkflowRun {
+            id: Uuid::new_v4(),
+            workflow_definition_id: None,
+            pack_installation_id: None,
+            source_event_id: None,
+            source_work_item_id: None,
+            source_schedule_id: None,
+            status: "running".into(),
+            primary_session_id: session.id,
+            root_task_grant_id: None,
+            input_digest: workflow_input_digest(&input_payload),
+            input_payload,
+            execution_strategy: "native_steps".into(),
+            runtime_adapter: None,
+            runtime_mode: None,
+            delegation_status: None,
+            external_run_ref: None,
+            runtime_event_cursor: None,
+            runtime_envelope: empty_json_object(),
+            started_at: Some(now),
+            completed_at: None,
+            audit_trace_id: None,
+            created_at: now,
+            updated_at: now,
+        })
+        .await?;
+    let grant = issue_root_task_grant(state, &run, None, session).await?;
+    state
+        .update_workflow_run_root_task_grant(run.id, grant.id)
+        .await?;
+    Ok(())
+}
+
+// A direct session delegates tool selection to each pinned version. These
+// scopes carry no permission for an external effect or a connector commit.
+fn direct_tool_scope() -> Value {
+    json!({"read":["*"], "write":["*"], "external_write":[]})
+}
+
+fn direct_connector_scope() -> Value {
+    let mut scope = default_task_grant_connector_scope();
+    scope["mode"] = json!("draft_write");
+    scope["allowed_connector_ids"] = json!(["*"]);
+    scope["allowed_tool_names"] = json!(["*"]);
+    scope
+}
+
 pub(crate) async fn issue_root_task_grant_for_workflow_run(
     state: &AppState,
     run: &WorkflowRun,
     definition: &WorkflowDefinition,
     session: &Session,
 ) -> Result<TaskGrant, AppError> {
-    let now = Utc::now();
-    let grantee_agent = state.get_agent(definition.default_agent_id).await?;
+    issue_root_task_grant(state, run, Some(definition), session).await
+}
+
+async fn issue_root_task_grant(
+    state: &AppState,
+    run: &WorkflowRun,
+    definition: Option<&WorkflowDefinition>,
+    session: &Session,
+) -> Result<TaskGrant, AppError> {
+    let now = definition.map_or(session.created_at, |_| Utc::now());
+    let grantee_agent = state
+        .get_agent(definition.map_or(session.agent_id, |d| d.default_agent_id))
+        .await?;
     let agent_class = if grantee_agent.agent_role.trim().is_empty() {
         grantee_agent.kind.clone()
     } else {
         grantee_agent.agent_role.clone()
     };
-    let approval_policy = workflow_definition_root_task_grant_scope(
-        definition,
-        "approval_policy",
-        default_task_grant_approval_policy,
-    );
     let policy = state.policy_for_session(session.id).await?;
     let defaults = &policy.defaults;
-    let max_turns = Some(
-        workflow_definition_root_task_grant_budget_i32(definition, "max_turns")?
-            .map_or(defaults.max_turns, |value| value.min(defaults.max_turns)),
-    );
-    let max_tool_calls = Some(
-        workflow_definition_root_task_grant_budget_i32(definition, "max_tool_calls")?
-            .map_or(defaults.max_tool_calls, |value| {
-                value.min(defaults.max_tool_calls)
-            }),
-    );
-    let max_runtime_seconds = Some(
-        workflow_definition_root_task_grant_budget_i32(definition, "max_runtime_seconds")?
-            .map_or(defaults.max_runtime_seconds, |value| {
-                value.min(defaults.max_runtime_seconds)
-            }),
-    );
-    let max_cost_usd_micros = Some(
-        workflow_definition_root_task_grant_budget_i64(definition, "max_cost_usd_micros")?
-            .map_or(defaults.max_cost_usd_micros, |value| {
-                value.min(defaults.max_cost_usd_micros)
-            }),
-    );
+    let budget = |key: &str, default: i32| -> Result<Option<i32>, AppError> {
+        let limit = definition
+            .map(|d| workflow_definition_root_task_grant_budget_i32(d, key))
+            .transpose()?
+            .flatten();
+        Ok(Some(limit.unwrap_or(default).min(default)))
+    };
+    let cost = definition
+        .map(|d| workflow_definition_root_task_grant_budget_i64(d, "max_cost_usd_micros"))
+        .transpose()?
+        .flatten()
+        .unwrap_or(defaults.max_cost_usd_micros);
+    let scope = |key: &str, default: fn() -> Value| {
+        definition.map_or_else(default, |d| {
+            workflow_definition_root_task_grant_scope(d, key, default)
+        })
+    };
     let mut grant = TaskGrant {
         id: Uuid::new_v4(),
         workflow_run_id: run.id,
@@ -57,46 +112,38 @@ pub(crate) async fn issue_root_task_grant_for_workflow_run(
         source_event_id: run.source_event_id,
         source_handoff_id: None,
         issuer_subject: "system".to_string(),
-        grantee_agent_id: Some(definition.default_agent_id),
+        grantee_agent_id: Some(grantee_agent.id),
         grantee_session_id: Some(session.id),
         agent_class: Some(agent_class),
         objective: session.title.clone(),
         risk_level: "low".to_string(),
         status: "active".to_string(),
         expires_at: None,
-        max_turns,
-        max_tool_calls,
-        max_runtime_seconds,
-        max_cost_usd_micros,
+        max_turns: budget("max_turns", defaults.max_turns)?,
+        max_tool_calls: budget("max_tool_calls", defaults.max_tool_calls)?,
+        max_runtime_seconds: budget("max_runtime_seconds", defaults.max_runtime_seconds)?,
+        max_cost_usd_micros: Some(cost.min(defaults.max_cost_usd_micros)),
         turns_used: 0,
         tool_calls_used: 0,
         cost_usd_micros_used: 0,
-        semantic_scopes: workflow_definition_root_task_grant_scope(
-            definition,
-            "semantic_scopes",
-            empty_json_object,
-        ),
-        memory_scope: workflow_definition_root_task_grant_scope(
-            definition,
-            "memory_scope",
-            default_task_grant_memory_scope,
-        ),
-        tool_scope: workflow_definition_root_task_grant_scope(
-            definition,
-            "tool_scope",
-            default_task_grant_tool_scope,
-        ),
-        connector_scope: workflow_definition_root_task_grant_scope(
-            definition,
-            "connector_scope",
-            default_task_grant_connector_scope,
-        ),
-        approval_policy,
-        external_effects: workflow_definition_root_task_grant_scope(
-            definition,
-            "external_effects",
-            default_task_grant_external_effects,
-        ),
+        semantic_scopes: scope("semantic_scopes", empty_json_object),
+        memory_scope: scope("memory_scope", default_task_grant_memory_scope),
+        tool_scope: definition.map_or_else(direct_tool_scope, |d| {
+            workflow_definition_root_task_grant_scope(
+                d,
+                "tool_scope",
+                default_task_grant_tool_scope,
+            )
+        }),
+        connector_scope: definition.map_or_else(direct_connector_scope, |d| {
+            workflow_definition_root_task_grant_scope(
+                d,
+                "connector_scope",
+                default_task_grant_connector_scope,
+            )
+        }),
+        approval_policy: scope("approval_policy", default_task_grant_approval_policy),
+        external_effects: scope("external_effects", default_task_grant_external_effects),
         context_packet_id: None,
         policy_revision_id: None,
         immutable_args_hash: None,
@@ -109,13 +156,35 @@ pub(crate) async fn issue_root_task_grant_for_workflow_run(
     }
     validate_task_grant_scope_objects(&grant)?;
     validate_task_grant_budgets(&grant)?;
-    let grantee_version = state.agent_version_for_session(session.id).await.ok();
+    let grantee_version = state.agent_version_for_session(session.id).await;
+    let grantee_version = if definition.is_none() {
+        Some(grantee_version?)
+    } else {
+        grantee_version.ok()
+    };
+    // OAG validates concrete built-in names. Check the effective tools at
+    // admission without saving a second copy of the agent's tool rules.
+    let mut admission;
+    let checked = if definition.is_none()
+        && let Some(version) = &grantee_version
+    {
+        admission = grant.clone();
+        let builtins = built_in_tool_names();
+        let tools = task_grant_effective_tools(version, &grant)
+            .into_iter()
+            .filter(|tool| builtins.contains(tool))
+            .collect::<Vec<_>>();
+        admission.tool_scope = json!({"read":tools});
+        &admission
+    } else {
+        &grant
+    };
     crate::oag_policy::enforce_task_grant_admission(
         state,
         &policy,
         &grantee_agent,
         grantee_version.as_ref(),
-        &grant,
+        checked,
     )
     .await?;
     let grant = state.create_task_grant(grant).await?;
@@ -448,8 +517,14 @@ async fn validate_task_grant_for_tool_invocation(
 ) -> Result<Option<TaskGrant>, AppError> {
     let workflow_run = workflow_run_for_session(state, input.session_id).await?;
 
-    let Some(task_grant_id) = input.task_grant_id else {
-        if let Some(run) = workflow_run {
+    // Existing direct-session clients send only a session id. Resolve their
+    // own grant, then perform the same checks as for an explicit grant.
+    let mut grant = match (input.task_grant_id, workflow_run.as_ref()) {
+        (Some(id), _) => state.get_task_grant(id).await?,
+        (None, Some(run)) if run.workflow_definition_id.is_none() => {
+            session_grant_in_run(state, run, input.session_id).await?
+        }
+        (None, Some(run)) => {
             let reason = "task grant is required for workflow tool execution";
             if record_denied {
                 record_task_grant_denied(
@@ -464,10 +539,8 @@ async fn validate_task_grant_for_tool_invocation(
             }
             return Err(AppError::forbidden(reason));
         }
-        return Ok(None);
+        (None, None) => return Ok(None),
     };
-
-    let mut grant = state.get_task_grant(task_grant_id).await?;
     let run = state.get_workflow_run(grant.workflow_run_id).await?;
     if let Some(reason) = workflow_run_execution_denial(&run.status) {
         if record_denied {
@@ -677,6 +750,26 @@ pub(crate) async fn workflow_run_for_session(
     state.workflow_run_for_session(session_id).await
 }
 
+async fn session_grant_in_run(
+    state: &AppState,
+    run: &WorkflowRun,
+    session_id: Uuid,
+) -> Result<TaskGrant, AppError> {
+    let missing = || AppError::forbidden("task grant is required for workflow session");
+    if run.primary_session_id == session_id {
+        return state
+            .get_task_grant(run.root_task_grant_id.ok_or_else(missing)?)
+            .await;
+    }
+    state
+        .list_task_grants_for_workflow_run(run.id)
+        .await?
+        .into_iter()
+        .filter(|grant| task_grant_session_matches(grant, run, session_id))
+        .max_by_key(|grant| grant.created_at)
+        .ok_or_else(missing)
+}
+
 pub(crate) async fn active_task_grant_for_session(
     state: &AppState,
     session_id: Uuid,
@@ -684,28 +777,7 @@ pub(crate) async fn active_task_grant_for_session(
     let Some(run) = workflow_run_for_session(state, session_id).await? else {
         return Ok(None);
     };
-    if run.primary_session_id == session_id {
-        let root_task_grant_id = run
-            .root_task_grant_id
-            .ok_or_else(|| AppError::forbidden("task grant is required for workflow session"))?;
-        let grant = state.get_task_grant(root_task_grant_id).await?;
-        if let Some(reason) = task_grant_lineage_denial(state, &grant).await? {
-            return Err(AppError::forbidden(reason));
-        }
-        return Ok(Some((run, grant)));
-    }
-    let mut grants = state
-        .list_task_grants_for_workflow_run(run.id)
-        .await?
-        .into_iter()
-        .filter(|grant| task_grant_session_matches(grant, &run, session_id))
-        .collect::<Vec<_>>();
-    grants.sort_by_key(|grant| grant.created_at);
-    let Some(grant) = grants.pop() else {
-        return Err(AppError::forbidden(
-            "task grant is required for workflow session",
-        ));
-    };
+    let grant = session_grant_in_run(state, &run, session_id).await?;
     if let Some(reason) = task_grant_lineage_denial(state, &grant).await? {
         return Err(AppError::forbidden(reason));
     }
@@ -723,23 +795,7 @@ pub(crate) async fn governing_task_grant_for_memory_writeback(
         return active_task_grant_for_session(state, session_id).await;
     }
 
-    let grant = if run.primary_session_id == session_id {
-        let root_task_grant_id = run
-            .root_task_grant_id
-            .ok_or_else(|| AppError::forbidden("task grant is required for workflow session"))?;
-        state.get_task_grant(root_task_grant_id).await?
-    } else {
-        let mut grants = state
-            .list_task_grants_for_workflow_run(run.id)
-            .await?
-            .into_iter()
-            .filter(|grant| task_grant_session_matches(grant, &run, session_id))
-            .collect::<Vec<_>>();
-        grants.sort_by_key(|grant| grant.created_at);
-        grants
-            .pop()
-            .ok_or_else(|| AppError::forbidden("task grant is required for workflow session"))?
-    };
+    let grant = session_grant_in_run(state, &run, session_id).await?;
     if !task_grant_session_matches(&grant, &run, session_id) {
         return Err(AppError::forbidden(
             "task grant is not valid for this session",

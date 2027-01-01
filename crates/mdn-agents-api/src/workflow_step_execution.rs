@@ -875,6 +875,11 @@ pub(crate) async fn claim_workflow_step_run(
     input: ClaimWorkflowStepRun,
 ) -> Result<ClaimWorkflowStepRunResponse, AppError> {
     let session_id = authorize_workflow_step_session(state, headers, &current, &run).await?;
+    if run.workflow_definition_id.is_none() {
+        return Err(AppError::bad_request(
+            "direct handoffs run on the session queue",
+        ));
+    }
     if let Some(reason) = workflow_run_execution_denial(&run.status) {
         return Err(AppError::forbidden(reason));
     }
@@ -3475,6 +3480,11 @@ pub(crate) async fn activate_due_workflow_steps_for_run(
     checked_at: DateTime<Utc>,
     visible_session_ids: Option<&HashSet<Uuid>>,
 ) -> Result<WorkflowScheduledStepActivationRun, AppError> {
+    if run.workflow_definition_id.is_none() {
+        return Err(AppError::bad_request(
+            "direct sessions have no scheduled steps",
+        ));
+    }
     let mut scheduled_steps = state
         .list_workflow_step_runs(run.id)
         .await?

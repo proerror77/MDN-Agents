@@ -550,6 +550,35 @@ enum HandoffCase {
     ReuseThenReturn { other_writer: bool },
 }
 
+// Existing units from before direct runs can still be reused. A shared
+// specialist may have a different person from the assigning operator.
+async fn legacy_session(state: &AppState, agent: &Value, person: &str) -> Uuid {
+    let mut origin = crate::types::session::SessionOrigin::api();
+    origin.acts_for = Some(person.into());
+    let session = state
+        .create_session_with_scope(
+            CreateSession {
+                agent_id: id(&agent["id"]),
+                environment_id: None,
+                title: "Existing specialist".into(),
+                message: None,
+            },
+            None,
+            None,
+            None,
+            origin,
+        )
+        .await
+        .unwrap();
+    assert!(
+        workflow_run_for_session(state, session.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    session.id
+}
+
 async fn check_handoff_unit(state: AppState, case: HandoffCase) {
     let app = build_router(state.clone());
     let last = create_agent(&app, json!({"agent_role":"specialist"})).await;
@@ -576,28 +605,10 @@ async fn check_handoff_unit(state: AppState, case: HandoffCase) {
         ADMIN,
     )
     .await;
-    let reuse = if matches!(case, HandoffCase::Reuse) {
-        let other = created(
-            &app,
-            "/api/workflow-runs",
-            workflow(&app, &middle).await,
-            BOB,
-        )
-        .await;
-        let session = id(&other["primary_session_id"]);
-        assert_eq!(session_person(&state, session).await, "bob");
-        Some(session)
-    } else if matches!(case, HandoffCase::ReuseThenReturn { .. }) {
-        let existing = created(
-            &app,
-            "/api/sessions",
-            json!({"agent_id":middle["id"],"title":"Existing specialist"}),
-            ALICE,
-        )
-        .await;
-        Some(id(&existing["id"]))
-    } else {
-        None
+    let reuse = match case {
+        HandoffCase::Reuse => Some(legacy_session(&state, &middle, "bob").await),
+        HandoffCase::ReuseThenReturn { .. } => Some(legacy_session(&state, &middle, "alice").await),
+        _ => None,
     };
     let (handoff, child) = assign(&app, root, &middle, plan, reuse).await;
     if let Some(other) = reuse
@@ -653,7 +664,10 @@ async fn check_handoff_unit(state: AppState, case: HandoffCase) {
             Box::pin(apply_provider_completion_with_step(
                 &state,
                 child,
-                None,
+                active_task_grant_for_session(&state, child)
+                    .await
+                    .unwrap()
+                    .map(|(_, g)| g.id),
                 "completed",
                 "Reviewed",
                 None,

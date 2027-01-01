@@ -3802,7 +3802,7 @@ pub(crate) async fn execute_tool_invocation(
 pub(crate) async fn execute_tool_invocation_with_id(
     state: &AppState,
     name: &str,
-    input: ExecuteTool,
+    mut input: ExecuteTool,
     origin: ToolInvocationOrigin,
 ) -> Result<(Uuid, Value), AppError> {
     let session = state.get_session(input.session_id).await?;
@@ -3854,6 +3854,7 @@ pub(crate) async fn execute_tool_invocation_with_id(
     .await?;
 
     let task_grant = preview_task_grant_for_tool_invocation(state, name, &input).await?;
+    input.task_grant_id = task_grant.as_ref().map(|grant| grant.id);
     if task_grant.is_none() {
         let elapsed_seconds = Utc::now()
             .signed_duration_since(session.created_at)

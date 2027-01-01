@@ -6702,7 +6702,9 @@ async fn handoff_reuse_preserves_existing_api_session_origin() {
 async fn assert_manager_handoff_assignment_origin(reuse: bool) {
     use crate::types::session::SessionOriginKind;
 
-    let app = test_app().await;
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    state.seed_demo_agent().await.unwrap();
+    let app = build_router(state.clone());
     let runtime_profile: AgentRuntimeProfile = request_json(
         app.clone(),
         json_request_with_headers(
@@ -6865,19 +6867,16 @@ async fn assert_manager_handoff_assignment_origin(reuse: bool) {
             .expect("valid request"),
     )
     .await;
-    let mismatched_session: Session = request_json(
-        app.clone(),
-        json_request(
-            "POST",
-            "/api/sessions",
-            json!({
-                "agent_id": specialist.id,
-                "environment_id": environments.first().expect("seeded environment").id,
-                "title": "wrong environment specialist session"
-            }),
-        ),
-    )
-    .await;
+    // Exercise the environment check on a pre-existing session without a run.
+    let mismatched_session = state
+        .create_session(CreateSession {
+            agent_id: specialist.id,
+            environment_id: Some(environments.first().expect("seeded environment").id),
+            title: "wrong environment specialist session".into(),
+            message: None,
+        })
+        .await
+        .unwrap();
     let (mismatch_status, mismatch_error) = request_value(
         app.clone(),
         json_request(
@@ -6942,15 +6941,18 @@ async fn assert_manager_handoff_assignment_origin(reuse: bool) {
         "origin_ref": Uuid::new_v4()
     });
     let reused = if reuse {
-        let existing: Session = request_json(
-            app.clone(),
-            json_request(
-                "POST",
-                "/api/sessions",
-                json!({"agent_id": specialist.id, "title": "Existing specialist", "mode": "ontology_assistant"}),
-            ),
-        )
-        .await;
+        let existing = state
+            .create_session_with_mode(
+                CreateSession {
+                    agent_id: specialist.id,
+                    environment_id: None,
+                    title: "Existing specialist".into(),
+                    message: None,
+                },
+                Some("ontology_assistant".into()),
+            )
+            .await
+            .unwrap();
         assignment_input["specialist_session_id"] = json!(existing.id);
         Some(existing)
     } else {
