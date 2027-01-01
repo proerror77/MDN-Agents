@@ -127,9 +127,10 @@ async fn lock_direct_session_end(
             WHERE g.tenant_id = $1 AND g.workflow_run_id = $2
          )
          SELECT g.id FROM task_grants g JOIN lineage l ON l.id = g.id
-         WHERE g.tenant_id = $1 AND g.status = 'active'
-           AND ($3 OR g.id IN (SELECT task_grant_id FROM workflow_step_runs
-               WHERE tenant_id = $1 AND workflow_run_id = $2 AND session_id = $4))
+         WHERE g.tenant_id = $1
+           AND ($3 OR g.session_id = $4 OR g.grantee_session_id = $4
+               OR g.id IN (SELECT task_grant_id FROM workflow_step_runs
+                           WHERE tenant_id = $1 AND workflow_run_id = $2 AND session_id = $4))
          ORDER BY l.depth DESC, g.id FOR UPDATE OF g",
     )
     .bind(tenant_id)
