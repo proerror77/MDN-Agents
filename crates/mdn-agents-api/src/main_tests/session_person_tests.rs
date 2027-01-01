@@ -685,6 +685,18 @@ async fn check_handoff_unit(state: AppState, case: HandoffCase) {
                 assert_eq!(lost.details["subject"], "bob");
                 assert_eq!(lost.details["instructed_session_id"], json!(child));
                 assert_eq!(lost.details["route"], "/api/sessions/{id}/messages");
+                assert_eq!(lost.details["via_handoff_id"], json!(handoff));
+                let events = state.list_events(root).await.unwrap();
+                let cleared = events
+                    .iter()
+                    .find(|e| e.event_type == "session.acts_for_cleared")
+                    .unwrap();
+                assert_eq!(cleared.payload, lost.details);
+                let delivered = events
+                    .iter()
+                    .find(|e| e.event_type == "agent_handoff.completed")
+                    .unwrap();
+                assert!(cleared.seq < delivered.seq);
             }
             return;
         }

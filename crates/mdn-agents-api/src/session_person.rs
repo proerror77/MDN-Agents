@@ -1,10 +1,13 @@
 //! Each unit of work has one root. Only the root can carry a person.
 use crate::store_events::{POSTGRES_SESSION_EVENT_CHANNEL, session_event_notify_payload};
 use crate::store_workflow_pack_lifecycle::insert_audit_log_tx;
-use crate::{AppError, AppState, Role, Session, SessionEvent, StoreBackend, new_audit_log};
+use crate::{
+    AgentHandoffAssignment, AppError, AppState, Role, Session, SessionEvent, StoreBackend,
+    new_audit_log,
+};
 use axum::http::HeaderMap;
 use chrono::Utc;
-use serde_json::json;
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 const CLEARED: &str = "session.acts_for_cleared";
@@ -60,7 +63,7 @@ pub(crate) async fn before_instruction(
     if principal.roles.as_slice() == [Role::Worker] {
         return Ok(());
     }
-    clear(state, root, id, headers, route).await
+    clear(state, root, instruction(id, headers, route)).await
 }
 
 /// Reuse connects two existing units. Check the caller in both before
@@ -78,24 +81,53 @@ pub(crate) async fn before_reuse(
     let (specialist_root, right) = resolve(state, specialist).await?;
     if left != right {
         if left.is_some() {
-            clear(state, source_root, source, headers, route).await?;
+            clear(state, source_root, instruction(source, headers, route)).await?;
         }
         if right.is_some() {
-            clear(state, specialist_root, specialist, headers, route).await?;
+            clear(
+                state,
+                specialist_root,
+                instruction(specialist, headers, route),
+            )
+            .await?;
         }
     }
     Ok(())
 }
 
-// Only the first writer clears the root and records the change.
-async fn clear(
+/// A reused specialist can lose its person after assignment. Check again
+/// after selecting the output and before publishing it to the source.
+pub(crate) async fn before_handoff_return(
     state: &AppState,
-    id: Uuid,
-    instructed_session_id: Uuid,
-    headers: &HeaderMap,
-    route: &str,
+    assignment: &AgentHandoffAssignment,
 ) -> Result<(), AppError> {
-    let details = json!({"subject": named_subject(headers), "route":route, "instructed_session_id":instructed_session_id});
+    let (source, person) = resolve(state, assignment.source_session_id).await?;
+    if person.is_none() {
+        return Ok(());
+    }
+    let (specialist, current) = resolve(state, assignment.specialist_session_id).await?;
+    if source == specialist || current == person {
+        return Ok(());
+    }
+    // Attribute the loss to the original instruction, even for worker delivery.
+    let mut details = clearing_instruction(state, specialist)
+        .await?
+        .unwrap_or_else(|| {
+            json!({
+                "subject": null, "route": "/api/agent-handoffs/{id}/complete",
+                "instructed_session_id": assignment.specialist_session_id,
+            })
+        });
+    details["via_handoff_id"] = json!(assignment.agent_handoff_event_id);
+    clear(state, source, details).await
+}
+
+fn instruction(session: Uuid, headers: &HeaderMap, route: &str) -> Value {
+    json!({"subject": named_subject(headers), "route": route, "instructed_session_id": session})
+}
+
+// Only the first writer clears the root and records the change.
+async fn clear(state: &AppState, id: Uuid, details: Value) -> Result<(), AppError> {
     let audit = new_audit_log(
         Some(id),
         "user",
@@ -173,11 +205,16 @@ async fn clear(
 }
 
 pub(crate) async fn was_cleared(state: &AppState, id: Uuid) -> Result<bool, AppError> {
+    Ok(clearing_instruction(state, id).await?.is_some())
+}
+
+async fn clearing_instruction(state: &AppState, id: Uuid) -> Result<Option<Value>, AppError> {
     Ok(match &state.store {
         StoreBackend::Memory(inner) => inner.read().await.events.get(&id)
-            .is_some_and(|events|events.iter().any(|e|e.event_type==CLEARED)),
+            .and_then(|events| events.iter().find(|e| e.event_type == CLEARED))
+            .map(|event| event.payload.clone()),
         StoreBackend::Postgres(pool) => sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM session_events WHERE tenant_id=$1 AND session_id=$2 AND event_type=$3)")
-            .bind(state.current_tenant_id()).bind(id).bind(CLEARED).fetch_one(pool).await?,
+            "SELECT payload FROM session_events WHERE tenant_id=$1 AND session_id=$2 AND event_type=$3 LIMIT 1")
+            .bind(state.current_tenant_id()).bind(id).bind(CLEARED).fetch_optional(pool).await?,
     })
 }

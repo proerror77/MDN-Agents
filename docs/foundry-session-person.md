@@ -53,12 +53,16 @@ A later failure to store the instruction cannot restore the person. A caller wit
 | POST `sessions/{id}/manager-plans` or `/agent-handoffs` | Check the source. |
 | POST `manager-plans/{id}/review` | Keep the person. |
 | POST `agent-handoffs/{id}/assignment` | Check the source and any reused specialist. Clear both units if their people differ. |
-| POST `agent-handoffs/{id}/complete` | Check the writer of the result returned to the source. |
+| POST `agent-handoffs/{id}/complete` | Check the writer. Both this route and worker completion recheck the specialist before returning the result. |
 | POST `agent-handoffs/{id}/accept`, `/reject`, `/fail` or `/escalate` | Keep the person. |
 | POST `workflow-runs/{id}/steps` or `/task-grants` | Check new steps and explicitly supplied grant objectives. |
 | PATCH `workflow-step-runs/{id}` | Check the writer when the patch supplies `output_payload`. Other patches keep the person. |
 | POST `workflow-step-runs/{id}/claim` or `/run`, `workflow-runs/{id}/scheduled-steps/run-due` or `/cancel` | Keep the person for prepared work and cancellation. |
 | Reads, context rendering, memory projections, job control, runtime attachment, grant revocation and internal worker writes | Keep the person. |
+
+Outside release enforcement, an assignment can reuse a specialist from another unit.
+If that specialist loses the shared identity, the source also loses it before receiving the result or artifacts.
+The source records the original instruction and the handoff ID.
 
 If another person completes a human step with output, all later steps lose the starter's identity.
 Have the starter complete that step or explicitly choose `without_person: service` to use the service's grants alone.
