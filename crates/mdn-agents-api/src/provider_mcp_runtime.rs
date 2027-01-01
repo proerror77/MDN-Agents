@@ -682,7 +682,25 @@ pub(crate) async fn execute_due_mcp_server_health_checks(
     let mut skipped_count = 0usize;
     let mut results = Vec::new();
     let mut conflicts = Vec::new();
-    for server in servers {
+    // Earlier checks may have waited on the network. Use the list only for
+    // membership and order, not for the address or credentials of this check.
+    for listed in servers {
+        let server = match state.get_mcp_server(team_id, listed.id).await {
+            Ok(server) => server,
+            Err(error) => {
+                results.push(McpServerHealth {
+                    server_id: listed.id,
+                    team_id,
+                    name: listed.name,
+                    status: "failed".into(),
+                    healthy: false,
+                    issues: vec![error.message],
+                    checks: json!({"reason": "server_read_failed"}),
+                    checked_at,
+                });
+                continue;
+            }
+        };
         if !mcp_server_health_check_is_due(&server, checked_at) {
             skipped_count += 1;
             continue;
@@ -760,7 +778,20 @@ where
     let mut controller_execution_count = 0usize;
     let mut controller_failed_count = 0usize;
     let mut results = Vec::new();
-    for server in servers {
+    for listed in servers {
+        let server = match state.get_mcp_server(team_id, listed.id).await {
+            Ok(server) => server,
+            Err(error) => {
+                failed_count += 1;
+                results.push(json!({
+                    "server_id": listed.id,
+                    "status": "failed",
+                    "reason": "server_read_failed",
+                    "error": error.message,
+                }));
+                continue;
+            }
+        };
         let Some(rollout) = mcp_pending_rollout(&server).cloned() else {
             skipped_count += 1;
             continue;
@@ -864,7 +895,16 @@ where
                 }
             }
         }
-        match apply_mcp_server_rollout_inner(state, &server, rollout_id, "system").await {
+        let apply = async {
+            if controller_configured {
+                // Approval covers the record sent to the controller. Recheck
+                // before preflight as well as under the final write lock.
+                let current = state.get_mcp_server(team_id, server.id).await?;
+                current.ensure_unchanged_since(&server)?;
+            }
+            apply_mcp_server_rollout_inner(state, &server, rollout_id, "system").await
+        };
+        match apply.await {
             Ok(response) => {
                 applied_count += 1;
                 results.push(json!({

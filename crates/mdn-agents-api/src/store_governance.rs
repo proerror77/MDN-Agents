@@ -17,8 +17,8 @@ use crate::{
     CreateProviderRecord, CreateSquad, CreateSquadMember, CreateTeam, CreateTenantInvitation,
     CreateWorkItem, CreateWorkItemAssignment, CreateWorkItemReview, McpServerChange,
     McpServerRecord, Membership, Organization, Project, ProviderAccess, ProviderRecord, Role,
-    Squad, SquadMember, Team, TenantInvitation, UpdateMcpServerRecord, UpdateProviderAccess,
-    WorkItem, WorkItemActivityEntry, WorkItemAssignment, WorkItemReview,
+    Squad, SquadMember, Team, TenantInvitation, UpdateProviderAccess, WorkItem,
+    WorkItemActivityEntry, WorkItemAssignment, WorkItemReview,
 };
 
 impl AppState {
@@ -3401,8 +3401,13 @@ fn membership_role_name(role: Role) -> &'static str {
     }
 }
 
-// Copy only probe output. The schedule and any nested rollout snapshots
-// belong to the configuration the caller checked.
+const MCP_PROBE_FIELDS: [&str; 4] = [
+    "last_checked_at",
+    "last_healthy",
+    "last_status",
+    "last_issues",
+];
+
 fn copy_mcp_probe_result(source: &Value, target: &mut Value) {
     let Some(result) = source.get("health_check").and_then(Value::as_object) else {
         return;
@@ -3410,21 +3415,15 @@ fn copy_mcp_probe_result(source: &Value, target: &mut Value) {
     let Some(config) = target.as_object_mut() else {
         return;
     };
-    for key in [
-        "last_checked_at",
-        "last_healthy",
-        "last_status",
-        "last_issues",
-    ] {
+    for key in MCP_PROBE_FIELDS {
         if let Some(value) = result.get(key) {
-            // With a top-level interval the first probe creates health_check.
-            if let Some(health) = config
-                .entry("health_check")
-                .or_insert_with(|| Value::Object(Default::default()))
-                .as_object_mut()
-            {
-                health.insert(key.to_owned(), value.clone());
+            // The first probe with a top-level interval replaces a missing or
+            // non-object section. An empty section alone is still an edit.
+            let health = config.entry("health_check").or_insert(Value::Null);
+            if !health.is_object() {
+                *health = Value::Object(Default::default());
             }
+            health[key] = value.clone();
         } else if let Some(health) = config
             .get_mut("health_check")
             .and_then(Value::as_object_mut)
@@ -3434,40 +3433,63 @@ fn copy_mcp_probe_result(source: &Value, target: &mut Value) {
     }
 }
 
+impl McpServerRecord {
+    pub(crate) fn ensure_unchanged_since(&self, expected: &Self) -> Result<(), AppError> {
+        let conflict = || {
+            AppError::conflict("MCP server changed. Read the server again and repeat the change.")
+                .with_error_code("mcp_server_changed")
+        };
+        if self.transport != expected.transport
+            || self.tool_allowlist != expected.tool_allowlist
+            || self.status != expected.status
+        {
+            return Err(conflict());
+        }
+        if self.config != expected.config {
+            let mut comparable = expected.config.clone();
+            copy_mcp_probe_result(&self.config, &mut comparable);
+            if comparable != self.config {
+                return Err(conflict());
+            }
+        }
+        Ok(())
+    }
+}
+
+fn mcp_probe_settings(config: &Value) -> Value {
+    let mut settings = crate::mcp_config_without_rollout_metadata(config);
+    if let Some(check) = settings
+        .get_mut("health_check")
+        .and_then(Value::as_object_mut)
+    {
+        for key in MCP_PROBE_FIELDS {
+            check.remove(key);
+        }
+    }
+    settings
+}
+
 // Return false if another probe has already recorded the result for this interval.
 fn apply_mcp_server_change(
     current: &mut McpServerRecord,
     expected: &McpServerRecord,
-    mut change: McpServerChange<'_>,
+    change: McpServerChange<'_>,
 ) -> Result<bool, AppError> {
-    let conflict = || {
-        AppError::conflict("MCP server changed. Read the server again and repeat the change.")
-            .with_error_code("mcp_server_changed")
-    };
-    if current.transport != expected.transport
-        || current.tool_allowlist != expected.tool_allowlist
-        || current.status != expected.status
+    current.ensure_unchanged_since(expected)?;
+    // Apply the caller's edit to its own snapshot first. Only carry a concurrent
+    // result forward when it still describes the destination of that edit.
+    let concurrent_probe = if current.config == expected.config
+        || matches!(change, McpServerChange::ReplaceHealthCheck(_))
     {
-        return Err(conflict());
-    }
-    if current.config != expected.config {
-        let mut comparable = expected.config.clone();
-        copy_mcp_probe_result(&current.config, &mut comparable);
-        if comparable != current.config {
-            return Err(conflict());
-        }
-        match &mut change {
-            McpServerChange::Probe(..) => return Ok(false),
-            McpServerChange::Edit(UpdateMcpServerRecord {
-                config: Some(config),
-                ..
-            })
-            | McpServerChange::Rollout { config, .. } => {
-                copy_mcp_probe_result(&current.config, config)
-            }
-            McpServerChange::Edit(_) | McpServerChange::ReplaceHealthCheck(_) => {}
-        }
-    }
+        None
+    } else if matches!(change, McpServerChange::Probe(..)) {
+        return Ok(false);
+    } else {
+        Some(std::mem::replace(
+            &mut current.config,
+            expected.config.clone(),
+        ))
+    };
 
     match change {
         McpServerChange::Probe(health, checked_at) => {
@@ -3496,6 +3518,12 @@ fn apply_mcp_server_change(
             current.tool_allowlist = tool_allowlist;
             current.status = status;
         }
+    }
+    if let Some(checked) = concurrent_probe
+        && current.transport == expected.transport
+        && mcp_probe_settings(&current.config) == mcp_probe_settings(&expected.config)
+    {
+        copy_mcp_probe_result(&checked, &mut current.config);
     }
     Ok(true)
 }

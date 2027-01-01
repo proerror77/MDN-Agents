@@ -406,7 +406,6 @@ async fn health_and_patch(f: &Fixture) {
     let run = f.held(f.run("health/run-due"), async {}).await;
     assert_eq!(run["healthy_count"], 1, "{run}");
     let mut checked = f.read(before.id).await;
-    let health = checked.config["health_check"].clone();
     let fields = checked.config["health_check"].as_object_mut().unwrap();
     assert!(fields.remove("last_checked_at").unwrap().is_string());
     assert_eq!(fields.remove("last_healthy"), Some(json!(true)));
