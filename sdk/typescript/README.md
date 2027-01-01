@@ -4,7 +4,7 @@ Zero-dependency modern ESM TypeScript SDK for **MDN Agents** (Node 22.18+ native
 
 ## Capabilities & Route Availability
 
-> **Status & Truthfulness (`customer_grade: false`)**: Local SDK tests run against loopback mocks (`createLocalMockServer` / `AgentTestHarness`), not a customer-grade production cluster. See [docs/palantir-agent-stack-alignment.md](../../docs/palantir-agent-stack-alignment.md) for the exact `origin/main` vs. branch-gated route matrix and production cutover gates.
+> **Status & Truthfulness (`customer_grade: false`)**: SDK unit tests use loopback mocks (`createLocalMockServer` / `AgentTestHarness`), not a customer-grade production cluster. See [docs/palantir-agent-stack-alignment.md](../../docs/palantir-agent-stack-alignment.md) for the exact `origin/main` vs. branch-gated route matrix and production cutover gates.
 
 - **Agent definitions**: `defineAgent` declares tool names, bound MCP servers, tool rules and the typed interaction contract. It serializes them for `CreateAgent` and `CreateAgentVersion`.
 - **Control Plane Client (`MdnAgentClient`)**:
@@ -14,7 +14,7 @@ Zero-dependency modern ESM TypeScript SDK for **MDN Agents** (Node 22.18+ native
   - Scoped Runtime Bridge (`origin/main`): `MdnRuntimeBridgeClient` (`initialize`, `listTools`, `readContext`, `invokeDelegatedTool`, `requestSubgrant`, `publishEvents` requiring `mf_rtb_` scoped bearer tokens; automatic redirects are blocked fail-closed)
   - AIP Evals (`origin/main` + PR #140 `feat/aip-eval-platform`): `createDataset`, `addCase`, `captureWorkflowRunCase`, `runEval` (`trials_per_case` and optional `agent_id` require PR #140), `compareCandidates`, `evaluateGate`, `getRunDrift`, `createJudgeProfile` (optional `endpoint` requires PR #140); branch-gated PR #140 routes: `generateCases`, `getEvalRun`, `getRunTraces`, `exportRun` (JSON/CSV), `getMetricsHistory`
   - AIP Evolve & AI FDE Proposals (`origin/main` + PR #141 `feat/aip-evolve-fleet`): `listEvolveJobs`, `getEvolveJob`, `listFdeProposals`, `getFdeProposal`, `approveFdeProposal`, `rejectFdeProposal`, `continueFdeProposal`, `recordFdeProposalApplyReceipt` (`origin/main`); branch-gated PR #141 routes: `previewEvolveBrief`, `createEvolveRun`, `listEvolveRuns`, `getEvolveRun`, `executeEvolveRun`, `getAgentGraph`, `resumeEvolveRun`, `cancelEvolveRun`
-- **Third-Party Pro-Code SDK Adapters (Fail-Closed, Zero Bypass)**:
+- **Third-Party Pro-Code SDK Adapters**:
   - `@mdn/agent-sdk/adapters/claude-agent-sdk` (`createClaudeAgentSdkAdapter`)
   - `@mdn/agent-sdk/adapters/openai-agents-sdk` (`createOpenAiAgentsSdkAdapter`)
   - `@mdn/agent-sdk/adapters/google-adk` (`createGoogleAdkAdapter`)
@@ -37,7 +37,7 @@ const agent = defineAgent({
 await client.registerAgent(agent);
 ```
 
-MDN Agents does not run code from this SDK. `defineAgent` refuses local handlers, `inputsSchema`,
+Agent definitions contain configuration only. `defineAgent` refuses local handlers, `inputsSchema`,
 `contextItems`, `contextVariables` and `effects`.
 
 | You need | Use |
@@ -49,6 +49,78 @@ MDN Agents does not run code from this SDK. `defineAgent` refuses local handlers
 
 A tool rule names a built-in tool or an MCP tool. The server refuses a definition with a tool or a
 key that it does not use.
+
+## Run a local program in a delegated workflow
+
+Use Node 22.18+ and put this repository’s SDK under `/opt/mdn/sdk`.
+Save this executable on the worker as `/opt/mdn/bin/packet.mjs`.
+
+```js
+#!/usr/bin/env node
+import { runGovernedProgram } from "/opt/mdn/sdk/typescript/src/index.ts";
+
+await runGovernedProgram(async ({ bridge, step, resume, setExternalRunRef }) => {
+  if (resume) return JSON.stringify(resume.deltaEvents);
+  setExternalRunRef(step.workflow_step_run_id);
+  const packet = await bridge.readContext();
+  return String(packet.structuredContent.context_packet_id);
+});
+```
+
+Set the operator list on the API and each worker.
+
+```sh
+export MDN_AGENTS_SDK_PROGRAMS=/opt/mdn/bin/packet.mjs
+```
+
+Use a colon between absolute paths. An empty list disables all programs.
+List the program itself. **Never list a shell or an interpreter.** Profile authors
+can choose arguments. Only list trusted programs that handle those arguments safely.
+Keep the files and their parent directories under operator control. To supply a key
+or setting, list a dedicated launcher that loads it and starts the fixed program.
+
+Create the profile with `POST /api/agent-runtime-profiles`.
+
+```json
+{
+  "name": "packet-reader",
+  "runtime_type": "sdk_program",
+  "command": "/opt/mdn/bin/packet.mjs",
+  "env": {},
+  "status": "enabled"
+}
+```
+
+Bind its ID as `runtime_profile_id` on the agent version. The session uses the
+environment binding first, then the handoff binding, then the agent version.
+Use that agent’s ID in `POST /api/workflow-definitions`.
+
+```json
+{
+  "name": "Read a packet",
+  "entrypoint": "read-packet",
+  "default_agent_id": "<agent-id>",
+  "execution_strategy": "delegated_runtime",
+  "runtime_adapter": "sdk_program",
+  "release_state": "released"
+}
+```
+
+Start a run with `POST /api/workflow-runs` and the returned `workflow_definition_id`.
+The worker checks the exact command and empty profile environment at each start.
+Each attempt lasts at most 900 seconds. The handler receives `task`, `step`, `bridge` and optional `resume`.
+Return a non-empty string. Reserve stdout for SDK events. Keep credentials out of logs.
+
+Call `setExternalRunRef` before a tool call if you need a resume reference.
+On `approval_required` the program exits successfully and the step waits.
+After approval or rejection the worker starts the program again. Read the decision
+and tool result from the resume events before deciding what to do next.
+Pass the bridge and session ID to an SDK adapter. Only `submitContextItem` needs a
+separate control-plane client. The worker supplies no such client.
+
+Bridge tool calls follow the grant, approval policy and audit trail. The program
+runs as the worker user. Its own code can access files and services outside the
+bridge. MDN-Agents cannot verify which model it uses.
 
 ## Test an agent locally
 

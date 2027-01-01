@@ -4,7 +4,7 @@ Typed Python 3.10+ Pro-Code SDK for **MDN Agents** using only the Python standar
 
 ## Capabilities & Route Availability
 
-> **Status & Truthfulness (`customer_grade: false`)**: Local SDK tests run against loopback mocks (`LocalMockMdnServer` / `AgentTestHarness`), not a customer-grade production cluster. See [docs/palantir-agent-stack-alignment.md](../../docs/palantir-agent-stack-alignment.md) for the exact `origin/main` vs. branch-gated route matrix and production cutover gates.
+> **Status & Truthfulness (`customer_grade: false`)**: SDK unit tests use loopback mocks (`LocalMockMdnServer` / `AgentTestHarness`), not a customer-grade production cluster. See [docs/palantir-agent-stack-alignment.md](../../docs/palantir-agent-stack-alignment.md) for the exact `origin/main` vs. branch-gated route matrix and production cutover gates.
 
 - **Agent definitions**: `AgentSpec` declares tool names, bound MCP servers, tool rules and the typed interaction contract (`SessionInteractionSpec`). It serializes them for `CreateAgent` and `CreateAgentVersion`.
 - **Control Plane Client (`MdnAgentClient`)**:
@@ -14,7 +14,7 @@ Typed Python 3.10+ Pro-Code SDK for **MDN Agents** using only the Python standar
   - Scoped Runtime Bridge (`origin/main`): `MdnRuntimeBridgeClient` requiring `mf_rtb_` tokens (`initialize`, `list_tools`, `read_context`, `invoke_delegated_tool`, `request_subgrant`, `publish_events`; automatic redirects are blocked fail-closed)
   - AIP Evals (`origin/main` + PR #140 `feat/aip-eval-platform`): `create_dataset`, `add_case`, `capture_workflow_run_case`, `run_eval` (`trials_per_case` and optional `agent_id` require PR #140), `compare_candidates`, `evaluate_gate`, `get_run_drift`, `create_judge_profile` (optional `endpoint` requires PR #140); branch-gated PR #140 routes: `generate_cases`, `get_eval_run`, `get_run_traces`, `export_run` (JSON/CSV), `get_metrics_history`
   - AIP Evolve & AI FDE Proposals (`origin/main` + PR #141 `feat/aip-evolve-fleet`): `list_evolve_jobs`, `get_evolve_job`, `list_fde_proposals`, `get_fde_proposal`, `approve_fde_proposal`, `reject_fde_proposal`, `continue_fde_proposal`, `record_fde_proposal_apply_receipt` (`origin/main`); branch-gated PR #141 routes: `preview_evolve_brief`, `create_evolve_run`, `list_evolve_runs`, `get_evolve_run`, `execute_evolve_run`, `get_agent_graph`, `resume_evolve_run`, `cancel_evolve_run`
-- **Third-Party SDK Adapters (Fail-Closed, Zero Bypass)**:
+- **Third-Party SDK Adapters**:
   - `ClaudeAgentSdkAdapter`
   - `OpenAiAgentsSdkAdapter`
   - `GoogleAdkAdapter`
@@ -37,7 +37,7 @@ agent = AgentSpec(
 client.register_agent(agent)
 ```
 
-MDN Agents does not run code from this SDK. `AgentSpec` refuses local handlers, `inputs_schema`,
+Agent definitions contain configuration only. `AgentSpec` refuses local handlers, `inputs_schema`,
 `context_items`, `context_variables` and `effects`.
 
 | You need | Use |
@@ -49,6 +49,81 @@ MDN Agents does not run code from this SDK. `AgentSpec` refuses local handlers, 
 
 A tool rule names a built-in tool or an MCP tool. The server refuses a definition with a tool or a
 key that it does not use.
+
+## Run a local program in a delegated workflow
+
+Install this SDK in the Python 3.10+ environment at `/opt/mdn`.
+Save this executable on the worker as `/opt/mdn/bin/packet.py`.
+
+```python
+#!/opt/mdn/bin/python3
+import json
+from mdn_agent_sdk import run_governed_program
+
+def read_packet(ctx):
+    if ctx.resume:
+        return json.dumps(ctx.resume.delta_events)
+    ctx.set_external_run_ref(ctx.step["workflow_step_run_id"])
+    packet = ctx.bridge.read_context()
+    return packet["structuredContent"]["context_packet_id"]
+
+run_governed_program(read_packet)
+```
+
+Set the operator list on the API and each worker.
+
+```sh
+export MDN_AGENTS_SDK_PROGRAMS=/opt/mdn/bin/packet.py
+```
+
+Use a colon between absolute paths. An empty list disables all programs.
+List the program itself. **Never list a shell or an interpreter.** Profile authors
+can choose arguments. Only list trusted programs that handle those arguments safely.
+Keep the files and their parent directories under operator control. To supply a key
+or setting, list a dedicated launcher that loads it and starts the fixed program.
+
+Create the profile with `POST /api/agent-runtime-profiles`.
+
+```json
+{
+  "name": "packet-reader",
+  "runtime_type": "sdk_program",
+  "command": "/opt/mdn/bin/packet.py",
+  "env": {},
+  "status": "enabled"
+}
+```
+
+Bind its ID as `runtime_profile_id` on the agent version. The session uses the
+environment binding first, then the handoff binding, then the agent version.
+Use that agent’s ID in `POST /api/workflow-definitions`.
+
+```json
+{
+  "name": "Read a packet",
+  "entrypoint": "read-packet",
+  "default_agent_id": "<agent-id>",
+  "execution_strategy": "delegated_runtime",
+  "runtime_adapter": "sdk_program",
+  "release_state": "released"
+}
+```
+
+Start a run with `POST /api/workflow-runs` and the returned `workflow_definition_id`.
+The worker checks the exact command and empty profile environment at each start.
+Each attempt lasts at most 900 seconds. The handler receives `ctx.task`, `ctx.step`, `ctx.bridge` and optional `ctx.resume`.
+Return a non-empty string. Reserve stdout for SDK events. Keep credentials out of logs.
+
+Call `ctx.set_external_run_ref` before a tool call if you need a resume reference.
+On `approval_required` the program exits successfully and the step waits.
+After approval or rejection the worker starts the program again. Read the decision
+and tool result from the resume events before deciding what to do next.
+Pass the bridge and session ID to an SDK adapter. Only `submit_context_item` needs a
+separate control-plane client. The worker supplies no such client.
+
+Bridge tool calls follow the grant, approval policy and audit trail. The program
+runs as the worker user. Its own code can access files and services outside the
+bridge. MDN-Agents cannot verify which model it uses.
 
 ## Test an agent locally
 
