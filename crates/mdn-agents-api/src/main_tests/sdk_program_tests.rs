@@ -432,9 +432,15 @@ await runGovernedProgram(async ({task, bridge, resume, setExternalRunRef}) => {
                 })
                 .await
                 .unwrap();
-                let event = append_user_message_event(state, session, message.into())
-                    .await
-                    .unwrap();
+                let event: SessionEvent = request_json(
+                    program.app.clone(),
+                    post(
+                        &format!("/api/sessions/{session}/messages"),
+                        json!({"message":message}),
+                        "operator",
+                    ),
+                )
+                .await;
                 let jobs = state
                     .list_session_loop_jobs_for_session(session)
                     .await
@@ -527,11 +533,16 @@ await runGovernedProgram(async ({task, bridge, resume, setExternalRunRef}) => {
             let after = program.execute_native(state).await;
             assert_eq!(requests.lock().await.len(), 2);
             if check_message {
+                // A native step reads the session at claim time, before appending
+                // its own worker instruction and rendering the bounded prompt.
+                assert_eq!(
+                    after["step"]["context_packet_id"],
+                    after["context_packet"]["id"]
+                );
                 assert_eq!(
                     after["context_packet"]["task"]["last_user_message"],
                     message
                 );
-                assert!(requests.lock().await[1].to_string().contains(message));
             }
             assert_eq!(
                 state.get_workflow_run(program.run.id).await.unwrap().status,
