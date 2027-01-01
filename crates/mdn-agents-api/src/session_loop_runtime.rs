@@ -1659,7 +1659,7 @@ pub(crate) async fn apply_provider_completion_with_step(
             SessionStatus::Terminated | SessionStatus::Failed
         )
     {
-        cleanup_remote_computer_session_runtimes(state, session.id, summary).await?;
+        close_completed_session_work(state, session.id, summary).await?;
     }
     Ok(session)
 }
