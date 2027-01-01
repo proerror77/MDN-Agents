@@ -1386,15 +1386,53 @@ impl AppState {
         origin: SessionOrigin,
     ) -> Result<Session, AppError> {
         let session = self
-            .insert_scoped_session(&input, mode, mcp_server_id, target_ontology, origin)
+            .prepare_scoped_session(&input, mode, mcp_server_id, target_ontology, origin)
             .await?;
+        self.persist_session(&session).await?;
         self.append_session_start_events(&session, input.message)
             .await?;
         Ok(session)
     }
 
-    // Return the persisted session before any event can fail or wake a worker.
-    pub(crate) async fn insert_scoped_session(
+    // Publish the session and its run together. Until the next write issues
+    // the grant, both the tool route and the session loop refuse work.
+    pub(crate) async fn insert_direct_session(
+        &self,
+        input: &CreateSession,
+        mode: Option<String>,
+        mcp_server_id: Option<Uuid>,
+        target_ontology: Option<String>,
+        created_by: Option<String>,
+    ) -> Result<(Session, crate::WorkflowRun), AppError> {
+        let session = self
+            .prepare_scoped_session(
+                input,
+                mode,
+                mcp_server_id,
+                target_ontology,
+                SessionOrigin::direct(created_by),
+            )
+            .await?;
+        let run = crate::direct_session_run(&session);
+        match &self.store {
+            StoreBackend::Memory(inner) => {
+                let mut store = inner.write().await;
+                store.sessions.insert(session.id, session.clone());
+                store.workflow_runs.insert(run.id, run.clone());
+            }
+            StoreBackend::Postgres(pool) => {
+                let mut tx = pool.begin().await?;
+                insert_session_row(&mut *tx, self.current_tenant_id(), &session).await?;
+                self.insert_workflow_run_row(&mut *tx, &run, None)
+                    .await?
+                    .ok_or_else(|| AppError::internal("unkeyed workflow insert returned no row"))?;
+                tx.commit().await?;
+            }
+        }
+        Ok((session, run))
+    }
+
+    async fn prepare_scoped_session(
         &self,
         input: &CreateSession,
         mode: Option<String>,
@@ -1454,7 +1492,7 @@ impl AppState {
             effective_ontology.as_deref(),
         )
         .await?;
-        self.persist_session(
+        self.build_session(
             input,
             agent_version,
             validated_mode,
@@ -1462,7 +1500,6 @@ impl AppState {
             effective_ontology,
             origin,
         )
-        .await
     }
 
     pub(crate) async fn create_workflow_session(
@@ -1502,9 +1539,8 @@ impl AppState {
             None,
         )
         .await?;
-        let session = self
-            .persist_session(&input, agent_version, None, None, None, origin)
-            .await?;
+        let session = self.build_session(&input, agent_version, None, None, None, origin)?;
+        self.persist_session(&session).await?;
         self.append_session_start_events(&session, input.message)
             .await?;
         Ok(session)
@@ -1584,7 +1620,7 @@ impl AppState {
         Ok(agent_version)
     }
 
-    async fn persist_session(
+    fn build_session(
         &self,
         input: &CreateSession,
         agent_version: AgentVersion,
@@ -1604,7 +1640,7 @@ impl AppState {
             target_ontology,
         )?;
         let now = Utc::now();
-        let session = Session {
+        Ok(Session {
             acts_for,
             acts_for_session_id,
             id: Uuid::new_v4(),
@@ -1621,7 +1657,10 @@ impl AppState {
             target_ontology,
             created_at: now,
             updated_at: now,
-        };
+        })
+    }
+
+    async fn persist_session(&self, session: &Session) -> Result<(), AppError> {
         match &self.store {
             StoreBackend::Memory(inner) => {
                 inner
@@ -1631,10 +1670,10 @@ impl AppState {
                     .insert(session.id, session.clone());
             }
             StoreBackend::Postgres(pool) => {
-                insert_session_row(pool, self.current_tenant_id(), &session).await?;
+                insert_session_row(pool, self.current_tenant_id(), session).await?;
             }
         }
-        Ok(session)
+        Ok(())
     }
 
     pub(crate) async fn append_session_start_events(

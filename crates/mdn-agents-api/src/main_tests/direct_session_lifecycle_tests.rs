@@ -37,8 +37,8 @@ async fn active(state: &AppState, session: Uuid) -> (WorkflowRun, TaskGrant) {
 async fn check_interrupted_start(state: AppState) {
     let app = build_router(state.clone());
     let agent = create_agent(&app, json!({})).await;
-    let session = state
-        .insert_scoped_session(
+    let (session, run) = state
+        .insert_direct_session(
             &CreateSession {
                 agent_id: id(&agent["id"]),
                 environment_id: None,
@@ -48,7 +48,7 @@ async fn check_interrupted_start(state: AppState) {
             None,
             None,
             None,
-            crate::types::session::SessionOrigin::direct(None),
+            None,
         )
         .await
         .unwrap();
@@ -56,7 +56,7 @@ async fn check_interrupted_start(state: AppState) {
     set_managed_session_status(&state, session.id, SessionStatus::Terminated, "interrupt")
         .await
         .unwrap();
-    let issued = start_direct_session_run(&state, &session).await;
+    let issued = issue_direct_session_grant(&state, &run, &session).await;
     let run = workflow_run_for_session(&state, session.id)
         .await
         .unwrap()

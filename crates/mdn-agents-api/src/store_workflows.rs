@@ -809,8 +809,10 @@ impl AppState {
             StoreBackend::Memory(inner) => {
                 let mut store = inner.write().await;
                 if let Some(key) = key {
-                    let std::collections::hash_map::Entry::Vacant(entry) =
-                        store.workflow_start_keys.entry(key.index(self.current_tenant_id())) else {
+                    let std::collections::hash_map::Entry::Vacant(entry) = store
+                        .workflow_start_keys
+                        .entry(key.index(self.current_tenant_id()))
+                    else {
                         return Ok(None);
                     };
                     entry.insert((run.id, key.digest.clone()));
@@ -818,49 +820,56 @@ impl AppState {
                 store.workflow_runs.insert(run.id, run.clone());
                 Ok(Some(run))
             }
-            StoreBackend::Postgres(pool) => {
-                sqlx::query(&format!(
-                    "INSERT INTO workflow_runs
-                        (id, tenant_id, workflow_definition_id, pack_installation_id, source_event_id, source_work_item_id, source_schedule_id, status, primary_session_id, root_task_grant_id, input_payload, input_digest, execution_strategy, runtime_adapter, runtime_mode, delegation_status, external_run_ref, runtime_event_cursor, runtime_envelope, started_at, completed_at, audit_trace_id, created_at, updated_at,
-                         idempotency_subject, idempotency_key, idempotency_digest)
-                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27)
-                     ON CONFLICT (tenant_id, idempotency_subject, idempotency_key)
-                         WHERE idempotency_key IS NOT NULL DO NOTHING
-                     RETURNING {WORKFLOW_RUN_COLUMNS}"
-                ))
-                .bind(run.id)
-                .bind(self.current_tenant_id())
-                .bind(run.workflow_definition_id)
-                .bind(run.pack_installation_id)
-                .bind(run.source_event_id)
-                .bind(run.source_work_item_id)
-                .bind(run.source_schedule_id)
-                .bind(&run.status)
-                .bind(run.primary_session_id)
-                .bind(run.root_task_grant_id)
-                .bind(&run.input_payload)
-                .bind(&run.input_digest)
-                .bind(&run.execution_strategy)
-                .bind(&run.runtime_adapter)
-                .bind(&run.runtime_mode)
-                .bind(&run.delegation_status)
-                .bind(&run.external_run_ref)
-                .bind(&run.runtime_event_cursor)
-                .bind(&run.runtime_envelope)
-                .bind(run.started_at)
-                .bind(run.completed_at)
-                .bind(run.audit_trace_id)
-                .bind(run.created_at)
-                .bind(run.updated_at)
-                .bind(key.map(|k| &k.subject))
-                .bind(key.map(|k| &k.key))
-                .bind(key.map(|k| &k.digest))
-                .fetch_optional(pool)
-                .await?
-                .map(workflow_run_from_row)
-                .transpose()
-            }
+            StoreBackend::Postgres(pool) => self.insert_workflow_run_row(pool, &run, key).await,
         }
+    }
+
+    pub(super) async fn insert_workflow_run_row<'e>(
+        &self,
+        executor: impl sqlx::PgExecutor<'e>,
+        run: &WorkflowRun,
+        key: Option<&WorkflowStartKey>,
+    ) -> Result<Option<WorkflowRun>, AppError> {
+        sqlx::query(&format!(
+            "INSERT INTO workflow_runs
+                (id, tenant_id, workflow_definition_id, pack_installation_id, source_event_id, source_work_item_id, source_schedule_id, status, primary_session_id, root_task_grant_id, input_payload, input_digest, execution_strategy, runtime_adapter, runtime_mode, delegation_status, external_run_ref, runtime_event_cursor, runtime_envelope, started_at, completed_at, audit_trace_id, created_at, updated_at,
+                 idempotency_subject, idempotency_key, idempotency_digest)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27)
+             ON CONFLICT (tenant_id, idempotency_subject, idempotency_key)
+                 WHERE idempotency_key IS NOT NULL DO NOTHING
+             RETURNING {WORKFLOW_RUN_COLUMNS}"
+        ))
+        .bind(run.id)
+        .bind(self.current_tenant_id())
+        .bind(run.workflow_definition_id)
+        .bind(run.pack_installation_id)
+        .bind(run.source_event_id)
+        .bind(run.source_work_item_id)
+        .bind(run.source_schedule_id)
+        .bind(&run.status)
+        .bind(run.primary_session_id)
+        .bind(run.root_task_grant_id)
+        .bind(&run.input_payload)
+        .bind(&run.input_digest)
+        .bind(&run.execution_strategy)
+        .bind(&run.runtime_adapter)
+        .bind(&run.runtime_mode)
+        .bind(&run.delegation_status)
+        .bind(&run.external_run_ref)
+        .bind(&run.runtime_event_cursor)
+        .bind(&run.runtime_envelope)
+        .bind(run.started_at)
+        .bind(run.completed_at)
+        .bind(run.audit_trace_id)
+        .bind(run.created_at)
+        .bind(run.updated_at)
+        .bind(key.map(|k| &k.subject))
+        .bind(key.map(|k| &k.key))
+        .bind(key.map(|k| &k.digest))
+        .fetch_optional(executor)
+        .await?
+        .map(workflow_run_from_row)
+        .transpose()
     }
 
     pub(crate) async fn workflow_run_for_session(
