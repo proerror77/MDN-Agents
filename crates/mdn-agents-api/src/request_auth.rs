@@ -8,7 +8,7 @@ use axum::{
 };
 use uuid::Uuid;
 
-use crate::authorization::session_open_to;
+use crate::authorization::scope_allows_permission;
 use crate::*;
 
 #[derive(Clone)]
@@ -77,6 +77,7 @@ pub(crate) async fn tenant_context_middleware(
                     tenant_id,
                     subject_id: subject.to_owned(),
                     roles,
+                    roles_from_credentials: false,
                 };
                 return Ok(INGRESS_MEMBERSHIP
                     .scope(membership, next.run(request))
@@ -704,7 +705,6 @@ async fn scope_visible_to_principal_with_sessions(
     scope_visible_to_principal(state, principal, scope).await
 }
 
-/// `permission` matters only for the session of another person.
 async fn scope_open_to_principal(
     state: &AppState,
     principal: &Principal,
@@ -714,7 +714,7 @@ async fn scope_open_to_principal(
     if principal.roles.contains(&Role::Admin) {
         return Ok(true);
     }
-    let (team_id, project_id) = match scope {
+    let (team_id, project_id, session) = match scope {
         ResourceScope::Tenant => return Ok(true),
         ResourceScope::ScopedUnknown => return Ok(false),
         ResourceScope::Session(session_id) => {
@@ -725,28 +725,21 @@ async fn scope_open_to_principal(
                 }
                 Err(error) => return Err(error),
             };
-            if !session_open_to(principal, &session, permission) {
-                return Ok(false);
-            }
             let agent = state.get_agent(session.agent_id).await?;
-            (agent.team_id, agent.project_id)
+            (agent.team_id, agent.project_id, Some(session))
         }
         ResourceScope::TeamProject {
             team_id,
             project_id,
-        } => (team_id, project_id),
+        } => (team_id, project_id, None),
     };
-    if let Some(project_id) = project_id {
-        return state
-            .subject_can_access_project(&principal.subject_id, project_id)
-            .await;
-    }
-    let Some(team_id) = team_id else {
-        return Ok(true);
-    };
-    state
-        .subject_can_access_team(&principal.subject_id, team_id)
-        .await
+    let roles = state.roles_in_scope(principal, team_id, project_id).await?;
+    Ok(scope_allows_permission(
+        &principal.subject_id,
+        &roles,
+        session.as_ref(),
+        permission,
+    ))
 }
 
 pub(crate) async fn visible_semantic_sources_for_principal(
@@ -797,19 +790,20 @@ pub(crate) async fn visible_semantic_objects_for_principal(
     Ok(visible)
 }
 
-pub(crate) async fn semantic_link_visible_to_principal(
+async fn semantic_link_open_to_principal(
     state: &AppState,
     principal: &Principal,
     link: &SemanticLink,
+    permission: Permission,
 ) -> Result<bool, AppError> {
     let from_scope =
         semantic_link_endpoint_scope(state, &link.from_entity_type, &link.from_entity_id).await?;
-    if !scope_visible_to_principal(state, principal, from_scope).await? {
+    if !scope_open_to_principal(state, principal, from_scope, permission).await? {
         return Ok(false);
     }
     let to_scope =
         semantic_link_endpoint_scope(state, &link.to_entity_type, &link.to_entity_id).await?;
-    scope_visible_to_principal(state, principal, to_scope).await
+    scope_open_to_principal(state, principal, to_scope, permission).await
 }
 
 pub(crate) async fn visible_semantic_links_for_principal(
@@ -1136,7 +1130,7 @@ pub(crate) async fn enforce_resource_scope(
     };
     if request.resource_type == "semantic_link" {
         let link = state.get_semantic_link(resource_id).await?;
-        if semantic_link_visible_to_principal(state, principal, &link).await? {
+        if semantic_link_open_to_principal(state, principal, &link, request.permission).await? {
             return Ok(());
         }
         return Err(AppError::forbidden(format!(

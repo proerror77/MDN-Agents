@@ -1103,7 +1103,7 @@ async fn authorize_start_agent(
         permission: if principal.roles.contains(&Role::RunStarter) {
             Permission::StartWorkflowRun
         } else {
-            Permission::AgentsRead
+            Permission::SessionsWrite
         },
         resource_type: "agent".into(),
         resource_id: Some(id),

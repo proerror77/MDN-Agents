@@ -4903,6 +4903,7 @@ async fn evolve_fleet_operator_grant_is_bound_to_verified_owner_team_and_resourc
         tenant_id: state.tenant_id,
         subject_id: OWNER.into(),
         roles: vec![Role::Operator],
+        roles_from_credentials: false,
     };
     let run_id = Uuid::parse_str(created["id"].as_str().unwrap()).unwrap();
     let stale = resume_evolve_fleet_run(
@@ -5219,6 +5220,7 @@ async fn evolve_fleet_operator_grant_disconnect_finishes_one_routed_execution() 
             tenant_id: state.tenant_id,
             subject_id: OWNER.into(),
             roles: vec![Role::Operator],
+            roles_from_credentials: false,
         };
         let proposal_id = finished.fde_proposal_id.unwrap();
         let pending = state.get_fde_proposal(proposal_id).await.unwrap();

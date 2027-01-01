@@ -573,7 +573,12 @@ async fn resolve_worker_fair_share_scope(
     let worker_pool = worker_pool_from_headers(headers);
     let worker_pool_environment_ids =
         worker_pool_environment_ids(state, worker_pool.as_deref()).await?;
-    let visible_session_ids = visible_session_ids_for_principal(state, principal).await?;
+    let visible_session_ids = state
+        .list_sessions_open_to(principal, Permission::ExecutionJobsRun)
+        .await?
+        .into_iter()
+        .map(|session| session.id)
+        .collect();
 
     let environment_filter = if let Some(env_id) = worker_environment_id {
         if worker_pool.is_some() && !worker_pool_environment_ids.contains(&env_id) {
@@ -602,9 +607,13 @@ async fn claim_next_execution_job_route(
     headers: HeaderMap,
 ) -> Result<Json<Value>, AppError> {
     ensure_http_execution_process_role(&state)?;
-    let principal =
-        authorize_collection_request(&state, &headers, Permission::SessionsRun, "execution_jobs")
-            .await?;
+    let principal = authorize_collection_request(
+        &state,
+        &headers,
+        Permission::ExecutionJobsRun,
+        "execution_jobs",
+    )
+    .await?;
     if !principal.roles.contains(&Role::Worker) && !principal.roles.contains(&Role::Admin) {
         return Err(AppError::forbidden(
             "worker or admin role is required to claim execution jobs",
@@ -638,7 +647,7 @@ async fn claim_next_session_loop_job_route(
     let principal = authorize_collection_request(
         &state,
         &headers,
-        Permission::SessionsRun,
+        Permission::ExecutionJobsRun,
         "session_loop_jobs",
     )
     .await?;

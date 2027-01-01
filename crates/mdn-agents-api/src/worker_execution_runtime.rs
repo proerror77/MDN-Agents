@@ -550,26 +550,15 @@ pub(crate) async fn authorize_execution_job_run(
     job_id: Uuid,
 ) -> Result<(), AppError> {
     let principal = principal_from_request(state, headers).await?;
-    let insecure_dev_override = ensure_worker_execution_principal(&principal, headers)?;
+    let permission = worker_execution_permission(&principal, headers)?;
     let request = AuthorizationRequest {
         tenant_id: state.current_tenant_id(),
-        permission: if insecure_dev_override {
-            Permission::SessionsRun
-        } else {
-            Permission::ExecutionJobsRun
-        },
+        permission,
         resource_type: "execution_job".to_string(),
         resource_id: Some(job_id),
     };
     state.authorizer.authorize(&principal, &request).await?;
-    let job = state.execution_queue.get(job_id).await?;
-    let session_request = AuthorizationRequest {
-        tenant_id: state.current_tenant_id(),
-        permission: Permission::SessionsRead,
-        resource_type: "session".to_string(),
-        resource_id: Some(job.session_id),
-    };
-    enforce_resource_scope(state, &principal, &session_request).await
+    enforce_resource_scope(state, &principal, &request).await
 }
 
 pub(crate) async fn authorize_session_loop_job_run(
@@ -578,11 +567,11 @@ pub(crate) async fn authorize_session_loop_job_run(
     job_id: Uuid,
 ) -> Result<(), AppError> {
     let principal = principal_from_request(state, headers).await?;
-    ensure_worker_execution_principal(&principal, headers)?;
+    let permission = worker_execution_permission(&principal, headers)?;
     let job = state.get_session_loop_job(job_id).await?;
     let request = AuthorizationRequest {
         tenant_id: state.current_tenant_id(),
-        permission: Permission::SessionsRun,
+        permission,
         resource_type: "session".to_string(),
         resource_id: Some(job.session_id),
     };
@@ -590,10 +579,10 @@ pub(crate) async fn authorize_session_loop_job_run(
     enforce_resource_scope(state, &principal, &request).await
 }
 
-fn ensure_worker_execution_principal(
+fn worker_execution_permission(
     principal: &Principal,
     headers: &HeaderMap,
-) -> Result<bool, AppError> {
+) -> Result<Permission, AppError> {
     let insecure_dev_override = insecure_dev_auth_enabled()
         && (principal.roles.contains(&Role::Admin) || principal.subject_id == "demo-operator");
     if !principal.roles.contains(&Role::Worker) && !insecure_dev_override {
@@ -601,12 +590,17 @@ fn ensure_worker_execution_principal(
             "job execution endpoints are not allowed without a worker principal",
         ));
     }
+    let permission = if insecure_dev_override {
+        Permission::SessionsRun
+    } else {
+        Permission::ExecutionJobsRun
+    };
     let Some(worker_id) = header_value(headers, "x-mdn-agents-worker-id")
         .map(str::trim)
         .filter(|value| !value.is_empty())
     else {
         if insecure_dev_override {
-            return Ok(true);
+            return Ok(permission);
         }
         return Err(AppError::bad_request(
             "x-mdn-agents-worker-id header is required for job execution",
@@ -617,7 +611,7 @@ fn ensure_worker_execution_principal(
             "x-mdn-agents-worker-id must identify a concrete worker",
         ));
     }
-    Ok(insecure_dev_override)
+    Ok(permission)
 }
 
 pub(crate) async fn execute_postgres_sql_query(

@@ -1297,6 +1297,7 @@ async fn postgres_wave2_a4_foundry_bridge_durable_cursor_force_rls_and_pre_llm_t
         subject_id: "wave2-admin".to_string(),
         tenant_id: tenant_a,
         roles: vec![Role::Admin],
+        roles_from_credentials: false,
     };
 
     // Ingest subscribe_changes on PG17 under tenant_a

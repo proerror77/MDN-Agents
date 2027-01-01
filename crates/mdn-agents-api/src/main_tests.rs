@@ -8180,6 +8180,7 @@ async fn unknown_scoped_resource_type_fails_closed_for_non_admin() {
         tenant_id: state.current_tenant_id(),
         subject_id: "viewer-unknown-resource".to_string(),
         roles: vec![Role::Viewer],
+        roles_from_credentials: false,
     };
     let request = AuthorizationRequest {
         tenant_id: state.current_tenant_id(),
@@ -24752,6 +24753,7 @@ fn worker_authorization_subject_is_distinct_from_lease_owner() {
         tenant_id: Uuid::new_v4(),
         subject_id: "runtime-worker".to_string(),
         roles: vec![Role::Worker],
+        roles_from_credentials: false,
     };
     let mut headers = HeaderMap::new();
     headers.insert("x-mdn-agents-worker-id", "worker-pod-a".parse().unwrap());
@@ -24769,6 +24771,7 @@ fn worker_authorization_subject_is_distinct_from_lease_owner() {
             tenant_id: principal.tenant_id,
             subject_id: "alice".to_string(),
             roles: vec![Role::Operator],
+            roles_from_credentials: false,
         },
         &HeaderMap::new(),
     )

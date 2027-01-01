@@ -3227,9 +3227,13 @@ pub(crate) async fn session_event_principal(
     };
     state.authorizer.authorize(&principal, &request).await?;
     if only_foundry_wakes {
-        // The sender is an allowed service. It is never the creator of a direct session.
         crate::authorize_foundry_change_wake_ingress(&principal)?;
-        request.permission = Permission::DeliverBoundWake;
+        // An allowed writer need not be the creator, but must be a writer for this agent.
+        // Dedicated wake senders keep their bound session and DeliverBoundWake check.
+        if permission == Permission::SessionsWrite {
+            request.resource_type = "agent".into();
+            request.resource_id = Some(state.get_session(id).await?.agent_id);
+        }
     }
     enforce_resource_scope(state, &principal, &request).await?;
     Ok(principal)
@@ -3260,6 +3264,7 @@ async fn authenticated_principal(
             tenant_id,
             subject_id: configured_worker_subject(),
             roles: vec![Role::Worker],
+            roles_from_credentials: true,
         });
     }
 
@@ -3274,6 +3279,7 @@ async fn authenticated_principal(
                 .unwrap_or("dev-admin")
                 .to_string(),
             roles: vec![Role::Admin],
+            roles_from_credentials: true,
         });
     }
 
@@ -3290,6 +3296,7 @@ async fn authenticated_principal(
                 tenant_id,
                 subject_id: "demo-operator".to_string(),
                 roles,
+                roles_from_credentials: true,
             });
         }
         return Err(AppError::unauthorized(
@@ -3307,13 +3314,14 @@ async fn authenticated_principal(
             "x-mdn-agents-subject header cannot be empty",
         ));
     }
+    let role_header = header_value(headers, "x-mdn-agents-roles");
     let roles = if insecure_dev_auth {
-        if let Some(value) = header_value(headers, "x-mdn-agents-roles") {
+        if let Some(value) = role_header {
             parse_roles_header(value)?
         } else {
             state.membership_roles_for_subject(&subject_id).await?
         }
-    } else if header_value(headers, "x-mdn-agents-roles").is_some() {
+    } else if role_header.is_some() {
         return Err(AppError::forbidden(
             "x-mdn-agents-roles is only accepted in explicit insecure dev auth mode",
         ));
@@ -3330,6 +3338,7 @@ async fn authenticated_principal(
         tenant_id,
         subject_id,
         roles,
+        roles_from_credentials: role_header.is_some(),
     })
 }
 
@@ -3426,6 +3435,8 @@ pub(crate) async fn legacy_principal_from_request(
         tenant_id,
         subject_id,
         roles,
+        roles_from_credentials: explicit_subject.is_none()
+            || header_value(headers, "x-mdn-agents-roles").is_some(),
     })
 }
 
