@@ -46,7 +46,7 @@ async fn session(app: &Router, agent: &Agent) -> Uuid {
     session.id
 }
 
-async fn pending(state: &AppState, app: &Router, session_id: Uuid) -> Approval {
+pub(super) async fn pending(state: &AppState, app: &Router, session_id: Uuid) -> Approval {
     let result: Value = request_json(
         app.clone(),
         post(
@@ -68,7 +68,11 @@ fn approve(id: Uuid) -> Request<Body> {
     approve_request(format!("/api/approvals/{id}/approve"))
 }
 
-async fn enqueue(state: &AppState, app: &Router, id: Uuid) -> execution_queue::ExecutionJob {
+pub(super) async fn enqueue(
+    state: &AppState,
+    app: &Router,
+    id: Uuid,
+) -> execution_queue::ExecutionJob {
     let approval = pending(state, app, id).await;
     let _: Approval = request_json(app.clone(), approve(approval.id)).await;
     state
@@ -2176,7 +2180,7 @@ async fn check_unknown_outcome(pg: bool) {
 async fn check_stale_graph(pg: bool, status: &str) {
     let (state, app, run, mut step) = run_with_child(pg).await;
     let definition = state
-        .get_workflow_definition(run.workflow_definition_id)
+        .get_workflow_definition(run.workflow_definition_id.unwrap())
         .await
         .unwrap();
     step.status = status.into();

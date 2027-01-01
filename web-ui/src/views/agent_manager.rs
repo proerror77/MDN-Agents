@@ -16,12 +16,39 @@ use crate::{
         cancelable_execution_jobs, cancelable_workflow_runs, end_session_action, events_up_to,
         origin_label, session_interaction_path, session_list_path, session_pending_approvals,
     },
-    api::{AgentVersionInfo, ContextPacket, Session, api_get, api_post, create_session_body},
+    api::{AgentVersionInfo, ContextPacket, Session, api_get, api_post},
     components::{ApprovalRows, JsonPreview, KeyMetrics, Panel, StatusLogo},
     is_active_status, label_or, short_id,
-    state::{ConsoleData, UiLang},
+    state::{ConsoleData, UiLang, View},
     status_tone,
 };
+
+fn launch_agent_label(agent: &crate::api::Agent, enforced: bool) -> String {
+    if enforced {
+        return agent.name.clone();
+    }
+    format!(
+        "{} ({} / {})",
+        agent.name,
+        label_or(&agent.provider, "provider"),
+        label_or(&agent.model, "model")
+    )
+}
+
+#[test]
+fn manager_hides_current_provider_and_model_for_released_agents() {
+    let agent = crate::api::Agent {
+        name: "Reports".into(),
+        provider: "draft-provider".into(),
+        model: "draft-model".into(),
+        ..Default::default()
+    };
+    assert_eq!(launch_agent_label(&agent, true), "Reports");
+    assert_eq!(
+        launch_agent_label(&agent, false),
+        "Reports (draft-provider / draft-model)"
+    );
+}
 
 type ReadResult<T> = Option<Rc<Result<T, String>>>;
 
@@ -88,25 +115,7 @@ pub(crate) fn AgentManagerView(props: &AgentManagerProps) -> Html {
         *refresh,
     );
 
-    let runnable_agents = data
-        .agents
-        .data
-        .iter()
-        .filter(|agent| agent.is_runnable())
-        .collect::<Vec<_>>();
-    let runnable_envs = data
-        .environments
-        .data
-        .iter()
-        .filter(|env| env.is_runnable_for_release(data.agent_release_environment()))
-        .collect::<Vec<_>>();
-    let effective_launch_agent = runnable_agents
-        .iter()
-        .find(|agent| agent.id == *launch_agent_id)
-        .or_else(|| runnable_agents.first())
-        .map(|agent| agent.id.clone())
-        .unwrap_or_default();
-    let direct_launch_allowed = data.direct_session_launch_allowed();
+    let launch = data.direct_session_options(View::AgentManager, &launch_agent_id, &launch_env_id);
 
     let change_filter = |update: fn(&mut SessionFilters, String)| {
         let filters = filters.clone();
@@ -135,8 +144,7 @@ pub(crate) fn AgentManagerView(props: &AgentManagerProps) -> Html {
     };
 
     let on_start_session = {
-        let effective_launch_agent = effective_launch_agent.clone();
-        let launch_env_id = launch_env_id.clone();
+        let request = launch.request(&launch_title, &launch_message);
         let launch_title = launch_title.clone();
         let launch_message = launch_message.clone();
         let launch_busy = launch_busy.clone();
@@ -147,16 +155,12 @@ pub(crate) fn AgentManagerView(props: &AgentManagerProps) -> Html {
         let on_status = props.on_status.clone();
         Callback::from(move |event: SubmitEvent| {
             event.prevent_default();
-            if *launch_busy || effective_launch_agent.is_empty() {
+            if *launch_busy {
                 return;
             }
-            let env_opt = (!launch_env_id.trim().is_empty()).then(|| launch_env_id.as_str());
-            let body = create_session_body(
-                &effective_launch_agent,
-                env_opt,
-                &launch_title,
-                &launch_message,
-            );
+            let Some(body) = request.clone() else {
+                return;
+            };
             launch_busy.set(true);
             launch_notice.set(
                 lang.text("Creating live governed session…", "正在创建受治理实时会话…")
@@ -284,12 +288,12 @@ pub(crate) fn AgentManagerView(props: &AgentManagerProps) -> Html {
 
                 if *show_launcher {
                     <div class="stack-subcard">
-                        if direct_launch_allowed {
+                        if launch.allowed {
                             <form class="stack-form-grid" onsubmit={on_start_session}>
                                 <label>
                                     <span>{ lang.text("Runnable agent", "可运行智能体") }</span>
                                     <select
-                                        value={effective_launch_agent.clone()}
+                                        value={launch.agent_id.to_owned()}
                                         onchange={{
                                             let launch_agent_id = launch_agent_id.clone();
                                             Callback::from(move |event: Event| {
@@ -299,34 +303,17 @@ pub(crate) fn AgentManagerView(props: &AgentManagerProps) -> Html {
                                             })
                                         }}
                                     >
-                                        { for runnable_agents.iter().map(|agent| html! {
-                                            <option value={agent.id.clone()} selected={agent.id == effective_launch_agent}>
-                                                { format!("{} ({} / {})", agent.name, label_or(&agent.provider, "provider"), label_or(&agent.model, "model")) }
+                                        if launch.agent_id.is_empty() {
+                                            <option value="" disabled=true selected=true>{ lang.text("Choose an agent", "请选择智能体") }</option>
+                                        }
+                                        { for launch.agents.iter().map(|agent| html! {
+                                            <option value={agent.id.clone()} selected={agent.id == launch.agent_id}>
+                                                { launch_agent_label(agent, launch.enforced) }
                                             </option>
                                         }) }
                                     </select>
                                 </label>
-                                <label>
-                                    <span>{ lang.text("Environment (optional)", "运行环境（可选）") }</span>
-                                    <select
-                                        value={(*launch_env_id).clone()}
-                                        onchange={{
-                                            let launch_env_id = launch_env_id.clone();
-                                            Callback::from(move |event: Event| {
-                                                launch_env_id.set(
-                                                    event.target_unchecked_into::<HtmlSelectElement>().value(),
-                                                );
-                                            })
-                                        }}
-                                    >
-                                        <option value="">{ lang.text("Default environment", "默认环境") }</option>
-                                        { for runnable_envs.iter().map(|env| html! {
-                                            <option value={env.id.clone()} selected={env.id == *launch_env_id}>
-                                                { &env.name }
-                                            </option>
-                                        }) }
-                                    </select>
-                                </label>
+                                { crate::components::session_environment_select(&launch, "manager-environment", lang, crate::state_select(launch_env_id.clone())) }
                                 <label>
                                     <span>{ lang.text("Session title", "会话标题") }</span>
                                     <input
@@ -359,13 +346,16 @@ pub(crate) fn AgentManagerView(props: &AgentManagerProps) -> Html {
                                     />
                                 </label>
                                 <div class="stack-actions-row stack-span-full">
-                                    <button type="submit" disabled={*launch_busy || runnable_agents.is_empty()}>
+                                    <button type="submit" disabled={*launch_busy || !launch.can_start}>
                                         { if *launch_busy {
                                             lang.text("Starting…", "正在启动…")
                                         } else {
                                             lang.text("Create & Open Session", "创建并打开会话")
                                         } }
                                     </button>
+                                    if launch.agents.is_empty() {
+                                        <span class="stack-inline-note">{ lang.text("No runnable agent is available.", "暂无可运行的智能体。") }</span>
+                                    }
                                     if !launch_notice.is_empty() {
                                         <span class="stack-inline-note" role="status">{ (*launch_notice).clone() }</span>
                                     }
@@ -373,10 +363,7 @@ pub(crate) fn AgentManagerView(props: &AgentManagerProps) -> Html {
                             </form>
                         } else {
                             <p role="status" class="stack-inline-note">
-                                { lang.text(
-                                    "Production release enforcement is active: direct /api/sessions creation is blocked by server policy and sessions must be launched through a WorkflowRun TaskGrant.",
-                                    "当前已启用生产发布强制门禁：后端策略禁止直接调用 /api/sessions，会话必须通过 WorkflowRun TaskGrant 启动。"
-                                ) }
+                                { data.direct_session_unavailable_reason(lang) }
                             </p>
                         }
                     </div>

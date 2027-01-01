@@ -369,7 +369,7 @@ async fn postgres_membership_roles_follow_scope() {
     fixture.approval_access().await;
 }
 
-async fn postgres_operator_sessions() -> (Fixture, Uuid, Uuid) {
+async fn postgres_operator_sessions(before_direct_runs: bool) -> (Fixture, Uuid, Uuid) {
     let state = workflow_store_postgres_tests::postgres_workflow_store_state().await;
     let f = Fixture::new(workflow_start_tests::in_another_tenant(state).await).await;
     let direct = async |user: &str, role: &str, config: Value| {
@@ -384,14 +384,37 @@ async fn postgres_operator_sessions() -> (Fixture, Uuid, Uuid) {
             &as_user("owner"),
         )
         .await;
-        let session = created(
-            &f.app,
-            "/api/sessions",
-            json!({"agent_id":agent["id"]}),
-            &as_user(user),
-        )
-        .await;
-        (id(&agent["id"]), id(&session["id"]))
+        let agent_id = id(&agent["id"]);
+        let session = if before_direct_runs {
+            // Existing specialist sessions can be reused when neither session
+            // has a run. Preserve the original creators of both sessions.
+            f.state
+                .create_session_with_scope(
+                    CreateSession {
+                        agent_id,
+                        environment_id: None,
+                        title: role.into(),
+                        message: None,
+                    },
+                    None,
+                    None,
+                    None,
+                    crate::types::session::SessionOrigin::direct(Some(user.into())),
+                )
+                .await
+                .unwrap()
+                .id
+        } else {
+            let row = created(
+                &f.app,
+                "/api/sessions",
+                json!({"agent_id":agent_id}),
+                &as_user(user),
+            )
+            .await;
+            id(&row["id"])
+        };
+        (agent_id, session)
     };
     let (target, specialist) = direct("bob", "specialist", json!({})).await;
     let config = json!({"handoffs":{"allowed_targets":[{
@@ -432,7 +455,7 @@ async fn archive_session_agent(f: &Fixture, session: Uuid) {
 async fn postgres_hidden_archived_agent_does_not_break_session_lists() {
     let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
     let _env = ingress();
-    let (f, source, specialist) = postgres_operator_sessions().await;
+    let (f, source, specialist) = postgres_operator_sessions(false).await;
     archive_session_agent(&f, source).await;
     for path in ["/api/sessions", "/api/sessions?created_by=bob&limit=1"] {
         let (status, rows) = send(&f.app, "GET", path, Value::Null, &as_user("bob")).await;
@@ -448,7 +471,7 @@ async fn postgres_hidden_archived_agent_preserves_specialist_handoff_readback() 
     let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
     let _env = ingress();
     let _release = EnvVarGuard::remove("MDN_AGENTS_AGENT_RELEASE_ENFORCEMENT");
-    let (f, source, specialist) = postgres_operator_sessions().await;
+    let (f, source, specialist) = postgres_operator_sessions(true).await;
     let target = f.state.get_session(specialist).await.unwrap().agent_id;
     let path = format!("/api/sessions/{source}");
     let alice = as_user("alice");

@@ -1033,6 +1033,51 @@ async fn set_managed_session_status_inner(
     Ok(session)
 }
 
+pub(crate) async fn close_completed_session_work(
+    state: &AppState,
+    session_id: Uuid,
+    reason: &str,
+) -> Result<(), AppError> {
+    if workflow_run_for_session(state, session_id)
+        .await?
+        .is_some_and(|run| run.workflow_definition_id.is_none())
+    {
+        return close_session_work(state, session_id, reason).await;
+    }
+    cleanup_remote_computer_session_runtimes(state, session_id, reason).await?;
+    Ok(())
+}
+
+async fn end_direct_specialists(state: &AppState, session_id: Uuid) -> Result<(), AppError> {
+    let Some(run) = workflow_run_for_session(state, session_id).await? else {
+        return Ok(());
+    };
+    if run.workflow_definition_id.is_some() {
+        return Ok(());
+    }
+    // Walk assignments, including ones whose step never committed. Re-enter
+    // terminal children too, so a retry repairs interrupted cleanup below them.
+    let mut first_error = None;
+    for assignment in state
+        .list_agent_handoff_assignments(Some(session_id))
+        .await?
+    {
+        if assignment.source_session_id == session_id
+            && assignment.specialist_session_id != run.primary_session_id
+            && let Err(error) = set_managed_session_status(
+                state,
+                assignment.specialist_session_id,
+                SessionStatus::Terminated,
+                "source session ended",
+            )
+            .await
+        {
+            first_error.get_or_insert(error);
+        }
+    }
+    first_error.map_or(Ok(()), Err)
+}
+
 pub(crate) async fn close_session_work(
     state: &AppState,
     session_id: Uuid,
@@ -1043,11 +1088,12 @@ pub(crate) async fn close_session_work(
     let jobs = crate::handlers::execution_jobs::cancel_queued_session_jobs(state, session_id).await;
     let calls = state.deny_waiting_session_calls(session_id).await;
     let runtimes = cleanup_remote_computer_session_runtimes(state, session_id, reason).await;
+    let children = end_direct_specialists(state, session_id).await;
     approvals?;
     jobs?;
     calls?;
     runtimes?;
-    Ok(())
+    children
 }
 
 pub(crate) fn session_thread_event_payload(thread: &SessionThread) -> Value {
@@ -1389,11 +1435,22 @@ pub(crate) async fn materialize_workflow_handoff_assignment(
     }
     let parent_defaults = state.policy_defaults_for_task_grant(&parent_grant).await?;
     let remaining_budgets = task_grant_remaining_budgets(&parent_grant, now, &parent_defaults)?;
-    let (connector_scope, external_effects) = child_connector_scopes_for_agent_version(
-        &parent_grant.connector_scope,
-        &parent_grant.external_effects,
-        &specialist_version,
-    )?;
+    // Direct handoffs use the specialist's pinned version. An empty grant
+    // overlay leaves the assignment's semantic scopes intact. Carry forward
+    // the wildcard so a nested specialist can also use its own tools.
+    let direct = run.workflow_definition_id.is_none();
+    let (connector_scope, external_effects) = if direct {
+        (
+            parent_grant.connector_scope.clone(),
+            parent_grant.external_effects.clone(),
+        )
+    } else {
+        child_connector_scopes_for_agent_version(
+            &parent_grant.connector_scope,
+            &parent_grant.external_effects,
+            &specialist_version,
+        )?
+    };
     let objective = manager_plan
         .task_intake
         .get("goal")
@@ -1440,9 +1497,17 @@ pub(crate) async fn materialize_workflow_handoff_assignment(
         turns_used: 0,
         tool_calls_used: 0,
         cost_usd_micros_used: 0,
-        semantic_scopes: handoff.semantic_scopes.clone(),
+        semantic_scopes: if direct {
+            empty_json_object()
+        } else {
+            handoff.semantic_scopes.clone()
+        },
         memory_scope: child_handoff_memory_scope(&parent_grant.memory_scope),
-        tool_scope: child_tool_scope_for_tools(&parent_grant.tool_scope, &specialist_version.tools),
+        tool_scope: if direct {
+            parent_grant.tool_scope.clone()
+        } else {
+            child_tool_scope_for_tools(&parent_grant.tool_scope, &specialist_version.tools)
+        },
         connector_scope,
         approval_policy: parent_grant.approval_policy.clone(),
         external_effects,
@@ -1479,7 +1544,7 @@ pub(crate) async fn materialize_workflow_handoff_assignment(
             "agent_handoff_event_id": handoff.id,
             "manager_plan_id": manager_plan.id,
             "payload": handoff.payload.clone(),
-            "semantic_scopes": handoff.semantic_scopes.clone(),
+            "semantic_scopes": assignment.semantic_scopes.clone(),
             "remote_computer_required": assignment.remote_computer_required,
             "initial_message": assignment.initial_message.clone()
         }),
@@ -1641,11 +1706,14 @@ pub(crate) async fn start_assigned_handoff_work(
         )
         .await?;
     }
-    let step = linked.map(|(step, _)| step);
-    // A directly assigned workflow step is already on its workflow queue.
-    // Do NOT insert a `user.message` event for directly assigned workflow steps
-    // because PostgreSQL Trigger 0077 immediately projects `user.message` into
-    // `session_loop_jobs`, creating dual-queue split-brain against `workflow_step_runs`.
+    // Only defined workflows dispatch through the step queue. Publishing a
+    // user.message for them would also wake the native loop in PostgreSQL.
+    // A direct handoff's step tracks accounting and completion only. It is
+    // hidden from the board and cannot be claimed. Start its native loop
+    // once, after the grant exists, preserving the Remote Computer wait.
+    let step = linked
+        .filter(|(_, run)| run.workflow_definition_id.is_some())
+        .map(|(step, _)| step);
     let runs_via_workflow_step_queue = assignment.status == "assigned"
         && step
             .as_ref()
@@ -2179,12 +2247,7 @@ async fn finalize_completed_handoff_projections(
 ) -> Result<AgentHandoffEvent, AppError> {
     if let Some(session_id) = completion.specialist_session_id {
         if completion.source_tool_call_id.is_some() {
-            cleanup_remote_computer_session_runtimes(
-                state,
-                session_id,
-                "specialist handoff completed",
-            )
-            .await?;
+            close_completed_session_work(state, session_id, "specialist handoff completed").await?;
         } else if completion.result.is_some() || handoff.result_schema.is_some() {
             if session_accepts_worker_execution(state, session_id).await? {
                 set_managed_session_status(
@@ -2195,12 +2258,8 @@ async fn finalize_completed_handoff_projections(
                 )
                 .await?;
             } else {
-                cleanup_remote_computer_session_runtimes(
-                    state,
-                    session_id,
-                    "handoff completed by parent",
-                )
-                .await?;
+                close_completed_session_work(state, session_id, "handoff completed by parent")
+                    .await?;
             }
         }
     }
@@ -2439,6 +2498,19 @@ fn intersect_external_effects(
     ))
 }
 
+// Once the specialist has ended, an unfinished assignment cannot be resumed.
+// The store still refuses transitions while an initializer holds the lock.
+pub(crate) async fn ended_workflow_specialist(
+    state: &AppState,
+    assignment: &AgentHandoffAssignment,
+) -> Result<bool, AppError> {
+    let session = state.get_session(assignment.specialist_session_id).await?;
+    Ok(
+        session.status.is_terminal()
+            && workflow_run_for_session(state, session.id).await?.is_some(),
+    )
+}
+
 pub(crate) async fn transition_agent_handoff_event(
     state: AppState,
     id: Uuid,
@@ -2519,6 +2591,7 @@ pub(crate) async fn transition_agent_handoff_event(
         .await?
         && assignment.request_digest.is_some()
         && assignment.audit_trace_id.is_none()
+        && (next_status != "failed" || !ended_workflow_specialist(&state, &assignment).await?)
     {
         return Err(AppError::conflict(
             "agent handoff assignment initialization in progress",

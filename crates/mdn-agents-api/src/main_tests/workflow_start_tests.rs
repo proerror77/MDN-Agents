@@ -265,7 +265,7 @@ async fn assert_failed_start(state: &AppState) {
         .await
         .unwrap()
         .into_iter()
-        .find(|r| r.workflow_definition_id == id(&body["workflow_definition_id"]))
+        .find(|r| r.workflow_definition_id == Some(id(&body["workflow_definition_id"])))
         .unwrap();
     let before = counts(state, run.id).await;
     let (status, replay) = keyed(&app, &body, &key).await;

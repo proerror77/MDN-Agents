@@ -293,7 +293,7 @@ async fn list_sessions(
 async fn create_session(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(input): Json<CreateSessionRequest>,
+    Json(mut input): Json<CreateSessionRequest>,
 ) -> Result<Json<Session>, AppError> {
     let principal = crate::request_auth::authorized_resource_principal(
         &state,
@@ -313,39 +313,47 @@ async fn create_session(
         )
         .await?;
     }
-    if crate::store_entities::agent_release_enforcement_required() {
-        return Err(AppError::forbidden(
-            "production sessions require a WorkflowRun-issued TaskGrant",
-        ));
+    if input.session.environment_id.is_none()
+        && crate::store_entities::agent_release_enforcement_required()
+    {
+        input.session.environment_id = Some(state.default_direct_session_environment_id().await?);
     }
-    let has_initial_message = input
-        .session
-        .message
-        .as_ref()
-        .is_some_and(|message| !message.trim().is_empty());
     // A shared token without a subject header names no person. Such a session has no creator.
     let names_person = crate::header_value(&headers, "x-mdn-agents-subject")
         .is_some_and(|subject| !subject.trim().is_empty());
     let created_by = names_person.then_some(principal.subject_id);
-    let session = state
-        .create_session_with_scope(
-            input.session,
+    let (session, run) = state
+        .insert_direct_session(
+            &input.session,
             input.mode,
             input.mcp_server_id,
             input.target_ontology,
-            crate::types::session::SessionOrigin::direct(created_by),
+            created_by,
         )
         .await?;
-    ensure_primary_session_thread(&state, session.id).await?;
-    if has_initial_message {
-        let trigger_event_id = state
-            .list_events(session.id)
-            .await?
-            .into_iter()
-            .rev()
-            .find(|event| event.event_type == "user.message")
-            .map(|event| event.id);
-        enqueue_session_loop(&state, session.id, trigger_event_id, "user.message").await?;
+    let initialized: Result<(), AppError> = async {
+        // In PostgreSQL inserting user.message wakes a worker immediately.
+        crate::issue_direct_session_grant(&state, &run, &session).await?;
+        ensure_primary_session_thread(&state, session.id).await?;
+        let message = input.session.message.filter(|m| !m.trim().is_empty());
+        if let Some(event) = state.append_session_start_events(&session, message).await? {
+            project_session_event_to_loop(&state, &event).await?;
+        }
+        Ok(())
+    }
+    .await;
+    if let Err(error) = initialized {
+        if let Err(cleanup) = crate::set_managed_session_status(
+            &state,
+            session.id,
+            crate::SessionStatus::Failed,
+            "direct session initialization failed",
+        )
+        .await
+        {
+            tracing::error!(session_id = %session.id, error = %cleanup.message, "failed to end incomplete direct session");
+        }
+        return Err(error);
     }
     Ok(Json(session))
 }

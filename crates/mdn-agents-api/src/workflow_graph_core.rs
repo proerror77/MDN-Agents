@@ -1016,7 +1016,7 @@ pub(crate) async fn create_workflow_run_from_definition(
     let run = state
         .create_workflow_run(WorkflowRun {
             id: Uuid::new_v4(),
-            workflow_definition_id: definition.id,
+            workflow_definition_id: Some(definition.id),
             pack_installation_id: definition.pack_installation_id,
             source_event_id: None,
             source_work_item_id: None,

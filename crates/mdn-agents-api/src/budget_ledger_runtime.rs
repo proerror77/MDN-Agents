@@ -165,7 +165,8 @@ pub(crate) async fn resolve_session_budget_scope(
     let run_id = active_grant.as_ref().map(|(run, _)| run.id.to_string());
     let workflow_id = active_grant
         .as_ref()
-        .map(|(run, _)| run.workflow_definition_id.to_string());
+        .and_then(|(run, _)| run.workflow_definition_id)
+        .map(|id| id.to_string());
     let scope = BudgetReservationScope {
         agent_id,
         session_id: Some(session_id.to_string()),

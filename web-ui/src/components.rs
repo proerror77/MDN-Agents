@@ -2,10 +2,35 @@ use crate::api::{
     Approval, DeploymentVersion, EnterpriseProductReadiness, Session, ToolCall, WorkerJob,
     WorkflowPackInstallation, WorkflowPackMarketplace,
 };
-use crate::state::{UiLang, View};
+use crate::state::{DirectSessionOptions, UiLang, View};
 use crate::{active_job_count, label_or, pretty_json, semantic_scope_summary, status_tone};
 use serde_json::Value;
 use yew::prelude::*;
+
+pub(crate) fn session_environment_select(
+    options: &DirectSessionOptions<'_>,
+    id: &'static str,
+    lang: UiLang,
+    onchange: Callback<Event>,
+) -> Html {
+    let selected = options.environment_id.unwrap_or_default().to_owned();
+    html! {
+        <label>
+            <span>{ lang.text("Environment", "运行环境") }</span>
+            <select {id} name={id} value={selected.clone()} {onchange}>
+                if options.needs_environment_choice {
+                    <option value="" disabled=true selected=true>{ lang.text("Choose an environment", "请选择运行环境") }</option>
+                }
+                if !options.enforced {
+                    <option value="" selected={selected.is_empty() && !options.needs_environment_choice}>{ lang.text("Default environment", "默认环境") }</option>
+                }
+                { for options.environments.iter().map(|env| html! {
+                    <option value={env.id.clone()} selected={env.id == selected}>{ &env.name }</option>
+                }) }
+            </select>
+        </label>
+    }
+}
 
 #[derive(Properties, Clone, PartialEq)]
 pub(crate) struct OverviewButtonProps {
