@@ -369,6 +369,127 @@ async fn postgres_membership_roles_follow_scope() {
     fixture.approval_access().await;
 }
 
+async fn postgres_operator_sessions() -> (Fixture, Uuid, Uuid) {
+    let state = workflow_store_postgres_tests::postgres_workflow_store_state().await;
+    let f = Fixture::new(workflow_start_tests::in_another_tenant(state).await).await;
+    let direct = async |user: &str, role: &str, config: Value| {
+        f.member(user, "operator", Some(f.team), Some(f.a)).await;
+        let agent = created(
+            &f.app,
+            "/api/agents",
+            json!({
+                "name":role, "agent_role":role, "provider":"mock", "model":"mock-1",
+                "team_id":f.team, "project_id":f.a, "runtime_config":config
+            }),
+            &as_user("owner"),
+        )
+        .await;
+        let session = created(
+            &f.app,
+            "/api/sessions",
+            json!({"agent_id":agent["id"]}),
+            &as_user(user),
+        )
+        .await;
+        (id(&agent["id"]), id(&session["id"]))
+    };
+    let (target, specialist) = direct("bob", "specialist", json!({})).await;
+    let config = json!({"handoffs":{"allowed_targets":[{
+        "target_agent_id":target,"intents":["review"],"schema_versions":["handoff.v1"],
+        "risk_levels":["low"],"approval_required":false
+    }]}});
+    let (_, source) = direct("alice", "manager", config).await;
+    (f, source, specialist)
+}
+
+async fn archive_session_agent(f: &Fixture, session: Uuid) {
+    set_managed_session_status(&f.state, session, SessionStatus::Terminated, "done")
+        .await
+        .unwrap();
+    let agent = f.state.get_session(session).await.unwrap().agent_id;
+    let StoreBackend::Postgres(pool) = &f.state.store else {
+        unreachable!()
+    };
+    let tenant = f.state.tenant_id;
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query(&format!("SET LOCAL mandoforge.tenant_id = '{tenant}'"))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let result =
+        sqlx::query("UPDATE agents SET archived_at = now() WHERE tenant_id = $1 AND id = $2")
+            .bind(tenant)
+            .bind(agent)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+    assert_eq!(result.rows_affected(), 1);
+    tx.commit().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_hidden_archived_agent_does_not_break_session_lists() {
+    let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _env = ingress();
+    let (f, source, specialist) = postgres_operator_sessions().await;
+    archive_session_agent(&f, source).await;
+    for path in ["/api/sessions", "/api/sessions?created_by=bob&limit=1"] {
+        let (status, rows) = send(&f.app, "GET", path, Value::Null, &as_user("bob")).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {rows}");
+        assert_eq!(rows.as_array().unwrap().len(), 1);
+        assert_eq!(rows[0]["id"], json!(specialist));
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_hidden_archived_agent_preserves_specialist_handoff_readback() {
+    let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _env = ingress();
+    let _release = EnvVarGuard::remove("MDN_AGENTS_AGENT_RELEASE_ENFORCEMENT");
+    let (f, source, specialist) = postgres_operator_sessions().await;
+    let target = f.state.get_session(specialist).await.unwrap().agent_id;
+    let path = format!("/api/sessions/{source}");
+    let alice = as_user("alice");
+    let plan = created(&f.app, &format!("{path}/manager-plans"), json!({
+        "specialist_agent_id":target, "task_intake":{"goal":"Review a quote"},
+        "decomposition":{"steps":["review"]}, "specialist_selection":{"selected_agent_id":target},
+        "risk_classification":"low"
+    }), &alice).await;
+    created(
+        &f.app,
+        &format!("/api/manager-plans/{}/review", id(&plan["id"])),
+        json!({"status":"approved","review":{"status":"approved"}}),
+        &alice,
+    )
+    .await;
+    let handoff = created(
+        &f.app,
+        &format!("{path}/agent-handoffs"),
+        json!({
+            "target_agent_id":target, "manager_plan_id":plan["id"], "intent":"review",
+            "payload":{}, "schema_version":"handoff.v1", "risk_level":"low"
+        }),
+        &alice,
+    )
+    .await;
+    let base = format!("/api/agent-handoffs/{}", id(&handoff["id"]));
+    created(&f.app, &format!("{base}/accept"), json!({}), &alice).await;
+    let assignment = created(
+        &f.app,
+        &format!("{base}/assignment"),
+        json!({"specialist_session_id":specialist}),
+        &as_user("owner"),
+    )
+    .await;
+    assert_eq!(assignment["specialist_session_id"], json!(specialist));
+    archive_session_agent(&f, source).await;
+    let (status, row) = send(&f.app, "GET", &base, Value::Null, &as_user("bob")).await;
+    assert_eq!(status, StatusCode::OK, "{row}");
+    assert_eq!(row["id"], handoff["id"]);
+}
+
 #[tokio::test]
 async fn new_admin_grants_cannot_name_a_team_or_project() {
     let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
