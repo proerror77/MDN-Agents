@@ -917,6 +917,7 @@ async fn escalate_agent_handoff_event(
         .await?
         && assignment.request_digest.is_some()
         && assignment.audit_trace_id.is_none()
+        && !crate::ended_workflow_specialist(&state, &assignment).await?
     {
         return Err(AppError::conflict(
             "agent handoff assignment initialization in progress",

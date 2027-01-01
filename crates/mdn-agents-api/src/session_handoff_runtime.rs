@@ -2498,6 +2498,19 @@ fn intersect_external_effects(
     ))
 }
 
+// Once the specialist has ended, an unfinished assignment cannot be resumed.
+// The store still refuses transitions while an initializer holds the lock.
+pub(crate) async fn ended_workflow_specialist(
+    state: &AppState,
+    assignment: &AgentHandoffAssignment,
+) -> Result<bool, AppError> {
+    let session = state.get_session(assignment.specialist_session_id).await?;
+    Ok(
+        session.status.is_terminal()
+            && workflow_run_for_session(state, session.id).await?.is_some(),
+    )
+}
+
 pub(crate) async fn transition_agent_handoff_event(
     state: AppState,
     id: Uuid,
@@ -2578,6 +2591,7 @@ pub(crate) async fn transition_agent_handoff_event(
         .await?
         && assignment.request_digest.is_some()
         && assignment.audit_trace_id.is_none()
+        && (next_status != "failed" || !ended_workflow_specialist(&state, &assignment).await?)
     {
         return Err(AppError::conflict(
             "agent handoff assignment initialization in progress",

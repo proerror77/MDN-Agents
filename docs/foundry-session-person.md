@@ -98,8 +98,10 @@ to that set. Arguments changed by an approver receive no second packet check. Th
 existing workflows where the same checks apply. See [issue #238](https://github.com/proerror77/MDN-Agents/issues/238).
 
 A handoff session belongs to its source's run immediately. Until its step and grant exist, the specialist
-cannot call tools or run the model. This also applies to defined workflows. Retry the same assignment after
-correcting the cause of a refusal. The default `max_delegation_depth` limits a direct chain to three handoffs.
+cannot call tools or run the model. This also applies to defined workflows. If the specialist is still idle,
+correct the cause of the refusal and retry the same assignment. A message sent before the grant exists ends
+the specialist when the worker refuses the turn. Retrying then returns 409. The handoff can be escalated or
+marked failed. The default `max_delegation_depth` limits a direct chain to three handoffs.
 
 Direct specialists use the native session queue. Their steps record the outcome and cannot be claimed, run
 or patched through the workflow API. Each specialist uses its own version's tools and the semantic scopes

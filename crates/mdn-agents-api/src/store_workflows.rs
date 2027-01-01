@@ -2104,8 +2104,7 @@ impl AppState {
                     return Err(AppError::forbidden("workflow run is not executable"));
                 }
                 if let Some(handoff_id) = step.handoff_id {
-                    if run.workflow_definition_id.is_none()
-                        && let Some(id) = step.session_id
+                    if let Some(id) = step.session_id
                         && store
                             .sessions
                             .get(&id)
@@ -2158,15 +2157,15 @@ impl AppState {
             }
             StoreBackend::Postgres(pool) => {
                 let mut tx = pool.begin().await?;
-                let ended = if let (Some(_), Some(id)) = (step.handoff_id, step.session_id) {
-                    lock_grant_session(&mut tx, self.current_tenant_id(), id)
+                if let (Some(_), Some(id)) = (step.handoff_id, step.session_id)
+                    && lock_grant_session(&mut tx, self.current_tenant_id(), id)
                         .await?
                         .is_terminal()
-                } else {
-                    false
-                };
-                let (run_status, direct): (String, bool) = sqlx::query_as(
-                    "SELECT status, workflow_definition_id IS NULL
+                {
+                    return Err(AppError::conflict("specialist session is terminal"));
+                }
+                let run_status: String = sqlx::query_scalar(
+                    "SELECT status
                      FROM workflow_runs
                      WHERE tenant_id = $1 AND id = $2
                      FOR UPDATE",
@@ -2176,9 +2175,6 @@ impl AppState {
                 .fetch_optional(&mut *tx)
                 .await?
                 .ok_or_else(|| AppError::not_found("workflow run not found"))?;
-                if direct && ended {
-                    return Err(AppError::conflict("specialist session is terminal"));
-                }
                 if !crate::workflow_run_status_allows_step_creation(&run_status) {
                     return Err(AppError::forbidden("workflow run is not executable"));
                 }

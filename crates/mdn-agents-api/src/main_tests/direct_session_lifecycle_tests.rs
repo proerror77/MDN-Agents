@@ -283,6 +283,15 @@ async fn check_depth(state: AppState, defined: bool, send_message: bool) {
             state.get_agent_handoff_event(handoff).await.unwrap().status,
             "failed"
         );
+        assert_eq!(
+            state
+                .session_thread_for_handoff(handoff)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            "failed"
+        );
         return;
     }
     let resumed = created(&app, &path, body, ALICE).await;
