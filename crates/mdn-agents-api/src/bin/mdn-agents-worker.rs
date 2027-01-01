@@ -22,6 +22,8 @@ struct QueueJob {
     id: String,
     session_id: String,
     status: String,
+    #[serde(default)]
+    reason: Option<String>,
     lease_expires_at: Option<DateTime<Utc>>,
     #[serde(default)]
     available_at: Option<DateTime<Utc>>,
@@ -36,6 +38,12 @@ struct QueueJob {
 impl QueueJob {
     fn claimable(&self, settle_exhausted_execution: bool) -> bool {
         let now = Utc::now();
+        if !settle_exhausted_execution
+            && self.reason.as_deref() == Some(worker_scheduler::DELEGATED_JOB_REASON)
+        {
+            return self.status == "running"
+                && self.lease_expires_at.is_none_or(|deadline| deadline <= now);
+        }
         let has_remaining_attempts = self
             .attempt_count
             .zip(self.max_attempts)

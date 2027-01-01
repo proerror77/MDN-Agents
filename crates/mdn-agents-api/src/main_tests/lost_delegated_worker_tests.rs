@@ -259,7 +259,7 @@ impl Lost {
             .await
             .unwrap_err();
         self.state
-            .renew_workflow_step_run_lease(old.id, owner, 300)
+            .renew_workflow_step_run_lease_for_attempt(old.id, owner, 300, old.active_attempt_id)
             .await
             .unwrap_err();
         self.state
@@ -455,6 +455,7 @@ async fn replaced_or_final(pg: bool) {
         let session = lost.state.get_session(lost.job.session_id).await.unwrap();
         lost.take_over().await.unwrap();
         lost.check_closed().await;
+        lost.check_stale_writes().await;
         if replaced {
             let tokens = lost
                 .state
@@ -480,6 +481,39 @@ async fn replaced_or_final(pg: bool) {
             json!(session)
         );
     }
+}
+
+async fn legacy_dispatch(pg: bool) {
+    let lost = Lost::start(pg, true).await;
+    let trigger = lost.job.trigger_event_id.unwrap();
+    match &lost.state.store {
+        StoreBackend::Memory(inner) => {
+            let mut store = inner.write().await;
+            let event = store
+                .events
+                .get_mut(&lost.job.session_id)
+                .unwrap()
+                .iter_mut()
+                .find(|e| e.id == trigger)
+                .unwrap();
+            event
+                .payload
+                .as_object_mut()
+                .unwrap()
+                .remove("attempt_id")
+                .unwrap();
+        }
+        StoreBackend::Postgres(pool) => {
+            sqlx::query("UPDATE session_events SET payload = payload - 'attempt_id' WHERE id = $1")
+                .bind(trigger)
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+    }
+    lost.expire().await;
+    lost.take_over().await.unwrap();
+    lost.check("waiting_approval", "waiting_approval").await;
 }
 
 async fn concurrent_take_over(pg: bool) {
@@ -549,6 +583,8 @@ async fn exhausted(pg: bool) {
 
 async fn ordinary(pg: bool) {
     let lost = Lost::start(pg, false).await;
+    lost.expire().await;
+    lost.take_over().await.unwrap();
     let state = &lost.state;
     let session = state
         .create_session(CreateSession {
@@ -645,3 +681,5 @@ both_stores!(
     postgres_ordinary_loop_retries,
     ordinary
 );
+
+both_stores!(legacy_job, postgres_legacy_job, legacy_dispatch);

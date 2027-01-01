@@ -569,10 +569,14 @@ impl WorkerBackend for ManagedWorker {
     }
 }
 
-fn session_loop_job_ready_for_worker(
+pub(crate) fn session_loop_job_ready_for_worker(
     job: &crate::SessionLoopJob,
     now: chrono::DateTime<Utc>,
 ) -> bool {
+    if job.reason == crate::worker_scheduler::DELEGATED_JOB_REASON {
+        return job.status == crate::SessionLoopJobStatus::Running
+            && job.lease_expires_at.is_none_or(|deadline| deadline <= now);
+    }
     job.attempt_count < job.max_attempts
         && (job.status == crate::SessionLoopJobStatus::Queued
             || (job.status == crate::SessionLoopJobStatus::Running

@@ -1175,7 +1175,10 @@ impl AppState {
                             Some("cancel_requested" | "cancelled")
                         );
                     if !(cancelling_or_cancelled
-                        && matches!(next_status.as_str(), "submitted" | "running"))
+                        && matches!(
+                            next_status.as_str(),
+                            "submitted" | "running" | "outcome_unknown"
+                        ))
                     {
                         run.delegation_status = Some(next_status);
                     }
@@ -1195,7 +1198,7 @@ impl AppState {
                      SET delegation_status = CASE
                              WHEN $3::text IS NULL THEN delegation_status
                              WHEN (status = 'cancelled' OR delegation_status IN ('cancel_requested', 'cancelled'))
-                                  AND $3::text IN ('submitted', 'running') THEN delegation_status
+                                  AND $3::text IN ('submitted', 'running', 'outcome_unknown') THEN delegation_status
                              ELSE $3::text
                          END,
                          external_run_ref = COALESCE($4, external_run_ref),
@@ -1377,6 +1380,10 @@ impl AppState {
         runtime_event_cursor: Option<String>,
         resume_after_event_seq: Option<i64>,
     ) -> Result<WorkflowStepRun, AppError> {
+        // A progress update cannot rebind a later attempt on the same worker.
+        let progress = external_run_ref.is_some()
+            || runtime_event_cursor.is_some()
+            || resume_after_event_seq.is_some();
         let now = chrono::Utc::now();
         match &self.store {
             StoreBackend::Memory(inner) => {
@@ -1386,6 +1393,9 @@ impl AppState {
                     .get_mut(&step_id)
                     .filter(|step| {
                         matches!(step.status.as_str(), "running" | "waiting_approval")
+                            && (!progress
+                                || step.active_attempt_id.is_none()
+                                || step.active_attempt_id == active_attempt_id)
                             && step.claimed_by_worker.as_deref() == Some(worker_id)
                             && step.claim_owner_version == crate::WORKFLOW_STEP_CLAIM_OWNER_VERSION
                     })
@@ -1417,6 +1427,7 @@ impl AppState {
                        AND status IN ('running', 'waiting_approval')
                        AND claimed_by_worker = $3
                        AND claim_owner_version = $9
+                       AND (NOT $10 OR active_attempt_id IS NULL OR active_attempt_id = $4)
                      RETURNING {WORKFLOW_STEP_RUN_COLUMNS}"
                 );
                 let row = sqlx::query(&sql)
@@ -1429,6 +1440,7 @@ impl AppState {
                     .bind(resume_after_event_seq)
                     .bind(now)
                     .bind(crate::WORKFLOW_STEP_CLAIM_OWNER_VERSION)
+                    .bind(progress)
                     .fetch_optional(pool)
                     .await?
                     .ok_or_else(|| AppError::not_found("workflow step run not found"))?;
@@ -1583,6 +1595,7 @@ impl AppState {
                     .get_mut(&step_id)
                     .filter(|step| {
                         matches!(step.status.as_str(), "running" | "waiting_approval")
+                            && step.active_attempt_id.is_none_or(|id| id == attempt_id)
                             && step.claimed_by_worker.as_deref() == Some(worker_id)
                             && step.claim_owner_version == crate::WORKFLOW_STEP_CLAIM_OWNER_VERSION
                     })
@@ -1637,6 +1650,7 @@ impl AppState {
                        AND status IN ('running', 'waiting_approval')
                        AND claimed_by_worker = $3
                        AND claim_owner_version = $10
+                       AND (active_attempt_id IS NULL OR active_attempt_id = $4)
                      RETURNING {WORKFLOW_STEP_RUN_COLUMNS}"
                 );
                 let row = sqlx::query(&sql)
@@ -2727,6 +2741,13 @@ impl AppState {
         {
             return Err(AppError::not_found("workflow step run not found"));
         }
+        if step.active_attempt_id.is_some()
+            && matches!(step.status.as_str(), "requires_action" | "cancelled")
+        {
+            step.claimed_by_worker = None;
+            step.claim_owner_version = 0;
+            step.lease_expires_at = None;
+        }
         let now = chrono::Utc::now();
         let updated = match &self.store {
             StoreBackend::Memory(inner) => {
@@ -2736,14 +2757,19 @@ impl AppState {
                     .get(&step.id)
                     .filter(|current| current.workflow_run_id == step.workflow_run_id)
                     .filter(|current| {
-                        (current.status == "running"
-                            && current.claimed_by_worker.as_deref() == Some(worker_id)
-                            && current.claim_owner_version
-                                == crate::WORKFLOW_STEP_CLAIM_OWNER_VERSION)
-                            || (current.status == "requires_action"
-                                && current
-                                    .lease_expires_at
-                                    .is_none_or(|expires_at| expires_at <= now))
+                        current.active_attempt_id == step.active_attempt_id
+                            && (((current.status == "running"
+                                || (current.status == "waiting_approval"
+                                    && step.status == "cancelled"
+                                    && current.active_attempt_id.is_some()))
+                                && current.claimed_by_worker.as_deref() == Some(worker_id)
+                                && current.claim_owner_version
+                                    == crate::WORKFLOW_STEP_CLAIM_OWNER_VERSION)
+                                || (current.status == "requires_action"
+                                    && current.active_attempt_id.is_none()
+                                    && current
+                                        .lease_expires_at
+                                        .is_none_or(|expires_at| expires_at <= now)))
                     })
                     .ok_or_else(|| AppError::not_found("workflow step run not found"))?;
                 let run = store
@@ -2772,8 +2798,10 @@ impl AppState {
                     "UPDATE workflow_step_runs
                      SET status = $3, output_payload = $4, artifact_ids = $5, approval_ids = $6, tool_call_ids = $7, claimed_by_worker = $8, lease_expires_at = $9, context_packet_id = $10, started_at = $11, completed_at = $12, scheduled_at = $13, updated_at = $14, claim_owner_version = $15, external_run_ref = $17, runtime_event_cursor = $18, resume_after_event_seq = $19, active_attempt_id = $20
                      WHERE tenant_id = $1 AND id = $2 AND workflow_run_id = $21
-                       AND ((status = 'running' AND claimed_by_worker = $16 AND claim_owner_version = $15)
-                         OR (status = 'requires_action' AND (lease_expires_at IS NULL OR lease_expires_at <= now())))
+                       AND active_attempt_id IS NOT DISTINCT FROM $20
+                       AND (((status = 'running' OR (status = 'waiting_approval' AND $3 = 'cancelled' AND active_attempt_id IS NOT NULL))
+                              AND claimed_by_worker = $16 AND claim_owner_version = $22)
+                         OR (status = 'requires_action' AND active_attempt_id IS NULL AND (lease_expires_at IS NULL OR lease_expires_at <= now())))
                      RETURNING {WORKFLOW_STEP_RUN_COLUMNS}"
                 );
                 let row = sqlx::query(&sql)
@@ -2798,6 +2826,7 @@ impl AppState {
                     .bind(step.resume_after_event_seq)
                     .bind(step.active_attempt_id)
                     .bind(step.workflow_run_id)
+                    .bind(crate::WORKFLOW_STEP_CLAIM_OWNER_VERSION)
                     .fetch_optional(&mut *tx)
                     .await?
                     .ok_or_else(|| AppError::not_found("workflow step run not found"))?;
@@ -2840,6 +2869,17 @@ impl AppState {
         worker_id: &str,
         lease_seconds: i64,
     ) -> Result<WorkflowStepRun, AppError> {
+        self.renew_workflow_step_run_lease_for_attempt(id, worker_id, lease_seconds, None)
+            .await
+    }
+
+    pub(crate) async fn renew_workflow_step_run_lease_for_attempt(
+        &self,
+        id: uuid::Uuid,
+        worker_id: &str,
+        lease_seconds: i64,
+        attempt_id: Option<uuid::Uuid>,
+    ) -> Result<WorkflowStepRun, AppError> {
         if !(1..=86_400).contains(&lease_seconds) {
             return Err(AppError::bad_request(
                 "workflow step lease_seconds must be between 1 and 86400",
@@ -2853,7 +2893,11 @@ impl AppState {
                     .workflow_step_runs
                     .get_mut(&id)
                     .filter(|step| {
-                        step.status == "running"
+                        (step.status == "running"
+                            || (attempt_id.is_some() && step.status == "waiting_approval"))
+                            && step.active_attempt_id == attempt_id
+                            && (attempt_id.is_none()
+                                || step.lease_expires_at.is_some_and(|lease| lease > now))
                             && step.claimed_by_worker.as_deref() == Some(worker_id)
                             && step.claim_owner_version == crate::WORKFLOW_STEP_CLAIM_OWNER_VERSION
                     })
@@ -2866,7 +2910,10 @@ impl AppState {
                 let sql = format!(
                     "UPDATE workflow_step_runs
                      SET lease_expires_at = now() + $1 * interval '1 second', updated_at = $2
-                     WHERE tenant_id = $3 AND id = $4 AND status = 'running' AND claimed_by_worker = $5 AND claim_owner_version = 1
+                     WHERE tenant_id = $3 AND id = $4 AND claimed_by_worker = $5 AND claim_owner_version = 1
+                       AND (status = 'running' OR ($6::uuid IS NOT NULL AND status = 'waiting_approval'))
+                       AND active_attempt_id IS NOT DISTINCT FROM $6
+                       AND ($6 IS NULL OR lease_expires_at > now())
                      RETURNING {WORKFLOW_STEP_RUN_COLUMNS}"
                 );
                 let row = sqlx::query(&sql)
@@ -2875,6 +2922,7 @@ impl AppState {
                     .bind(self.current_tenant_id())
                     .bind(id)
                     .bind(worker_id)
+                    .bind(attempt_id)
                     .fetch_optional(pool)
                     .await?
                     .ok_or_else(|| AppError::not_found("workflow step run not found"))?;
