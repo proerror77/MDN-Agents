@@ -308,8 +308,8 @@ async fn settlement(pg: bool, poll: bool, stop: Option<&str>, graph: bool) {
             "answer",
             &path,
             false,
-            "sdk_program",
-            "sdk_program",
+            ("sdk_program", "sdk_program"),
+            "delegated_runtime",
             steps,
         )
         .await
