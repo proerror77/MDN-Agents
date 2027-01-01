@@ -74,7 +74,7 @@ class GovernedThirdPartyBridgeCore:
         self,
         *,
         adapter_name: str,
-        client: MdnAgentClient,
+        client: MdnAgentClient | None = None,
         session_id: str,
         bridge: MdnRuntimeBridgeClient,
         tool_map: dict[str, str],
@@ -216,6 +216,8 @@ class GovernedThirdPartyBridgeCore:
         expected_revision: int,
         request_id: str | None = None,
     ) -> dict[str, Any]:
+        if self._client is None:
+            raise MdnBridgePolicyError("submit_context_item requires a control-plane client")
         return self._client.submit_interaction(
             self.session_id,
             event_name=event_name,
@@ -246,7 +248,7 @@ class ClaudeAgentSdkAdapter:
     def __init__(
         self,
         *,
-        client: MdnAgentClient,
+        client: MdnAgentClient | None = None,
         session_id: str,
         bridge: MdnRuntimeBridgeClient,
         tool_map: dict[str, str],
@@ -348,7 +350,7 @@ class OpenAiAgentsSdkAdapter:
     def __init__(
         self,
         *,
-        client: MdnAgentClient,
+        client: MdnAgentClient | None = None,
         session_id: str,
         bridge: MdnRuntimeBridgeClient,
         tool_map: dict[str, str],
@@ -477,7 +479,7 @@ class GoogleAdkAdapter:
     def __init__(
         self,
         *,
-        client: MdnAgentClient,
+        client: MdnAgentClient | None = None,
         session_id: str,
         bridge: MdnRuntimeBridgeClient,
         tool_map: dict[str, str],

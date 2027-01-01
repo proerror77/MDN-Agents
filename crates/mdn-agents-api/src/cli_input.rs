@@ -23,6 +23,9 @@ enum Transport {
 
 impl Transport {
     fn for_profile(config: &AgentCliProfileConfig) -> Self {
+        if config.runtime_type == "sdk_program" {
+            return Self::File;
+        }
         if config
             .env
             .iter()
@@ -105,6 +108,11 @@ impl CliInputs {
         config: &AgentCliProfileConfig,
         contents: &str,
     ) -> Result<(), AppError> {
+        if config.runtime_type == "sdk_program" {
+            return self
+                .attach_file(command, workspace, DELTA_ENV, contents)
+                .await;
+        }
         if contents.len() > INLINE_BYTES && Transport::for_profile(config) == Transport::Legacy {
             return Err(AppError::bad_request(
                 "large CLI resume input requires an admin-configured MDN_AGENTS_CLI_INPUT_FILES=1 profile",
@@ -219,7 +227,7 @@ impl CliInputs {
                 _ => {}
             }
         }
-        if !large && !framed {
+        if !large && !framed && config.runtime_type != "sdk_program" {
             if let Some(prompt_flag) = grok_trailing_prompt {
                 command.arg(prompt_flag);
             }

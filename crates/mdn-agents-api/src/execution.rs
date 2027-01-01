@@ -34,7 +34,7 @@ use crate::remote_computer_runner::{
 };
 use crate::shell_runner::{SAFE_CHILD_ENV_ALLOWLIST, run_shell_command, shell_runner};
 use crate::{
-    AppError, AppState, Approval, Artifact, CreateRemoteComputer,
+    AdapterExecutionContext, AppError, AppState, Approval, Artifact, CreateRemoteComputer,
     CreateRemoteComputerJobAssignment, CreateRemoteComputerLease, Environment,
     EventIngestionPolicy, ExecuteTool, RemoteComputer, RemoteComputerJobAssignment,
     RemoteComputerLease, RemoteComputerRuntimeIdentity, RemoteComputerSubstrate,
@@ -4221,7 +4221,8 @@ async fn execute_approved_remote_computer_agent_cli(
     let profile = normalize_agent_cli_profile(&request.profile)?;
     let target = remote_computer_pod_exec_target(state, approval.session_id, assignment).await?;
     let profile_config =
-        agent_cli_profile_config_for_session(state, approval.session_id, &profile).await?;
+        agent_cli_profile_config_for_session(state, approval.session_id, Some(&profile), None)
+            .await?;
     let profile_source = match profile_config.source {
         AgentCliProfileConfigSource::Managed => "managed",
         AgentCliProfileConfigSource::Environment => "environment",
@@ -5521,6 +5522,7 @@ fn non_empty_string(value: &str) -> Option<String> {
 }
 
 pub(crate) struct AgentCliExecutionOptions<'a> {
+    pub(crate) delegated: Option<(&'a str, &'a AdapterExecutionContext)>,
     pub(crate) ingestion_policy: EventIngestionPolicy,
     pub(crate) event_sink: Option<&'a dyn RuntimeEventSink>,
     pub(crate) cancel_rx: Option<watch::Receiver<bool>>,
@@ -5532,6 +5534,7 @@ pub(crate) struct AgentCliExecutionOptions<'a> {
 impl Default for AgentCliExecutionOptions<'_> {
     fn default() -> Self {
         Self {
+            delegated: None,
             ingestion_policy: EventIngestionPolicy::Normalized,
             event_sink: None,
             cancel_rx: None,
@@ -5713,7 +5716,21 @@ async fn run_agent_cli_inner(
     mut options: AgentCliExecutionOptions<'_>,
 ) -> Result<AgentCliStreamingOutcome, AppError> {
     let profile = normalize_agent_cli_profile(&request.profile)?;
-    let config = agent_cli_profile_config_for_session(state, session_id, &profile).await?;
+    let config = agent_cli_profile_config_for_session(
+        state,
+        session_id,
+        Some(&profile),
+        options.delegated.map(|(adapter, _)| adapter),
+    )
+    .await
+    .map_err(|error| {
+        // Non-delegated approval jobs still retry profile lookup before their commit point.
+        if options.delegated.is_some() {
+            error.with_known_execution_outcome()
+        } else {
+            error
+        }
+    })?;
     let runtime_type = config.runtime_type.clone();
     if config.remote_computer_required {
         return Err(AppError::bad_request(format!(
@@ -5836,6 +5853,7 @@ async fn run_agent_cli_inner(
     let mut stdout_full = String::new();
     let mut adapter_events = Vec::new();
     let mut parsed_event_count = 0usize;
+    let mut sdk_answer_seen = false;
     let mut truncation_recorded = false;
     let mut external_run_ref: Option<String> = None;
     let mut latest_cursor: Option<String> = None;
@@ -5889,6 +5907,11 @@ async fn run_agent_cli_inner(
         let cursor = format!("event:{parsed_event_count}");
         latest_cursor = Some(cursor.clone());
 
+        if runtime_type == "sdk_program" && sdk_program_final_message(&event).is_some() {
+            // Reserve the extra metadata slot for a late answer without expanding the raw log.
+            sdk_answer_seen = true;
+            adapter_events.truncate(event_limit);
+        }
         if adapter_events.len() < parse_limit {
             adapter_events.push(RuntimeAdapterEvent {
                 index: event_index,
@@ -6046,7 +6069,18 @@ async fn run_agent_cli_inner(
         AgentCliProfileConfigSource::Managed => "managed",
         AgentCliProfileConfigSource::Environment => "environment",
     };
-    let event_type = if status.success() {
+    // A real approval parks this attempt in the bridge before the program exits.
+    // A replay of a previous attempt's approval does not park it again.
+    let missing_answer = match options.delegated {
+        Some(("sdk_program", ctx)) if status.success() && !sdk_answer_seen => {
+            let step = state
+                .get_workflow_step_run(ctx.workflow_step_run_id)
+                .await?;
+            step.status != "waiting_approval" || step.active_attempt_id != Some(ctx.attempt_id)
+        }
+        _ => false,
+    };
+    let event_type = if status.success() && !missing_answer {
         "agent_cli.task.completed"
     } else {
         "agent_cli.task.failed"
@@ -6077,6 +6111,12 @@ async fn run_agent_cli_inner(
             }),
         )
         .await?;
+    if missing_answer {
+        return Err(AppError::bad_request(
+            "sdk_program exited without a final answer or a pending approval for this attempt",
+        )
+        .with_known_execution_outcome());
+    }
     if !status.success() {
         return Err(AppError::bad_request(format!(
             "agent CLI execution failed with exit code {:?}",
@@ -6127,7 +6167,7 @@ pub(crate) struct AgentCliProfileConfig {
 
 #[derive(Debug, Clone)]
 struct BoundAgentCliProfile {
-    name: String,
+    profile: crate::AgentRuntimeProfile,
     source: &'static str,
 }
 
@@ -6145,64 +6185,49 @@ pub(crate) fn normalize_agent_cli_profile(profile: &str) -> Result<String, AppEr
     Ok(normalized)
 }
 
-async fn enforce_bound_agent_cli_profile(
-    state: &AppState,
-    session_id: Uuid,
-    requested_profile: &str,
-) -> Result<(), AppError> {
-    let Some(bound_profile) = bound_agent_cli_profile(state, session_id).await? else {
-        if env_flag("MDN_AGENTS_ALLOW_REQUESTED_AGENT_CLI_PROFILE") {
-            return Ok(());
-        }
-        return Err(AppError::bad_request(
-            "agent_cli.exec requires a session-bound runtime profile",
-        ));
-    };
-    let bound_profile_name = normalize_agent_cli_profile(&bound_profile.name)?;
-    if bound_profile_name != requested_profile {
-        return Err(AppError::bad_request(format!(
-            "agent_cli.exec profile must match session {} runtime profile: requested {requested_profile}, bound {bound_profile_name}",
-            bound_profile.source
-        )));
-    }
-    Ok(())
-}
-
 pub(crate) async fn agent_cli_profile_config_for_session(
     state: &AppState,
     session_id: Uuid,
-    requested_profile: &str,
+    requested_profile: Option<&str>,
+    delegated_adapter: Option<&str>,
 ) -> Result<AgentCliProfileConfig, AppError> {
-    enforce_bound_agent_cli_profile(state, session_id, requested_profile).await?;
-    let bound_profile = bound_agent_cli_profile(state, session_id).await?;
-    if bound_profile
-        .as_ref()
-        .is_some_and(|profile| profile.source == "agent_version")
-    {
-        let agent_version = state.agent_version_for_session(session_id).await?;
-        let snapshot_present = agent_version
-            .runtime_profile_snapshot
-            .as_object()
-            .is_some_and(|snapshot| !snapshot.is_empty());
-        if snapshot_present {
-            let managed_profile = serde_json::from_value::<crate::AgentRuntimeProfile>(
-                agent_version.runtime_profile_snapshot,
-            )
-            .map_err(|error| {
-                AppError::bad_request(format!(
-                    "agent version runtime profile snapshot is invalid: {error}"
-                ))
-            })?;
-            let snapshot_name = normalize_agent_cli_profile(&managed_profile.name)?;
-            if snapshot_name != requested_profile {
-                return Err(AppError::bad_request(
-                    "agent version runtime profile snapshot name does not match its binding",
-                ));
-            }
-            return managed_agent_cli_profile_config(managed_profile, requested_profile);
+    let config = if let Some(bound) = bound_agent_cli_profile(state, session_id).await? {
+        let name = normalize_agent_cli_profile(&bound.profile.name)?;
+        if let Some(requested) = requested_profile
+            && name != requested
+        {
+            return Err(AppError::bad_request(format!(
+                "agent_cli.exec profile must match session {} runtime profile: requested {requested}, bound {name}",
+                bound.source
+            )));
         }
+        managed_agent_cli_profile_config(bound.profile, &name)?
+    } else {
+        if delegated_adapter == Some("sdk_program")
+            || !env_flag("MDN_AGENTS_ALLOW_REQUESTED_AGENT_CLI_PROFILE")
+        {
+            return Err(AppError::bad_request(
+                "agent_cli.exec requires a session-bound runtime profile",
+            ));
+        }
+        let name = requested_profile
+            .or(delegated_adapter)
+            .ok_or_else(|| AppError::bad_request("missing agent CLI profile"))?;
+        agent_cli_profile_config(state, name).await?
+    };
+    if let Some(adapter) = delegated_adapter {
+        if config.runtime_type != adapter {
+            return Err(AppError::bad_request(format!(
+                "delegated adapter {adapter} requires a matching runtime profile, got {}",
+                config.runtime_type
+            )));
+        }
+    } else if config.runtime_type == "sdk_program" {
+        return Err(AppError::bad_request(
+            "sdk_program requires a delegated workflow step",
+        ));
     }
-    agent_cli_profile_config(state, requested_profile).await
+    Ok(config)
 }
 
 async fn bound_agent_cli_profile(
@@ -6215,7 +6240,7 @@ async fn bound_agent_cli_profile(
         if let Some(profile_id) = environment.runtime_profile_id {
             let profile = state.get_agent_runtime_profile(profile_id).await?;
             return Ok(Some(BoundAgentCliProfile {
-                name: profile.name,
+                profile,
                 source: "environment",
             }));
         }
@@ -6231,7 +6256,7 @@ async fn bound_agent_cli_profile(
     {
         let profile = state.get_agent_runtime_profile(profile_id).await?;
         return Ok(Some(BoundAgentCliProfile {
-            name: profile.name,
+            profile,
             source: "handoff",
         }));
     }
@@ -6239,17 +6264,24 @@ async fn bound_agent_cli_profile(
     let agent_version = state.agent_version_for_session(session_id).await?;
     match agent_version.runtime_profile_id {
         Some(profile_id) => {
-            let profile_name = agent_version
+            let profile = if agent_version
                 .runtime_profile_snapshot
-                .get("name")
-                .and_then(Value::as_str)
-                .map(str::to_string);
-            let name = match profile_name {
-                Some(name) => name,
-                None => state.get_agent_runtime_profile(profile_id).await?.name,
+                .as_object()
+                .is_some_and(|object| !object.is_empty())
+            {
+                serde_json::from_value::<crate::AgentRuntimeProfile>(
+                    agent_version.runtime_profile_snapshot,
+                )
+                .map_err(|error| {
+                    AppError::bad_request(format!(
+                        "agent version runtime profile snapshot is invalid: {error}"
+                    ))
+                })?
+            } else {
+                state.get_agent_runtime_profile(profile_id).await?
             };
             Ok(Some(BoundAgentCliProfile {
-                name,
+                profile,
                 source: "agent_version",
             }))
         }
@@ -6332,11 +6364,15 @@ fn managed_agent_cli_profile_config(
             "agent runtime profile {profile} is not executable through agent_cli.exec"
         )));
     }
-    if managed_profile.runtime_type == "grok_cli" {
+    if matches!(
+        managed_profile.runtime_type.as_str(),
+        "grok_cli" | "sdk_program"
+    ) {
         let gate = crate::evaluate_agent_runtime_profile_release_gate(&managed_profile);
         if gate.fail_closed {
             return Err(AppError::bad_request(format!(
-                "grok_cli runtime profile {profile} failed governed release gate: {}",
+                "{} runtime profile {profile} failed governed release gate: {}",
+                managed_profile.runtime_type,
                 gate.blocking_reasons.join("; ")
             )));
         }
@@ -6627,7 +6663,7 @@ pub(crate) async fn record_runtime_adapter_turn_metadata(
     if !runtime_adapter_turn_metadata_supported(&config.runtime_type) {
         return Ok(RuntimeAdapterTurnRecording::default());
     }
-    let metadata = build_runtime_adapter_turn_metadata(events, request_args);
+    let metadata = build_runtime_adapter_turn_metadata(&config.runtime_type, events, request_args);
     if !metadata.has_metadata() {
         return Ok(RuntimeAdapterTurnRecording::default());
     }
@@ -6883,6 +6919,7 @@ fn runtime_adapter_turn_metadata_supported(runtime_type: &str) -> bool {
 }
 
 fn build_runtime_adapter_turn_metadata(
+    runtime_type: &str,
     events: &[RuntimeAdapterEvent],
     request_args: &[String],
 ) -> RuntimeAdapterTurnMetadata {
@@ -6940,8 +6977,12 @@ fn build_runtime_adapter_turn_metadata(
                 value: tool_call,
             });
         }
-        if let Some(final_message) = runtime_adapter_final_message(adapter_event_type, &event.event)
-        {
+        let final_message = if runtime_type == "sdk_program" {
+            sdk_program_final_message(&event.event).map(str::to_owned)
+        } else {
+            runtime_adapter_final_message(adapter_event_type, &event.event)
+        };
+        if let Some(final_message) = final_message {
             metadata.final_message = Some(final_message);
             metadata.final_message_event_index = Some(event.index);
         }
@@ -7478,6 +7519,16 @@ fn extract_pi_message_text(message: &Value) -> Option<String> {
     None
 }
 
+fn sdk_program_final_message(event: &Value) -> Option<&str> {
+    if event.get("type")?.as_str()? != "turn.completed" {
+        return None;
+    }
+    event
+        .get("final_message")?
+        .as_str()
+        .filter(|text| !text.trim().is_empty())
+}
+
 fn runtime_adapter_final_message(adapter_event_type: &str, event: &Value) -> Option<String> {
     if !(is_runtime_turn_completed_event_value(adapter_event_type, event)
         || matches!(
@@ -7848,7 +7899,7 @@ mod tests {
 {"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_01abc","name":"Bash","input":{"command":"pwd","description":"show cwd"}}]}}"#,
         );
 
-        let metadata = build_runtime_adapter_turn_metadata(&events, &[]);
+        let metadata = build_runtime_adapter_turn_metadata("claude_code", &events, &[]);
 
         assert_eq!(metadata.tool_calls.len(), 1);
         assert_eq!(metadata.tool_calls[0].event_index, 1);

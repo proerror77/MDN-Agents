@@ -18,6 +18,7 @@ from .primitives import (
     SessionInteractionSpec,
     validate_json_schema,
 )
+from .program import GovernedProgramContext, ProgramResume, run_governed_program
 from .sse import SseFrame, parse_sse_lines
 from .testing import AgentTestHarness, LocalMockMdnServer, LocalTool
 
@@ -30,6 +31,7 @@ __all__ = [
     "ClaudeAgentSdkAdapter",
     "GoogleAdkAdapter",
     "GovernedApprovalSuspended",
+    "GovernedProgramContext",
     "GovernedThirdPartyBridgeCore",
     "GovernedToolOutcome",
     "LocalMockMdnServer",
@@ -41,8 +43,10 @@ __all__ = [
     "MdnValidationError",
     "OpenAiAgentsSdkAdapter",
     "SessionInteractionSpec",
+    "ProgramResume",
     "SseFrame",
     "parse_sse_lines",
+    "run_governed_program",
     "sanitize_tool_args",
     "validate_json_schema",
 ]

@@ -211,8 +211,13 @@ impl AppState {
             return Ok(InteractionOwner::Busy);
         }
         // Match the profile the worker will actually resolve for this session and adapter.
-        match crate::execution::agent_cli_profile_config_for_session(self, session_id, adapter)
-            .await
+        match crate::execution::agent_cli_profile_config_for_session(
+            self,
+            session_id,
+            None,
+            Some(adapter),
+        )
+        .await
         {
             Ok(config) if adapter == "pi" => {
                 if config.runtime_type == "pi"

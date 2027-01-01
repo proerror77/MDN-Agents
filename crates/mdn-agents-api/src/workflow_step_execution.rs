@@ -679,6 +679,7 @@ impl RuntimeAdapter for CliRuntimeAdapter {
                 timeout_seconds: req.timeout_seconds,
             },
             AgentCliExecutionOptions {
+                delegated: Some((self.name(), ctx)),
                 ingestion_policy: ctx.event_ingestion_policy,
                 event_sink: Some(sink),
                 cancel_rx: Some(cancel_rx),
@@ -757,6 +758,7 @@ impl RuntimeAdapter for CliRuntimeAdapter {
                 timeout_seconds: req.timeout_seconds,
             },
             AgentCliExecutionOptions {
+                delegated: Some((self.name(), ctx)),
                 ingestion_policy: ctx.event_ingestion_policy,
                 event_sink: Some(sink),
                 cancel_rx: Some(cancel_rx),
@@ -1252,6 +1254,15 @@ pub(crate) async fn run_workflow_delegated_runtime_step(
         worker_id: worker_id.clone(),
         attempt_id,
     };
+    // The packet is built on claim from the environment, handoff or pinned version.
+    // Resolve the binding again at launch before passing any bridge credentials.
+    let profile = claim
+        .context_packet
+        .runtime_profile
+        .as_ref()
+        .filter(|profile| profile.runtime_type == adapter_name)
+        .map(|profile| profile.name.as_str())
+        .unwrap_or(adapter_name);
     let interaction_cursor = is_resume.then_some(claim_step.resume_after_event_seq.unwrap_or(0));
     let message = async {
         let task = delegated_runtime_turn_message(state, &run, &claim_step).await?;
@@ -1366,15 +1377,23 @@ pub(crate) async fn run_workflow_delegated_runtime_step(
                 ))
                 .await?;
         }
-        let delta_prompt = format_resume_delta_prompt(&delta_events);
-        let rehydrate_prompt = match (degraded_rehydrate, interaction.as_deref()) {
-            (true, Some(context)) => Some(format!("{task}\n\n{context}\n\n{delta_prompt}")),
-            (true, None) => Some(format!("{task}\n\n{delta_prompt}")),
-            (false, Some(context)) => Some(format!("{context}\n\n{delta_prompt}")),
-            (false, None) => None,
+        // SDK programs restart in a fresh process. Deliver the task separately from the delta file.
+        let rehydrate_prompt = if adapter_name == "sdk_program" {
+            Some(match interaction {
+                Some(context) => format!("{task}\n\n{context}"),
+                None => task,
+            })
+        } else {
+            let delta_prompt = format_resume_delta_prompt(&delta_events);
+            match (degraded_rehydrate, interaction.as_deref()) {
+                (true, Some(context)) => Some(format!("{task}\n\n{context}\n\n{delta_prompt}")),
+                (true, None) => Some(format!("{task}\n\n{delta_prompt}")),
+                (false, Some(context)) => Some(format!("{context}\n\n{delta_prompt}")),
+                (false, None) => None,
+            }
         };
         let resume_request = AdapterResumeRequest {
-            profile: adapter_name.to_string(),
+            profile: profile.to_string(),
             external_run_ref: claim_step
                 .external_run_ref
                 .clone()
@@ -1392,7 +1411,7 @@ pub(crate) async fn run_workflow_delegated_runtime_step(
         Box::pin(adapter_impl.resume(state, &exec_ctx, resume_request, &sink, cancel_rx))
     } else {
         let start_request = AdapterStartRequest {
-            profile: adapter_name.to_string(),
+            profile: profile.to_string(),
             prompt: match interaction {
                 Some(context) => format!("{task}\n\n{context}"),
                 None => task,
