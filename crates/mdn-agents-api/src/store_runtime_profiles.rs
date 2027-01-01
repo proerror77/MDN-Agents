@@ -111,8 +111,8 @@ impl AppState {
         let runtime_type = normalize_runtime_type(&input.runtime_type)?;
         validate_runtime_profile_status(&input.status)?;
         validate_runtime_profile_env(&input.env)?;
-        let command = input.command.trim().to_string();
-        if command.is_empty() {
+        let command = profile_command(&runtime_type, input.command);
+        if command.trim().is_empty() {
             return Err(AppError::bad_request(
                 "agent runtime profile command cannot be empty",
             ));
@@ -299,13 +299,21 @@ fn validate_runtime_profile_update(input: &UpdateAgentRuntimeProfile) -> Result<
     Ok(())
 }
 
+fn profile_command(runtime_type: &str, command: String) -> String {
+    if runtime_type == "sdk_program" {
+        command
+    } else {
+        command.trim().to_string()
+    }
+}
+
 fn apply_runtime_profile_update(
     profile: &mut AgentRuntimeProfile,
     input: UpdateAgentRuntimeProfile,
     updated_at: chrono::DateTime<Utc>,
 ) {
     if let Some(command) = input.command {
-        profile.command = command.trim().to_string();
+        profile.command = profile_command(&profile.runtime_type, command);
     }
     if let Some(default_args) = input.default_args {
         profile.default_args = default_args;

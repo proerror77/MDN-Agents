@@ -21,7 +21,13 @@ pub(crate) fn evaluate_agent_runtime_profile_release_gate(
     } else {
         runtime_type_supported
     };
-    let command_allowlisted = if profile.runtime_type == "hosted" {
+    let sdk_program = profile.runtime_type == "sdk_program";
+    let command_allowlisted = if sdk_program {
+        // Do not normalize paths or expose the worker's other programs in the catalog.
+        Path::new(&profile.command).is_absolute()
+            && std::env::var("MDN_AGENTS_SDK_PROGRAMS")
+                .is_ok_and(|paths| paths.split(':').any(|path| path == profile.command))
+    } else if profile.runtime_type == "hosted" {
         false
     } else if allowed_commands.is_empty() {
         profile.runtime_type == "agent_cli"
@@ -44,7 +50,21 @@ pub(crate) fn evaluate_agent_runtime_profile_release_gate(
             profile.runtime_type
         ));
     }
-    if requires_managed_profile && !command_allowlisted {
+    if sdk_program {
+        if !Path::new(&profile.command).is_absolute() {
+            blocking_reasons.push("sdk_program command must be an absolute path".into());
+        } else if !command_allowlisted {
+            blocking_reasons.push(
+                "sdk_program command must match an entry in MDN_AGENTS_SDK_PROGRAMS exactly".into(),
+            );
+        }
+        if !profile.env.as_object().is_some_and(|env| env.is_empty()) {
+            blocking_reasons.push("sdk_program profile env must be empty".into());
+        }
+        if profile.remote_computer_required {
+            blocking_reasons.push("sdk_program requires a local worker".into());
+        }
+    } else if requires_managed_profile && !command_allowlisted {
         blocking_reasons.push(format!(
             "command is not allowlisted for runtime type {}",
             profile.runtime_type

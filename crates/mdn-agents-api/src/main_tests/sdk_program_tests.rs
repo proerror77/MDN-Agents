@@ -25,12 +25,23 @@ struct ProgramRun {
 
 impl ProgramRun {
     async fn new(state: &AppState, name: &str, path: &Path, environment: bool) -> Self {
+        Self::with_types(state, name, path, environment, "sdk_program", "sdk_program").await
+    }
+
+    async fn with_types(
+        state: &AppState,
+        name: &str,
+        path: &Path,
+        environment: bool,
+        profile_type: &str,
+        adapter: &str,
+    ) -> Self {
         let app = build_router(state.clone());
         let profile: AgentRuntimeProfile = request_json(
             app.clone(),
             post(
                 "/api/agent-runtime-profiles",
-                json!({"name":name, "runtime_type":"sdk_program", "command":path,
+                json!({"name":name, "runtime_type":profile_type, "command":path,
                 "default_args":["--trusted-option"], "env":{}}),
                 "admin",
             ),
@@ -65,7 +76,7 @@ impl ProgramRun {
             "/api/workflow-definitions", json!({
                 "name":name, "entrypoint":name, "default_agent_id":agent.id,
                 "default_environment_id":environment_id, "execution_strategy":"delegated_runtime",
-                "runtime_adapter":"sdk_program", "release_state":"released",
+                "runtime_adapter":adapter, "release_state":"released",
                 "runtime_capability_contract":{"require_native_resume":true,
                     "require_active_cancel":true,"min_interception_mode":"mcp_bridge"},
                 "handoff_rules":{"root_task_grant":{"tool_scope":{
@@ -123,6 +134,7 @@ async fn sdk_program_requires_an_exact_operator_path_and_empty_env() {
         ("/opt/reports", "/opt/other", json!({}), PROGRAMS),
         ("/opt/reports", "/other/reports", json!({}), PROGRAMS),
         ("/opt/reports", "/opt/./reports", json!({}), PROGRAMS),
+        ("/opt/reports", "/opt/reports ", json!({}), PROGRAMS),
         ("reports", "reports", json!({}), "absolute"),
         (
             "/opt/reports",
@@ -170,6 +182,7 @@ await runGovernedProgram(async ({task, step, resume, bridge}) => {
         "read.py",
         r#"#!/usr/bin/env python3
 import os, sys
+sys.dont_write_bytecode = True
 sys.path.insert(0, "__SDK__/python/src")
 from mdn_agent_sdk import run_governed_program
 def read(ctx):
@@ -199,6 +212,15 @@ run_governed_program(read)
         );
         assert!(result["stdout"].as_str().unwrap().contains(&expected));
         assert!(!result.to_string().contains("mf_rtb_"));
+        let events = state
+            .list_events(program.run.primary_session_id)
+            .await
+            .unwrap();
+        let answer = events
+            .iter()
+            .find(|event| event.event_type == "runtime.final")
+            .unwrap();
+        assert_eq!(answer.payload["final_message"], expected);
     }
 }
 
@@ -302,6 +324,65 @@ await runGovernedProgram(async ({task, bridge, resume, setExternalRunRef}) => {
             1
         );
     }
+}
+
+#[tokio::test]
+async fn sdk_program_name_alone_cannot_delegate_an_unmanaged_cli() {
+    let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let path = executable(dir.path(), "unmanaged", "#!/bin/sh\ntouch started\n");
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    let program = ProgramRun::with_types(
+        &state,
+        "sdk_program",
+        &path,
+        false,
+        "agent_cli",
+        "sdk_program",
+    )
+    .await;
+    let response = program.execute().await;
+    assert_eq!(response["step"]["status"], "requires_action");
+    let reason = response["step"]["output_payload"]["delegated_runtime"]["reason"]
+        .as_str()
+        .unwrap();
+    assert!(
+        reason.contains("sdk_program") && reason.contains("agent_cli"),
+        "{reason}"
+    );
+    assert!(
+        !state
+            .workspace_root
+            .join(program.run.primary_session_id.to_string())
+            .join("started")
+            .exists()
+    );
+}
+
+#[tokio::test]
+async fn sdk_program_profile_selection_also_respects_named_claude_bindings() {
+    let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let path = executable(
+        dir.path(),
+        "claude",
+        r#"#!/bin/sh
+test -n "$MDN_AGENTS_AGENT_TASK" || exit 1
+echo '{"type":"result","subtype":"success","result":"legacy input"}'
+"#,
+    );
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    let program = ProgramRun::with_types(
+        &state,
+        "named-claude",
+        &path,
+        false,
+        "claude_code",
+        "claude_code",
+    )
+    .await;
+    let response = program.execute().await;
+    assert_eq!(completed(&response)["profile"], "named-claude");
 }
 
 #[tokio::test]

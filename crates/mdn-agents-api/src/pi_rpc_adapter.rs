@@ -306,7 +306,9 @@ async fn run_pi_rpc_turn(
     mut cancel_rx: watch::Receiver<bool>,
 ) -> Result<AdapterTurnOutcome, AppError> {
     let profile = normalize_agent_cli_profile(&req.profile)?;
-    let config = agent_cli_profile_config_for_session(state, ctx.session_id, &profile).await?;
+    let config =
+        agent_cli_profile_config_for_session(state, ctx.session_id, Some(&profile), Some("pi"))
+            .await?;
     let runtime_type = config.runtime_type.clone();
     let effective_args = pi_rpc_profile_args(&config, &profile, &req.extra_args)?;
     if ctx.bridge.is_none() {
