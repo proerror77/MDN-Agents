@@ -535,7 +535,7 @@ pub(crate) fn candidate_clearance_context(
     case: &EvalCase,
     target_ref: &Value,
 ) -> Option<FoundryClearanceContext> {
-    resolve_foundry_clearance_context(case, target_ref, SourceScope::Candidate, &[], None)
+    resolve_foundry_clearance_context(case, target_ref, SourceScope::Candidate(None), &[], None)
 }
 
 /// Judges receive the expected answer. Proposal feedback can quote it.
@@ -555,33 +555,78 @@ pub(crate) fn detect_foundry_clearance_context(
 }
 
 enum SourceScope {
-    Candidate,
+    Candidate(Option<Uuid>),
     Eval(EvalExecutionMode),
     Fleet(Uuid),
 }
 
-/// Fleet runs the case on the workflow server. Its presence alone must not
-/// turn an ordinary case category into a classification.
-pub(crate) fn fleet_case_source(
-    case: &EvalCase,
-    server_id: Uuid,
-) -> Result<(Option<Classification>, BTreeSet<String>), &'static str> {
-    use FoundryClearanceContext::{ConflictingServers, Invalid, Source};
-    match resolve_foundry_clearance_context(
-        case,
-        &Value::Null,
-        SourceScope::Fleet(server_id),
-        &[],
-        None,
-    ) {
-        Some(Source {
-            mcp_server_id,
+/// Accumulate only the sources visible to one model. A rejected case must
+/// leave the restrictions of earlier cases intact.
+#[derive(Default)]
+pub(crate) struct WorkflowSources {
+    pub(crate) label: Option<Classification>,
+    pub(crate) types: BTreeSet<String>,
+}
+
+impl WorkflowSources {
+    pub(crate) fn include_trial_case(
+        &mut self,
+        case: &EvalCase,
+        target_ref: &Value,
+        server_id: Uuid,
+    ) -> Result<(), String> {
+        self.include(case, target_ref, SourceScope::Candidate(Some(server_id)))
+    }
+
+    pub(crate) fn include_specialist_case(
+        &mut self,
+        case: &EvalCase,
+        server_id: Uuid,
+    ) -> Result<(), String> {
+        self.include(case, &Value::Null, SourceScope::Fleet(server_id))
+    }
+
+    fn include(
+        &mut self,
+        case: &EvalCase,
+        target_ref: &Value,
+        scope: SourceScope,
+    ) -> Result<(), String> {
+        let source = resolve_foundry_clearance_context(case, target_ref, scope, &[], None)
+            .unwrap_or(FoundryClearanceContext::MissingServer);
+        let FoundryClearanceContext::Source {
             classification,
-            target_types,
+            mut target_types,
             ..
-        }) if mcp_server_id == server_id => Ok((classification, target_types)),
-        Some(Invalid(field) | ConflictingServers(field)) => Err(field),
-        _ => Err("mcp_server_id"),
+        } = source
+        else {
+            return Err(source.refusal().0);
+        };
+        // The shared source reader already handles object.type. Foundry selects
+        // the first available binding before reading its type, even for a $ref.
+        if case.input.get("object").is_none()
+            && let Some(object) = case.input["inputs"]
+                .get("object")
+                .or_else(|| case.input["evidence"][0].get("object"))
+            && present(&object["type"])
+        {
+            let Some(name) = object["type"].as_str() else {
+                return Err(FoundryClearanceContext::Invalid("object.type").refusal().0);
+            };
+            target_types.insert(name.trim().to_owned());
+        }
+        if let Some(next) = classification {
+            self.label = Some(match &self.label {
+                None => next,
+                Some(current) => current.clone().join(next).ok_or_else(|| {
+                    FoundryClearanceContext::Invalid("classification")
+                        .refusal()
+                        .0
+                })?,
+            });
+        }
+        self.types.extend(target_types);
+        Ok(())
     }
 }
 
@@ -626,8 +671,8 @@ fn resolve_foundry_clearance_context(
     result_item: Option<&Value>,
 ) -> Option<FoundryClearanceContext> {
     use FoundryClearanceContext::{Invalid, MissingServer, Source};
-    let (trial, fleet_server, expected) = match scope {
-        SourceScope::Candidate => (false, None, None),
+    let (trial, workflow_server, expected) = match scope {
+        SourceScope::Candidate(server) => (false, server, None),
         SourceScope::Eval(mode) => (
             mode == EvalExecutionMode::FoundryTrial,
             None,
@@ -647,7 +692,9 @@ fn resolve_foundry_clearance_context(
             let Some(id) = value.as_str().and_then(|s| Uuid::parse_str(s.trim()).ok()) else {
                 return Some(Invalid(key));
             };
-            if server.replace(id).is_some_and(|other| other != id) {
+            if workflow_server.is_some_and(|other| other != id)
+                || server.replace(id).is_some_and(|other| other != id)
+            {
                 return Some(FoundryClearanceContext::ConflictingServers(key));
             }
         }
@@ -680,8 +727,8 @@ fn resolve_foundry_clearance_context(
             Ok(label) => label,
             Err(field) => return Some(Invalid(field)),
         }
-    } else if fleet_server.is_some() {
-        // Fleet still tries the object, even when the case has no Foundry markers.
+    } else if workflow_server.is_some() {
+        // The workflow server alone does not turn an ordinary category into a label.
         None
     } else {
         return None;
@@ -694,7 +741,7 @@ fn resolve_foundry_clearance_context(
         Ok(joined) => joined,
         Err(field) => return Some(Invalid(field)),
     };
-    let Some(mcp_server_id) = server.or(fleet_server) else {
+    let Some(mcp_server_id) = server.or(workflow_server) else {
         return Some(MissingServer);
     };
     let trigger_reason = if trial {
@@ -1665,27 +1712,25 @@ fn verify_effective_model_matches(
             "{context_label} missing effectiveModel while expected provider={expected_provider:?} model={expected_model:?}"
         ));
     };
-    if let Some(exp_p) = expected_provider.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(exp_p) = expected_provider.filter(|s| !s.is_empty()) {
         let actual_p = model_obj
             .get("provider")
             .and_then(Value::as_str)
-            .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| {
                 format!("{context_label} effectiveModel missing provider (expected '{exp_p}')")
             })?;
-        if !actual_p.eq_ignore_ascii_case(exp_p) {
+        if actual_p != exp_p {
             return Err(format!(
                 "{context_label} effectiveModel.provider mismatch: expected '{exp_p}', got '{actual_p}'"
             ));
         }
     }
-    if let Some(exp_m) = expected_model.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(exp_m) = expected_model.filter(|s| !s.is_empty()) {
         let actual_m = model_obj
             .get("name")
             .or_else(|| model_obj.get("model"))
             .and_then(Value::as_str)
-            .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| {
                 format!("{context_label} effectiveModel missing name (expected '{exp_m}')")
@@ -3330,10 +3375,25 @@ pub(crate) async fn execute_foundry_trial_batch(
             continue;
         }
 
+        let mut sources = WorkflowSources::default();
+        let mut selected = Vec::with_capacity(chunk.len());
         let mut case_name_to_id: HashMap<String, Uuid> = HashMap::new();
         let mut ordered_case_names: Vec<String> = Vec::with_capacity(chunk.len());
         let mut wire_cases = Vec::with_capacity(chunk.len());
         for case in chunk {
+            if let Err(reason) = sources.include_trial_case(case, target_ref, target.mcp_server_id)
+            {
+                any_chunk_failed = true;
+                all_outcomes.push(blocked_foundry_outcome(
+                    case,
+                    &reason,
+                    reason.clone(),
+                    None,
+                    None,
+                ));
+                continue;
+            }
+            selected.push(case);
             let preferred_name = case
                 .input
                 .get("name")
@@ -3350,6 +3410,10 @@ pub(crate) async fn execute_foundry_trial_batch(
             ordered_case_names.push(unique_name.clone());
             wire_cases.push(build_foundry_wire_case(case, &unique_name, target));
         }
+        if selected.is_empty() {
+            continue;
+        }
+        let chunk = selected;
         let chunk_snapshot_digest = compute_wire_cases_snapshot_digest(&wire_cases);
 
         let has_candidate_override = target.candidate_revision.is_some()
@@ -3397,6 +3461,9 @@ pub(crate) async fn execute_foundry_trial_batch(
         }
         payload_map.insert("variants".to_string(), Value::Array(wire_variants));
         payload_map.insert("cases".to_string(), Value::Array(wire_cases));
+        if let Some(label) = sources.label {
+            payload_map.insert("classification".to_string(), json!(label));
+        }
         payload_map.insert("budget".to_string(), Value::Object(budget_obj));
         if target.dataset_snapshot_object_set_id.is_some()
             || target.expected_dataset_snapshot_digest.is_some()
@@ -3827,6 +3894,12 @@ pub(crate) async fn execute_foundry_trial_batch(
         }
     }
 
+    if any_chunk_failed {
+        // Locally blocked cases finish before the rest of their chunk. The
+        // store pairs outcomes with cases by position, including on RPC errors.
+        let positions: HashMap<_, _> = cases.iter().enumerate().map(|(i, c)| (c.id, i)).collect();
+        all_outcomes.sort_unstable_by_key(|outcome| positions[&outcome.result.case_id]);
+    }
     let all_receipts_verified = !any_chunk_failed
         && !receipts_summary.is_empty()
         && receipts_summary

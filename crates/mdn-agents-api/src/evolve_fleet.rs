@@ -7,9 +7,10 @@ use uuid::Uuid;
 
 use crate::eval_foundry_trial::{
     FoundryTrialReceiptExpectation, FoundryTrialVariantExpectation, VerifiedFoundryTrialReceipt,
-    verify_foundry_trial_receipt,
+    WorkflowSources, verify_foundry_trial_receipt,
 };
 use crate::evolve_engine::model_feedback;
+use crate::model_clearance::Classification;
 use crate::{
     AgentHandoffAssignment, AgentHandoffCompletion, AgentHandoffEvent, AppError, AppState,
     Artifact, CreateAgent, CreateEvalCase, CreateEvalDataset, CreateSession,
@@ -857,6 +858,22 @@ async fn invoke_foundry_mcp_tool_with_label(
     .await
 }
 
+fn run_classification(run: &EvolveFleetRun) -> Result<Option<Classification>, AppError> {
+    run.data_classification
+        .as_deref()
+        .map(|raw| {
+            let value = serde_json::from_str(raw).unwrap_or_else(|_| json!(raw));
+            Classification::from_eval_input(&value).ok_or_else(|| {
+                AppError::bad_request(
+                    crate::eval_judge::FoundryClearanceContext::Invalid("data_classification")
+                        .refusal()
+                        .0,
+                )
+            })
+        })
+        .transpose()
+}
+
 /// Fail-closed Foundry model clearance check (Section 5 Model Egress).
 /// Must pass before any specialist or trial call carrying Foundry data uses (provider, model).
 pub(crate) async fn check_foundry_model_clearance(
@@ -864,7 +881,7 @@ pub(crate) async fn check_foundry_model_clearance(
     server: &McpServerRecord,
     provider: &str,
     model: &str,
-    classification: Option<&str>,
+    classification: Option<&Classification>,
     target_type: Option<&str>,
     session_id: Option<Uuid>,
 ) -> ModelClearanceDecision {
@@ -887,20 +904,8 @@ pub(crate) async fn check_foundry_model_clearance(
     let mut args = Map::new();
     args.insert("provider".to_string(), json!(provider));
     args.insert("model".to_string(), json!(model));
-    if let Some(raw_cls) = classification {
-        let cls_val = match serde_json::from_str::<Value>(raw_cls) {
-            Ok(Value::Object(mut obj)) => {
-                if let Some(sens) = obj.get("sensitivity").and_then(Value::as_str) {
-                    obj.insert(
-                        "sensitivity".to_string(),
-                        json!(sens.trim().to_ascii_uppercase()),
-                    );
-                }
-                Value::Object(obj)
-            }
-            _ => json!({ "sensitivity": raw_cls.trim().to_ascii_uppercase() }),
-        };
-        args.insert("classification".to_string(), cls_val);
+    if let Some(label) = classification {
+        args.insert("classification".to_string(), json!(label));
     }
     if let Some(tt) = target_type {
         args.insert("targetType".to_string(), json!(tt));
@@ -3971,6 +3976,16 @@ async fn execute_evolve_fleet_run_body(
             .clamp(1, run.limits.max_cases.max(1)) as usize;
         let mut fixture_case_entries: Vec<(Uuid, String, Value)> = Vec::new();
         let mut case_id_by_name = BTreeMap::new();
+        let mut trial_sources = WorkflowSources {
+            label: run_classification(run)?,
+            ..Default::default()
+        };
+        let mut register_case = |case: &crate::EvalCase, fixture: Value| {
+            trial_sources
+                .include_trial_case(case, &Value::Null, server.id)
+                .map_err(AppError::bad_request)?;
+            register_trial_fixture(&mut case_id_by_name, case.id, fixture)
+        };
         let mut seeded_from_foundry = 0usize;
         let mut warnings = Vec::new();
 
@@ -3989,7 +4004,7 @@ async fn execute_evolve_fleet_run_body(
             specialists::suite_sources(&cases, run.target.mcp_server_id)?;
             for (idx, c) in cases.iter().take(desired_case_count).enumerate() {
                 let fx = eval_case_to_trial_fixture(c, idx);
-                fixture_case_entries.push(register_trial_fixture(&mut case_id_by_name, c.id, fx)?);
+                fixture_case_entries.push(register_case(c, fx)?);
             }
             if fixture_case_entries.is_empty() {
                 return Err(AppError::bad_request(format!(
@@ -4003,11 +4018,7 @@ async fn execute_evolve_fleet_run_body(
                 let cases = state.list_eval_cases(dataset_id).await?;
                 for (idx, c) in cases.iter().take(desired_case_count).enumerate() {
                     let fx = eval_case_to_trial_fixture(c, idx);
-                    fixture_case_entries.push(register_trial_fixture(
-                        &mut case_id_by_name,
-                        c.id,
-                        fx,
-                    )?);
+                    fixture_case_entries.push(register_case(c, fx)?);
                 }
             }
 
@@ -4180,11 +4191,7 @@ async fn execute_evolve_fleet_run_body(
                             },
                         )
                         .await?;
-                    fixture_case_entries.push(register_trial_fixture(
-                        &mut case_id_by_name,
-                        created_case.id,
-                        fx.clone(),
-                    )?);
+                    fixture_case_entries.push(register_case(&created_case, fx.clone())?);
                 }
                 run.eval_dataset_id = Some(dataset.id);
             }
@@ -4377,32 +4384,42 @@ async fn execute_evolve_fleet_run_body(
         let mut denied_models: Vec<String> = Vec::new();
         let mut baseline_cleared = false;
 
+        let target_type = snapshot.target_type.as_deref();
+        if let Some(name) = target_type {
+            trial_sources.types.remove(name);
+        }
         for m in &models_to_verify {
-            let decision = check_foundry_model_clearance(
-                state,
-                server,
-                &m.provider,
-                &m.name,
-                run.data_classification.as_deref(),
-                snapshot.target_type.as_deref(),
-                Some(model_spec.specialist_session_id),
-            )
-            .await;
-            clearance_decisions.push(json!({
-                "provider": decision.provider,
-                "model": decision.model,
-                "cleared": decision.cleared,
-                "driver_supported": decision.driver_supported,
-                "allowed": decision.allowed,
-                "reason": decision.reason,
-                "policy_digest": decision.policy_digest,
-            }));
-            if decision.allowed {
-                if m.canonical_key() == baseline_model.canonical_key() {
-                    baseline_cleared = true;
+            // Always check the workflow first, even when it has no target type.
+            let scopes = std::iter::once(target_type)
+                .chain(trial_sources.types.iter().map(|name| Some(name.as_str())));
+            let mut denied = None;
+            for scope in scopes {
+                let decision = check_foundry_model_clearance(
+                    state,
+                    server,
+                    &m.provider,
+                    &m.name,
+                    trial_sources.label.as_ref(),
+                    scope,
+                    Some(model_spec.specialist_session_id),
+                )
+                .await;
+                clearance_decisions.push(json!({
+                    "provider": decision.provider,
+                    "model": decision.model,
+                    "target_type": scope,
+                    "cleared": decision.cleared,
+                    "driver_supported": decision.driver_supported,
+                    "allowed": decision.allowed,
+                    "reason": decision.reason,
+                    "policy_digest": decision.policy_digest,
+                }));
+                if !decision.allowed {
+                    denied = Some(decision);
+                    break;
                 }
-                all_cleared_models.push(m.clone());
-            } else {
+            }
+            if let Some(decision) = denied {
                 let reason = decision
                     .reason
                     .clone()
@@ -4428,6 +4445,11 @@ async fn execute_evolve_fleet_run_body(
                     }),
                 )
                 .await?;
+            } else {
+                if m.canonical_key() == baseline_model.canonical_key() {
+                    baseline_cleared = true;
+                }
+                all_cleared_models.push(m.clone());
             }
         }
 
@@ -4598,18 +4620,20 @@ async fn execute_evolve_fleet_run_body(
             validate_candidate_overrides(run, std::slice::from_ref(&variant))?;
             vec![variant]
         } else if !input.candidate_overrides.is_empty() && step_idx == 0 {
-            let mut validated_overrides = Vec::new();
-            for ov in &input.candidate_overrides {
-                if let Some(ref ov_model) = ov.model {
-                    if !cleared_models
-                        .iter()
-                        .any(|cm| cm.canonical_key() == ov_model.canonical_key())
-                    {
+            let mut validated_overrides = input.candidate_overrides.clone();
+            for ov in &mut validated_overrides {
+                if let Some(ov_model) = &mut ov.model {
+                    let key = ov_model.canonical_key();
+                    let Some(cleared) = cleared_models.iter().find(|cm| cm.canonical_key() == key)
+                    else {
                         return Err(AppError::forbidden(format!(
                             "candidate_overrides model {}/{} failed Foundry check_model_clearance",
                             ov_model.provider, ov_model.name
                         )));
-                    }
+                    };
+                    // Foundry matches both fields exactly. Dispatch and receipt
+                    // verification must use the spelling that passed clearance.
+                    ov_model.clone_from(cleared);
                 } else if !run.limits.allowed_models.is_empty() {
                     let baseline_allowed = snapshot.baseline_model.as_ref().is_some_and(|bm| {
                         run.limits
@@ -4623,7 +4647,6 @@ async fn execute_evolve_fleet_run_body(
                         ));
                     }
                 }
-                validated_overrides.push(ov.clone());
             }
             validated_overrides
         } else {
@@ -4788,6 +4811,9 @@ async fn execute_evolve_fleet_run_body(
         trial_request_obj.insert("baseRevision".to_string(), base_rev_json);
         trial_request_obj.insert("variants".to_string(), json!(trial_variants));
         trial_request_obj.insert("cases".to_string(), json!(fixture_cases));
+        if let Some(label) = trial_sources.label {
+            trial_request_obj.insert("classification".to_string(), json!(label));
+        }
         if !dataset_snapshot_obj.is_empty() {
             trial_request_obj.insert(
                 "datasetSnapshot".to_string(),
