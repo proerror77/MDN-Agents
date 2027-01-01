@@ -616,3 +616,165 @@ both_stores!(
     true,
     true
 );
+
+// Poll only this request until the selected write. Its next poll happens
+// when the test resumes it, without a second task or a scheduling race.
+async fn pause_dispatch(
+    program: &ProgramRun,
+    checkpoint: &str,
+    lease_seconds: i64,
+) -> (
+    tokio::sync::oneshot::Sender<()>,
+    impl Future<Output = (StatusCode, Value)>,
+) {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut turn = Box::pin(DELEGATED_WRITES.scope(
+        tx,
+        request_value(
+            program.app.clone(),
+            post(
+                &format!("/api/workflow-step-runs/{}/run", program.step.id),
+                json!({"agent_id":program.step.agent_id,"lease_seconds":lease_seconds}),
+                "operator",
+            ),
+        ),
+    ));
+    loop {
+        let (write, resume) = tokio::select! {
+            result = &mut turn => panic!("missed {checkpoint}: {result:?}"),
+            message = rx.recv() => message.unwrap(),
+        };
+        if write == checkpoint {
+            return (resume, turn);
+        }
+        resume.send(()).unwrap();
+    }
+}
+
+enum DispatchOrder {
+    ReplacementQueued,
+    OriginalStarted,
+    ExpiredAlone,
+}
+
+async fn dispatch_race(pg: bool, order: DispatchOrder) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = worker_test_state(pg).await;
+    state.workspace_root = dir.path().join("workspace");
+    let path = answer_script(dir.path());
+    let _allow = EnvVarGuard::set(PROGRAMS, path.to_str().unwrap());
+    let program = ProgramRun::new(&state, "answer", &path, false).await;
+    let session = program.run.primary_session_id;
+    let starts = state
+        .workspace_root
+        .join(session.to_string())
+        .join("starts");
+    let started = matches!(order, DispatchOrder::OriginalStarted);
+    let (resume_a, a) = if started {
+        pause_dispatch(&program, "before_step", 300).await
+    } else {
+        pause_dispatch(&program, "queued", 1).await
+    };
+    let first = state.get_workflow_step_run(program.step.id).await.unwrap();
+    let job = state
+        .list_session_loop_jobs_for_session(session)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    let (winner, response) = if started {
+        assert_eq!(job.status, SessionLoopJobStatus::Running);
+        let (status, body) = request_value(
+            program.app.clone(),
+            post(
+                &format!("/api/workflow-step-runs/{}/run", program.step.id),
+                json!({"agent_id":program.step.agent_id}),
+                "operator",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body["error"].as_str().unwrap().contains("already_claimed"));
+        resume_a.send(()).unwrap();
+        (first, a.await)
+    } else {
+        assert_eq!(job.status, SessionLoopJobStatus::Queued);
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        assert!(first.lease_expires_at.unwrap() <= Utc::now());
+        let b = if matches!(order, DispatchOrder::ReplacementQueued) {
+            Some(pause_dispatch(&program, "queued", 300).await)
+        } else {
+            None
+        };
+        let queued = state.get_session_loop_job(job.id).await.unwrap();
+        resume_a.send(()).unwrap();
+        let (status, body) = a.await;
+        let after = state.get_session_loop_job(job.id).await.unwrap();
+        eprintln!(
+            "old dispatch: status={status}, started={}, job={:?}, attempts={}",
+            starts.exists(),
+            after.status,
+            after.attempt_count
+        );
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(!starts.exists(), "expired dispatch started the program");
+        assert_eq!(after.status, SessionLoopJobStatus::Queued);
+        assert_eq!(after.attempt_count, 0);
+        assert_eq!(after.trigger_event_id, queued.trigger_event_id);
+        let (resume_b, b) = match b {
+            Some(paused) => paused,
+            None => pause_dispatch(&program, "queued", 300).await,
+        };
+        let second = state.get_workflow_step_run(first.id).await.unwrap();
+        assert_eq!(first.claimed_by_worker, second.claimed_by_worker);
+        assert_ne!(first.active_attempt_id, second.active_attempt_id);
+        resume_b.send(()).unwrap();
+        (second, b.await)
+    };
+    assert_eq!(response.0, StatusCode::OK, "{}", response.1);
+    let step = state.get_workflow_step_run(winner.id).await.unwrap();
+    assert_eq!(step.status, "completed");
+    assert_eq!(step.active_attempt_id, winner.active_attempt_id);
+    assert_eq!(
+        state.get_workflow_run(program.run.id).await.unwrap().status,
+        "completed"
+    );
+    let job = state.get_session_loop_job(job.id).await.unwrap();
+    assert_eq!(job.status, SessionLoopJobStatus::Completed);
+    assert_eq!(job.attempt_count, 1);
+    assert!(job.last_error.is_none());
+    let events = state.list_events(session).await.unwrap();
+    let dispatch = events
+        .iter()
+        .find(|e| Some(e.id) == job.trigger_event_id)
+        .unwrap();
+    assert_eq!(
+        dispatch.payload["attempt_id"],
+        json!(winner.active_attempt_id)
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| e.event_type == "workflow.delegated_runtime.worker_lost")
+    );
+    assert_eq!(fs::read_to_string(starts).unwrap(), "start\n");
+}
+
+both_stores!(
+    dispatch_start_after_reclaim,
+    postgres_dispatch_start_after_reclaim,
+    dispatch_race,
+    DispatchOrder::ReplacementQueued
+);
+both_stores!(
+    dispatch_start_before_reclaim,
+    postgres_dispatch_start_before_reclaim,
+    dispatch_race,
+    DispatchOrder::OriginalStarted
+);
+both_stores!(
+    dispatch_start_after_expiry,
+    postgres_dispatch_start_after_expiry,
+    dispatch_race,
+    DispatchOrder::ExpiredAlone
+);
