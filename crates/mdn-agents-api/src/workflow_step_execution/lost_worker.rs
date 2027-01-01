@@ -1,6 +1,6 @@
 use super::*;
 use crate::store_backend::StoreBackend;
-use crate::store_rows::{session_loop_job_from_row, workflow_step_run_from_row};
+use crate::store_rows::{event_from_row, session_loop_job_from_row, workflow_step_run_from_row};
 use crate::worker_scheduler::DELEGATED_JOB_REASON;
 
 const LOST: &str = "delegated_worker_lost";
@@ -23,17 +23,33 @@ async fn dispatch(state: &AppState, job: &SessionLoopJob) -> Result<Option<Dispa
     let Some(trigger) = job.trigger_event_id else {
         return Ok(None);
     };
-    let events = state.list_events(job.session_id).await?;
-    let Some(event) = events.iter().find(|e| {
-        e.id == trigger
-            && e.actor_type == "worker"
-            && e.event_type == "workflow.delegated_runtime.dispatch_requested"
+    let event = match &state.store {
+        StoreBackend::Memory(inner) => inner
+            .read()
+            .await
+            .events
+            .get(&job.session_id)
+            .and_then(|events| events.iter().find(|event| event.id == trigger).cloned()),
+        StoreBackend::Postgres(pool) => sqlx::query(
+            "SELECT id, session_id, seq, parent_event_id, actor_type, actor_id, event_type, payload, created_at
+             FROM session_events WHERE tenant_id = $1 AND session_id = $2 AND id = $3",
+        )
+        .bind(state.current_tenant_id())
+        .bind(job.session_id)
+        .bind(trigger)
+        .fetch_optional(pool)
+        .await?
+        .map(event_from_row)
+        .transpose()?,
+    };
+    let Some(event) = event.filter(|e| {
+        e.actor_type == "worker" && e.event_type == "workflow.delegated_runtime.dispatch_requested"
     }) else {
         return Ok(None);
     };
     let (Some(run), Some(step), Some(worker)) = (
-        uuid_field(event, "workflow_run_id"),
-        uuid_field(event, "workflow_step_run_id"),
+        uuid_field(&event, "workflow_run_id"),
+        uuid_field(&event, "workflow_step_run_id"),
         event.payload["worker_id"].as_str(),
     ) else {
         return Ok(None);
@@ -41,12 +57,13 @@ async fn dispatch(state: &AppState, job: &SessionLoopJob) -> Result<Option<Dispa
     if event.actor_id != Some(step) {
         return Ok(None);
     }
-    let attempt = if let Some(attempt) = uuid_field(event, "attempt_id") {
+    let attempt = if let Some(attempt) = uuid_field(&event, "attempt_id") {
         attempt
     } else {
         // Older dispatches did not carry the attempt. Each claim created its
         // own context packet immediately before dispatch and bound it to the
         // root token. Never infer an attempt from a reusable worker name.
+        let events = state.list_events(job.session_id).await?;
         let Some(packet) = events
             .iter()
             .rev()
@@ -121,13 +138,13 @@ async fn claim_expired(
             let step = dispatch.and_then(|d| {
                 let run = store.workflow_runs.get(&d.run)?;
                 let session = run.primary_session_id;
-                if run.execution_strategy != "delegated_runtime"
-                    || matches!(run.status.as_str(), "completed" | "failed" | "skipped")
-                {
+                let delegated_run = run.execution_strategy == "delegated_runtime";
+                if matches!(run.status.as_str(), "completed" | "failed" | "skipped") {
                     return None;
                 }
                 let step = store.workflow_step_runs.get_mut(&d.step)?;
-                if step.workflow_run_id != d.run
+                if (!delegated_run && step.step_type != "delegated_runtime")
+                    || step.workflow_run_id != d.run
                     || step.session_id.unwrap_or(session) != job.session_id
                     || !matches!(step.status.as_str(), "running" | "waiting_approval")
                     || step.active_attempt_id != Some(d.attempt)
@@ -179,14 +196,23 @@ async fn claim_expired(
                        AND s.claim_owner_version = $9 AND s.status IN ('running', 'waiting_approval')
                        AND r.tenant_id = s.tenant_id AND r.id = s.workflow_run_id
                        AND COALESCE(s.session_id, r.primary_session_id) = $6
-                       AND r.execution_strategy = 'delegated_runtime'
+                       AND (r.execution_strategy = 'delegated_runtime' OR s.step_type = 'delegated_runtime')
                        AND r.status NOT IN ('completed', 'failed', 'skipped')
                      RETURNING s.*",
                 )
-                .bind(tenant).bind(d.step).bind(d.run).bind(d.attempt)
-                .bind(&job.worker_id).bind(job.session_id).bind(owner)
-                .bind(claimed.lease_expires_at).bind(WORKFLOW_STEP_CLAIM_OWNER_VERSION)
-                .fetch_optional(&mut *tx).await?.map(workflow_step_run_from_row).transpose()?
+                .bind(tenant)
+                .bind(d.step)
+                .bind(d.run)
+                .bind(d.attempt)
+                .bind(&job.worker_id)
+                .bind(job.session_id)
+                .bind(owner)
+                .bind(claimed.lease_expires_at)
+                .bind(WORKFLOW_STEP_CLAIM_OWNER_VERSION)
+                .fetch_optional(&mut *tx)
+                .await?
+                .map(workflow_step_run_from_row)
+                .transpose()?
             } else {
                 None
             };
@@ -262,7 +288,9 @@ pub(crate) async fn recover_lost_delegated_worker(
             .complete_session_loop_job(job.id, &owner, job.attempt_count)
             .await;
     };
-    let attempt = step.active_attempt_id.expect("claim matched dispatch");
+    let attempt = step
+        .active_attempt_id
+        .ok_or_else(|| AppError::conflict("delegated attempt missing"))?;
     let mut run = state.get_workflow_run(step.workflow_run_id).await?;
     let grant = state
         .get_task_grant(

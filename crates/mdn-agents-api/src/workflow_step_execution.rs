@@ -1273,7 +1273,11 @@ pub(crate) async fn run_workflow_delegated_runtime_step(
         Ok(message) => message,
         Err(error) => {
             let _ = state
-                .revoke_runtime_bridge_tokens_for_step(claim_step.id, "prompt_build_failed")
+                .revoke_runtime_bridge_tokens_for_attempt(
+                    claim_step.id,
+                    Some(attempt_id),
+                    "prompt_build_failed",
+                )
                 .await;
             state
                 .update_workflow_run_delegation_state(
@@ -1314,7 +1318,11 @@ pub(crate) async fn run_workflow_delegated_runtime_step(
         let native_resume = adapter_impl.capabilities().native_resume;
         if !native_resume && !capability_contract.allow_degraded_resume_rehydrate {
             let _ = state
-                .revoke_runtime_bridge_tokens_for_step(claim_step.id, "native_resume_unsupported")
+                .revoke_runtime_bridge_tokens_for_attempt(
+                    claim_step.id,
+                    Some(attempt_id),
+                    "native_resume_unsupported",
+                )
                 .await;
             state
                 .update_workflow_run_delegation_state(
@@ -1523,6 +1531,9 @@ pub(crate) async fn run_workflow_delegated_runtime_step(
         .await?;
     let latest_step = state.get_workflow_step_run(claim_step.id).await?;
     if latest_step.active_attempt_id != Some(attempt_id)
+        || latest_step
+            .lease_expires_at
+            .is_none_or(|deadline| deadline <= Utc::now())
         || latest_step.claimed_by_worker.as_deref() != Some(worker_id.as_str())
         || !matches!(latest_step.status.as_str(), "running" | "waiting_approval")
     {
