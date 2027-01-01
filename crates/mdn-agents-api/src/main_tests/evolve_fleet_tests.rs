@@ -3635,13 +3635,24 @@ async fn receipt_source_resume_rechecks_the_source_and_omits_stored_errors() {
     Box::pin(exercise_fleet_model_turns("suite_checkpoint")).await;
 }
 
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_evolve_ontology_handoff_checks_the_writer() {
+    let state = workflow_store_postgres_tests::postgres_workflow_store_state().await;
+    Box::pin(exercise_fleet_model_turns_in("normal", state)).await;
+}
+
 async fn exercise_fleet_model_turns(mode: &str) {
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    Box::pin(exercise_fleet_model_turns_in(mode, state)).await;
+}
+
+async fn exercise_fleet_model_turns_in(mode: &str, mut state: AppState) {
     let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
     let _hosts = EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1");
     let _eval_hosts = EnvVarGuard::set("MDN_AGENTS_EVAL_ALLOWED_HOSTS", "127.0.0.1");
     let _key = EnvVarGuard::set("MDN_TEST_FLEET_MODEL_KEY", "local-test-key");
     let (foundry_addr, foundry, foundry_handle) = spawn_mock_evolve_foundry(3, true, mode).await;
-    let mut state = test_state_with_worker(Arc::new(InlineExecutionWorker));
     state.mcp_gateway_config = None;
     let app = build_router(state.clone());
     let requests = Arc::new(tokio::sync::Mutex::new(Vec::<Value>::new()));
@@ -4115,7 +4126,7 @@ async fn exercise_fleet_model_turns(mode: &str) {
             Some("ontology_editing".into()),
             Some(server.id),
             Some("MDNCompany".into()),
-            crate::types::session::SessionOrigin::api(),
+            crate::types::session::SessionOrigin::direct(Some("alice-requester".into())),
         )
         .await
         .unwrap();
@@ -4240,6 +4251,90 @@ async fn exercise_fleet_model_turns(mode: &str) {
             .unwrap()
             .contains("intent")
     );
+
+    assert_eq!(
+        state
+            .get_session(dest.id)
+            .await
+            .unwrap()
+            .acts_for
+            .as_deref(),
+        Some("alice-requester")
+    );
+    let other = state
+        .create_session_with_scope(
+            CreateSession {
+                agent_id: source.agent_id,
+                environment_id: None,
+                title: "Another review".into(),
+                message: None,
+            },
+            Some("ontology_editing".into()),
+            Some(server.id),
+            Some("MDNCompany".into()),
+            crate::types::session::SessionOrigin::direct(Some("other-admin".into())),
+        )
+        .await
+        .unwrap();
+    for action in ["prepare-ontology", "handoff-ontology"] {
+        assert_eq!(
+            state
+                .get_session(other.id)
+                .await
+                .unwrap()
+                .acts_for
+                .as_deref(),
+            Some("other-admin")
+        );
+        let (status, body) = request_value(
+            app.clone(),
+            json_request_with_headers(
+                "POST",
+                &format!("{url}/{action}"),
+                json!({"session_id":other.id}),
+                &headers,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    assert!(
+        state
+            .get_session(other.id)
+            .await
+            .unwrap()
+            .acts_for
+            .is_none()
+    );
+    let events = state.list_events(other.id).await.unwrap();
+    let index = events
+        .iter()
+        .position(|e| e.event_type == "session.acts_for_cleared")
+        .unwrap();
+    assert!(
+        index
+            < events
+                .iter()
+                .position(|e| e.event_type == "user.message")
+                .unwrap()
+    );
+    assert_eq!(
+        events[index].payload["route"],
+        "/api/evolve/runs/{id}/recommendations/handoff-ontology"
+    );
+    assert!(
+        state
+            .list_audit_logs(Some(other.id))
+            .await
+            .unwrap()
+            .iter()
+            .any(|a| a.action == "session.acts_for_cleared" && a.details == events[index].payload)
+    );
+    if matches!(&state.store, StoreBackend::Postgres(_)) {
+        provider_handle.abort();
+        foundry_handle.abort();
+        return;
+    }
 
     // Reuse this scoped provider through the process controller. A fresh
     // lease drives all six model turns over a deterministic Action graph.
