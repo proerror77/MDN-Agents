@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "lost_delegated_worker_tests.rs"]
+mod lost_delegated_worker_tests;
+
 const PROGRAMS: &str = "MDN_AGENTS_SDK_PROGRAMS";
 
 fn post(uri: &str, body: Value, role: &str) -> Request<Body> {

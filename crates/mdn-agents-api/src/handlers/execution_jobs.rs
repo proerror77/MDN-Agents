@@ -221,6 +221,11 @@ async fn run_session_loop_job_as_worker(
     let job = state.get_session_loop_job(id).await?;
     enforce_worker_environment_binding(state, headers, job.session_id, job.environment_id).await?;
     enforce_worker_pool_binding(state, headers, job.session_id, job.environment_id).await?;
+    // A delegated claim is never a model turn. In particular, an open
+    // approval blocks a model claim but must not block parking its step.
+    if job.reason == crate::worker_scheduler::DELEGATED_JOB_REASON {
+        return Box::pin(crate::recover_lost_delegated_worker(state, &job)).await;
+    }
     let runner_token = Uuid::new_v4();
     let running = if job.status == crate::SessionLoopJobStatus::Running
         && job

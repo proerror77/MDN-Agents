@@ -582,6 +582,7 @@ pub(crate) async fn claim_next_session_loop_job_fair_share_scoped(
                 MAX(j.started_at) AS last_served_at,
                 COUNT(*) FILTER (
                     WHERE j.status = 'queued'
+                      AND j.reason <> 'workflow.delegated_runtime.run'
                       AND j.attempt_count < j.max_attempts
                       AND (NOT $2 OR j.session_id = ANY($3))
                       AND (
@@ -629,6 +630,7 @@ pub(crate) async fn claim_next_session_loop_job_fair_share_scoped(
                 ) AS queued_count,
                 MIN(j.enqueued_at) FILTER (
                     WHERE j.status = 'queued'
+                      AND j.reason <> 'workflow.delegated_runtime.run'
                       AND j.attempt_count < j.max_attempts
                       AND (NOT $2 OR j.session_id = ANY($3))
                       AND (
@@ -742,6 +744,7 @@ pub(crate) async fn claim_next_session_loop_job_fair_share_scoped(
              LEFT JOIN agent_stats a ON a.agent_id = s.agent_id
              WHERE j.tenant_id = $1
                AND j.status = 'queued'
+               AND j.reason <> 'workflow.delegated_runtime.run'
                AND j.attempt_count < j.max_attempts
                AND COALESCE(a.agent_active, 0) < $2
                AND (NOT $3 OR j.session_id = ANY($4))
