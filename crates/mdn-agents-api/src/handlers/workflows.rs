@@ -911,8 +911,6 @@ async fn cancel_workflow_run(
     let revoked_bridge_tokens = state
         .revoke_runtime_bridge_tokens_for_run(updated.id, "workflow_run_cancelled")
         .await;
-    let remote_cancel_pending =
-        has_running_step && updated.delegation_status.as_deref() == Some("cancel_requested");
     if newly_cancelled {
         let mut remote_interrupt_state: Option<String> = None;
         if updated.delegation_status.as_deref() == Some("cancelled")
@@ -936,7 +934,9 @@ async fn cancel_workflow_run(
         // Only the caller that changed the run records the decision. Record
         // it before returning any cleanup error so a retry can finish the work.
         let revoked_bridge_tokens = revoked_bridge_tokens.as_ref().ok();
-        let event_type = if remote_cancel_pending {
+        let event_type = if has_running_step
+            && updated.delegation_status.as_deref() == Some("cancel_requested")
+        {
             "workflow.run.cancel_requested"
         } else {
             "workflow.run.cancelled"
@@ -985,15 +985,13 @@ async fn cancel_workflow_run(
     state
         .close_active_task_grants_for_workflow_run(updated.id, "cancelled")
         .await?;
-    if !remote_cancel_pending {
-        end_unfinished_workflow_sessions(
-            &state,
-            &updated,
-            SessionStatus::Terminated,
-            "workflow run cancelled",
-        )
-        .await?;
-    }
+    end_unfinished_workflow_sessions(
+        &state,
+        &updated,
+        SessionStatus::Terminated,
+        "workflow run cancelled",
+    )
+    .await?;
     Ok(Json(updated))
 }
 
@@ -1043,17 +1041,30 @@ async fn end_unfinished_workflow_sessions(
     status: SessionStatus,
     reason: &str,
 ) -> Result<(), AppError> {
+    let steps = state.list_workflow_step_runs(run.id).await?;
+    let cancelling = status == SessionStatus::Terminated;
     let mut sessions = HashSet::from([run.primary_session_id]);
-    // On cancellation the store has already changed queued and waiting steps
-    // to cancelled. On a failed start, earlier steps can still be queued.
     sessions.extend(
-        state
-            .list_workflow_step_runs(run.id)
-            .await?
-            .into_iter()
-            .filter(|step| !matches!(step.status.as_str(), "completed" | "failed" | "skipped"))
+        steps
+            .iter()
+            .filter(|step| {
+                cancelling || !matches!(step.status.as_str(), "completed" | "failed" | "skipped")
+            })
             .filter_map(|step| step.session_id),
     );
+    if cancelling {
+        // Remove these sessions last because other steps can share them.
+        let now = Utc::now();
+        for step in steps {
+            if (run.execution_strategy == "delegated_runtime"
+                || step.step_type == "delegated_runtime")
+                && !workflow_step_status_terminal(&step.status)
+                && step.lease_expires_at.is_some_and(|expires| expires > now)
+            {
+                sessions.remove(&step.session_id.unwrap_or(run.primary_session_id));
+            }
+        }
+    }
     let mut first_error = None;
     for id in sessions {
         if let Err(err) = set_managed_session_status(state, id, status.clone(), reason).await {
