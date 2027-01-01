@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import datetime
+import hashlib
 import http.server
 import json
 import re
@@ -22,6 +23,20 @@ _DEFAULT_TEAM_ID = "22222222-2222-4222-8222-222222222222"
 
 def _now_iso() -> str:
     return datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+
+def _bridge_call_key(
+    attempt_id: str, token_id: str, rpc_id: Any, params: dict[str, Any]
+) -> str:
+    for field in ("_meta", "arguments"):
+        key = (params.get(field) or {}).get("idempotency_key")
+        if isinstance(key, str) and key.strip():
+            return key.strip()
+    call = {"name": params["name"], "arguments": params.get("arguments", {})}
+    canonical = json.dumps(call, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    digest = hashlib.sha256(canonical.encode()).hexdigest()
+    request_id = json.dumps(rpc_id, ensure_ascii=False) if rpc_id is not None else str(uuid.uuid4())
+    return f"attempt:{attempt_id}:token:{token_id}:call:{request_id}:{digest}"
 
 
 class LocalMockMdnServer:
@@ -58,6 +73,8 @@ class LocalMockMdnServer:
         self.session_audit_logs: dict[str, list[dict[str, Any]]] = {}
         self.approvals: dict[str, dict[str, Any]] = {}
         self.bridge_tokens: set[str] = {bridge_token}
+        self._bridge_attempt_id = str(uuid.uuid4())
+        self._bridge_token_ids = {bridge_token: str(uuid.uuid4())}
         self._bridge_packets = {bridge_token: str(uuid.uuid4())}
         self.bridge_idempotency: dict[str, dict[str, Any]] = {}
         self.eval_datasets: dict[str, dict[str, Any]] = {}
@@ -593,7 +610,7 @@ class LocalMockMdnServer:
                                         "session_id": next(iter(self.sessions), str(uuid.uuid4())),
                                         "task_grant_id": str(uuid.uuid4()),
                                         "context_packet_id": self._bridge_packets[tok],
-                                        "attempt_id": str(uuid.uuid4()),
+                                        "attempt_id": self._bridge_attempt_id,
                                         "adapter_name": "sdk_program",
                                     },
                                     "serverInfo": {"name": "mdn-agents-runtime-bridge", "version": "0.3.0"},
@@ -616,8 +633,6 @@ class LocalMockMdnServer:
                         params = rpc.get("params") or {}
                         tname = str(params.get("name", ""))
                         targs = params.get("arguments") or {}
-                        meta = params.get("_meta") or {}
-                        idem = str(meta.get("idempotency_key") or f"rpc:{rpc_id}")
                         if tname not in _ALLOWED_BRIDGE_TOOL_SET:
                             return self._send_json(
                                 handler,
@@ -628,6 +643,9 @@ class LocalMockMdnServer:
                                     "error": {"code": -32601, "message": f"bridge tool '{tname}' denied"},
                                 },
                             )
+                        idem = _bridge_call_key(
+                            self._bridge_attempt_id, self._bridge_token_ids[tok], rpc_id, params
+                        )
                         if idem in self.bridge_idempotency:
                             cached = {**self.bridge_idempotency[idem], "idempotent_replay": True}
                             return self._send_json(
@@ -748,6 +766,7 @@ class LocalMockMdnServer:
                 if method == "POST" and pathname == "/api/runtime-bridge/v1/subgrants":
                     child_tok = f"mf_rtb_sub_{uuid.uuid4().hex[:8]}"
                     self.bridge_tokens.add(child_tok)
+                    self._bridge_token_ids[child_tok] = str(uuid.uuid4())
                     cpid = str(uuid.uuid4())
                     self._bridge_packets[child_tok] = cpid
                     return self._send_json(
@@ -758,7 +777,9 @@ class LocalMockMdnServer:
                             "context_packet_id": cpid,
                             "task_grant": {"id": str(uuid.uuid4()), "status": "active"},
                             "bridge_token": {
-                                "id": str(uuid.uuid4()),
+                                "id": self._bridge_token_ids[child_tok],
+                                "parent_bridge_token_id": self._bridge_token_ids[tok],
+                                "attempt_id": self._bridge_attempt_id,
                                 "context_packet_id": cpid,
                                 "token": child_tok,
                                 "expires_at": _now_iso(),

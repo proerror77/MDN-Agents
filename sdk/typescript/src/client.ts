@@ -1307,7 +1307,6 @@ export class MdnRuntimeBridgeClient {
   private readonly tenantId?: string;
   private readonly timeoutMs: number;
   private readonly fetchImpl: typeof fetch;
-  private rpcCounter = 1;
 
   constructor(options: MdnRuntimeBridgeClientOptions) {
     this.baseUrl = normalizeBaseUrl(options.baseUrl);
@@ -1423,7 +1422,7 @@ export class MdnRuntimeBridgeClient {
     params: JsonObject,
     rpcId?: string | number,
   ): Promise<T> {
-    const id = rpcId ?? this.rpcCounter++;
+    const id = rpcId ?? crypto.randomUUID();
     const envelope = await this.postJson<{
       jsonrpc: string;
       id: unknown;
