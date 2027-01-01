@@ -221,8 +221,15 @@ pub(crate) async fn build_context_packet_for_task_grant(
         "updated_at": session.updated_at,
     });
     let policy_reminders = build_context_policy_reminders(&policy, &context_agent_version);
+    // Direct packets retain the version's policy shape. The grant is
+    // recorded separately in replay_summary.task_grant_authority.
     let tool_policy = context_task_grant
         .as_ref()
+        .filter(|_| {
+            context_workflow_run
+                .as_ref()
+                .is_some_and(|run| run.workflow_definition_id.is_some())
+        })
         .map(|grant| {
             json!({
                 "agent_version_policy": agent_version.approval_policy.clone(),
@@ -1697,7 +1704,17 @@ pub(crate) async fn evaluate_semantic_context_gate(
     let mut evaluated_object_count = 0usize;
     let mut blockers = Vec::new();
     let referenced_object_ids = semantic_object_ref_ids_from_tool_args(&input.args);
-    if let Some(grant) = task_grant {
+    // Direct tools can run before the first provider turn binds a packet.
+    // Until then, check live agent scope below. A defined workflow still
+    // requires its packet, and a bound grant always uses that snapshot.
+    if let Some(grant) = task_grant
+        && (grant.context_packet_id.is_some()
+            || state
+                .get_workflow_run(grant.workflow_run_id)
+                .await?
+                .workflow_definition_id
+                .is_some())
+    {
         let Some(context_packet_id) = grant.context_packet_id else {
             return Ok(Some(json!({
                 "status": "blocked",

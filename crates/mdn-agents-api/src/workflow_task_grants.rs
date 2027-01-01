@@ -52,6 +52,19 @@ fn direct_tool_scope() -> Value {
     json!({"read":["*"], "write":["*"], "external_write":[]})
 }
 
+// Retain the ordinary session snapshot and reviewed writeback candidates.
+// The specialist's child_handoff_memory_scope still disables writeback.
+fn direct_memory_scope() -> Value {
+    json!({
+        "mode": "snapshot_only",
+        "allowed_scope_keys": [],
+        "allowed_object_types": [],
+        "allowed_source_types": [],
+        "allowed_object_ids": [],
+        "writeback_allowed": true
+    })
+}
+
 fn direct_connector_scope() -> Value {
     let mut scope = default_task_grant_connector_scope();
     scope["mode"] = json!("draft_write");
@@ -127,7 +140,13 @@ async fn issue_root_task_grant(
         tool_calls_used: 0,
         cost_usd_micros_used: 0,
         semantic_scopes: scope("semantic_scopes", empty_json_object),
-        memory_scope: scope("memory_scope", default_task_grant_memory_scope),
+        memory_scope: definition.map_or_else(direct_memory_scope, |d| {
+            workflow_definition_root_task_grant_scope(
+                d,
+                "memory_scope",
+                default_task_grant_memory_scope,
+            )
+        }),
         tool_scope: definition.map_or_else(direct_tool_scope, |d| {
             workflow_definition_root_task_grant_scope(
                 d,

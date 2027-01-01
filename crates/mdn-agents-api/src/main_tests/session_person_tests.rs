@@ -946,6 +946,8 @@ async fn check_native_specialist(state: &AppState) {
         .unwrap();
     assert_eq!(owner.id, run.id);
     assert_eq!(grant.parent_grant_id, Some(parent.id));
+    assert_eq!(parent.memory_scope["writeback_allowed"], true);
+    assert_eq!(grant.memory_scope["writeback_allowed"], false);
     let step = state
         .get_workflow_step_run(grant.workflow_step_run_id.unwrap())
         .await
