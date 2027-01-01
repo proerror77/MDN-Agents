@@ -2010,24 +2010,9 @@ async fn finish_saved_delegated_step(
     {
         // Cancellation can win inside the step write. The API left the
         // session open for the live worker, or for its replacement.
-        end_cancelled_delegation(
-            state,
-            run.id,
-            job.session_id,
-            step.external_run_ref.clone(),
-            step.runtime_event_cursor.clone(),
-        )
-        .await?;
-        return close_cancelled_delegated_job(
-            state,
-            &current,
-            step,
-            job,
-            owner,
-            "running",
-            "workflow run cancelled during delegated step settlement",
-        )
-        .await;
+        let (_, completed_job) =
+            finish_cancelled_delegated_step(state, &current, step, job, owner, "running").await?;
+        return Ok(completed_job);
     }
     let (status, reason) = if polling {
         (SessionStatus::Running, "delegated runtime is still running")
@@ -2128,6 +2113,24 @@ async fn complete_delegated_runtime_waiting_approval(
             output_payload,
         )
         .await?;
+    if matches!(parked_step.status.as_str(), "canceled" | "cancelled") {
+        let (session, session_loop_job) = finish_cancelled_delegated_step(
+            state,
+            run,
+            &parked_step,
+            &running_job,
+            worker_id,
+            &previous_status,
+        )
+        .await?;
+        return Ok(Json(RunWorkflowStepRunResponse {
+            step: parked_step,
+            task_grant,
+            context_packet,
+            session,
+            session_loop_job,
+        }));
+    }
     record_workflow_step_run_updated(state, run, &parked_step, &previous_status).await?;
     state
         .append_event(
@@ -2426,6 +2429,35 @@ pub(crate) async fn collect_inbound_delta_events(
     Ok(delta)
 }
 
+async fn finish_cancelled_delegated_step(
+    state: &AppState,
+    run: &WorkflowRun,
+    step: &WorkflowStepRun,
+    job: &SessionLoopJob,
+    owner: &str,
+    previous_status: &str,
+) -> Result<(Session, SessionLoopJob), AppError> {
+    let session = end_cancelled_delegation(
+        state,
+        run.id,
+        job.session_id,
+        step.external_run_ref.clone(),
+        step.runtime_event_cursor.clone(),
+    )
+    .await?;
+    let completed_job = close_cancelled_delegated_job(
+        state,
+        run,
+        step,
+        job,
+        owner,
+        previous_status,
+        "workflow run cancelled during delegated step settlement",
+    )
+    .await?;
+    Ok((session, completed_job))
+}
+
 async fn end_cancelled_delegation(
     state: &AppState,
     run_id: Uuid,
@@ -2625,6 +2657,24 @@ pub(crate) async fn complete_delegated_runtime_requires_action(
     let blocked_step = state
         .update_claimed_workflow_step_run(blocked_step, worker_id)
         .await?;
+    if matches!(blocked_step.status.as_str(), "canceled" | "cancelled") {
+        let (session, session_loop_job) = finish_cancelled_delegated_step(
+            state,
+            run,
+            &blocked_step,
+            &running_job,
+            worker_id,
+            &previous_status,
+        )
+        .await?;
+        return Ok(Json(RunWorkflowStepRunResponse {
+            step: blocked_step,
+            task_grant,
+            context_packet,
+            session,
+            session_loop_job,
+        }));
+    }
     let completed_job = state
         .complete_session_loop_job(running_job.id, worker_id, running_job.attempt_count)
         .await?;

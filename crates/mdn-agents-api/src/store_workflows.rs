@@ -1606,9 +1606,15 @@ impl AppState {
     ) -> Result<WorkflowStepRun, AppError> {
         let now = chrono::Utc::now();
         let tenant_id = self.current_tenant_id();
+        let park = |step: &mut WorkflowStepRun, run_status: &str| {
+            step.status = "waiting_approval".to_string();
+            step.lease_expires_at = None;
+            step.output_payload = output_payload;
+            respect_run_cancellation(step, run_status, now);
+        };
         match &self.store {
             StoreBackend::Memory(inner) => {
-                let mut store = inner.write().await;
+                let store = &mut *inner.write().await;
                 let step = store
                     .workflow_step_runs
                     .get_mut(&step_id)
@@ -1622,10 +1628,13 @@ impl AppState {
                             && step.claim_owner_version == crate::WORKFLOW_STEP_CLAIM_OWNER_VERSION
                     })
                     .ok_or_else(|| AppError::not_found("workflow step run not found"))?;
-                step.status = "waiting_approval".to_string();
+                let run = store
+                    .workflow_runs
+                    .get_mut(&step.workflow_run_id)
+                    .ok_or_else(|| AppError::not_found("workflow run not found"))?;
+                park(step, &run.status);
                 step.claimed_by_worker = None;
                 step.claim_owner_version = 0;
-                step.lease_expires_at = None;
                 step.active_attempt_id = Some(attempt_id);
                 step.external_run_ref = external_run_ref.or_else(|| step.external_run_ref.clone());
                 step.runtime_event_cursor =
@@ -1636,29 +1645,43 @@ impl AppState {
                             prev.min(resume_after_event_seq)
                         }),
                 );
-                step.output_payload = output_payload;
                 step.updated_at = now;
-                let workflow_run_id = step.workflow_run_id;
-                let updated_step = step.clone();
-                if let Some(run) = store.workflow_runs.get_mut(&workflow_run_id)
-                    && !matches!(run.status.as_str(), "completed" | "failed" | "cancelled")
-                {
+                if !matches!(
+                    run.status.as_str(),
+                    "completed" | "failed" | "cancelled" | "canceled"
+                ) {
                     run.delegation_status = Some("waiting_approval".to_string());
-                    if let Some(ref ext) = updated_step.external_run_ref {
+                    if let Some(ref ext) = step.external_run_ref {
                         run.external_run_ref = Some(ext.clone());
                     }
-                    if let Some(ref cur) = updated_step.runtime_event_cursor {
+                    if let Some(ref cur) = step.runtime_event_cursor {
                         run.runtime_event_cursor = Some(cur.clone());
                     }
                     run.updated_at = now;
                 }
-                Ok(updated_step)
+                Ok(step.clone())
             }
             StoreBackend::Postgres(pool) => {
                 let mut tx = pool.begin().await?;
+                // Lock the run before releasing the claim, just as in
+                // update_workflow_step_for_claim. Cancellation takes FOR UPDATE.
+                let row = sqlx::query(
+                    "SELECT s.*, r.status AS run_status FROM workflow_step_runs s
+                     JOIN workflow_runs r ON r.tenant_id = s.tenant_id AND r.id = s.workflow_run_id
+                     WHERE s.tenant_id = $1 AND s.id = $2 FOR KEY SHARE OF r",
+                )
+                .bind(tenant_id)
+                .bind(step_id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(|| AppError::not_found("workflow step run not found"))?;
+                let run_status: String = row.try_get("run_status")?;
+                let mut step = workflow_step_run_from_row(row)?;
+                park(&mut step, &run_status);
                 let sql = format!(
                     "UPDATE workflow_step_runs
-                     SET status = 'waiting_approval',
+                     SET status = $11,
+                         completed_at = $12,
                          claimed_by_worker = NULL,
                          claim_owner_version = 0,
                          lease_expires_at = NULL,
@@ -1668,7 +1691,7 @@ impl AppState {
                          resume_after_event_seq = LEAST(COALESCE(resume_after_event_seq, $7), $7),
                          output_payload = $8,
                          updated_at = $9
-                     WHERE tenant_id = $1 AND id = $2
+                     WHERE tenant_id = $1 AND id = $2 AND workflow_run_id = $13
                        AND status IN ('running', 'waiting_approval')
                        AND claimed_by_worker = $3
                        AND claim_owner_version = $10
@@ -1683,9 +1706,12 @@ impl AppState {
                     .bind(&external_run_ref)
                     .bind(&runtime_event_cursor)
                     .bind(resume_after_event_seq)
-                    .bind(output_payload)
+                    .bind(step.output_payload)
                     .bind(now)
                     .bind(crate::WORKFLOW_STEP_CLAIM_OWNER_VERSION)
+                    .bind(step.status)
+                    .bind(step.completed_at)
+                    .bind(step.workflow_run_id)
                     .fetch_optional(&mut *tx)
                     .await?
                     .ok_or_else(|| AppError::not_found("workflow step run not found"))?;
@@ -1697,7 +1723,7 @@ impl AppState {
                          runtime_event_cursor = COALESCE($4, runtime_event_cursor),
                          updated_at = $5
                      WHERE tenant_id = $1 AND id = $2
-                       AND status NOT IN ('completed', 'failed', 'cancelled')",
+                       AND status NOT IN ('completed', 'failed', 'cancelled', 'canceled')",
                 )
                 .bind(tenant_id)
                 .bind(updated_step.workflow_run_id)
