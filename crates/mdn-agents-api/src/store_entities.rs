@@ -1068,10 +1068,20 @@ impl AppState {
         principal: &Principal,
         permission: Permission,
     ) -> Result<Vec<Session>, AppError> {
-        let sessions = self.list_sessions().await?;
+        let mut sessions = self.list_sessions().await?;
         if principal.roles.contains(&Role::Admin) {
             return Ok(sessions);
         }
+        // A hidden session may refer to an archived agent. Only look up agents
+        // for candidates, then check again with the roles covering each agent.
+        sessions.retain(|session| {
+            scope_allows_permission(
+                &principal.subject_id,
+                &principal.roles,
+                Some(session),
+                permission,
+            )
+        });
         let agents_by_id: HashMap<Uuid, Agent> = self
             .list_agents()
             .await?

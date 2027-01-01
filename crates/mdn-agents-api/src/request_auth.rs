@@ -725,6 +725,15 @@ async fn scope_open_to_principal(
                 }
                 Err(error) => return Err(error),
             };
+            // Reject an inaccessible session even if its agent has been archived.
+            if !scope_allows_permission(
+                &principal.subject_id,
+                &principal.roles,
+                Some(&session),
+                permission,
+            ) {
+                return Ok(false);
+            }
             let agent = state.get_agent(session.agent_id).await?;
             (agent.team_id, agent.project_id, Some(session))
         }
