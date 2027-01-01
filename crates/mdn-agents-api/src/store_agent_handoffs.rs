@@ -13,6 +13,11 @@ use crate::{
     WORKFLOW_STEP_CLAIM_OWNER_VERSION, WorkflowRun, WorkflowStepRun, workflow_run_execution_denial,
 };
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static BEFORE_ASSIGNMENT_WRITE: std::sync::Arc<tokio::sync::Barrier>;
+}
+
 pub(crate) struct AtomicHandoffCompletion {
     pub(crate) handoff: AgentHandoffEvent,
     pub(crate) step_and_run: Option<(WorkflowStepRun, WorkflowRun)>,
@@ -885,6 +890,11 @@ impl AppState {
         assignment: AgentHandoffAssignment,
         new_specialist_session: Option<&Session>,
     ) -> Result<AgentHandoffAssignment, AppError> {
+        #[cfg(test)]
+        if let Ok(gate) = BEFORE_ASSIGNMENT_WRITE.try_with(Clone::clone) {
+            gate.wait().await;
+            gate.wait().await;
+        }
         match &self.store {
             StoreBackend::Memory(inner) => {
                 let mut store = inner.write().await;

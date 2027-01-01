@@ -83,7 +83,7 @@ async fn postgres_harness_test_session() -> (AppState, Session) {
     (state, session)
 }
 
-fn waiting_approval_tool_call(session_id: Uuid) -> ToolCall {
+pub(super) fn waiting_approval_tool_call(session_id: Uuid) -> ToolCall {
     ToolCall {
         id: Uuid::new_v4(),
         session_id,
