@@ -204,23 +204,7 @@ async fn production_direct_session_accepts_an_explicit_choice_and_stops_on_withd
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    let job = session_loop_jobs_for_session(app.clone(), id)
-        .await
-        .pop()
-        .unwrap();
-    let (status, error) = send(
-        &app,
-        "POST",
-        &format!("/api/session-loop-jobs/{}/run", job.id),
-        Value::Null,
-        &[
-            ("x-mdn-agents-worker-id", "direct-worker"),
-            ("x-mdn-agents-subject", "mdn-agents-test-worker"),
-            ("x-mdn-agents-roles", "admin"),
-            ("x-mdn-agents-environment-id", &environment.id.to_string()),
-        ],
-    )
-    .await;
+    let (status, error) = run_released_job(&app, id, environment.id).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{error}");
     assert_eq!(
         error["error"],
@@ -237,4 +221,151 @@ async fn production_direct_session_accepts_an_explicit_choice_and_stops_on_withd
         .await
         .unwrap();
     assert_eq!(grant.status, "cancelled");
+}
+
+async fn run_released_job(app: &Router, id: Uuid, environment_id: Uuid) -> (StatusCode, Value) {
+    let job = session_loop_jobs_for_session(app.clone(), id)
+        .await
+        .pop()
+        .unwrap();
+    send(
+        app,
+        "POST",
+        &format!("/api/session-loop-jobs/{}/run", job.id),
+        Value::Null,
+        &[
+            ("x-mdn-agents-worker-id", "direct-worker"),
+            ("x-mdn-agents-subject", "mdn-agents-test-worker"),
+            ("x-mdn-agents-roles", "admin"),
+            ("x-mdn-agents-environment-id", &environment_id.to_string()),
+        ],
+    )
+    .await
+}
+
+async fn released_tool_session(
+    state: &AppState,
+    app: &Router,
+    message: Option<&str>,
+) -> (Uuid, Uuid, AgentRelease) {
+    let (agent, _, environment) = seed_promoted_agent_for_test(state, "production").await;
+    let session = super::session_creator_tests::created(
+        app,
+        "/api/sessions",
+        json!({"agent_id":agent.id,"message":message}),
+        ALICE,
+    )
+    .await;
+    let id = serde_json::from_value(session["id"].clone()).unwrap();
+    let release = state
+        .list_agent_releases(agent.id)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    (id, environment.id, release)
+}
+
+fn artifact_args() -> Value {
+    json!({"name":"report.json","artifact_type":"json","content":{"ready":true}})
+}
+
+async fn assert_refused_tool(state: &AppState, id: Uuid, result: (StatusCode, Value)) {
+    let calls = state.list_tool_calls(Some(id)).await.unwrap();
+    let artifacts = state.list_artifacts(id).await.unwrap();
+    assert_eq!(
+        (result.0, calls.len(), artifacts.len()),
+        (StatusCode::FORBIDDEN, 0, 0),
+        "{}",
+        result.1
+    );
+    assert_eq!(
+        result.1["error"],
+        "pinned agent version no longer has a promoted release"
+    );
+}
+
+#[tokio::test]
+async fn withdrawn_release_blocks_manual_tool_on_idle_session() {
+    let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _production = production();
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    let app = build_router(state.clone());
+    let (id, _, release) = released_tool_session(&state, &app, None).await;
+    assert_eq!(
+        state.get_session(id).await.unwrap().status,
+        SessionStatus::Idle
+    );
+    state
+        .rollback_agent_release(release.agent_id, release.id)
+        .await
+        .unwrap();
+    let result = send(
+        &app,
+        "POST",
+        "/api/tools/artifact.create/execute",
+        json!({"session_id":id, "args":artifact_args()}),
+        ALICE,
+    )
+    .await;
+    assert_refused_tool(&state, id, result).await;
+}
+
+#[tokio::test]
+async fn withdrawn_release_blocks_tool_returned_by_inflight_provider() {
+    let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _production = production();
+    let _key = EnvVarGuard::set("MDN_AGENTS_TEST_RELEASE_KEY", "fixture");
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    let app = build_router(state.clone());
+    let (id, environment, release) =
+        released_tool_session(&state, &app, Some("Create a report")).await;
+    let gate = Arc::new(tokio::sync::Barrier::new(2));
+    let waiting = gate.clone();
+    let provider = Router::new().route("/v1/chat/completions", axum::routing::post(move || {
+        let gate = waiting.clone();
+        async move {
+            gate.wait().await;
+            gate.wait().await;
+            Json(json!({
+                "choices":[{"message":{"role":"assistant","tool_calls":[{
+                    "id":"create-report","type":"function",
+                    "function":{"name":"artifact__create","arguments":artifact_args().to_string()}
+                }]}}],
+                "usage":{"prompt_tokens":20,"completion_tokens":10,"total_tokens":30}
+            }))
+        }
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, provider).await.unwrap() });
+    state
+        .create_provider(CreateProviderRecord {
+            name: "openai-compatible".into(),
+            provider_type: "openai_compatible".into(),
+            base_url: Some(format!("http://{address}")),
+            default_model: None,
+            config: json!({"api_key_env":"MDN_AGENTS_TEST_RELEASE_KEY"}),
+        })
+        .await
+        .unwrap();
+
+    let job = run_released_job(&app, id, environment);
+    tokio::pin!(job);
+    tokio::select! {
+        response = &mut job => panic!("job ended before the provider request: {response:?}"),
+        _ = gate.wait() => {}
+    }
+    state
+        .rollback_agent_release(release.agent_id, release.id)
+        .await
+        .unwrap();
+    gate.wait().await;
+    let result = job.await;
+    server.abort();
+    assert_refused_tool(&state, id, result).await;
+    assert_eq!(
+        state.get_session(id).await.unwrap().status,
+        SessionStatus::Failed
+    );
 }
