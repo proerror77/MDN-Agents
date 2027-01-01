@@ -14,6 +14,55 @@ from mdn_agent_sdk import (
 
 
 class ClientEndToEndTestCase(unittest.TestCase):
+    def test_fresh_request_ids_run_different_and_identical_bridge_calls(self) -> None:
+        with LocalMockMdnServer(approval_required_bridge_tools=set()) as server:
+            client = MdnAgentClient(base_url=server.base_url, bridge_token=server.bridge_token)
+            read, write = "forge_tool_file_read", "forge_tool_file_write"
+            calls = [
+                client.invoke_delegated_tool(read, {"path": "a"}),
+                client.invoke_delegated_tool(write, {"path": "a", "content": "x"}),
+                client.invoke_delegated_tool(read, {"path": "a"}),
+                client.invoke_delegated_tool(read, {"path": "a"}),
+            ]
+            self.assertEqual([c["tool"] for c in calls], [read, write, read, read])
+            self.assertTrue(all(c["tool_call_id"] and not c["idempotent_replay"] for c in calls))
+            self.assertEqual(len({c["tool_call_id"] for c in calls}), len(calls))
+            ids = [req["body"]["id"] for req in server.requests]
+            self.assertTrue(all(isinstance(i, str) for i in ids))
+            self.assertEqual(len(set(ids)), len(calls))
+
+    def test_rpc_id_is_scoped_to_token_tool_and_canonical_arguments(self) -> None:
+        with LocalMockMdnServer() as server:
+            client = MdnAgentClient(base_url=server.base_url, bridge_token=server.bridge_token)
+            call = client.invoke_delegated_tool
+            read, write = "forge_tool_file_read", "forge_tool_file_write"
+            args = {"path": "a", "options": {"z": 1, "a": "é"}}
+            first = call(read, args, rpc_id=0)
+            replay = call(read, {"options": {"a": "é", "z": 1}, "path": "a"}, rpc_id=0)
+            self.assertTrue(replay["idempotent_replay"])
+            self.assertEqual(replay["tool_call_id"], first["tool_call_id"])
+            other = call(read, {"path": "b"}, rpc_id=0)
+            self.assertNotEqual(other["tool_call_id"], first["tool_call_id"])
+            string_id = call(read, args, rpc_id="0")
+            self.assertNotEqual(string_id["tool_call_id"], first["tool_call_id"])
+            child = client.request_subgrant({"objective": "Read"})["bridge_token"]
+            child_read = call(read, args, rpc_id=0, bridge_token=child["token"])
+            self.assertNotEqual(child_read["tool_call_id"], first["tool_call_id"])
+            self.assertIn(child["id"], child_read["idempotency_key"])
+            self.assertIn(child["attempt_id"], child_read["idempotency_key"])
+            self.assertNotIn("mf_rtb_", child_read["idempotency_key"])
+            self.assertTrue(child_read["idempotency_key"].endswith(
+                "fd0265dccd437db82e50d2b758482173c05adc6323c6bb2cfc755024a44ba3d0"
+            ))
+            pending = call(write, args, rpc_id=0)
+            self.assertEqual(pending["status"], "approval_required")
+            retry = call(write, args, rpc_id=0)
+            self.assertTrue(retry["idempotent_replay"])
+            self.assertEqual(retry["approval_id"], pending["approval_id"])
+            self.assertEqual(len(server.approvals), 1)
+            explicit = call(read, {"idempotency_key": "my-key"})
+            self.assertEqual(explicit["idempotency_key"], "my-key")
+
     def test_full_control_plane_sse_bridge_evals_and_evolve(self) -> None:
         with LocalMockMdnServer(sse_drop_after_first_event_count=1) as server:
             requester = MdnAgentClient(
