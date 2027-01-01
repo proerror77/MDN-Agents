@@ -89,6 +89,7 @@ The pinned agent version determines which tools and Foundry servers the session 
 A handoff runs on the specialist's native session queue. Its step records completion, and its child grant charges
 calls to both the specialist and its parent. The specialist uses its own version's tools and semantic scopes.
 Approval rules still apply. The root grant allows no external effects or connector commits.
+After the first model turn, an API tool call may name only the context packet bound to its grant.
 
 A final reply leaves the grant open for the next message. The policy budgets cover the whole conversation.
 Runtime starts at session creation, including time between turns. Raise `max_runtime_seconds` above the default

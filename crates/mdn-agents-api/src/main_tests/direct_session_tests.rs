@@ -207,6 +207,7 @@ async fn check_direct_turns(mut state: AppState) {
         .await
         .unwrap()
         .expect("active root");
+    let mut last_snapshot = None;
     for turn in 1..=2 {
         if turn == 2 {
             created(
@@ -224,6 +225,9 @@ async fn check_direct_turns(mut state: AppState) {
             .unwrap();
         assert_eq!((active_run.id, active.id), (run.id, grant.id));
         assert_eq!(active.turns_used, turn);
+        let snapshot = active.context_packet_id.expect("turn must bind its packet");
+        assert_ne!(Some(snapshot), last_snapshot);
+        last_snapshot = Some(snapshot);
         assert_eq!(
             state.get_session(id).await.unwrap().status,
             SessionStatus::Idle

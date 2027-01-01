@@ -2112,47 +2112,63 @@ fn parse_optional_gate_uuid_array_field(obj: &Value, field: &str) -> Result<Vec<
     }
 }
 
+// Before a direct session's first turn, the read route can have generated
+// a snapshot but cannot bind a grant. Only that grant's own snapshots are
+// usable in this window. A bound grant always identifies exactly one packet.
+async fn verified_tool_packet(
+    state: &AppState,
+    session_id: Uuid,
+    grant: Option<&TaskGrant>,
+    packet_id: Uuid,
+) -> Result<ContextPacket, AppError> {
+    let outside =
+        || AppError::forbidden("context_packet_id is outside the active TaskGrant boundary");
+    let mut unbound = None;
+    if let Some(grant) = grant {
+        match grant.context_packet_id {
+            Some(bound) if bound != packet_id => return Err(outside()),
+            Some(_) => {}
+            None => {
+                if state
+                    .get_workflow_run(grant.workflow_run_id)
+                    .await?
+                    .workflow_definition_id
+                    .is_some()
+                {
+                    return Err(outside());
+                }
+                unbound = Some(grant.id);
+            }
+        }
+    }
+    let packet = state.get_context_packet(packet_id).await?;
+    if packet.session_id != session_id {
+        return Err(AppError::forbidden(
+            "context_packet_id does not belong to this session",
+        ));
+    }
+    if let Some(id) = unbound
+        && packet.replay_summary["task_grant_authority"]["task_grant_id"] != json!(id)
+    {
+        return Err(outside());
+    }
+    Ok(packet)
+}
+
 async fn resolve_verified_context_packet_for_pre_action_gate(
     state: &AppState,
     session_id: Uuid,
     task_grant: Option<&TaskGrant>,
     explicit_packet_id: Option<Uuid>,
 ) -> Result<Option<ContextPacket>, AppError> {
-    if let Some(grant) = task_grant {
-        match (grant.context_packet_id, explicit_packet_id) {
-            (Some(bound_id), Some(explicit_id)) if bound_id != explicit_id => {
-                return Err(AppError::forbidden(
-                    "context_packet_id is outside the active TaskGrant boundary",
-                ));
-            }
-            (Some(bound_id), _) => {
-                let pkt = state.get_context_packet(bound_id).await?;
-                if pkt.session_id != session_id {
-                    return Err(AppError::forbidden(
-                        "context_packet_id does not belong to this session",
-                    ));
-                }
-                return Ok(Some(pkt));
-            }
-            (None, Some(_)) => {
-                return Err(AppError::forbidden(
-                    "context_packet_id is outside the active TaskGrant boundary",
-                ));
-            }
-            (None, None) => return Ok(None),
-        }
-    }
-    if let Some(packet_id) = explicit_packet_id {
-        let pkt = state.get_context_packet(packet_id).await?;
-        if pkt.session_id != session_id {
-            return Err(AppError::forbidden(
-                "context_packet_id does not belong to this session",
-            ));
-        }
-        Ok(Some(pkt))
-    } else {
-        Ok(None)
-    }
+    let Some(packet_id) =
+        explicit_packet_id.or_else(|| task_grant.and_then(|g| g.context_packet_id))
+    else {
+        return Ok(None);
+    };
+    verified_tool_packet(state, session_id, task_grant, packet_id)
+        .await
+        .map(Some)
 }
 
 pub(crate) async fn evaluate_pre_action_dependency_gate_for_tool(
@@ -2989,30 +3005,13 @@ pub(crate) async fn context_packet_and_grant_for_tool_invocation(
         &["context_packet_id"],
         "semantic tools require context_packet_id",
     )?;
-    let packet = state.get_context_packet(context_packet_id).await?;
-    if packet.session_id != input.session_id {
-        return Err(AppError::forbidden(
-            "context_packet_id does not belong to this session",
-        ));
-    }
-    if let Some(task_grant_id) = input.task_grant_id {
-        let grant = state.get_task_grant(task_grant_id).await?;
-        match grant.context_packet_id {
-            Some(bound_packet_id) if bound_packet_id == packet.id => {}
-            Some(_) => {
-                return Err(AppError::forbidden(
-                    "context_packet_id is outside the active TaskGrant boundary",
-                ));
-            }
-            None => {
-                return Err(AppError::forbidden(
-                    "semantic tools require a TaskGrant-bound context_packet_id",
-                ));
-            }
-        }
-        return Ok((packet, Some(grant)));
-    }
-    Ok((packet, None))
+    let grant = match input.task_grant_id {
+        Some(id) => Some(state.get_task_grant(id).await?),
+        None => None,
+    };
+    let packet =
+        verified_tool_packet(state, input.session_id, grant.as_ref(), context_packet_id).await?;
+    Ok((packet, grant))
 }
 
 pub(crate) fn uuid_tool_arg(
