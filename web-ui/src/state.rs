@@ -222,17 +222,129 @@ pub(crate) struct ConsoleData {
     pub(crate) semantic_retrieval_backends: ApiState<Value>,
 }
 
+pub(crate) struct DirectSessionOptions<'a> {
+    pub(crate) agents: Vec<&'a Agent>,
+    pub(crate) environments: Vec<&'a Environment>,
+    pub(crate) agent_id: &'a str,
+    pub(crate) environment_id: Option<&'a str>,
+    pub(crate) enforced: bool,
+    pub(crate) allowed: bool,
+    pub(crate) can_start: bool,
+}
+
+impl DirectSessionOptions<'_> {
+    pub(crate) fn request(&self, title: &str, message: &str) -> Option<CreateSessionRequest> {
+        self.can_start
+            .then(|| create_session_body(self.agent_id, self.environment_id, title, message))
+    }
+}
+
 impl ConsoleData {
+    fn release_enforced(&self) -> bool {
+        self.provider_runtime.data["agent_release_enforcement_required"].as_bool() == Some(true)
+    }
+
     pub(crate) fn agent_release_environment(&self) -> Option<&str> {
-        (self.provider_runtime.data["agent_release_enforcement_required"].as_bool() == Some(true))
+        self.release_enforced()
             .then(|| self.provider_runtime.data["agent_release_environment"].as_str())
             .flatten()
+            .map(str::trim)
+            .filter(|target| !target.is_empty())
+    }
+
+    fn runnable_environments(&self) -> impl Iterator<Item = &Environment> {
+        let target = self.agent_release_environment();
+        self.environments
+            .data
+            .iter()
+            .filter(move |environment| environment.is_runnable_for_release(target))
     }
 
     pub(crate) fn direct_session_launch_allowed(&self) -> bool {
         self.provider_runtime.status == LoadStatus::Ready
-            && self.provider_runtime.data["agent_release_enforcement_required"].as_bool()
-                != Some(true)
+            && (!self.release_enforced()
+                || (self.agent_release_environment().is_some()
+                    && self.environments.status == LoadStatus::Ready
+                    && self.runnable_environments().next().is_some()))
+    }
+
+    pub(crate) fn direct_session_options(
+        &self,
+        view: View,
+        selected_agent: &str,
+        selected_environment: &str,
+    ) -> DirectSessionOptions<'_> {
+        let enforced = self.release_enforced();
+        let allowed = self.direct_session_launch_allowed();
+        let preview = view == View::AgentBuilder;
+        let agents = self
+            .agents
+            .data
+            .iter()
+            .filter(|agent| {
+                agent.is_runnable()
+                    || (preview
+                        && !enforced
+                        && matches!(agent.release_state.as_str(), "draft" | "staged"))
+            })
+            .collect::<Vec<_>>();
+        // The editor must never silently preview a different agent.
+        let agent_id = agents
+            .iter()
+            .find(|agent| agent.id == selected_agent)
+            .or_else(|| if preview { None } else { agents.first() })
+            .map(|agent| agent.id.as_str())
+            .unwrap_or_default();
+        let environments = self.runnable_environments().collect::<Vec<_>>();
+        let environment_id = environments
+            .iter()
+            .find(|environment| environment.id == selected_environment)
+            .or_else(|| match (enforced, view) {
+                (true, _) if environments.len() == 1 => environments.first(),
+                (false, View::Wizard) => environments.first(),
+                _ => None,
+            })
+            .map(|environment| environment.id.as_str());
+        let can_start = allowed
+            && !agent_id.is_empty()
+            && (environment_id.is_some() || (!enforced && view != View::Wizard));
+        DirectSessionOptions {
+            agents,
+            environments,
+            agent_id,
+            environment_id,
+            enforced,
+            allowed,
+            can_start,
+        }
+    }
+
+    pub(crate) fn direct_session_unavailable_reason(&self, lang: UiLang) -> &str {
+        if self.provider_runtime.status != LoadStatus::Ready {
+            self.provider_runtime.error.as_deref().unwrap_or_else(|| {
+                lang.text(
+                    "Waiting for the runtime configuration.",
+                    "正在等待运行时配置。",
+                )
+            })
+        } else if self.agent_release_environment().is_none() {
+            lang.text(
+                "Configure a release environment to start a session.",
+                "请先配置发布环境。",
+            )
+        } else if self.environments.status != LoadStatus::Ready {
+            self.environments.error.as_deref().unwrap_or_else(|| {
+                lang.text(
+                    "Waiting for the environment list.",
+                    "正在等待运行环境列表。",
+                )
+            })
+        } else {
+            lang.text(
+                "No enabled, active environment matches the configured release environment.",
+                "没有已启用且处于活动状态的环境匹配当前发布环境。",
+            )
+        }
     }
 }
 
@@ -307,6 +419,109 @@ mod direct_session_tests {
     use super::*;
     use serde_json::json;
 
+    fn launch_data(enforced: bool) -> ConsoleData {
+        let mut data = ConsoleData::default();
+        data.provider_runtime.status = LoadStatus::Ready;
+        data.provider_runtime.data = json!({
+            "agent_release_enforcement_required": enforced,
+            "agent_release_environment": "production"
+        });
+        data.agents.status = LoadStatus::Ready;
+        data.agents.data = ["draft", "disabled", "staged", "active"]
+            .map(|state| Agent {
+                id: state.into(),
+                release_state: state.into(),
+                ..Default::default()
+            })
+            .into();
+        data.environments.status = LoadStatus::Ready;
+        data.environments.data = ["test", "production"]
+            .map(|target| Environment {
+                id: target.into(),
+                status: "enabled".into(),
+                release_state: "active".into(),
+                worker_queue_binding: json!({"release_environment":target}),
+                ..Default::default()
+            })
+            .into();
+        data
+    }
+
+    #[test]
+    fn launcher_manager_and_wizard_offer_active_agents_and_submit_the_displayed_environment() {
+        for enforced in [true, false] {
+            let data = launch_data(enforced);
+            for view in [View::Agents, View::AgentManager, View::Wizard] {
+                let launch = data.direct_session_options(view, "", "");
+                assert_eq!(launch.agents.len(), 1);
+                assert_eq!(launch.agents[0].id, "active");
+                assert_eq!(launch.environments.len(), if enforced { 1 } else { 2 });
+                let request = launch.request("Demo", "Hello").unwrap();
+                assert_eq!(request.agent_id, "active");
+                let expected = match (enforced, view) {
+                    (true, _) => Some("production"),
+                    (false, View::Wizard) => Some("test"),
+                    _ => None,
+                };
+                assert_eq!(request.environment_id.as_deref(), expected);
+                let choice = data.direct_session_options(view, "active", "test");
+                assert_eq!(
+                    choice.environment_id,
+                    Some(if enforced { "production" } else { "test" })
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn builder_previews_the_selected_draft_only_with_enforcement_off() {
+        for enforced in [true, false] {
+            let data = launch_data(enforced);
+            for state in ["draft", "staged", "disabled", "active", ""] {
+                let preview = data.direct_session_options(View::AgentBuilder, state, "");
+                assert_eq!(preview.enforced, enforced);
+                let request = preview.request("Preview", "");
+                if state == "active" || (!enforced && matches!(state, "draft" | "staged")) {
+                    let request = request.unwrap();
+                    assert_eq!(request.agent_id, state);
+                    assert_eq!(
+                        request.environment_id.as_deref(),
+                        enforced.then_some("production")
+                    );
+                } else {
+                    assert!(request.is_none());
+                    assert!(preview.agent_id.is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_production_launcher_waits_for_a_choice_when_two_environments_match() {
+        let mut data = launch_data(true);
+        data.environments.data[0].worker_queue_binding["release_environment"] =
+            json!(" Production ");
+        for view in [
+            View::Agents,
+            View::AgentManager,
+            View::Wizard,
+            View::AgentBuilder,
+        ] {
+            let launch = data.direct_session_options(view, "active", "");
+            assert!(launch.allowed);
+            assert!(launch.request("Demo", "").is_none());
+            let selected = data.direct_session_options(view, "active", "test");
+            let request = selected.request("Demo", "").unwrap();
+            assert_eq!(request.environment_id.as_deref(), Some("test"));
+        }
+        data.provider_runtime.data["agent_release_environment"] = Value::Null;
+        assert!(!data.direct_session_launch_allowed());
+        assert!(
+            data.direct_session_unavailable_reason(UiLang::En)
+                .contains("Configure")
+        );
+    }
+
     #[test]
     fn production_launch_requires_a_ready_matching_environment() {
         let mut data = ConsoleData::default();
@@ -327,6 +542,14 @@ mod direct_session_tests {
         assert!(!data.direct_session_launch_allowed());
         data.environments.data[0].worker_queue_binding["release_environment"] = json!("Production");
         assert!(data.direct_session_launch_allowed());
+        data.environments.status = LoadStatus::Error;
+        data.environments.error = Some("Environment list unavailable".into());
+        assert!(!data.direct_session_launch_allowed());
+        assert_eq!(
+            data.direct_session_unavailable_reason(UiLang::En),
+            "Environment list unavailable"
+        );
+        data.environments.status = LoadStatus::Ready;
         data.environments.data[0].status = "disabled".into();
         assert!(!data.direct_session_launch_allowed());
         data.environments.data[0].status = "enabled".into();
