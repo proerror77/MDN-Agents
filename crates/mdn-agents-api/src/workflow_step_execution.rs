@@ -1118,7 +1118,13 @@ pub(crate) async fn run_workflow_delegated_runtime_step(
     #[cfg(test)]
     delegated_write_completed("queued").await;
     let running_job = state
-        .start_delegated_session_loop_job(queued.id, &worker_id, dispatch_event.id)
+        .start_delegated_session_loop_job(
+            queued.id,
+            &worker_id,
+            dispatch_event.id,
+            claim.step.id,
+            attempt_id,
+        )
         .await?;
     state
         .append_event(
