@@ -36,7 +36,7 @@ class ProgramTests(unittest.TestCase):
             },
             timeout=timeout, text=True, capture_output=True,
         )
-        self.assertFalse(self.server.bridge_token in result.stdout + result.stderr, "bridge token printed")
+        self.assertFalse("mf_rtb_" in result.stdout + result.stderr, "bridge token printed")
         self.assertEqual(result.returncode, code, result.stderr)
         return [json.loads(line) for line in result.stdout.splitlines()], result.stderr
 
@@ -129,6 +129,19 @@ class ProgramTests(unittest.TestCase):
             return "continued past approval"
         """, timeout=3, MDN_AGENTS_AGENT_TASK="write")
         self.assertEqual(events, [{"type": "turn.started"}])
+
+    def test_subgrant_tokens_are_masked_in_the_reference_answer_and_error(self):
+        grant = """
+            import json
+            child = ctx.bridge.request_subgrant({"objective": "read"})
+            ctx.set_external_run_ref(child["bridge_token"]["token"])
+            text = json.dumps(child) + " mf_rtb_test-id.f00d"
+        """
+        events, _ = self.program(grant + "    return text", MDN_AGENTS_AGENT_TASK="read")
+        self.assertEqual(events[1]["session_id"], "[REDACTED]")
+        self.assertRegex(events[2]["final_message"], r'"token": "\[REDACTED\]".* \[REDACTED\]$')
+        _, error = self.program(grant + "    raise ValueError(text)", 1, MDN_AGENTS_AGENT_TASK="read")
+        self.assertRegex(error.strip(), r'"token": "\[REDACTED\]".* \[REDACTED\]$')
 
     def test_missing_variables_files_and_token_redaction(self):
         _, error = self.program("return ctx.task", 1, MDN_AGENTS_BRIDGE_TOKEN="")

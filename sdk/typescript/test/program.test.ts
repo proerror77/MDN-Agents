@@ -28,7 +28,7 @@ async function run(server: LocalMockServer, handler: string, input: Record<strin
     execFile(execPath, ["--input-type=module", "-e", source], { env, timeout: 8000 },
       (err, stdout, stderr) => resolve({ code: err ? Number(err.code) : 0, stdout, stderr }));
   });
-  assert.ok(!(result.stdout + result.stderr).includes(server.bridgeToken), "bridge token printed");
+  assert.ok(!(result.stdout + result.stderr).includes("mf_rtb_"), "bridge token printed");
   return { ...result, events: result.stdout.trim().split("\n").filter(Boolean).map(line => JSON.parse(line)) };
 }
 
@@ -84,6 +84,26 @@ test("program stops inside the adapter on approval and needs a control-plane cli
     `, { MDN_AGENTS_AGENT_TASK: "write" });
     assert.equal(parked.code, 0, parked.stderr);
     assert.deepEqual(parked.events, [{ type: "turn.started" }]);
+  } finally {
+    await server.close();
+  }
+});
+
+test("program masks subgrant tokens in the reference, answer and error", async () => {
+  const server = await createLocalMockServer();
+  try {
+    const grant = `
+      const child = await bridge.requestSubgrant({objective: "read"});
+      setExternalRunRef(child.bridge_token.token);
+      const text = JSON.stringify(child) + " mf_rtb_test-id.f00d";`;
+    const input = { MDN_AGENTS_AGENT_TASK: "read" };
+    const answer = await run(server, grant + "return text;", input);
+    assert.equal(answer.code, 0);
+    assert.equal(answer.events[1].session_id, "[REDACTED]");
+    assert.match(answer.events[2].final_message, /"token":"\[REDACTED\]".* \[REDACTED\]$/);
+    const failed = await run(server, grant + "throw Error(text);", input);
+    assert.equal(failed.code, 1);
+    assert.match(failed.stderr.trim(), /"token":"\[REDACTED\]".* \[REDACTED\]$/);
   } finally {
     await server.close();
   }
