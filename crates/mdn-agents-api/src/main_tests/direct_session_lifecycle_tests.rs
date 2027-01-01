@@ -1160,6 +1160,75 @@ async fn postgres_root_completion_during_specialist_charge() {
     }
 }
 
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_specialist_completion_during_subgrant_charge() {
+    let state = postgres_workflow_store_state().await;
+    let StoreBackend::Postgres(pool) = &state.store else {
+        unreachable!()
+    };
+    let app = build_router(state.clone());
+    let target = create_agent(&app, json!({"agent_role":"specialist"})).await;
+    let manager = create_agent(&app, delegation("manager", &target)).await;
+    let root = direct(&app, &manager).await;
+    let specialist = async || {
+        let plan = review_plan(&app, root, &target).await;
+        assign(&app, root, &target, plan, None).await.1
+    };
+    let a = specialist().await;
+    let b = specialist().await;
+    let (run, step_grant) = active(&state, a).await;
+    assert!(step_grant.workflow_step_run_id.is_some());
+
+    // The step still points to P, but A now completes with X and B charges Y.
+    let path = format!("/api/workflow-runs/{}/task-grants", run.id);
+    let issue = async |parent: Uuid, session: Uuid| {
+        let body = json!({
+            "parent_grant_id": parent, "session_id": session,
+            "memory_scope": step_grant.memory_scope, "tool_scope": step_grant.tool_scope,
+            "connector_scope": step_grant.connector_scope, "approval_policy": step_grant.approval_policy,
+            "external_effects": step_grant.external_effects
+        });
+        id(&created(&app, &path, body, ALICE).await["id"])
+    };
+    let x = issue(step_grant.id, a).await;
+    let y = issue(x, b).await;
+    assert_eq!(active(&state, a).await.1.id, x);
+    assert_eq!(active(&state, b).await.1.id, y);
+
+    // Pause completion after its grant locks and before the tool call takes its FK.
+    let thread = ensure_primary_session_thread(&state, a).await.unwrap();
+    let mut barrier = pool.begin().await.unwrap();
+    let pid: i32 =
+        sqlx::query_scalar("SELECT pg_backend_pid() FROM session_threads WHERE id=$1 FOR UPDATE")
+            .bind(thread.id)
+            .fetch_one(&mut *barrier)
+            .await
+            .unwrap();
+    let complete = apply_provider_completion(&state, a, Some(x), "completed", "Done");
+    let charge = async {
+        let writer = blocked_by(pool, &[pid], 0).await;
+        let cost = state.add_task_grant_cost(y, 1);
+        let release = async {
+            blocked_by(pool, &[writer], 0).await;
+            barrier.commit().await.unwrap();
+        };
+        tokio::join!(cost, release).0.unwrap();
+    };
+    let (completed, ()) = tokio::join!(complete, charge);
+    assert_eq!(completed.unwrap().status, SessionStatus::Terminated);
+    for grant in [y, x, step_grant.id] {
+        assert_eq!(
+            state
+                .get_task_grant(grant)
+                .await
+                .unwrap()
+                .cost_usd_micros_used,
+            1
+        );
+    }
+}
+
 async fn check_failed_step_grant(state: AppState) {
     let app = build_router(state.clone());
     let target = create_agent(&app, json!({"agent_role":"specialist"})).await;
