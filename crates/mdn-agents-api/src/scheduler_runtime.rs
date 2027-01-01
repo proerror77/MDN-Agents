@@ -1413,6 +1413,7 @@ fn failed_remote_computer_reclaim_run(checked_at: DateTime<Utc>) -> RemoteComput
 fn failed_mcp_health_run(team_id: Uuid, checked_at: DateTime<Utc>) -> McpServerScheduledHealthRun {
     McpServerScheduledHealthRun {
         team_id,
+        conflicts: Vec::new(),
         due_count: 0,
         skipped_count: 0,
         healthy_count: 0,

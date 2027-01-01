@@ -5714,9 +5714,16 @@ async fn a_failed_eval_clearance_check_reports_status_and_code_without_server_te
     let failed = check(Some(id)).await;
     assert_eq!(failed["http_status"], 503);
     assert_eq!(failed["error_code"], "CLEARANCE_CHECK_FAILED");
-    let team = state.get_mcp_server_by_id(id).await.unwrap().team_id;
+    let record = state.get_mcp_server_by_id(id).await.unwrap();
     state
-        .update_mcp_server_tool_allowlist(team, id, vec!["query_ontology".into()])
+        .update_mcp_server(
+            &record,
+            McpServerChange::Edit(UpdateMcpServerRecord {
+                tool_allowlist: Some(vec!["query_ontology".into()]),
+                transport: None,
+                config: None,
+            }),
+        )
         .await
         .unwrap();
     let denied = check(Some(id)).await;
