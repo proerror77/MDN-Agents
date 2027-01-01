@@ -120,10 +120,8 @@ export function sanitizeToolArgs(args: unknown): JsonObject {
 }
 
 /**
- * Shared fail-closed governance kernel used by Claude Agent SDK, OpenAI Agents SDK,
- * and Google ADK adapters. Guarantees zero local bypass: every tool call routes through
- * `/api/runtime-bridge/mcp`, every approval pause suspends cleanly, and every event/context
- * item is persisted to MDN Agents.
+ * Route adapter tool calls through the scoped bridge. This does not intercept
+ * other code in the program. Context writes need a separate control-plane client.
  */
 export class GovernedThirdPartyBridgeCore {
   readonly adapterName: string;

@@ -80,7 +80,7 @@ export async function createLocalMockServer(
   const sessionToolCalls = new Map<string, ToolCall[]>();
   const sessionAuditLogs = new Map<string, AuditLog[]>();
   const approvals = new Map<string, Approval>();
-  const bridgeTokens = new Set<string>([bridgeToken]);
+  const bridgePackets = new Map<string, string>([[bridgeToken, crypto.randomUUID()]]);
   const bridgeIdempotency = new Map<string, JsonObject>();
   const evalDatasets = new Map<string, EvalDataset>();
   const evalCases = new Map<string, EvalCase[]>();
@@ -566,7 +566,8 @@ export async function createLocalMockServer(
     if (pathname.startsWith("/api/runtime-bridge/")) {
       const authHeader = headerStr(req, "authorization") ?? "";
       const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
-      if (!token.startsWith("mf_rtb_") || !bridgeTokens.has(token)) {
+      const packetId = bridgePackets.get(token);
+      if (!token.startsWith("mf_rtb_") || !packetId) {
         return sendJson(res, 401, { error: "runtime bridge requires valid mf_rtb_ token" });
       }
 
@@ -597,7 +598,7 @@ export async function createLocalMockServer(
                 workflow_step_run_id: crypto.randomUUID(),
                 session_id: [...sessions.keys()][0] ?? crypto.randomUUID(),
                 task_grant_id: crypto.randomUUID(),
-                context_packet_id: crypto.randomUUID(),
+                context_packet_id: packetId,
                 attempt_id: crypto.randomUUID(),
                 adapter_name: "sdk_adapter",
               },
@@ -654,7 +655,7 @@ export async function createLocalMockServer(
           if (name === "forge_context_read") {
             const payload: JsonObject = {
               status: "completed",
-              context_packet_id: crypto.randomUUID(),
+              context_packet_id: packetId,
               rendered_context: { role: "specialist", must_follow: ["Use bridge tools only"] },
             };
             return sendJson(res, 200, {
@@ -774,8 +775,8 @@ export async function createLocalMockServer(
       if (method === "POST" && pathname === "/api/runtime-bridge/v1/subgrants") {
         const input = (body ?? {}) as JsonObject;
         const childToken = `mf_rtb_sub_${crypto.randomUUID().slice(0, 8)}`;
-        bridgeTokens.add(childToken);
         const contextPacketId = crypto.randomUUID();
+        bridgePackets.set(childToken, contextPacketId);
         return sendJson(res, 200, {
           status: "issued",
           context_packet_id: contextPacketId,
