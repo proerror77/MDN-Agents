@@ -682,22 +682,23 @@ pub(crate) async fn execute_due_mcp_server_health_checks(
     let mut skipped_count = 0usize;
     let mut results = Vec::new();
     let mut conflicts = Vec::new();
+    let failed = |server: McpServerRecord, reason: &str, error: AppError| McpServerHealth {
+        server_id: server.id,
+        team_id,
+        name: server.name,
+        status: "failed".into(),
+        healthy: false,
+        issues: vec![error.message],
+        checks: json!({"reason": reason}),
+        checked_at,
+    };
     // Earlier checks may have waited on the network. Use the list only for
     // membership and order, not for the address or credentials of this check.
     for listed in servers {
         let server = match state.get_mcp_server(team_id, listed.id).await {
             Ok(server) => server,
             Err(error) => {
-                results.push(McpServerHealth {
-                    server_id: listed.id,
-                    team_id,
-                    name: listed.name,
-                    status: "failed".into(),
-                    healthy: false,
-                    issues: vec![error.message],
-                    checks: json!({"reason": "server_read_failed"}),
-                    checked_at,
-                });
+                results.push(failed(listed, "server_read_failed", error));
                 continue;
             }
         };
@@ -717,7 +718,7 @@ pub(crate) async fn execute_due_mcp_server_health_checks(
                     "server_id": server.id, "status": "skipped", "code": error.error_code, "error": error.message,
                 }));
             }
-            Err(error) => return Err(error),
+            Err(error) => results.push(failed(server, "server_write_failed", error)),
         }
     }
     let healthy_count = results.iter().filter(|health| health.healthy).count();
@@ -821,7 +822,14 @@ where
                         }));
                         continue;
                     }
-                    Err(error) => return Err(error),
+                    Err(error) => {
+                        failed_count += 1;
+                        results.push(json!({
+                            "server_id": server.id, "rollout_id": rollout_id,
+                            "status": "failed", "reason": "expiry_failed", "error": error.message,
+                        }));
+                        continue;
+                    }
                 };
             expired_count += 1;
             results.push(json!({

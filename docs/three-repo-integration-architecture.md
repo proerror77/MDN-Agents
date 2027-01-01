@@ -159,11 +159,14 @@ Change the contract only by adding a new version, with new vectors, in all three
 
 PATCH, discovery, rollout requests, apply and rollback return HTTP 409 (`mcp_server_changed`) if the write detects a changed server.
 Read the server again with `GET /api/teams/{team_id}/mcp-servers`, check the new values and repeat the change if still appropriate.
-Scheduled runs read each server at its turn. A failed read affects only that server.
+Scheduled runs read each server at its turn. If a server cannot be read or stored at its turn, only that server fails.
 A change detected after controller approval or at the write skips that server with the same code.
 
-A new health result alone does not block a change. The server keeps that result only if the transport and checked configuration stay the same.
-Rollout metadata and the four probe result fields do not affect this comparison.
+A new health result alone does not block a change.
+Without a replacement configuration, the store keeps the latest result or reset.
+A replacement inherits a concurrent result only if transport, status, checked settings and whether the allowlist is empty all stay the same.
+Checked settings exclude rollout metadata and the four probe result fields.
+Switching to `streamable_http` supplies a normalized configuration after the team secret checks.
 An explicit `health_check` in a PATCH replaces that section.
 
 A pending rollout with `config` replaces the whole configuration on apply, including later edits, and rollback restores the snapshot taken at request time.

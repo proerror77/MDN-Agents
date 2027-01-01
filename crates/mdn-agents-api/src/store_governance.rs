@@ -3489,36 +3489,29 @@ fn apply_mcp_server_change(
     change: McpServerChange<'_>,
 ) -> Result<bool, AppError> {
     current.ensure_unchanged_since(expected)?;
-    // Apply the caller's edit to its own snapshot first. Only carry a concurrent
-    // result forward when it still describes the destination of that edit.
-    let concurrent_probe = if current.config == expected.config
-        || matches!(change, McpServerChange::ReplaceHealthCheck(_))
-    {
-        None
-    } else if matches!(change, McpServerChange::Probe(..)) {
-        return Ok(false);
-    } else {
-        Some(std::mem::replace(
-            &mut current.config,
-            expected.config.clone(),
-        ))
-    };
-
-    match change {
+    // After the locked comparison only a probe result can differ. A change
+    // without a replacement config leaves the current result (or reset) intact.
+    let result_changed = current.config != expected.config;
+    let replace_health = matches!(change, McpServerChange::ReplaceHealthCheck(_));
+    let replacement = match change {
         McpServerChange::Probe(health, checked_at) => {
-            current.config =
-                crate::mcp_server_config_with_health_result(&current.config, health, checked_at);
+            if result_changed {
+                return Ok(false);
+            }
+            Some(crate::mcp_server_config_with_health_result(
+                &current.config,
+                health,
+                checked_at,
+            ))
         }
         McpServerChange::Edit(input) | McpServerChange::ReplaceHealthCheck(input) => {
             if let Some(transport) = input.transport {
                 current.transport = transport;
             }
-            if let Some(config) = input.config {
-                current.config = config;
-            }
             if let Some(tools) = input.tool_allowlist {
                 current.tool_allowlist = tools;
             }
+            input.config
         }
         McpServerChange::Rollout {
             transport,
@@ -3527,16 +3520,23 @@ fn apply_mcp_server_change(
             status,
         } => {
             current.transport = transport;
-            current.config = config;
             current.tool_allowlist = tool_allowlist;
             current.status = status;
+            Some(config)
         }
-    }
-    if let Some(checked) = concurrent_probe
-        && current.transport == expected.transport
-        && mcp_probe_settings(&current.config) == mcp_probe_settings(&expected.config)
-    {
-        copy_mcp_probe_result(&checked, &mut current.config);
+    };
+    if let Some(mut config) = replacement {
+        // Health checks test whether the allowlist is empty.
+        if result_changed
+            && !replace_health
+            && current.transport == expected.transport
+            && current.status == expected.status
+            && current.tool_allowlist.is_empty() == expected.tool_allowlist.is_empty()
+            && mcp_probe_settings(&config) == mcp_probe_settings(&expected.config)
+        {
+            copy_mcp_probe_result(&current.config, &mut config);
+        }
+        current.config = config;
     }
     Ok(true)
 }
