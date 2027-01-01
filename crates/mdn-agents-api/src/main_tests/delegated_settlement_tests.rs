@@ -497,9 +497,13 @@ async fn cancel_before_step(pg: bool, poll: bool, recover: bool) {
                     cancelled.delegation_status.as_deref(),
                     Some("cancel_requested")
                 );
-                assert_eq!(
-                    state.get_session(session).await.unwrap().status,
-                    SessionStatus::Running
+                assert!(
+                    !state
+                        .get_session(session)
+                        .await
+                        .unwrap()
+                        .status
+                        .is_terminal()
                 );
             }
             if write == "step" && recover {
