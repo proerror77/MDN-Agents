@@ -344,6 +344,41 @@ async fn postgres_direct_grant_failure_ends_the_session_before_dispatch() {
     .await;
 }
 
+// Both the pre-action check and semantic tools enforce the same packet.
+async fn check_named_packet(
+    state: &AppState,
+    agent: &Agent,
+    grant: &TaskGrant,
+    packet_id: Uuid,
+    allowed: bool,
+) {
+    let input = ExecuteTool {
+        session_id: grant.grantee_session_id.unwrap(),
+        task_grant_id: Some(grant.id),
+        args: json!({"context_packet_id":packet_id}),
+    };
+    let semantic = context_packet_and_grant_for_tool_invocation(state, &input)
+        .await
+        .map(|_| ());
+    let pre_action = evaluate_pre_action_dependency_gate_for_tool(
+        state,
+        input.session_id,
+        agent,
+        Some(grant),
+        "semantic_object.fetch",
+        &input.args,
+    )
+    .await
+    .map(|_| ());
+    for result in [semantic, pre_action] {
+        if allowed {
+            result.unwrap();
+        } else {
+            assert_eq!(result.unwrap_err().status, StatusCode::FORBIDDEN);
+        }
+    }
+}
+
 async fn check_packet_boundary(state: AppState) {
     let app = build_router(state.clone());
     let agent = create_agent(&app, json!({})).await;
@@ -367,9 +402,42 @@ async fn check_packet_boundary(state: AppState) {
         .unwrap();
     let direct_id: Uuid = serde_json::from_value(direct["id"].clone()).unwrap();
     let defined_id: Uuid = serde_json::from_value(workflow["primary_session_id"].clone()).unwrap();
+    let named = async |session_id: Uuid| {
+        let packet = created(
+            &app,
+            &format!("/api/sessions/{session_id}/context-packet"),
+            json!({}),
+            ALICE,
+        )
+        .await;
+        serde_json::from_value::<Uuid>(packet["id"].clone()).unwrap()
+    };
+    let workflow_packet = named(defined_id).await;
+    let direct_packet = named(direct_id).await;
+    let (run, root) = active_task_grant_for_session(&state, direct_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let other_grant = state
+        .create_task_grant(TaskGrant {
+            id: Uuid::new_v4(),
+            parent_grant_id: Some(root.id),
+            ..root.clone()
+        })
+        .await
+        .unwrap();
+    let other_packet =
+        build_context_packet_for_task_grant(&state, direct_id, Some((run, other_grant)), None)
+            .await
+            .unwrap();
+    let other_packet = state.create_context_packet(other_packet).await.unwrap();
+    check_named_packet(&state, &agent, &root, workflow_packet, false).await;
+    check_named_packet(&state, &agent, &root, other_packet.id, false).await;
+    check_named_packet(&state, &agent, &root, direct_packet, true).await;
     for (session_id, bind) in [(defined_id, false), (direct_id, false), (direct_id, true)] {
         if bind {
-            build_harness_context(&state, session_id, None, None)
+            // The next user turn refreshes and binds its own snapshot.
+            build_provider_context_packet(&state, session_id, true)
                 .await
                 .unwrap();
         }
@@ -378,6 +446,12 @@ async fn check_packet_boundary(state: AppState) {
             .unwrap()
             .unwrap();
         assert_eq!(grant.context_packet_id.is_some(), bind);
+        if session_id == defined_id {
+            check_named_packet(&state, &agent, &grant, workflow_packet, false).await;
+        } else if let Some(bound) = grant.context_packet_id {
+            check_named_packet(&state, &agent, &grant, direct_packet, false).await;
+            check_named_packet(&state, &agent, &grant, bound, true).await;
+        }
         let gate = evaluate_semantic_context_gate(
             &state,
             &agent,
