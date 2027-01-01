@@ -1773,6 +1773,8 @@ pub(crate) async fn evaluate_semantic_context_gate(
         })));
     }
 
+    let mut unseen = referenced_object_ids;
+    let referenced_object_count = unseen.len();
     let source_scopes = semantic_source_scope_cache(state).await?;
     for object in state
         .list_semantic_objects()
@@ -1794,15 +1796,19 @@ pub(crate) async fn evaluate_semantic_context_gate(
         {
             continue;
         }
+        unseen.remove(&object.id);
         evaluated_object_count += 1;
         append_semantic_context_gate_blocker(&mut blockers, &object);
+    }
+    for id in unseen {
+        blockers.push(json!({"id": id, "reasons": ["outside_agent_scope"]}));
     }
 
     Ok(Some(json!({
         "status": if blockers.is_empty() { "passed" } else { "blocked" },
         "risk_level": risk_level,
         "boundary": "agent_semantic_scope",
-        "referenced_object_count": referenced_object_ids.len(),
+        "referenced_object_count": referenced_object_count,
         "evaluated_object_count": evaluated_object_count,
         "blocked_object_count": blockers.len(),
         "required_freshness": "current",
@@ -3828,6 +3834,154 @@ pub(crate) async fn execute_tool_invocation(
     Ok(result)
 }
 
+struct ToolPreflight {
+    mcp_request: Option<McpCallRequest>,
+    scoped_server: Option<McpServerRecord>,
+    is_mutating_oag_mcp: bool,
+    is_strict_oag_write: bool,
+    tool_risk: String,
+}
+
+impl ToolPreflight {
+    async fn load(
+        state: &AppState,
+        policy: &PolicyConfig,
+        agent: &Agent,
+        agent_version: &AgentVersion,
+        name: &str,
+        input: &ExecuteTool,
+    ) -> Result<Self, AppError> {
+        let oag_policy = policy.effective_oag_policy();
+        let oag_lane = crate::oag_policy::execution_lane_for_agent(agent, Some(agent_version))?;
+        let mcp_request = if name == "mcp.call" {
+            serde_json::from_value::<McpCallRequest>(input.args.clone()).ok()
+        } else {
+            None
+        };
+        let scoped_server = if let Some(ref mcp_req) = mcp_request {
+            state
+                .mcp_server_for_session_tool(input.session_id, &mcp_req.server, &mcp_req.tool)
+                .await
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+        let fail_closed_write_classification = oag_policy.mode == crate::policy::OagMode::Strict
+            && oag_policy.fail_closed_write_classification;
+        let is_mutating_oag_mcp = mcp_request.as_ref().is_some_and(|mcp_req| {
+            let discovered_ann = scoped_server.as_ref().and_then(|server| {
+                crate::mcp_gateway::discovered_tool_annotations_from_server(server, &mcp_req.tool)
+            });
+            crate::mcp_gateway::is_ontology_mutating_mcp_tool(
+                &mcp_req.tool,
+                discovered_ann.as_ref(),
+                fail_closed_write_classification,
+            )
+        });
+        let is_strict_oag_write = oag_policy.mode == crate::policy::OagMode::Strict
+            && oag_lane == crate::policy::ExecutionLane::Oag
+            && is_mutating_oag_mcp;
+
+        // An MCP rule can change the approval risk. The gate uses the risk of the tool.
+        let tool_risk = policy
+            .evaluate_tool_for_agent_version(name, agent_version)
+            .risk_level;
+        Ok(Self {
+            mcp_request,
+            scoped_server,
+            is_mutating_oag_mcp,
+            is_strict_oag_write,
+            tool_risk,
+        })
+    }
+
+    async fn semantic_gate(
+        &self,
+        state: &AppState,
+        agent: &Agent,
+        name: &str,
+        grant: Option<&TaskGrant>,
+        input: &ExecuteTool,
+        decision: &str,
+    ) -> Result<Option<Value>, AppError> {
+        // A commit_write approval binds the exact arguments. Only strict OAG writes
+        // also require the semantic gate.
+        let risk = if self.is_strict_oag_write {
+            "high"
+        } else if grant.is_some_and(|g| task_grant_requires_approval_commit_token(g, name)) {
+            return Ok(None);
+        } else {
+            &self.tool_risk
+        };
+        evaluate_semantic_context_gate(state, agent, grant, input, risk, decision).await
+    }
+}
+
+async fn audit_semantic_gate_failure(
+    state: &AppState,
+    call: &ToolCall,
+    gate: &Value,
+) -> Result<(), AppError> {
+    state
+        .append_audit_log(new_audit_log(
+            Some(call.session_id),
+            "system",
+            Some(call.id),
+            "semantic_context.gate_failed",
+            "tool_call",
+            Some(call.id),
+            json!({
+                "tool": call.tool_name,
+                "risk_level": call.risk_level,
+                "status": "denied",
+                "semantic_context_gate": gate,
+            }),
+        ))
+        .await?;
+    Ok(())
+}
+
+pub(crate) async fn check_modified_tool_args(
+    state: &AppState,
+    tool_call_id: Uuid,
+    args: &Value,
+) -> Result<(), AppError> {
+    let call = state.get_tool_call(tool_call_id).await?;
+    let version = state.agent_version_for_session(call.session_id).await?;
+    let agent = state.get_agent(version.agent_id).await?;
+    let policy = state.policy_for_session(call.session_id).await?;
+    let grant = match call.task_grant_id {
+        Some(id) => Some(state.get_task_grant(id).await?),
+        None => None,
+    };
+    let input = ExecuteTool {
+        session_id: call.session_id,
+        task_grant_id: call.task_grant_id,
+        args: args.clone(),
+    };
+    let preflight =
+        ToolPreflight::load(state, &policy, &agent, &version, &call.tool_name, &input).await?;
+    if let Some(gate) = preflight
+        .semantic_gate(
+            state,
+            &agent,
+            &call.tool_name,
+            grant.as_ref(),
+            &input,
+            "requires_approval",
+        )
+        .await?
+        && gate["status"] == "blocked"
+    {
+        audit_semantic_gate_failure(state, &call, &gate).await?;
+        return Err(AppError::forbidden(semantic_context_gate_block_reason(
+            &gate,
+        )));
+    }
+    Ok(())
+}
+
 pub(crate) async fn execute_tool_invocation_with_id(
     state: &AppState,
     name: &str,
@@ -3852,22 +4006,8 @@ pub(crate) async fn execute_tool_invocation_with_id(
     }
     let policy = state.policy_for_session(input.session_id).await?;
     let agent = state.get_agent(session.agent_id).await?;
-    let oag_policy = policy.effective_oag_policy();
-    let oag_lane = crate::oag_policy::execution_lane_for_agent(&agent, Some(&agent_version))?;
-    let preflight_mcp_req = if name == "mcp.call" {
-        serde_json::from_value::<McpCallRequest>(input.args.clone()).ok()
-    } else {
-        None
-    };
-    let preflight_scoped_server = if let Some(ref mcp_req) = preflight_mcp_req {
-        state
-            .mcp_server_for_session_tool(input.session_id, &mcp_req.server, &mcp_req.tool)
-            .await
-            .ok()
-            .flatten()
-    } else {
-        None
-    };
+    let preflight =
+        ToolPreflight::load(state, &policy, &agent, &agent_version, name, &input).await?;
     crate::oag_policy::enforce_runtime_tool_invocation(
         state,
         &policy,
@@ -3876,7 +4016,7 @@ pub(crate) async fn execute_tool_invocation_with_id(
         Some(&agent_version),
         name,
         &input.args,
-        preflight_scoped_server.as_ref(),
+        preflight.scoped_server.as_ref(),
         "tool_execution",
         "agent",
         None,
@@ -3905,10 +4045,6 @@ pub(crate) async fn execute_tool_invocation_with_id(
 
     let mut policy_decision =
         policy.evaluate_tool_for_agent_version_with_args(name, &input.args, &agent_version);
-    // The rule for an MCP tool sets the risk of its approval. The gate keeps the risk of the tool.
-    let mut gate_risk_level = policy
-        .evaluate_tool_for_agent_version(name, &agent_version)
-        .risk_level;
     let commit_binding = approval_commit_binding_for_session_invocation(
         state,
         input.session_id,
@@ -3920,46 +4056,20 @@ pub(crate) async fn execute_tool_invocation_with_id(
     if commit_binding.is_some() && policy_decision.decision != "denied" {
         policy_decision.decision = "requires_approval";
         policy_decision.risk_level = "critical".to_string();
-        gate_risk_level = "critical".to_string();
         policy_decision.reason =
             "commit_write connector calls require ApprovalCommitToken exact digest binding"
                 .to_string();
     }
-    let fail_closed_write_classification = oag_policy.mode == crate::policy::OagMode::Strict
-        && oag_policy.fail_closed_write_classification;
-    let is_mutating_oag_mcp = preflight_mcp_req.as_ref().is_some_and(|mcp_req| {
-        let discovered_ann = preflight_scoped_server.as_ref().and_then(|server| {
-            crate::mcp_gateway::discovered_tool_annotations_from_server(server, &mcp_req.tool)
-        });
-        crate::mcp_gateway::is_ontology_mutating_mcp_tool(
-            &mcp_req.tool,
-            discovered_ann.as_ref(),
-            fail_closed_write_classification,
-        )
-    });
-    let is_strict_oag_write = oag_policy.mode == crate::policy::OagMode::Strict
-        && oag_lane == crate::policy::ExecutionLane::Oag
-        && is_mutating_oag_mcp;
-    // The approval of a commit_write call covers its exact content. Only strict OAG also needs
-    // the gate.
-    let mut semantic_context_gate = if commit_binding.is_some() && !is_strict_oag_write {
-        None
-    } else {
-        let risk_level = if is_strict_oag_write {
-            "high"
-        } else {
-            gate_risk_level.as_str()
-        };
-        evaluate_semantic_context_gate(
+    let mut semantic_context_gate = preflight
+        .semantic_gate(
             state,
             &agent,
+            name,
             task_grant.as_ref(),
             &input,
-            risk_level,
             policy_decision.decision,
         )
-        .await?
-    };
+        .await?;
     let pre_action_dependency_gate = if policy_decision.decision != "denied" {
         evaluate_pre_action_dependency_gate_for_tool(
             state,
@@ -4011,8 +4121,8 @@ pub(crate) async fn execute_tool_invocation_with_id(
         && !semantic_context_gate_blocked
         && name == "mcp.call"
     {
-        if let Some(ref mcp_req) = preflight_mcp_req
-            && is_mutating_oag_mcp
+        if let Some(ref mcp_req) = preflight.mcp_request
+            && preflight.is_mutating_oag_mcp
         {
             let scoped_server = state
                 .mcp_server_for_session_tool(input.session_id, &mcp_req.server, &mcp_req.tool)
@@ -4143,22 +4253,7 @@ pub(crate) async fn execute_tool_invocation_with_id(
         state
             .update_tool_call_status(tool_call.id, "denied", Some(result.clone()), None)
             .await?;
-        state
-            .append_audit_log(new_audit_log(
-                Some(input.session_id),
-                "system",
-                Some(tool_call.id),
-                "semantic_context.gate_failed",
-                "tool_call",
-                Some(tool_call.id),
-                json!({
-                    "tool": name,
-                    "risk_level": policy_decision.risk_level.clone(),
-                    "status": "denied",
-                    "semantic_context_gate": gate,
-                }),
-            ))
-            .await?;
+        audit_semantic_gate_failure(state, &tool_call, gate).await?;
         return Err(AppError::forbidden(reason));
     }
 
