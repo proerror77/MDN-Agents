@@ -17,7 +17,7 @@ class ProgramTests(unittest.TestCase):
         self.server.__enter__()
         self.addCleanup(self.server.__exit__, None, None, None)
 
-    def program(self, handler, code=0, **inputs):
+    def program(self, handler, code=0, *, timeout=8, **inputs):
         source = (
             "import os\nfrom mdn_agent_sdk import run_governed_program, ClaudeAgentSdkAdapter\n"
             "def handler(ctx):\n"
@@ -34,7 +34,7 @@ class ProgramTests(unittest.TestCase):
                 "MDN_AGENTS_BRIDGE_URL": self.server.base_url + "/api/runtime-bridge",
                 **inputs,
             },
-            timeout=8, text=True, capture_output=True,
+            timeout=timeout, text=True, capture_output=True,
         )
         self.assertFalse(self.server.bridge_token in result.stdout + result.stderr, "bridge token printed")
         self.assertEqual(result.returncode, code, result.stderr)
@@ -82,6 +82,50 @@ class ProgramTests(unittest.TestCase):
             adapter.execute_tool_use_block({"id":"write","name":"write","input":{}})
             raise AssertionError("continued past approval")
         """, MDN_AGENTS_AGENT_TASK="write")
+        self.assertEqual(events, [{"type": "turn.started"}])
+
+    def test_open_thread_does_not_delay_completion_failure_or_explicit_exit(self):
+        for statement, code, error in (
+            ('return "done"', 0, ""),
+            ('raise ValueError("failed")', 1, "failed"),
+            ("sys.exit(17)", 17, ""),
+        ):
+            with self.subTest(statement=statement):
+                events, stderr = self.program(f"""
+                    import sys
+                    from threading import Event, Thread
+                    Thread(target=Event().wait, daemon=False).start()
+                    {statement}
+                """, code, timeout=3, MDN_AGENTS_AGENT_TASK="finish")
+                expected = [{"type": "turn.started"}]
+                if code == 0:
+                    expected.append({"type": "turn.completed", "final_message": "done"})
+                self.assertEqual(events, expected)
+                self.assertEqual(stderr.strip(), error)
+
+    def test_approval_in_a_thread_stops_the_handler(self):
+        events, _ = self.program("""
+            from threading import Thread
+            ctx.set_external_run_ref("pending")
+            thread = Thread(target=ctx.bridge.invoke_delegated_tool, args=("forge_tool_file_write",))
+            thread.start()
+            thread.join()
+            return "continued past approval"
+        """, timeout=3, MDN_AGENTS_AGENT_TASK="write")
+        self.assertEqual(events, [
+            {"type": "turn.started"},
+            {"type": "session.started", "session_id": "pending"},
+        ])
+
+    def test_approval_in_a_pool_does_not_wait_for_other_workers(self):
+        events, _ = self.program("""
+            from concurrent.futures import ThreadPoolExecutor
+            from threading import Event
+            pool = ThreadPoolExecutor(max_workers=2)
+            pool.submit(Event().wait)
+            pool.submit(ctx.bridge.invoke_delegated_tool, "forge_tool_file_write").result()
+            return "continued past approval"
+        """, timeout=3, MDN_AGENTS_AGENT_TASK="write")
         self.assertEqual(events, [{"type": "turn.started"}])
 
     def test_missing_variables_files_and_token_redaction(self):
