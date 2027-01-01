@@ -234,6 +234,10 @@ async fn settle_until(program: &ProgramRun, stop: Option<&str>) -> Option<Value>
                 return Some(result);
             }
             Some((write, resume)) = rx.recv() => {
+                if write == "before_step" {
+                    resume.send(()).unwrap();
+                    continue;
+                }
                 writes.push(write);
                 if stop == Some(write) { return None; }
                 if write != "queued" && stop.is_none() {
@@ -271,18 +275,22 @@ async fn poll_program(state: &mut AppState) -> ProgramRun {
     ProgramRun { app, run, step }
 }
 
-async fn settlement(pg: bool, poll: bool, stop: Option<&str>, graph: bool) {
-    let dir = tempfile::tempdir().unwrap();
-    let mut state = worker_test_state(pg).await;
-    state.workspace_root = dir.path().join("workspace");
-    let path = executable(
-        dir.path(),
+fn answer_script(dir: &Path) -> PathBuf {
+    executable(
+        dir,
         "answer",
         r#"#!/bin/sh
 echo start >>starts
 echo '{"type":"turn.completed","final_message":"the answer"}'
 "#,
-    );
+    )
+}
+
+async fn settlement(pg: bool, poll: bool, stop: Option<&str>, graph: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = worker_test_state(pg).await;
+    state.workspace_root = dir.path().join("workspace");
+    let path = answer_script(dir.path());
     let _allow = EnvVarGuard::set(PROGRAMS, path.to_str().unwrap());
     let program = if poll {
         poll_program(&mut state).await
@@ -449,4 +457,143 @@ both_stores!(
     false,
     Some("session"),
     false
+);
+
+// Cancel after the adapter's last cancellation check while the step is
+// still leased. The API defers session termination to the settling worker.
+async fn cancel_before_step(pg: bool, poll: bool, recover: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = worker_test_state(pg).await;
+    state.workspace_root = dir.path().join("workspace");
+    let path = answer_script(dir.path());
+    let _allow = EnvVarGuard::set(PROGRAMS, path.to_str().unwrap());
+    let program = if poll {
+        poll_program(&mut state).await
+    } else {
+        ProgramRun::new(&state, "answer", &path, false).await
+    };
+    let session = program.run.primary_session_id;
+    {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let turn = DELEGATED_WRITES.scope(tx, program.execute());
+        tokio::pin!(turn);
+        for expected in ["queued", "before_step", "step"] {
+            let (write, resume) = tokio::select! {
+                result = &mut turn => panic!("missed {expected}: {result}"),
+                message = rx.recv() => message.unwrap(),
+            };
+            assert_eq!(write, expected);
+            if write == "before_step" {
+                let cancelled: WorkflowRun = request_json(
+                    program.app.clone(),
+                    post(
+                        &format!("/api/workflow-runs/{}/cancel", program.run.id),
+                        json!({}),
+                        "operator",
+                    ),
+                )
+                .await;
+                assert_eq!(
+                    cancelled.delegation_status.as_deref(),
+                    Some("cancel_requested")
+                );
+                assert_eq!(
+                    state.get_session(session).await.unwrap().status,
+                    SessionStatus::Running
+                );
+            }
+            if write == "step" && recover {
+                break;
+            }
+            resume.send(()).unwrap();
+        }
+        if !recover {
+            drop(rx);
+            turn.await;
+        }
+    }
+    let step = state.get_workflow_step_run(program.step.id).await.unwrap();
+    assert_eq!(step.status, "canceled");
+    let jobs = state
+        .list_session_loop_jobs_for_session(session)
+        .await
+        .unwrap();
+    assert_eq!(jobs.len(), 1);
+    let job = &jobs[0];
+    if recover {
+        assert_eq!(job.status, SessionLoopJobStatus::Running);
+        expire_job(&state, job.id).await;
+        worker_run_session_loop_job(&state, job.id, &worker("finisher"))
+            .await
+            .unwrap();
+    }
+    let job = state.get_session_loop_job(job.id).await.unwrap();
+    let run = state.get_workflow_run(program.run.id).await.unwrap();
+    let actual = state.get_session(session).await.unwrap();
+    eprintln!(
+        "cancel before step: step={}, run={}, delegation={:?}, session={:?}, job={:?}",
+        step.status, run.status, run.delegation_status, actual.status, job.status
+    );
+    assert_eq!(run.status, "cancelled");
+    assert_eq!(run.delegation_status.as_deref(), Some("cancelled"));
+    assert_eq!(actual.status, SessionStatus::Terminated);
+    assert_eq!(job.status, SessionLoopJobStatus::Completed);
+    assert_eq!(job.attempt_count, 1);
+    assert!(job.last_error.is_none());
+    let events = state.list_events(session).await.unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e.event_type == "workflow.delegated_runtime.dispatch_requested")
+            .count(),
+        1
+    );
+    assert!(!events.iter().any(|e| matches!(
+        e.event_type.as_str(),
+        "workflow.delegated_runtime.worker_lost"
+            | "workflow.delegated_runtime.completed"
+            | "workflow.delegated_runtime.poll_pending"
+            | "llm.request"
+    )));
+    if !poll {
+        assert_eq!(
+            fs::read_to_string(
+                state
+                    .workspace_root
+                    .join(session.to_string())
+                    .join("starts")
+            )
+            .unwrap(),
+            "start\n"
+        );
+    }
+}
+
+both_stores!(
+    cancel_before_answer_write,
+    postgres_cancel_before_answer_write,
+    cancel_before_step,
+    false,
+    false
+);
+both_stores!(
+    cancel_before_poll_write,
+    postgres_cancel_before_poll_write,
+    cancel_before_step,
+    true,
+    false
+);
+both_stores!(
+    recover_cancel_before_answer_write,
+    postgres_recover_cancel_before_answer_write,
+    cancel_before_step,
+    false,
+    true
+);
+both_stores!(
+    recover_cancel_before_poll_write,
+    postgres_recover_cancel_before_poll_write,
+    cancel_before_step,
+    true,
+    true
 );

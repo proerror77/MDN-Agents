@@ -1743,6 +1743,8 @@ pub(crate) async fn run_workflow_delegated_runtime_step(
             });
             pending_step.lease_expires_at = Some(now);
             pending_step.updated_at = now;
+            #[cfg(test)]
+            delegated_write_completed("before_step").await;
             let pending_step = state
                 .update_claimed_workflow_step_run(pending_step, &worker_id)
                 .await?;
@@ -1848,6 +1850,8 @@ pub(crate) async fn run_workflow_delegated_runtime_step(
             completed_step.completed_at = Some(now);
             completed_step.lease_expires_at = None;
             completed_step.updated_at = now;
+            #[cfg(test)]
+            delegated_write_completed("before_step").await;
             let completed_step = state
                 .update_claimed_workflow_step_run(completed_step, &worker_id)
                 .await?;
