@@ -5907,9 +5907,7 @@ async fn run_agent_cli_inner(
         let cursor = format!("event:{parsed_event_count}");
         latest_cursor = Some(cursor.clone());
 
-        if runtime_type == "sdk_program"
-            && runtime_adapter_final_message(&adapter_event_type, &event).is_some()
-        {
+        if runtime_type == "sdk_program" && sdk_program_final_message(&event).is_some() {
             // Reserve the extra metadata slot for a late answer without expanding the raw log.
             sdk_answer_seen = true;
             adapter_events.truncate(event_limit);
@@ -6665,7 +6663,7 @@ pub(crate) async fn record_runtime_adapter_turn_metadata(
     if !runtime_adapter_turn_metadata_supported(&config.runtime_type) {
         return Ok(RuntimeAdapterTurnRecording::default());
     }
-    let metadata = build_runtime_adapter_turn_metadata(events, request_args);
+    let metadata = build_runtime_adapter_turn_metadata(&config.runtime_type, events, request_args);
     if !metadata.has_metadata() {
         return Ok(RuntimeAdapterTurnRecording::default());
     }
@@ -6921,6 +6919,7 @@ fn runtime_adapter_turn_metadata_supported(runtime_type: &str) -> bool {
 }
 
 fn build_runtime_adapter_turn_metadata(
+    runtime_type: &str,
     events: &[RuntimeAdapterEvent],
     request_args: &[String],
 ) -> RuntimeAdapterTurnMetadata {
@@ -6978,8 +6977,12 @@ fn build_runtime_adapter_turn_metadata(
                 value: tool_call,
             });
         }
-        if let Some(final_message) = runtime_adapter_final_message(adapter_event_type, &event.event)
-        {
+        let final_message = if runtime_type == "sdk_program" {
+            sdk_program_final_message(&event.event).map(str::to_owned)
+        } else {
+            runtime_adapter_final_message(adapter_event_type, &event.event)
+        };
+        if let Some(final_message) = final_message {
             metadata.final_message = Some(final_message);
             metadata.final_message_event_index = Some(event.index);
         }
@@ -7516,6 +7519,16 @@ fn extract_pi_message_text(message: &Value) -> Option<String> {
     None
 }
 
+fn sdk_program_final_message(event: &Value) -> Option<&str> {
+    if event.get("type")?.as_str()? != "turn.completed" {
+        return None;
+    }
+    event
+        .get("final_message")?
+        .as_str()
+        .filter(|text| !text.trim().is_empty())
+}
+
 fn runtime_adapter_final_message(adapter_event_type: &str, event: &Value) -> Option<String> {
     if !(is_runtime_turn_completed_event_value(adapter_event_type, event)
         || matches!(
@@ -7886,7 +7899,7 @@ mod tests {
 {"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_01abc","name":"Bash","input":{"command":"pwd","description":"show cwd"}}]}}"#,
         );
 
-        let metadata = build_runtime_adapter_turn_metadata(&events, &[]);
+        let metadata = build_runtime_adapter_turn_metadata("claude_code", &events, &[]);
 
         assert_eq!(metadata.tool_calls.len(), 1);
         assert_eq!(metadata.tool_calls[0].event_index, 1);

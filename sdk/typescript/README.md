@@ -110,6 +110,7 @@ Pass the returned definition `id` as `workflow_definition_id` in `POST /api/work
 The worker checks the exact command and empty profile environment at each start.
 Each attempt lasts at most 900 seconds. The handler receives `task`, `step`, `bridge` and optional `resume`.
 Return a non-empty string. Reserve stdout for SDK events. Keep credentials out of logs.
+If you write JSONL yourself, end with a `turn.completed` event whose `final_message` is a nonblank string.
 The program exits immediately, so finish cleanup before returning the answer or calling a tool that may need approval.
 
 Call `setExternalRunRef` before a tool call if you need a resume reference.
