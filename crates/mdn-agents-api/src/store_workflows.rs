@@ -253,6 +253,24 @@ pub(crate) fn task_grant_tool_call_reservation_denial_with_defaults(
     )
 }
 
+// Match tool start and interruption: take the session before the run. Waiting
+// for the session foreign key at INSERT time would invert this order.
+async fn lock_grant_session(
+    conn: &mut sqlx::PgConnection,
+    tenant_id: Uuid,
+    session_id: Uuid,
+) -> Result<crate::SessionStatus, AppError> {
+    let status: String = sqlx::query_scalar(
+        "SELECT status FROM sessions WHERE tenant_id = $1 AND id = $2 FOR UPDATE",
+    )
+    .bind(tenant_id)
+    .bind(session_id)
+    .fetch_optional(conn)
+    .await?
+    .ok_or_else(|| AppError::not_found("session not found"))?;
+    crate::SessionStatus::try_from(status.as_str())
+}
+
 pub(crate) fn ensure_memory_parent_lineage_allows_subgrant(
     store: &mut crate::store_backend::MemoryStore,
     parent_grant_id: Uuid,
@@ -2086,6 +2104,15 @@ impl AppState {
                     return Err(AppError::forbidden("workflow run is not executable"));
                 }
                 if let Some(handoff_id) = step.handoff_id {
+                    if run.workflow_definition_id.is_none()
+                        && let Some(id) = step.session_id
+                        && store
+                            .sessions
+                            .get(&id)
+                            .is_none_or(|s| s.status.is_terminal())
+                    {
+                        return Err(AppError::conflict("specialist session is terminal"));
+                    }
                     let handoff = store
                         .agent_handoff_events
                         .get(&handoff_id)
@@ -2131,8 +2158,15 @@ impl AppState {
             }
             StoreBackend::Postgres(pool) => {
                 let mut tx = pool.begin().await?;
-                let run_status: String = sqlx::query_scalar(
-                    "SELECT status
+                let ended = if let (Some(_), Some(id)) = (step.handoff_id, step.session_id) {
+                    lock_grant_session(&mut tx, self.current_tenant_id(), id)
+                        .await?
+                        .is_terminal()
+                } else {
+                    false
+                };
+                let (run_status, direct): (String, bool) = sqlx::query_as(
+                    "SELECT status, workflow_definition_id IS NULL
                      FROM workflow_runs
                      WHERE tenant_id = $1 AND id = $2
                      FOR UPDATE",
@@ -2142,6 +2176,9 @@ impl AppState {
                 .fetch_optional(&mut *tx)
                 .await?
                 .ok_or_else(|| AppError::not_found("workflow run not found"))?;
+                if direct && ended {
+                    return Err(AppError::conflict("specialist session is terminal"));
+                }
                 if !crate::workflow_run_status_allows_step_creation(&run_status) {
                     return Err(AppError::forbidden("workflow run is not executable"));
                 }
@@ -3166,6 +3203,9 @@ impl AppState {
             }
             StoreBackend::Postgres(pool) => {
                 let mut tx = pool.begin().await?;
+                if let Some(id) = grant.session_id.or(grant.grantee_session_id) {
+                    lock_grant_session(&mut tx, self.current_tenant_id(), id).await?;
+                }
                 let (run_status, root_task_grant_id): (String, Option<Uuid>) = sqlx::query_as(
                     "SELECT status, root_task_grant_id
                      FROM workflow_runs

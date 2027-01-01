@@ -40,16 +40,6 @@ fn end_direct_run(store: &mut MemoryStore, session: &Session, completed: bool) {
             run.updated_at = session.updated_at;
             run.id
         });
-    if let Some(id) = ended {
-        for grant in store
-            .task_grants
-            .values_mut()
-            .filter(|g| g.workflow_run_id == id && g.status == "active")
-        {
-            grant.status = grant_status.into();
-            grant.updated_at = session.updated_at;
-        }
-    }
     // A successful specialist completion is delivered with its result by
     // commit_agent_handoff_completion_atomically. Only abandon unfinished work.
     for step in store.workflow_step_runs.values_mut() {
@@ -70,6 +60,24 @@ fn end_direct_run(store: &mut MemoryStore, session: &Session, completed: bool) {
             .into();
             step.completed_at = Some(session.updated_at);
             step.updated_at = session.updated_at;
+            if let Some(grant) = step
+                .task_grant_id
+                .and_then(|id| store.task_grants.get_mut(&id))
+                && grant.status == "active"
+            {
+                grant.status = "cancelled".into();
+                grant.updated_at = session.updated_at;
+            }
+        }
+    }
+    if let Some(id) = ended {
+        for grant in store
+            .task_grants
+            .values_mut()
+            .filter(|g| g.workflow_run_id == id && g.status == "active")
+        {
+            grant.status = grant_status.into();
+            grant.updated_at = session.updated_at;
         }
     }
 }
@@ -83,6 +91,16 @@ async fn end_direct_run_pg(
     let Some((status, grant_status)) = direct_run_outcome(session, completed) else {
         return Ok(());
     };
+    // A concurrent assignment holds this row until its step and grant commit.
+    // Take the cleanup snapshot in a new statement after that wait.
+    sqlx::query(
+        "SELECT id FROM workflow_runs WHERE tenant_id = $1 AND primary_session_id = $2
+            AND workflow_definition_id IS NULL FOR UPDATE",
+    )
+    .bind(tenant_id)
+    .bind(session.id)
+    .execute(&mut *conn)
+    .await?;
     sqlx::query(
         "WITH ended AS (
             UPDATE workflow_runs SET status = $3, completed_at = $4, updated_at = $4
@@ -100,9 +118,13 @@ async fn end_direct_run_pg(
                        SELECT 1 FROM workflow_runs r
                        WHERE r.tenant_id = $1 AND r.id = s.workflow_run_id
                          AND r.workflow_definition_id IS NULL)))
+            RETURNING s.task_grant_id
          )
-         UPDATE task_grants SET status = $5, updated_at = $4
-         WHERE tenant_id = $1 AND workflow_run_id IN (SELECT id FROM ended) AND status = 'active'",
+         UPDATE task_grants
+         SET status = CASE WHEN id IN (SELECT task_grant_id FROM closed_steps)
+                           THEN 'cancelled' ELSE $5 END, updated_at = $4
+         WHERE tenant_id = $1 AND status = 'active'
+           AND (workflow_run_id IN (SELECT id FROM ended) OR id IN (SELECT task_grant_id FROM closed_steps))",
     )
     .bind(tenant_id)
     .bind(session.id)
