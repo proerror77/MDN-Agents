@@ -2002,9 +2002,26 @@ async fn finish_saved_delegated_step(
             Some("cancel_requested" | "cancelled")
         )
     {
-        return state
-            .complete_session_loop_job(job.id, owner, job.attempt_count)
-            .await;
+        // Cancellation can win inside the step write. The API left the
+        // session open for the live worker, or for its replacement.
+        end_cancelled_delegation(
+            state,
+            run.id,
+            job.session_id,
+            step.external_run_ref.clone(),
+            step.runtime_event_cursor.clone(),
+        )
+        .await?;
+        return close_cancelled_delegated_job(
+            state,
+            &current,
+            step,
+            job,
+            owner,
+            "running",
+            "workflow run cancelled during delegated step settlement",
+        )
+        .await;
     }
     let (status, reason) = if polling {
         (SessionStatus::Running, "delegated runtime is still running")
@@ -2401,6 +2418,30 @@ pub(crate) async fn collect_inbound_delta_events(
     Ok(delta)
 }
 
+async fn end_cancelled_delegation(
+    state: &AppState,
+    run_id: Uuid,
+    session_id: Uuid,
+    external_run_ref: Option<String>,
+    cursor: Option<String>,
+) -> Result<Session, AppError> {
+    state
+        .update_workflow_run_delegation_state(
+            run_id,
+            Some(DelegationStatus::Cancelled.as_str().to_string()),
+            external_run_ref,
+            cursor,
+        )
+        .await?;
+    set_managed_session_status(
+        state,
+        session_id,
+        SessionStatus::Terminated,
+        "delegated runtime cancelled",
+    )
+    .await
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn complete_delegated_runtime_cancelled(
     state: &AppState,
@@ -2418,19 +2459,12 @@ async fn complete_delegated_runtime_cancelled(
     reason: String,
     cancel_outcome: Option<AdapterCancelOutcome>,
 ) -> Result<Json<RunWorkflowStepRunResponse>, AppError> {
-    state
-        .update_workflow_run_delegation_state(
-            run.id,
-            Some(DelegationStatus::Cancelled.as_str().to_string()),
-            external_run_ref.clone(),
-            cursor.clone(),
-        )
-        .await?;
-    let session = set_managed_session_status(
+    let session = end_cancelled_delegation(
         state,
+        run.id,
         session_id,
-        SessionStatus::Terminated,
-        "delegated runtime cancelled",
+        external_run_ref.clone(),
+        cursor.clone(),
     )
     .await?;
     let previous_status = step.status.clone();
@@ -2461,11 +2495,44 @@ async fn complete_delegated_runtime_cancelled(
     let cancelled_step = state
         .update_claimed_workflow_step_run(cancelled_step, worker_id)
         .await?;
+    let completed_job = close_cancelled_delegated_job(
+        state,
+        run,
+        &cancelled_step,
+        &running_job,
+        worker_id,
+        &previous_status,
+        &reason,
+    )
+    .await?;
+    Ok(Json(RunWorkflowStepRunResponse {
+        step: cancelled_step,
+        task_grant,
+        context_packet,
+        session,
+        session_loop_job: completed_job,
+    }))
+}
+
+async fn close_cancelled_delegated_job(
+    state: &AppState,
+    run: &WorkflowRun,
+    cancelled_step: &WorkflowStepRun,
+    running_job: &SessionLoopJob,
+    owner: &str,
+    previous_status: &str,
+    reason: &str,
+) -> Result<SessionLoopJob, AppError> {
+    let session_id = running_job.session_id;
+    let adapter = run.runtime_adapter.as_deref().unwrap_or("unconfigured");
+    let worker_id = cancelled_step.output_payload["worker_id"]
+        .as_str()
+        .unwrap_or(owner);
     let completed_job = state
-        .complete_session_loop_job(running_job.id, worker_id, running_job.attempt_count)
+        .complete_session_loop_job(running_job.id, owner, running_job.attempt_count)
         .await?;
-    record_workflow_step_run_updated(state, run, &cancelled_step, &previous_status).await?;
-    record_workflow_step_worker_completed(state, run, &cancelled_step, worker_id, &completed_job)
+    record_workflow_step_run_updated(state, run, cancelled_step, previous_status).await?;
+    record_workflow_step_worker_completed(state, run, cancelled_step, worker_id, &completed_job)
         .await?;
     state
         .append_event(
@@ -2501,13 +2568,7 @@ async fn complete_delegated_runtime_cancelled(
             }),
         ))
         .await?;
-    Ok(Json(RunWorkflowStepRunResponse {
-        step: cancelled_step,
-        task_grant,
-        context_packet,
-        session,
-        session_loop_job: completed_job,
-    }))
+    Ok(completed_job)
 }
 
 #[allow(clippy::too_many_arguments)]

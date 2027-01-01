@@ -27,7 +27,8 @@ impl Dispatch {
             && step.active_attempt_id == Some(self.attempt)
             && step.output_payload["session_loop_job_id"] == json!(job.id)
             && step.output_payload.get("delegated_runtime").is_some()
-            && (step.status == "completed"
+            // The step write records "canceled" if the operator won the race.
+            && (matches!(step.status.as_str(), "completed" | "canceled")
                 || (step.status == "running" && step.output_payload.get("poll_status").is_some()))
     }
 }

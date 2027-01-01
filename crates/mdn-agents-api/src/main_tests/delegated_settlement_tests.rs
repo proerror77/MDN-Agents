@@ -516,8 +516,6 @@ async fn cancel_before_step(pg: bool, poll: bool, recover: bool) {
             turn.await;
         }
     }
-    let step = state.get_workflow_step_run(program.step.id).await.unwrap();
-    assert_eq!(step.status, "canceled");
     let jobs = state
         .list_session_loop_jobs_for_session(session)
         .await
@@ -531,6 +529,8 @@ async fn cancel_before_step(pg: bool, poll: bool, recover: bool) {
             .await
             .unwrap();
     }
+    let step = state.get_workflow_step_run(program.step.id).await.unwrap();
+    assert_eq!(step.status, "canceled");
     let job = state.get_session_loop_job(job.id).await.unwrap();
     let run = state.get_workflow_run(program.run.id).await.unwrap();
     let actual = state.get_session(session).await.unwrap();
@@ -545,6 +545,21 @@ async fn cancel_before_step(pg: bool, poll: bool, recover: bool) {
     assert_eq!(job.attempt_count, 1);
     assert!(job.last_error.is_none());
     let events = state.list_events(session).await.unwrap();
+    let terminal = "workflow.delegated_runtime.cancelled";
+    assert_eq!(
+        events.iter().filter(|e| e.event_type == terminal).count(),
+        1
+    );
+    assert_eq!(
+        state
+            .list_audit_logs(Some(session))
+            .await
+            .unwrap()
+            .iter()
+            .filter(|a| a.action == terminal)
+            .count(),
+        1
+    );
     assert_eq!(
         events
             .iter()
