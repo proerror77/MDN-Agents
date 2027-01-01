@@ -230,10 +230,11 @@ async fn production_direct_session_accepts_an_explicit_choice_and_stops_on_withd
         state.get_session(id).await.unwrap().status,
         SessionStatus::Failed
     );
-    assert!(
-        active_task_grant_for_session(&state, id)
-            .await
-            .unwrap()
-            .is_none()
-    );
+    let run = state.workflow_run_for_session(id).await.unwrap().unwrap();
+    assert_eq!(run.status, "failed");
+    let grant = state
+        .get_task_grant(run.root_task_grant_id.unwrap())
+        .await
+        .unwrap();
+    assert_eq!(grant.status, "cancelled");
 }

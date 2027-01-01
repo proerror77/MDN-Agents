@@ -13,7 +13,7 @@ use crate::{
 
 pub(crate) const AGENT_RELEASE_COLUMNS: &str = "id, agent_id, agent_version_id, environment, status, eval_run_id, eval_score, min_score, requested_by, requested_at, request_reason, approver_subject, decision_by, decided_at, decision_reason, promoted_by, promoted_at, automation_policy, delivery_mode, candidate_digest, apollo_archive_digest, evolve_provenance_json, promotion_readback_json, created_at";
 
-fn agent_release_is_independent(release: &AgentRelease) -> bool {
+pub(super) fn agent_release_is_independent(release: &AgentRelease) -> bool {
     release.automation_policy["source"] != "workflow_pack_release"
 }
 

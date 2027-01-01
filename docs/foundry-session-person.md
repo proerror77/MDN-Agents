@@ -85,6 +85,12 @@ Foundry's `invalid_on_behalf_of` and `on_behalf_of_not_allowed` stop the call. M
 Only then does it append the first message. The session remains the root for identity and access.
 The owner can read the run by ID. Direct runs stay out of workflow lists, the task board and agent inboxes.
 
+With release enforcement, the session pins an independently promoted agent version for the configured release
+environment. A workflow pack promotion alone does not qualify. If the request omits `environment_id`, exactly
+one enabled, active environment must match. With several matches, choose one explicitly. With no match, or no
+promoted version, the API returns 403 before creating the session. Withdrawing the release stops the next turn.
+Builder preview uses the released version under enforcement. Test drafts where enforcement is off.
+
 The pinned agent version determines which tools and Foundry servers the session may use.
 A handoff runs on the specialist's native session queue. Its step records completion, and its child grant charges
 calls to both the specialist and its parent. The specialist uses its own version's tools and semantic scopes.
