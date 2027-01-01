@@ -10,6 +10,65 @@ import {
 } from "../src/index.ts";
 
 describe("MdnAgentClient end-to-end against loopback MDN Agents mock server", () => {
+  it("runs different and identical bridge calls with fresh request IDs", async () => {
+    const server = await createLocalMockServer({ approvalRequiredBridgeTools: [] });
+    try {
+      const client = new MdnAgentClient({ baseUrl: server.baseUrl, bridgeToken: server.bridgeToken });
+      const read = () => client.invokeDelegatedTool("forge_tool_file_read", { path: "a" });
+      const calls = [
+        await read(),
+        await client.invokeDelegatedTool("forge_tool_file_write", { path: "a", content: "x" }),
+        await read(),
+        await read(),
+      ];
+      assert.deepEqual(calls.map((call) => call.tool), [
+        "forge_tool_file_read", "forge_tool_file_write", "forge_tool_file_read", "forge_tool_file_read",
+      ]);
+      assert.ok(calls.every((call) => call.tool_call_id && !call.idempotent_replay));
+      assert.equal(new Set(calls.map((call) => call.tool_call_id)).size, calls.length);
+      const ids = server.requests.map((req) => (req.body as { id: unknown }).id);
+      assert.ok(ids.every((id) => typeof id === "string"));
+      assert.equal(new Set(ids).size, calls.length);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("scopes a supplied RPC ID to the token, tool and canonical arguments", async () => {
+    const server = await createLocalMockServer();
+    try {
+      const client = new MdnAgentClient({ baseUrl: server.baseUrl, bridgeToken: server.bridgeToken });
+      const read = "forge_tool_file_read";
+      const args = { path: "a", options: { z: 1, a: "é" } };
+      const first = await client.invokeDelegatedTool(read, args, { rpcId: 0 });
+      const replay = await client.invokeDelegatedTool(
+        read, { options: { a: "é", z: 1 }, path: "a" }, { rpcId: 0 },
+      );
+      assert.equal(replay.idempotent_replay, true);
+      assert.equal(replay.tool_call_id, first.tool_call_id);
+      const other = await client.invokeDelegatedTool(read, { path: "b" }, { rpcId: 0 });
+      assert.notEqual(other.tool_call_id, first.tool_call_id);
+      const stringId = await client.invokeDelegatedTool(read, args, { rpcId: "0" });
+      assert.notEqual(stringId.tool_call_id, first.tool_call_id);
+      const { bridge_token: child } = await client.requestSubgrant({ objective: "Read" });
+      const childRead = await client.invokeDelegatedTool(read, args, { rpcId: 0, bridgeToken: child.token });
+      assert.notEqual(childRead.tool_call_id, first.tool_call_id);
+      assert.ok(childRead.idempotency_key && childRead.idempotency_key.includes(child.id));
+      assert.ok(childRead.idempotency_key.includes(child.attempt_id));
+      assert.doesNotMatch(childRead.idempotency_key, /mf_rtb_/);
+      const write = () => client.invokeDelegatedTool("forge_tool_file_write", args, { rpcId: 0 });
+      const pending = await write();
+      assert.equal(pending.status, "approval_required");
+      const retry = await write();
+      assert.equal(retry.idempotent_replay, true);
+      assert.equal(retry.approval_id, pending.approval_id);
+      const explicit = await client.invokeDelegatedTool(read, { idempotency_key: "my-key" });
+      assert.equal(explicit.idempotency_key, "my-key");
+    } finally {
+      await server.close();
+    }
+  });
+
   it("covers agents, sessions, SSE reconnect, interaction at_seq replay, approvals, bridge, evals, and evolve", async () => {
     const server = await createLocalMockServer({
       sseDropAfterFirstEventCount: 1,
