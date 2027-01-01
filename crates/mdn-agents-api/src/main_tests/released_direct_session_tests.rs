@@ -152,3 +152,88 @@ async fn enforced_agent_list_and_store_require_an_independent_promotion_for_the_
     assert_eq!(promoted, ("active".into(), "active".into()));
     assert_eq!(unenforced, promoted);
 }
+
+#[tokio::test]
+async fn production_direct_session_accepts_an_explicit_choice_and_stops_on_withdrawal() {
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    let app = build_router(state.clone());
+    let (agent, environment, (status, session)) = {
+        let _lock = env_lock().lock().unwrap();
+        let _production = production();
+        let (agent, _, mut environment) = seed_promoted_agent_for_test(&state, "production").await;
+        environment.id = Uuid::new_v4();
+        let StoreBackend::Memory(inner) = &state.store else {
+            unreachable!()
+        };
+        inner
+            .write()
+            .await
+            .environments
+            .insert(environment.id, environment.clone());
+        let result = send(
+            &app,
+            "POST",
+            "/api/sessions",
+            json!({"agent_id": agent.id, "environment_id": environment.id}),
+            ALICE,
+        )
+        .await;
+        (agent, environment, result)
+    };
+    assert_eq!(status, StatusCode::OK, "{session}");
+    assert_eq!(session["environment_id"], json!(environment.id));
+    let id: Uuid = serde_json::from_value(session["id"].clone()).unwrap();
+    let _lock = env_lock().lock().unwrap();
+    let _production = production();
+    let release = state
+        .list_agent_releases(agent.id)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    state
+        .rollback_agent_release(agent.id, release.id)
+        .await
+        .unwrap();
+    let (status, body) = send(
+        &app,
+        "POST",
+        &format!("/api/sessions/{id}/messages"),
+        json!({"message": "Continue"}),
+        ALICE,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let job = session_loop_jobs_for_session(app.clone(), id)
+        .await
+        .pop()
+        .unwrap();
+    let (status, error) = send(
+        &app,
+        "POST",
+        &format!("/api/session-loop-jobs/{}/run", job.id),
+        Value::Null,
+        &[
+            ("x-mdn-agents-worker-id", "direct-worker"),
+            ("x-mdn-agents-subject", "mdn-agents-test-worker"),
+            ("x-mdn-agents-roles", "admin"),
+            ("x-mdn-agents-environment-id", &environment.id.to_string()),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{error}");
+    assert_eq!(
+        error["error"],
+        "pinned agent version no longer has a promoted release"
+    );
+    assert_eq!(
+        state.get_session(id).await.unwrap().status,
+        SessionStatus::Failed
+    );
+    assert!(
+        active_task_grant_for_session(&state, id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}

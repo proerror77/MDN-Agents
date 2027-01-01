@@ -70,8 +70,6 @@ mod core_gaps_tests;
 mod critical_risk_tests;
 #[path = "main_tests/direct_session_tests.rs"]
 mod direct_session_tests;
-#[path = "main_tests/released_direct_session_tests.rs"]
-mod released_direct_session_tests;
 #[path = "main_tests/environment_tests.rs"]
 mod environment_tests;
 #[path = "main_tests/eval_aip_platform_tests.rs"]
@@ -98,6 +96,8 @@ mod model_clearance_tests;
 mod oag_enforcement_tests;
 #[path = "main_tests/policy_runtime_tests.rs"]
 mod policy_runtime_tests;
+#[path = "main_tests/released_direct_session_tests.rs"]
+mod released_direct_session_tests;
 #[path = "main_tests/session_creator_tests.rs"]
 mod session_creator_tests;
 #[path = "main_tests/session_end_tests.rs"]
