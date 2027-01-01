@@ -228,6 +228,44 @@ impl Fixture {
         result
     }
 
+    async fn remove(&self, id: Uuid) {
+        match &self.state.store {
+            StoreBackend::Memory(inner) => {
+                inner.write().await.mcp_servers.remove(&id).unwrap();
+            }
+            StoreBackend::Postgres(pool) => {
+                let deleted = sqlx::query("DELETE FROM mcp_servers WHERE team_id=$1 AND id=$2")
+                    .bind(self.team)
+                    .bind(id)
+                    .execute(pool)
+                    .await
+                    .unwrap();
+                assert_eq!(deleted.rows_affected(), 1);
+            }
+        }
+    }
+
+    // PATCH and expiry can reach the write without waiting for a peer.
+    async fn during_write<T>(
+        &self,
+        id: Uuid,
+        write: impl Future<Output = T>,
+        edit: impl Future<Output = ()>,
+    ) -> T {
+        let gate = Arc::new(tokio::sync::Barrier::new(2));
+        let request = crate::store_governance::MCP_WRITE_GATE.scope((id, gate.clone()), write);
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(request, async {
+                gate.wait().await;
+                edit.await;
+                gate.wait().await;
+            })
+        })
+        .await
+        .expect("request did not reach the store");
+        result
+    }
+
     async fn no_success(&self, id: Uuid, action: &str) {
         assert!(
             !self
@@ -723,24 +761,7 @@ async fn read_failure(f: &Fixture, rollout: bool) {
         "health/run-due"
     };
     f.peer.probes.store(0, Ordering::SeqCst);
-    let run = f
-        .held(f.run(path), async {
-            match &f.state.store {
-                StoreBackend::Memory(inner) => {
-                    inner.write().await.mcp_servers.remove(&gone.id).unwrap();
-                }
-                StoreBackend::Postgres(pool) => {
-                    let deleted = sqlx::query("DELETE FROM mcp_servers WHERE team_id=$1 AND id=$2")
-                        .bind(f.team)
-                        .bind(gone.id)
-                        .execute(pool)
-                        .await
-                        .unwrap();
-                    assert_eq!(deleted.rows_affected(), 1);
-                }
-            }
-        })
-        .await;
+    let run = f.held(f.run(path), f.remove(gone.id)).await;
     assert_eq!(f.peer.checks(), 2);
     assert_eq!(run["results"][1]["status"], "failed");
     assert_eq!(run["results"][1]["server_id"], json!(gone.id));
@@ -928,4 +949,157 @@ both_stores!(
     postgres_add_first_tool_after_probe,
     probe_during_activation,
     false
+);
+
+async fn nonempty_allowlist(f: &Fixture) {
+    let s = f.server("Connector", false).await;
+    // A rollout between two nonempty lists still describes the same check.
+    let rollout = f.request_rollout(s.id).await;
+    let mut success = Value::Null;
+    f.held(
+        f.run(&format!("{}/rollouts/{rollout}/apply", s.id)),
+        async {
+            assert_eq!(f.run("health/run-due").await["healthy_count"], 1);
+            success = f.read(s.id).await.config["health_check"].clone();
+        },
+    )
+    .await;
+    let applied = f.read(s.id).await;
+    assert_eq!(applied.tool_allowlist, ["lookup"]);
+    assert_eq!(applied.config["health_check"], success);
+    assert_eq!(success["last_healthy"], true);
+    assert!(!mcp_server_health_check_is_due(&applied, Utc::now()));
+}
+both_stores!(
+    narrow_after_probe,
+    postgres_narrow_after_probe,
+    nonempty_allowlist
+);
+
+async fn transport_only(f: &Fixture, reset: bool) {
+    let s = f.server("Connector", false).await;
+    assert_eq!(f.run("health/run-due").await["healthy_count"], 1);
+    let mut config = f.read(s.id).await.config;
+    assert_eq!(config["health_check"]["last_healthy"], true);
+    config["health_check"]["last_checked_at"] = json!(Utc::now() - chrono::Duration::minutes(65));
+    f.patch(s.id, "", json!({"config":config})).await;
+
+    let mut latest = Value::Null;
+    f.during_write(
+        s.id,
+        f.patch(s.id, "", json!({"transport":"http+json"})),
+        async {
+            if reset {
+                f.patch(s.id, "", json!({"config":s.config})).await;
+            } else {
+                f.peer.unhealthy.store(true, Ordering::SeqCst);
+                assert_eq!(f.run("health/run-due").await["unhealthy_count"], 1);
+            }
+            latest = f.read(s.id).await.config;
+            assert_eq!(
+                latest["health_check"]["last_healthy"],
+                if reset { Value::Null } else { json!(false) }
+            );
+        },
+    )
+    .await;
+    let saved = f.read(s.id).await;
+    assert_eq!(saved.transport, "http+json");
+    assert_eq!(saved.config, latest);
+}
+both_stores!(
+    transport_after_failure,
+    postgres_transport_after_failure,
+    transport_only,
+    false
+);
+both_stores!(
+    transport_after_reset,
+    postgres_transport_after_reset,
+    transport_only,
+    true
+);
+
+async fn switch_to_streamable(f: &Fixture) {
+    let s = f.server("Connector", false).await;
+    let endpoint = format!("{}/mcp", f.url);
+    f.patch(
+        s.id,
+        "",
+        json!({"transport":"http+json","config":{
+            "endpoint":endpoint,"auth_secret_ref":"vault:missing#token"
+        }}),
+    )
+    .await;
+    let transport = json!({"transport":"streamable_http"});
+    let (status, body) = send(
+        &f.app,
+        "PATCH",
+        &format!("{}/{}", f.base(), s.id),
+        transport.clone(),
+        ADMIN,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(body["error"].as_str().unwrap().contains("not registered"));
+    assert_eq!(f.read(s.id).await.transport, "http+json");
+
+    f.patch(s.id, "", json!({"config":{"endpoint":endpoint}}))
+        .await;
+    assert!(f.read(s.id).await.config.get("timeout_seconds").is_none());
+    f.patch(s.id, "", transport).await;
+    let switched = f.read(s.id).await;
+    assert_eq!(switched.transport, "streamable_http");
+    assert_eq!(switched.config["discovery_mode"], "all");
+    assert_eq!(switched.config["timeout_seconds"], 15);
+}
+both_stores!(
+    streamable_defaults,
+    postgres_streamable_defaults,
+    switch_to_streamable
+);
+
+async fn write_failure(f: &Fixture, expiry: bool) {
+    let second = f.server("Second", false).await;
+    let first = f.server("First", false).await;
+    let run = if expiry {
+        f.request_rollout(first.id).await;
+        f.request_rollout(second.id).await;
+        let pending = f.read(first.id).await;
+        let mut config = pending.config.clone();
+        config["pending_rollout"]["activation_window"]["activate_before"] =
+            json!(Utc::now() - chrono::Duration::minutes(1));
+        f.save(&pending, config).await.unwrap();
+        f.during_write(first.id, f.run("rollouts/run-due"), f.remove(first.id))
+            .await
+    } else {
+        f.held(f.run("health/run-due"), f.remove(first.id)).await
+    };
+    assert_eq!(run["results"][0]["server_id"], json!(first.id));
+    assert_eq!(run["results"][0]["status"], "failed");
+    assert_eq!(run["results"][1]["server_id"], json!(second.id));
+    let stored = f.read(second.id).await;
+    if expiry {
+        assert_eq!(run["failed_count"], 1);
+        assert_eq!(run["expired_count"], 0);
+        assert_eq!(run["applied_count"], 1);
+        assert_eq!(stored.tool_allowlist, ["lookup"]);
+        f.no_success(first.id, "mcp.server_rollout_expired").await;
+    } else {
+        assert_eq!(run["unhealthy_count"], 1);
+        assert_eq!(run["healthy_count"], 1);
+        assert_eq!(stored.config["health_check"]["last_healthy"], true);
+    }
+}
+both_stores!(
+    missing_at_health_write,
+    postgres_missing_at_health_write,
+    write_failure,
+    false
+);
+both_stores!(
+    missing_at_expiry_write,
+    postgres_missing_at_expiry_write,
+    write_failure,
+    true
 );

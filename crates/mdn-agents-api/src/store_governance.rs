@@ -21,6 +21,12 @@ use crate::{
     WorkItemActivityEntry, WorkItemAssignment, WorkItemReview,
 };
 
+// Pause just the selected request after preparation and before either store locks.
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static MCP_WRITE_GATE: (Uuid, std::sync::Arc<tokio::sync::Barrier>);
+}
+
 impl AppState {
     pub(crate) async fn list_organizations(&self) -> Result<Vec<Organization>, AppError> {
         match &self.store {
@@ -3079,6 +3085,13 @@ impl AppState {
         expected: &McpServerRecord,
         change: McpServerChange<'_>,
     ) -> Result<McpServerRecord, AppError> {
+        #[cfg(test)]
+        if let Ok((id, gate)) = MCP_WRITE_GATE.try_with(Clone::clone)
+            && expected.id == id
+        {
+            gate.wait().await;
+            gate.wait().await;
+        }
         match &self.store {
             StoreBackend::Memory(inner) => {
                 let mut store = inner.write().await;
