@@ -180,6 +180,7 @@ impl View {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(test, derive(Default))]
 pub(crate) struct ConsoleData {
     pub(crate) agents: ApiState<Vec<Agent>>,
     pub(crate) environments: ApiState<Vec<Environment>>,
@@ -298,5 +299,40 @@ pub(crate) fn persist_active_view(view: View) {
     storage_set("mdn-agents.activeView", view.id());
     if let Some(window) = web_sys::window() {
         let _ = window.location().set_hash(view.id());
+    }
+}
+
+#[cfg(test)]
+mod direct_session_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn production_launch_requires_a_ready_matching_environment() {
+        let mut data = ConsoleData::default();
+        data.provider_runtime.data = json!({
+            "agent_release_enforcement_required":true,
+            "agent_release_environment":"production"
+        });
+        assert!(!data.direct_session_launch_allowed());
+        data.provider_runtime.status = LoadStatus::Ready;
+        data.environments.status = LoadStatus::Ready;
+        assert!(!data.direct_session_launch_allowed());
+        data.environments.data.push(Environment {
+            status: "enabled".into(),
+            release_state: "active".into(),
+            worker_queue_binding: json!({"release_environment":"test"}),
+            ..Default::default()
+        });
+        assert!(!data.direct_session_launch_allowed());
+        data.environments.data[0].worker_queue_binding["release_environment"] = json!("Production");
+        assert!(data.direct_session_launch_allowed());
+        data.environments.data[0].status = "disabled".into();
+        assert!(!data.direct_session_launch_allowed());
+        data.environments.data[0].status = "enabled".into();
+        data.environments.data[0].release_state = "staged".into();
+        assert!(!data.direct_session_launch_allowed());
+        data.provider_runtime.data["agent_release_enforcement_required"] = json!(false);
+        assert!(data.direct_session_launch_allowed());
     }
 }

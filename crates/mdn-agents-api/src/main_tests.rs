@@ -70,6 +70,8 @@ mod core_gaps_tests;
 mod critical_risk_tests;
 #[path = "main_tests/direct_session_tests.rs"]
 mod direct_session_tests;
+#[path = "main_tests/released_direct_session_tests.rs"]
+mod released_direct_session_tests;
 #[path = "main_tests/environment_tests.rs"]
 mod environment_tests;
 #[path = "main_tests/eval_aip_platform_tests.rs"]
@@ -4545,37 +4547,6 @@ async fn active_production_environment_requires_release_channel_binding() {
         error["error"],
         "active production environment requires worker_queue_binding.release_environment"
     );
-}
-
-#[tokio::test]
-async fn production_direct_session_requires_governed_workflow() {
-    let _env = env_lock().lock().expect("env lock");
-    let _provider_runtime = EnvVarGuard::set("MDN_AGENTS_PROVIDER_RUNTIME_ENV", "production");
-    let _release_enforcement = EnvVarGuard::set("MDN_AGENTS_AGENT_RELEASE_ENFORCEMENT", "required");
-    let _release_environment =
-        EnvVarGuard::set("MDN_AGENTS_AGENT_RELEASE_ENVIRONMENT", "production");
-    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
-    state.seed_demo_agent().await.expect("seed demo agent");
-    let app = build_router(state);
-
-    let (status, error) = request_value(
-        app,
-        json_request_with_headers(
-            "POST",
-            "/api/sessions",
-            json!({
-                "agent_id": "11111111-1111-4111-8111-111111111111",
-                "title": "ungoverned production session"
-            }),
-            &[("x-mdn-agents-roles", "admin")],
-        ),
-    )
-    .await;
-
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    assert!(error["error"].as_str().is_some_and(|message| {
-        message.contains("WorkflowRun") && message.contains("TaskGrant")
-    }));
 }
 
 #[tokio::test]
