@@ -1227,14 +1227,21 @@ impl AppState {
         let now = chrono::Utc::now();
         match &self.store {
             StoreBackend::Memory(inner) => {
-                let mut store = inner.write().await;
-                // A delegated step between polls still needs cancellation, but
-                // only a worker holding a live lease can finish it asynchronously.
+                let store = &mut *inner.write().await;
+                let run = store
+                    .workflow_runs
+                    .get_mut(&id)
+                    .ok_or_else(|| AppError::not_found("workflow run not found"))?;
+                // Between polls or after a decision, a delegated step still owns
+                // the session. Only a live lease lets a worker finish cancellation.
                 let mut has_active_running_step = false;
                 let mut delegated_lease = None;
                 for step in store.workflow_step_runs.values().filter(|step| {
                     step.workflow_run_id == id
-                        && matches!(step.status.as_str(), "running" | "waiting_approval")
+                        && (matches!(step.status.as_str(), "running" | "waiting_approval")
+                            || (step.status == "queued"
+                                && step.step_type == "delegated_runtime"
+                                && run.delegation_status.as_deref() == Some("resumable")))
                 }) {
                     let leased = step.lease_expires_at.is_some_and(|expiry| expiry > now);
                     has_active_running_step |= leased;
@@ -1242,10 +1249,6 @@ impl AppState {
                         *delegated_lease.get_or_insert(false) |= leased;
                     }
                 }
-                let run = store
-                    .workflow_runs
-                    .get_mut(&id)
-                    .ok_or_else(|| AppError::not_found("workflow run not found"))?;
                 if matches!(run.status.as_str(), "cancelled" | "canceled") {
                     return Ok((run.clone(), false, has_active_running_step));
                 }
@@ -1312,11 +1315,13 @@ impl AppState {
                          FROM workflow_step_runs
                          WHERE tenant_id = $1
                            AND workflow_run_id = $2
-                           AND status IN ('running', 'waiting_approval')",
+                           AND (status IN ('running', 'waiting_approval')
+                                OR (status = 'queued' AND step_type = 'delegated_runtime' AND $4))",
                     )
                     .bind(tenant_id)
                     .bind(id)
                     .bind(now)
+                    .bind(current.delegation_status.as_deref() == Some("resumable"))
                     .fetch_one(&mut *tx)
                     .await?;
                 if matches!(current.status.as_str(), "cancelled" | "canceled") {
