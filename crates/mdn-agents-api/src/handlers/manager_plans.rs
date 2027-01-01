@@ -132,10 +132,11 @@ async fn create_manager_agent_plan(
     headers: HeaderMap,
     Json(input): Json<CreateManagerAgentPlan>,
 ) -> Result<Json<ManagerAgentPlan>, AppError> {
-    authorize_request(
+    let permission = Permission::SessionsRun;
+    let principal = crate::authorized_resource_principal(
         &state,
         &headers,
-        Permission::SessionsRun,
+        permission,
         "session",
         Some(session_id),
     )
@@ -166,7 +167,15 @@ async fn create_manager_agent_plan(
         }
     }
     if let Some(work_item_id) = input.work_item_id {
-        state.ensure_work_item_exists(work_item_id).await?;
+        let item = state.get_work_item(work_item_id).await?;
+        crate::enforce_work_item_scope(
+            &state,
+            &principal,
+            permission,
+            item.team_id,
+            item.project_id,
+        )
+        .await?;
     }
     let now = Utc::now();
     Box::pin(crate::session_person::before_instruction(

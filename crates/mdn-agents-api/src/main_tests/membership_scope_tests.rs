@@ -1,6 +1,9 @@
 use super::session_creator_tests::{created, send};
 use super::*;
 
+#[path = "work_item_scope_tests.rs"]
+mod work_item_scope_tests;
+
 const RUNS: &str = "/api/workflow-runs";
 const TOOL: &str = "/api/tools/approval.request/execute";
 const INGRESS: &str = "membership-scope-test-ingress-only";

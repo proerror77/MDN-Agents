@@ -705,6 +705,25 @@ async fn scope_visible_to_principal_with_sessions(
     scope_visible_to_principal(state, principal, scope).await
 }
 
+pub(crate) async fn enforce_work_item_scope(
+    state: &AppState,
+    principal: &Principal,
+    permission: Permission,
+    team_id: Option<Uuid>,
+    project_id: Option<Uuid>,
+) -> Result<(), AppError> {
+    let scope = ResourceScope::TeamProject {
+        team_id,
+        project_id,
+    };
+    if scope_open_to_principal(state, principal, scope, permission).await? {
+        return Ok(());
+    }
+    Err(AppError::forbidden(
+        "work item permission required in this scope",
+    ))
+}
+
 async fn scope_open_to_principal(
     state: &AppState,
     principal: &Principal,
