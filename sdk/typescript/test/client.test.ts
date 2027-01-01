@@ -56,6 +56,9 @@ describe("MdnAgentClient end-to-end against loopback MDN Agents mock server", ()
       assert.ok(childRead.idempotency_key && childRead.idempotency_key.includes(child.id));
       assert.ok(childRead.idempotency_key.includes(child.attempt_id));
       assert.doesNotMatch(childRead.idempotency_key, /mf_rtb_/);
+      assert.ok(childRead.idempotency_key.endsWith(
+        "fd0265dccd437db82e50d2b758482173c05adc6323c6bb2cfc755024a44ba3d0",
+      ));
       const write = () => client.invokeDelegatedTool("forge_tool_file_write", args, { rpcId: 0 });
       const pending = await write();
       assert.equal(pending.status, "approval_required");

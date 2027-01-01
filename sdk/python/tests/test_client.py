@@ -51,6 +51,9 @@ class ClientEndToEndTestCase(unittest.TestCase):
             self.assertIn(child["id"], child_read["idempotency_key"])
             self.assertIn(child["attempt_id"], child_read["idempotency_key"])
             self.assertNotIn("mf_rtb_", child_read["idempotency_key"])
+            self.assertTrue(child_read["idempotency_key"].endswith(
+                "fd0265dccd437db82e50d2b758482173c05adc6323c6bb2cfc755024a44ba3d0"
+            ))
             pending = call(write, args, rpc_id=0)
             self.assertEqual(pending["status"], "approval_required")
             retry = call(write, args, rpc_id=0)

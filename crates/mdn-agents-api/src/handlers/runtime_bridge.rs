@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 use crate::{
     AppError, AppState, AuthenticatedRuntimeBridgeContext, CreateRuntimeBridgeTokenInput,
-    ExecuteTool, RenderContextPacketRequest, RuntimeDelegatedAction, TaskGrant,
+    ExecuteTool, RenderContextPacketRequest, RuntimeBridgeToken, RuntimeDelegatedAction, TaskGrant,
     ToolInvocationOrigin,
     context_packet_runtime::{
         execute_tool_invocation_with_id, extract_bearer_token, render_execution_context_for_packet,
@@ -300,31 +300,32 @@ fn strip_authoritative_override_keys(args: &Value) -> Value {
     }
 }
 
-fn extract_mcp_idempotency_key(params: &Value, rpc_id: &Value, attempt_id: Uuid) -> String {
-    if let Some(key) = params
-        .get("_meta")
-        .and_then(|meta| meta.get("idempotency_key"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
+fn caller_mcp_idempotency_key(params: &Value) -> Option<&str> {
+    ["_meta", "arguments"].into_iter().find_map(|field| {
+        params[field]["idempotency_key"]
+            .as_str()
+            .map(str::trim)
+            .filter(|key| !key.is_empty())
+    })
+}
+
+fn extract_mcp_idempotency_key(req: &JsonRpcRequest, token: &RuntimeBridgeToken) -> String {
+    if let Some(key) = caller_mcp_idempotency_key(&req.params) {
         return key.to_string();
     }
-    if let Some(key) = params
-        .get("arguments")
-        .and_then(|args| args.get("idempotency_key"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        return key.to_string();
-    }
-    let id_part = match rpc_id {
-        Value::String(s) if !s.trim().is_empty() => s.trim().to_string(),
-        Value::Number(n) => n.to_string(),
+    // Preserve the JSON type of the RPC id. Only the token record's UUID is public.
+    let id = match &req.id {
+        Value::String(_) | Value::Number(_) => req.id.to_string(),
         _ => Uuid::new_v4().to_string(),
     };
-    format!("attempt:{attempt_id}:call:{id_part}")
+    let digest = crate::session_loop_runtime::canonical_json_args_sha256(&json!({
+        "name": req.params["name"],
+        "arguments": req.params.get("arguments").unwrap_or(&json!({})),
+    }));
+    format!(
+        "attempt:{}:token:{}:call:{id}:{digest}",
+        token.attempt_id, token.id
+    )
 }
 
 fn bridge_tool_input_schema(bridge_name: &str) -> Value {
@@ -645,9 +646,32 @@ async fn handle_mcp_rpc(
     }
     let raw_token = extract_bridge_bearer_token(&headers)?;
     let is_write = is_write_mcp_request(&req);
-    let auth = state
+    let (auth, blocked_write) = match state
         .authenticate_runtime_bridge_token(raw_token, is_write)
-        .await?;
+        .await
+    {
+        Ok(auth) => (auth, None),
+        // Only a default tool key can identify an exact retry. Keep the write
+        // conflict until the read-only lookup below finds its pending approval.
+        Err(error)
+            if error.status == axum::http::StatusCode::CONFLICT
+                && is_write
+                && req.params["name"]
+                    .as_str()
+                    .and_then(bridge_tool_mapping)
+                    .is_some()
+                && caller_mcp_idempotency_key(&req.params).is_none() =>
+        {
+            let auth = state
+                .authenticate_runtime_bridge_token(raw_token, false)
+                .await?;
+            if auth.step.status != "waiting_approval" {
+                return Err(error);
+            }
+            (auth, Some(error))
+        }
+        Err(error) => return Err(error),
+    };
 
     match req.method.as_str() {
         "initialize" => Ok(Json(rpc_ok(
@@ -736,9 +760,8 @@ async fn handle_mcp_rpc(
                 )));
             }
 
+            let idempotency_key = extract_mcp_idempotency_key(&req, &auth.token);
             if bridge_tool_name == "forge_subtask_request_grant" {
-                let idempotency_key =
-                    extract_mcp_idempotency_key(&req.params, &req.id, auth.token.attempt_id);
                 let now = Utc::now();
                 let (action_record, claimed_new) = state
                     .claim_or_get_runtime_delegated_action(RuntimeDelegatedAction {
@@ -896,28 +919,46 @@ async fn handle_mcp_rpc(
                 )));
             }
 
-            let idempotency_key =
-                extract_mcp_idempotency_key(&req.params, &req.id, auth.token.attempt_id);
-            let now = Utc::now();
-            let (action_record, claimed_new) = state
-                .claim_or_get_runtime_delegated_action(RuntimeDelegatedAction {
-                    id: Uuid::new_v4(),
-                    tenant_id: auth.token.tenant_id,
-                    workflow_run_id: auth.token.workflow_run_id,
-                    workflow_step_run_id: auth.token.workflow_step_run_id,
-                    session_id: auth.token.session_id,
-                    attempt_id: auth.token.attempt_id,
-                    idempotency_key: idempotency_key.clone(),
-                    action_kind: "tool".to_string(),
-                    tool_name: underlying_tool.to_string(),
-                    tool_call_id: None,
-                    approval_id: None,
-                    status: "pending".to_string(),
-                    response_payload: json!({}),
-                    created_at: now,
-                    updated_at: now,
-                })
-                .await?;
+            let (action_record, claimed_new) = if let Some(conflict) = blocked_write {
+                let action = state
+                    .list_runtime_delegated_actions_for_workflow_run(auth.token.workflow_run_id)
+                    .await?
+                    .into_iter()
+                    .find(|action| {
+                        action.workflow_step_run_id == auth.step.id
+                            && action.session_id == auth.token.session_id
+                            && action.attempt_id == auth.token.attempt_id
+                            && action.idempotency_key == idempotency_key
+                            && action.tool_name == underlying_tool
+                            && action.status == "waiting_approval"
+                            && action
+                                .approval_id
+                                .is_some_and(|id| auth.step.approval_ids.contains(&id))
+                    })
+                    .ok_or(conflict)?;
+                (action, false)
+            } else {
+                let now = Utc::now();
+                state
+                    .claim_or_get_runtime_delegated_action(RuntimeDelegatedAction {
+                        id: Uuid::new_v4(),
+                        tenant_id: auth.token.tenant_id,
+                        workflow_run_id: auth.token.workflow_run_id,
+                        workflow_step_run_id: auth.token.workflow_step_run_id,
+                        session_id: auth.token.session_id,
+                        attempt_id: auth.token.attempt_id,
+                        idempotency_key: idempotency_key.clone(),
+                        action_kind: "tool".to_string(),
+                        tool_name: underlying_tool.to_string(),
+                        tool_call_id: None,
+                        approval_id: None,
+                        status: "pending".to_string(),
+                        response_payload: json!({}),
+                        created_at: now,
+                        updated_at: now,
+                    })
+                    .await?
+            };
 
             if !claimed_new {
                 if action_record.status == "pending" {

@@ -390,17 +390,25 @@ async fn runtime_bridge_tools_list_intersects_agent_version_and_task_grant_and_e
 }
 
 impl BridgeFixture {
-    async fn call(&self, token: &str, id: Value, params: &Value) -> Value {
-        let (status, mut body) = request_value(
-            self.app.clone(),
-            json_request_with_headers(
-                "POST",
-                "/api/runtime-bridge/mcp",
-                json!({"jsonrpc":"2.0", "id":id, "method":"tools/call", "params":params}),
-                &[("authorization", &format!("Bearer {token}"))],
-            ),
+    async fn calls(&self) -> Vec<ToolCall> {
+        self.state
+            .list_tool_calls(Some(self.session_id))
+            .await
+            .unwrap()
+    }
+
+    fn tool_request(token: &str, id: Value, params: &Value) -> Request<Body> {
+        json_request_with_headers(
+            "POST",
+            "/api/runtime-bridge/mcp",
+            json!({"jsonrpc":"2.0", "id":id, "method":"tools/call", "params":params}),
+            &[("authorization", &format!("Bearer {token}"))],
         )
-        .await;
+    }
+
+    async fn call(&self, token: &str, id: Value, params: &Value) -> Value {
+        let (status, mut body) =
+            request_value(self.app.clone(), Self::tool_request(token, id, params)).await;
         assert_eq!(status, StatusCode::OK, "{}", body["error"]);
         assert!(body["result"]["structuredContent"].is_object());
         body["result"]["structuredContent"].take()
@@ -448,14 +456,7 @@ async fn check_distinguishes_tools(f: BridgeFixture) {
     let second = f.call(&f.raw_token, json!(1), &write).await;
     assert_eq!(second["status"], "approval_required", "{second}");
     assert_ne!(first["tool_call_id"], second["tool_call_id"]);
-    assert_eq!(
-        f.state
-            .list_tool_calls(Some(f.session_id))
-            .await
-            .unwrap()
-            .len(),
-        2
-    );
+    assert_eq!(f.calls().await.len(), 2);
 }
 
 bridge_key_test!(
@@ -464,11 +465,21 @@ bridge_key_test!(
     check_distinguishes_arguments_and_replays_retries
 );
 async fn check_distinguishes_arguments_and_replays_retries(f: BridgeFixture) {
-    let mut read = json!({"name":"forge_tool_file_read", "arguments":{"path":"a"}});
+    let mut read =
+        json!({"name":"forge_tool_file_read", "arguments":{"path":"a","options":{"z":1,"a":"é"}}});
     let first = f.call(&f.raw_token, json!(1), &read).await;
+    // Shared with the SDK mock tests.
+    assert!(
+        first["idempotency_key"]
+            .as_str()
+            .unwrap()
+            .ends_with("fd0265dccd437db82e50d2b758482173c05adc6323c6bb2cfc755024a44ba3d0")
+    );
     let replay = f.call(&f.raw_token, json!(1), &read).await;
     assert_eq!(replay["idempotent_replay"], true);
     assert_eq!(first["tool_call_id"], replay["tool_call_id"]);
+    let string_id = f.call(&f.raw_token, json!("1"), &read).await;
+    assert_ne!(first["tool_call_id"], string_id["tool_call_id"]);
     read["arguments"]["path"] = json!("b");
     let other = f.call(&f.raw_token, json!(1), &read).await;
     assert_ne!(first["tool_call_id"], other["tool_call_id"]);
@@ -479,14 +490,7 @@ async fn check_distinguishes_arguments_and_replays_retries(f: BridgeFixture) {
     assert_eq!(keyed["idempotency_key"], "my-read");
     assert_eq!(retry["idempotent_replay"], true);
     assert_eq!(keyed["tool_call_id"], retry["tool_call_id"]);
-    assert_eq!(
-        f.state
-            .list_tool_calls(Some(f.session_id))
-            .await
-            .unwrap()
-            .len(),
-        3
-    );
+    assert_eq!(f.calls().await.len(), 4);
 }
 
 bridge_key_test!(
@@ -495,7 +499,7 @@ bridge_key_test!(
     check_isolates_child_token
 );
 async fn check_isolates_child_token(f: BridgeFixture) {
-    let grant = json!({"name":"forge_subtask_request_grant", "arguments":{
+    let mut grant = json!({"name":"forge_subtask_request_grant", "arguments":{
         "objective":"Read a file", "max_tool_calls":2, "max_turns":2,
         "tool_scope":{"read":["file.read"], "write":[], "external_write":[]}
     }});
@@ -505,12 +509,16 @@ async fn check_isolates_child_token(f: BridgeFixture) {
     assert_eq!(replay["idempotent_replay"], true);
     assert_eq!(replay["task_grant"]["id"], issued["task_grant"]["id"]);
     assert!(replay["bridge_token"]["token"].is_null());
+    grant["arguments"]["objective"] = json!("Read another file");
+    let other = f.call(&f.raw_token, json!(0), &grant).await;
+    assert!(other["task_grant"]["id"].is_string());
+    assert_ne!(other["task_grant"]["id"], issued["task_grant"]["id"]);
 
     let read = json!({"name":"forge_tool_file_read", "arguments":{"path":"a"}});
     let parent = f.call(&f.raw_token, json!(1), &read).await;
     let child = f.call(token, json!(1), &read).await;
     assert_ne!(parent["tool_call_id"], child["tool_call_id"]);
-    let calls = f.state.list_tool_calls(Some(f.session_id)).await.unwrap();
+    let calls = f.calls().await;
     assert_eq!(calls.len(), 2);
     for (response, grant) in [
         (parent, json!(f.task_grant_id)),
@@ -537,6 +545,31 @@ async fn check_replays_pending_approval(f: BridgeFixture) {
     assert_eq!(replay["idempotent_replay"], true);
     assert_eq!(replay["approval_id"], first["approval_id"]);
     assert_eq!(replay["tool_call_id"], first["tool_call_id"]);
+    let mut changed = write.clone();
+    changed["arguments"]["content"] = json!("y");
+    let mut explicit = write.clone();
+    explicit["_meta"] = json!({"idempotency_key": first["idempotency_key"]});
+    for other in [
+        changed,
+        explicit,
+        json!({"name":"forge_subtask_request_grant"}),
+    ] {
+        let req = BridgeFixture::tool_request(&f.raw_token, json!(1), &other);
+        let (status, body) = request_value(f.app.clone(), req).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(
+            body["error"]
+                .as_str()
+                .unwrap()
+                .contains("step_waiting_approval")
+        );
+    }
+    let actions = f
+        .state
+        .list_runtime_delegated_actions_for_workflow_run(f.run_id)
+        .await
+        .unwrap();
+    assert_eq!(actions.len(), 1);
     assert_eq!(
         f.state
             .list_approvals_for_sessions(&[f.session_id])
@@ -545,14 +578,7 @@ async fn check_replays_pending_approval(f: BridgeFixture) {
             .len(),
         1
     );
-    assert_eq!(
-        f.state
-            .list_tool_calls(Some(f.session_id))
-            .await
-            .unwrap()
-            .len(),
-        1
-    );
+    assert_eq!(f.calls().await.len(), 1);
 }
 
 #[tokio::test]
