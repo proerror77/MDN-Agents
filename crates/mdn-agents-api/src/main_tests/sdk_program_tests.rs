@@ -117,6 +117,14 @@ impl ProgramRun {
         Self { app, run, step }
     }
 
+    async fn next_step(&mut self, state: &AppState, key: &str) {
+        let steps = state.list_workflow_step_runs(self.run.id).await.unwrap();
+        let mut queued = steps.into_iter().filter(|s| s.status == "queued");
+        self.step = queued.next().expect("next step");
+        assert_eq!(self.step.step_key, key);
+        assert!(queued.next().is_none());
+    }
+
     async fn execute(&self) -> Value {
         request_json(
             self.app.clone(),
@@ -294,7 +302,10 @@ async fn mixed_sdk_program_resumes_after_expiry() {
 #[tokio::test]
 #[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
 async fn postgres_mixed_sdk_program_resumes_after_approval_rejection_or_expiry() {
-    let state = workflow_store_postgres_tests::postgres_workflow_store_state().await;
+    let mut state = workflow_store_postgres_tests::postgres_workflow_store_state().await;
+    if let StoreBackend::Postgres(pool) = &state.store {
+        state.execution_queue = ExecutionQueue::postgres(pool.clone(), state.tenant_id);
+    }
     check_program_decisions(&state, "native_steps", &["approve", "reject", "expire"]).await;
 }
 
@@ -326,13 +337,31 @@ await runGovernedProgram(async ({task, bridge, resume, setExternalRunRef}) => {
 "#,
     );
     let _allow = EnvVarGuard::set(PROGRAMS, path.to_str().unwrap());
+    let requests = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let (address, server) = wave1_budgets_and_brakes_tests::spawn_mock_openai_server(
+        requests.clone(),
+        Default::default(),
+        json!({"choices":[{"message":{"role":"assistant","tool_calls":[{
+            "id":"done","type":"function","function":{"name":"complete_task",
+            "arguments":json!({"status":"completed","summary":"done"}).to_string()}
+        }]}}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}),
+    )
+    .await;
+    let _url = EnvVarGuard::set("MDN_AGENTS_PROVIDER_BASE_URL", &format!("http://{address}"));
+    let _key = EnvVarGuard::set("MDN_AGENTS_PROVIDER_API_KEY", "local-test-only");
+    let mixed = strategy == "native_steps";
     for &decision in decisions {
-        let graph = if strategy == "native_steps" {
-            json!({"steps":[{"key":"write","type":"delegated_runtime","start":true}]})
+        requests.lock().await.clear();
+        let graph = if mixed {
+            json!({"steps":[
+                {"key":"before","type":"agent","start":true},
+                {"key":"write","type":"delegated_runtime","depends_on":["before"]},
+                {"key":"after","type":"agent","depends_on":["write"]}
+            ]})
         } else {
             json!({})
         };
-        let program = ProgramRun::with_types(
+        let mut program = ProgramRun::with_types(
             state,
             &format!("writer-{}", Uuid::new_v4()),
             &path,
@@ -343,9 +372,13 @@ await runGovernedProgram(async ({task, bridge, resume, setExternalRunRef}) => {
         )
         .await;
         let session = program.run.primary_session_id;
-        let workspace = state
-            .workspace_root
-            .join(program.run.primary_session_id.to_string());
+        let workspace = state.workspace_root.join(session.to_string());
+        if mixed {
+            let before = program.execute().await;
+            assert_eq!(before["step"]["status"], "completed", "{before}");
+            assert_eq!(requests.lock().await.len(), 1);
+            program.next_step(state, "write").await;
+        }
         let parked = program.execute().await;
         assert_eq!(parked["step"]["status"], "waiting_approval");
         assert_eq!(parked["step"]["external_run_ref"], "report-17");
@@ -398,14 +431,7 @@ await runGovernedProgram(async ({task, bridge, resume, setExternalRunRef}) => {
             "expire" => "decision expired",
             _ => unreachable!(),
         };
-        assert!(
-            !state
-                .list_events(session)
-                .await
-                .unwrap()
-                .iter()
-                .any(|event| event.event_type == "span.model_request_start")
-        );
+        assert_eq!(requests.lock().await.len(), usize::from(mixed));
         assert!(
             completed(&resumed)["stdout"]
                 .as_str()
@@ -413,15 +439,23 @@ await runGovernedProgram(async ({task, bridge, resume, setExternalRunRef}) => {
                 .contains(expected)
         );
         assert_eq!(workspace.join("report.txt").exists(), decision == "approve");
+        let calls = state.list_tool_calls(Some(session)).await.unwrap();
         assert_eq!(
-            state
-                .list_tool_calls(Some(program.run.primary_session_id))
-                .await
-                .unwrap()
-                .len(),
+            calls.iter().filter(|c| c.tool_name == "file.write").count(),
             1
         );
+        if mixed {
+            program.next_step(state, "after").await;
+            let after = program.execute().await;
+            assert_eq!(after["step"]["status"], "completed", "{after}");
+            assert_eq!(requests.lock().await.len(), 2);
+            assert_eq!(
+                state.get_workflow_run(program.run.id).await.unwrap().status,
+                "completed"
+            );
+        }
     }
+    server.abort();
 }
 
 async fn assert_known_failure(state: &AppState, program: &ProgramRun, response: &Value) -> String {
@@ -745,6 +779,24 @@ echo '{"type":"result","subtype":"success","result":"legacy input"}'
 
 #[tokio::test]
 async fn sdk_program_cancel_stops_the_process_group() {
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    check_program_cancel(&state, "delegated_runtime").await;
+}
+
+#[tokio::test]
+async fn mixed_sdk_program_cancel_stops_the_process_group() {
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    check_program_cancel(&state, "native_steps").await;
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_mixed_sdk_program_cancel_stops_the_process_group() {
+    let state = workflow_store_postgres_tests::postgres_workflow_store_state().await;
+    check_program_cancel(&state, "native_steps").await;
+}
+
+async fn check_program_cancel(state: &AppState, strategy: &str) {
     let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
     let _poll = EnvVarGuard::set("MDN_AGENTS_DELEGATED_CANCEL_POLL_MS", "50");
     let dir = tempfile::tempdir().unwrap();
@@ -758,8 +810,19 @@ sleep 30
 "#,
     );
     let _allow = EnvVarGuard::set(PROGRAMS, path.to_str().unwrap());
-    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
-    let program = ProgramRun::new(&state, "waiting", &path, false).await;
+    let program = ProgramRun::with_types(
+        state,
+        &format!("waiting-{}", Uuid::new_v4()),
+        &path,
+        false,
+        ("sdk_program", "sdk_program"),
+        strategy,
+        json!({"steps":[
+            {"key":"wait","type":"delegated_runtime","start":true},
+            {"key":"after","type":"agent","depends_on":["wait"]}
+        ]}),
+    )
+    .await;
     let workspace = state
         .workspace_root
         .join(program.run.primary_session_id.to_string());
@@ -771,7 +834,7 @@ sleep 30
         })
         .await
         .unwrap();
-        let _: Value = request_json(
+        request_json::<Value>(
             program.app.clone(),
             post(
                 &format!("/api/workflow-runs/{}/cancel", program.run.id),
@@ -779,14 +842,32 @@ sleep 30
                 "operator",
             ),
         )
-        .await;
+        .await
     };
-    let (response, ()) = tokio::time::timeout(Duration::from_secs(8), async {
+    let (response, cancelled) = tokio::time::timeout(Duration::from_secs(8), async {
         tokio::join!(program.execute(), cancel)
     })
     .await
     .unwrap();
+    assert_eq!(cancelled["delegation_status"], "cancel_requested");
     assert_eq!(response["step"]["status"], "cancelled");
+    assert_eq!(
+        state
+            .get_workflow_run(program.run.id)
+            .await
+            .unwrap()
+            .delegation_status
+            .as_deref(),
+        Some("cancelled")
+    );
+    assert_eq!(
+        state
+            .list_workflow_step_runs(program.run.id)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
     tokio::time::sleep(Duration::from_millis(1100)).await;
     assert!(!workspace.join("survived").exists());
 }

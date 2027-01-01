@@ -509,6 +509,7 @@ sleep 30\n",
         app.clone(),
         "claude_code",
         "Cancel in-flight CLI",
+        "delegated_runtime",
         json!({
             "steps": [
                 {"key": "first", "type": "delegated_runtime", "start": true},
@@ -703,15 +704,26 @@ async fn codex_app_server_delegated_runtime_persists_external_ref_and_cursor() {
 
 #[tokio::test]
 async fn cancelling_poll_pending_codex_app_server_run_interrupts_remote_turn() {
+    check_pending_cancel("delegated_runtime").await;
+}
+
+#[tokio::test]
+async fn cancelling_poll_pending_mixed_step_interrupts_remote_turn() {
+    check_pending_cancel("native_steps").await;
+}
+
+async fn check_pending_cancel(strategy: &str) {
     let codex_client = Arc::new(RecordingCodexAppServerClient::with_poll_statuses(vec![
         "running",
     ]));
     let app = test_app_with_codex_app_server(codex_client.clone()).await;
 
-    let run = create_delegated_runtime_test_run(
+    let run = create_delegated_runtime_test_run_with_graph(
         app.clone(),
         "codex_app_server",
         "Interrupt nonterminal Codex App Server turn on cancel.",
+        strategy,
+        json!({"steps":[{"key":"poll","type":"delegated_runtime","start":true}]}),
     )
     .await;
     let run_id = run["id"].as_str().expect("run id");
@@ -754,13 +766,13 @@ async fn cancelling_poll_pending_codex_app_server_run_interrupts_remote_turn() {
     )
     .await;
     assert_eq!(cancelled["status"], json!("cancelled"));
-    assert_eq!(cancelled["delegation_status"], json!("cancelled"));
 
     let calls = codex_client.calls.lock().await.clone();
     assert!(
         calls.iter().any(|call| call == "interrupt:turn-1"),
         "expected remote interrupt_turn call for turn-1, got: {calls:?}"
     );
+    assert_eq!(cancelled["delegation_status"], json!("cancelled"));
 
     let updated_steps: Vec<Value> = request_json(
         app,

@@ -12602,13 +12602,21 @@ async fn create_delegated_runtime_test_run(
     runtime_adapter: &str,
     objective: &str,
 ) -> Value {
-    create_delegated_runtime_test_run_with_graph(app, runtime_adapter, objective, json!({})).await
+    create_delegated_runtime_test_run_with_graph(
+        app,
+        runtime_adapter,
+        objective,
+        "delegated_runtime",
+        json!({}),
+    )
+    .await
 }
 
 async fn create_delegated_runtime_test_run_with_graph(
     app: Router,
     runtime_adapter: &str,
     objective: &str,
+    strategy: &str,
     step_graph: Value,
 ) -> Value {
     let agents: Vec<Agent> = request_json(
@@ -12630,7 +12638,7 @@ async fn create_delegated_runtime_test_run_with_graph(
                 "entrypoint": format!("delegated-runtime-test-{}", Uuid::new_v4()),
                 "trigger_type": "manual",
                 "default_agent_id": agents.first().expect("seeded agent").id,
-                "execution_strategy": "delegated_runtime",
+                "execution_strategy": strategy,
                 "runtime_adapter": runtime_adapter,
                 "runtime_mode": "normal",
                 "runtime_capability_contract": {
@@ -12667,6 +12675,7 @@ async fn delegated_runtime_steps_keep_shared_session_open_until_graph_finishes()
         app.clone(),
         "codex_app_server",
         "two steps",
+        "delegated_runtime",
         json!({"steps":[
             {"key":"first", "type":"delegated_runtime", "start":true},
             {"key":"second", "type":"delegated_runtime", "depends_on":["first"]}
