@@ -4620,18 +4620,20 @@ async fn execute_evolve_fleet_run_body(
             validate_candidate_overrides(run, std::slice::from_ref(&variant))?;
             vec![variant]
         } else if !input.candidate_overrides.is_empty() && step_idx == 0 {
-            let mut validated_overrides = Vec::new();
-            for ov in &input.candidate_overrides {
-                if let Some(ref ov_model) = ov.model {
-                    if !cleared_models
-                        .iter()
-                        .any(|cm| cm.canonical_key() == ov_model.canonical_key())
-                    {
+            let mut validated_overrides = input.candidate_overrides.clone();
+            for ov in &mut validated_overrides {
+                if let Some(ov_model) = &mut ov.model {
+                    let key = ov_model.canonical_key();
+                    let Some(cleared) = cleared_models.iter().find(|cm| cm.canonical_key() == key)
+                    else {
                         return Err(AppError::forbidden(format!(
                             "candidate_overrides model {}/{} failed Foundry check_model_clearance",
                             ov_model.provider, ov_model.name
                         )));
-                    }
+                    };
+                    // Foundry matches both fields exactly. Dispatch and receipt
+                    // verification must use the spelling that passed clearance.
+                    ov_model.clone_from(cleared);
                 } else if !run.limits.allowed_models.is_empty() {
                     let baseline_allowed = snapshot.baseline_model.as_ref().is_some_and(|bm| {
                         run.limits
@@ -4645,7 +4647,6 @@ async fn execute_evolve_fleet_run_body(
                         ));
                     }
                 }
-                validated_overrides.push(ov.clone());
             }
             validated_overrides
         } else {

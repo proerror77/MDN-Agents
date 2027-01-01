@@ -596,12 +596,25 @@ impl WorkflowSources {
             .unwrap_or(FoundryClearanceContext::MissingServer);
         let FoundryClearanceContext::Source {
             classification,
-            target_types,
+            mut target_types,
             ..
         } = source
         else {
             return Err(source.refusal().0);
         };
+        // The shared source reader already handles object.type. Foundry selects
+        // the first available binding before reading its type, even for a $ref.
+        if case.input.get("object").is_none()
+            && let Some(object) = case.input["inputs"]
+                .get("object")
+                .or_else(|| case.input["evidence"][0].get("object"))
+            && present(&object["type"])
+        {
+            let Some(name) = object["type"].as_str() else {
+                return Err(FoundryClearanceContext::Invalid("object.type").refusal().0);
+            };
+            target_types.insert(name.trim().to_owned());
+        }
         if let Some(next) = classification {
             self.label = Some(match &self.label {
                 None => next,
@@ -1699,27 +1712,25 @@ fn verify_effective_model_matches(
             "{context_label} missing effectiveModel while expected provider={expected_provider:?} model={expected_model:?}"
         ));
     };
-    if let Some(exp_p) = expected_provider.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(exp_p) = expected_provider.filter(|s| !s.is_empty()) {
         let actual_p = model_obj
             .get("provider")
             .and_then(Value::as_str)
-            .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| {
                 format!("{context_label} effectiveModel missing provider (expected '{exp_p}')")
             })?;
-        if !actual_p.eq_ignore_ascii_case(exp_p) {
+        if actual_p != exp_p {
             return Err(format!(
                 "{context_label} effectiveModel.provider mismatch: expected '{exp_p}', got '{actual_p}'"
             ));
         }
     }
-    if let Some(exp_m) = expected_model.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(exp_m) = expected_model.filter(|s| !s.is_empty()) {
         let actual_m = model_obj
             .get("name")
             .or_else(|| model_obj.get("model"))
             .and_then(Value::as_str)
-            .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| {
                 format!("{context_label} effectiveModel missing name (expected '{exp_m}')")
