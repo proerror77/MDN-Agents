@@ -543,11 +543,22 @@ async fn check_descendants(mut state: AppState) {
         let assignment = created(&app, &format!("{base}/assignment"), json!({}), ALICE).await;
         assert_eq!(assignment["status"], "waiting_remote_computer");
         let remote = id(&assignment["specialist_session_id"]);
-        let computer = created(&app,"/api/remote-computers",json!({
-            "name":format!("pooled-{}",Uuid::new_v4()),"profile":"workspace-write","pod_name":"pooled-pod","metadata":{"warm_pool":true}
-        }),ADMIN).await;
-        let lease = created(&app,&format!("/api/remote-computers/{}/leases",id(&computer["id"])),
-            json!({"session_id":remote,"worker_id":"worker","lease_seconds":900,"metadata":{"on_demand":false}}),ADMIN).await;
+        let computer = created(
+            &app,
+            "/api/remote-computers",
+            json!({
+                "name":format!("pooled-{remote}"), "profile":"workspace-write",
+                "pod_name":format!("pod-{remote}"), "metadata":{"warm_pool":true}
+            }),
+            ADMIN,
+        )
+        .await;
+        let lease = created(
+            &app,
+            &format!("/api/remote-computers/{}/leases", id(&computer["id"])),
+            json!({"session_id":remote,"worker_id":"worker","lease_seconds":900,"metadata":{"on_demand":false}}),
+            ADMIN,
+        ).await;
         match cause {
             "interrupt" => {
                 created(
@@ -669,6 +680,18 @@ async fn check_descendants(mut state: AppState) {
                 .all(|s| workflow_step_status_terminal(&s.status))
         );
         assert!(grants.iter().all(|g| g.status != "active"));
+        for step in &steps {
+            let grant = grants
+                .iter()
+                .find(|g| Some(g.id) == step.task_grant_id)
+                .unwrap();
+            let expected = if step.status == "completed" {
+                "completed"
+            } else {
+                "cancelled"
+            };
+            assert_eq!(grant.status, expected, "{cause}");
+        }
         set_managed_session_status(&state, root, SessionStatus::Terminated, "retry")
             .await
             .unwrap();
