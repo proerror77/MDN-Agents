@@ -2115,6 +2115,8 @@ async fn complete_delegated_runtime_waiting_approval(
         "session_loop_job_id": running_job.id,
         "context_packet_id": step.context_packet_id,
     });
+    #[cfg(test)]
+    delegated_write_completed("before_park").await;
     let parked_step = state
         .park_workflow_step_for_approval(
             step.id,
@@ -2618,6 +2620,8 @@ pub(crate) async fn complete_delegated_runtime_requires_action(
     });
     blocked_step.lease_expires_at = None;
     blocked_step.updated_at = Utc::now();
+    #[cfg(test)]
+    delegated_write_completed("before_requires_action").await;
     let blocked_step = state
         .update_claimed_workflow_step_run(blocked_step, worker_id)
         .await?;

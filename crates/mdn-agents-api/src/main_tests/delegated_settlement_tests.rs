@@ -651,6 +651,154 @@ async fn pause_dispatch(
     }
 }
 
+async fn cancel_at_exit(pg: bool, strategy: &str, checkpoint: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = worker_test_state(pg).await;
+    state.workspace_root = dir.path().join("workspace");
+    let _base = EnvVarGuard::remove("MDN_AGENTS_BRIDGE_BASE_URL");
+    let _public = EnvVarGuard::remove("MDN_AGENTS_PUBLIC_BASE_URL");
+    let path = match checkpoint {
+        "before_park" => executable(dir.path(), "approve.py", PROGRAM),
+        "before_step" => answer_script(dir.path()),
+        "before_requires_action" => executable(
+            dir.path(),
+            "failed",
+            r#"#!/bin/sh
+echo '{"type":"turn.failed","message":"upstream unavailable"}'
+"#,
+        ),
+        _ => unreachable!(),
+    };
+    let _allow = EnvVarGuard::set(PROGRAMS, path.to_str().unwrap());
+    let program = ProgramRun::with_types(
+        &state,
+        "cancel-at-exit",
+        &path,
+        false,
+        ("sdk_program", "sdk_program"),
+        strategy,
+        json!({"steps":[
+            {"key":"write","type":"delegated_runtime","start":true},
+            {"key":"next","type":"agent","depends_on":["write"]}
+        ]}),
+    )
+    .await;
+    let session = program.run.primary_session_id;
+    let (resume, turn) = pause_dispatch(&program, checkpoint, 300).await;
+    let approvals = state.list_approvals_for_sessions(&[session]).await.unwrap();
+    assert_eq!(approvals.len(), usize::from(checkpoint == "before_park"));
+    assert!(approvals.iter().all(|a| a.status == "pending"));
+    let cancel = || {
+        request_json::<WorkflowRun>(
+            program.app.clone(),
+            post(
+                &format!("/api/workflow-runs/{}/cancel", program.run.id),
+                json!({}),
+                "operator",
+            ),
+        )
+    };
+    let requested = cancel().await;
+    assert_eq!(
+        requested.delegation_status.as_deref(),
+        Some("cancel_requested")
+    );
+    assert!(
+        !state
+            .get_session(session)
+            .await
+            .unwrap()
+            .status
+            .is_terminal()
+    );
+    resume.send(()).unwrap();
+    let (status, body) = turn.await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let reply: RunWorkflowStepRunResponse = serde_json::from_value(body).unwrap();
+    assert_eq!(reply.step.status, "canceled");
+    assert_eq!(reply.session.status, SessionStatus::Terminated);
+    assert_eq!(
+        reply.session_loop_job.status,
+        SessionLoopJobStatus::Completed
+    );
+
+    // The first request and the worker must finish cleanup without a retry.
+    let run = state.get_workflow_run(program.run.id).await.unwrap();
+    assert_eq!(run.status, "cancelled");
+    assert_eq!(run.delegation_status.as_deref(), Some("cancelled"));
+    let steps = state.list_workflow_step_runs(run.id).await.unwrap();
+    assert_eq!(steps.len(), 1);
+    assert_eq!(steps[0].status, "canceled");
+    assert!(steps[0].lease_expires_at.is_none());
+    assert_eq!(
+        state.get_session(session).await.unwrap().status,
+        SessionStatus::Terminated
+    );
+    for approval in approvals {
+        assert_eq!(
+            state.get_approval(approval.id).await.unwrap().status,
+            "rejected"
+        );
+    }
+    let jobs = state
+        .list_session_loop_jobs_for_session(session)
+        .await
+        .unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].status, SessionLoopJobStatus::Completed);
+    let events = state.list_events(session).await.unwrap();
+    for kind in [
+        "session.status_terminated",
+        "workflow.delegated_runtime.cancelled",
+    ] {
+        assert_eq!(
+            events.iter().filter(|e| e.event_type == kind).count(),
+            1,
+            "{kind}"
+        );
+    }
+    assert!(!events.iter().any(|e| matches!(
+        e.event_type.as_str(),
+        "workflow.delegated_runtime.waiting_approval"
+            | "workflow.delegated_runtime.requires_action"
+            | "workflow.delegated_runtime.completed"
+    )));
+    assert_eq!(json!(cancel().await), json!(run));
+    assert_eq!(
+        state.list_events(session).await.unwrap().len(),
+        events.len()
+    );
+}
+
+both_stores!(
+    cancel_at_mixed_park,
+    postgres_cancel_at_mixed_park,
+    cancel_at_exit,
+    "native_steps",
+    "before_park"
+);
+both_stores!(
+    cancel_at_delegated_park,
+    postgres_cancel_at_delegated_park,
+    cancel_at_exit,
+    "delegated_runtime",
+    "before_park"
+);
+both_stores!(
+    cancel_at_mixed_answer,
+    postgres_cancel_at_mixed_answer,
+    cancel_at_exit,
+    "native_steps",
+    "before_step"
+);
+both_stores!(
+    cancel_at_mixed_error,
+    postgres_cancel_at_mixed_error,
+    cancel_at_exit,
+    "native_steps",
+    "before_requires_action"
+);
+
 enum DispatchOrder {
     ReplacementQueued,
     OriginalStarted,
