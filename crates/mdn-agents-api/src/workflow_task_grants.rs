@@ -674,20 +674,7 @@ pub(crate) async fn workflow_run_for_session(
     state: &AppState,
     session_id: Uuid,
 ) -> Result<Option<WorkflowRun>, AppError> {
-    let runs = state.list_workflow_runs().await?;
-    if let Some(run) = runs
-        .iter()
-        .find(|run| run.primary_session_id == session_id)
-        .cloned()
-    {
-        return Ok(Some(run));
-    }
-    for run in runs {
-        if workflow_run_owns_session(state, &run, session_id).await? {
-            return Ok(Some(run));
-        }
-    }
-    Ok(None)
+    state.workflow_run_for_session(session_id).await
 }
 
 pub(crate) async fn active_task_grant_for_session(

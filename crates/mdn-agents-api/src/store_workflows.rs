@@ -863,10 +863,65 @@ impl AppState {
         }
     }
 
+    pub(crate) async fn workflow_run_for_session(
+        &self,
+        session_id: uuid::Uuid,
+    ) -> Result<Option<WorkflowRun>, AppError> {
+        match &self.store {
+            StoreBackend::Memory(inner) => {
+                let store = inner.read().await;
+                Ok(store
+                    .workflow_runs
+                    .values()
+                    .filter(|run| run.primary_session_id == session_id)
+                    .max_by_key(|run| run.created_at)
+                    .or_else(|| {
+                        store
+                            .workflow_step_runs
+                            .values()
+                            .filter(|step| step.session_id == Some(session_id))
+                            .filter_map(|step| store.workflow_runs.get(&step.workflow_run_id))
+                            .max_by_key(|run| run.created_at)
+                    })
+                    .cloned())
+            }
+            StoreBackend::Postgres(pool) => {
+                // A primary session takes precedence even if an older assignment
+                // also used it as a specialist. Both lookups are indexed.
+                for predicate in [
+                    "primary_session_id = $2",
+                    "id IN (SELECT workflow_run_id FROM workflow_step_runs
+                            WHERE tenant_id = $1 AND session_id = $2)",
+                ] {
+                    let row = sqlx::query(&format!(
+                        "SELECT {WORKFLOW_RUN_COLUMNS} FROM workflow_runs
+                         WHERE tenant_id = $1 AND {predicate} ORDER BY created_at DESC LIMIT 1"
+                    ))
+                    .bind(self.current_tenant_id())
+                    .bind(session_id)
+                    .fetch_optional(pool)
+                    .await?;
+                    if let Some(row) = row {
+                        return workflow_run_from_row(row).map(Some);
+                    }
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    // Workflow lists and scheduler sweeps never enumerate direct conversations.
     pub(crate) async fn list_workflow_runs(&self) -> Result<Vec<WorkflowRun>, AppError> {
         match &self.store {
             StoreBackend::Memory(inner) => {
-                let mut runs: Vec<_> = inner.read().await.workflow_runs.values().cloned().collect();
+                let mut runs: Vec<_> = inner
+                    .read()
+                    .await
+                    .workflow_runs
+                    .values()
+                    .filter(|run| run.workflow_definition_id.is_some())
+                    .cloned()
+                    .collect();
                 runs.sort_by_key(|run| run.created_at);
                 runs.reverse();
                 Ok(runs)
@@ -875,7 +930,7 @@ impl AppState {
                 let rows = sqlx::query(
                     "SELECT id, workflow_definition_id, pack_installation_id, source_event_id, source_work_item_id, source_schedule_id, status, primary_session_id, root_task_grant_id, input_payload, input_digest, execution_strategy, runtime_adapter, runtime_mode, delegation_status, external_run_ref, runtime_event_cursor, runtime_envelope, started_at, completed_at, audit_trace_id, created_at, updated_at
                      FROM workflow_runs
-                     WHERE tenant_id = $1
+                     WHERE tenant_id = $1 AND workflow_definition_id IS NOT NULL
                      ORDER BY created_at DESC",
                 )
                 .bind(self.current_tenant_id())
