@@ -109,7 +109,7 @@ Use that agent’s ID in `POST /api/workflow-definitions`.
 }
 ```
 
-Start a run with `POST /api/workflow-runs` and the returned `workflow_definition_id`.
+Pass the returned definition `id` as `workflow_definition_id` in `POST /api/workflow-runs`.
 The worker checks the exact command and empty profile environment at each start.
 Each attempt lasts at most 900 seconds. The handler receives `ctx.task`, `ctx.step`, `ctx.bridge` and optional `ctx.resume`.
 Use a regular synchronous function as the handler. For an async SDK, call `asyncio.run` inside it.
@@ -118,8 +118,8 @@ The program exits immediately, so finish cleanup before returning the answer or 
 
 Call `ctx.set_external_run_ref` before a tool call if you need a resume reference.
 On `approval_required` the program exits successfully and the step waits.
-After approval or rejection the worker starts the program again. Read the decision
-and tool result from the resume events before deciding what to do next.
+After approval or rejection the worker starts the program again.
+Read the decision and result from the resume events and do not repeat the call with the same idempotency key.
 Pass the bridge and session ID to an SDK adapter. Only `submit_context_item` needs a
 separate control-plane client. The worker supplies no such client.
 
