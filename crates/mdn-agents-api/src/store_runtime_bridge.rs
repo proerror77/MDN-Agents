@@ -357,6 +357,16 @@ impl AppState {
         step_id: Uuid,
         reason: &str,
     ) -> Result<u64, AppError> {
+        self.revoke_runtime_bridge_tokens_for_attempt(step_id, None, reason)
+            .await
+    }
+
+    pub(crate) async fn revoke_runtime_bridge_tokens_for_attempt(
+        &self,
+        step_id: Uuid,
+        attempt_id: Option<Uuid>,
+        reason: &str,
+    ) -> Result<u64, AppError> {
         let now = Utc::now();
         let tenant_id = self.current_tenant_id();
         match &self.store {
@@ -366,6 +376,7 @@ impl AppState {
                 for token in store.runtime_bridge_tokens.values_mut() {
                     if token.tenant_id == tenant_id
                         && token.workflow_step_run_id == step_id
+                        && attempt_id.is_none_or(|id| token.attempt_id == id)
                         && token.revoked_at.is_none()
                     {
                         token.revoked_at = Some(now);
@@ -381,12 +392,14 @@ impl AppState {
                      SET revoked_at = $3, revoked_reason = $4
                      WHERE tenant_id = $1
                        AND workflow_step_run_id = $2
+                       AND ($5::uuid IS NULL OR attempt_id = $5)
                        AND revoked_at IS NULL",
                 )
                 .bind(tenant_id)
                 .bind(step_id)
                 .bind(now)
                 .bind(reason)
+                .bind(attempt_id)
                 .execute(pool)
                 .await?;
                 Ok(result.rows_affected())

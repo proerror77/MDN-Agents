@@ -2297,7 +2297,11 @@ async fn workflow_completion_retries_cleanup_for_terminal_sessions() {
     );
 }
 
-async fn expire_workflow_completion_claims(state: &AppState, job_id: Uuid, step_id: Uuid) {
+pub(super) async fn expire_workflow_completion_claims(
+    state: &AppState,
+    job_id: Uuid,
+    step_id: Uuid,
+) {
     let expired = Utc::now() - chrono::Duration::seconds(1);
     match &state.store {
         StoreBackend::Memory(inner) => {

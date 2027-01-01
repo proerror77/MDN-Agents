@@ -1,0 +1,780 @@
+use super::*;
+
+async fn follow_up(pg: bool, dropped: bool, complete: bool) {
+    if dropped {
+        let lost = Lost::start(pg, false).await;
+        lost.expire().await;
+        lost.take_over().await.unwrap();
+        person_turn(&lost.state, &lost.program, Some(&lost), complete).await;
+    } else {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = worker_test_state(pg).await;
+        state.workspace_root = dir.path().join("workspace");
+        let path = executable(dir.path(), "silent", "#!/bin/sh\nexit 0\n");
+        let _allow = EnvVarGuard::set(PROGRAMS, path.to_str().unwrap());
+        let program = ProgramRun::new(&state, "silent", &path, false).await;
+        let response = program.execute().await;
+        assert_eq!(response["step"]["status"], "requires_action");
+        person_turn(&state, &program, None, complete).await;
+    }
+}
+
+async fn person_turn(state: &AppState, program: &ProgramRun, lost: Option<&Lost>, complete: bool) {
+    let session = program.run.primary_session_id;
+    let delegation = if lost.is_some() {
+        "outcome_unknown"
+    } else {
+        "failed"
+    };
+    let before = state.get_workflow_step_run(program.step.id).await.unwrap();
+    assert!(before.active_attempt_id.is_some());
+    assert_eq!(before.status, "requires_action");
+
+    // Hold the ordinary model request open while the abandoned adapter tries to settle.
+    let requested = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let seen = requested.clone();
+    let reply = release.clone();
+    let provider = Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(move || {
+            let seen = seen.clone();
+            let reply = reply.clone();
+            async move {
+                seen.notify_one();
+                reply.notified().await;
+                let message = if complete {
+                    json!({"role":"assistant","tool_calls":[{
+                        "id":"finish","type":"function","function":{"name":"complete_task",
+                        "arguments":json!({"status":"completed","summary":"Finished"}).to_string()}
+                    }]})
+                } else {
+                    json!({"role":"assistant","content":"Here is the answer."})
+                };
+                Json(json!({"choices":[{"message":message}],
+                "usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, provider).await.unwrap() });
+    let _key = EnvVarGuard::set("MDN_AGENTS_TEST_CONTINUE_KEY", "test-only");
+    state
+        .create_provider(CreateProviderRecord {
+            name: "mock".into(),
+            provider_type: "openai_compatible".into(),
+            base_url: Some(format!("http://{address}")),
+            default_model: None,
+            config: json!({"api_key_env":"MDN_AGENTS_TEST_CONTINUE_KEY"}),
+        })
+        .await
+        .unwrap();
+
+    if let Some(lost) = lost {
+        lost.check_stale_writes().await;
+    }
+    let message: SessionEvent = request_json(
+        program.app.clone(),
+        post(
+            &format!("/api/sessions/{session}/messages"),
+            json!({"message":"Please continue"}),
+            "operator",
+        ),
+    )
+    .await;
+    let job = state
+        .list_session_loop_jobs_for_session(session)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|j| j.trigger_event_id == Some(message.id))
+        .unwrap();
+    // Reuse the old name so an owner comparison alone cannot distinguish the writers.
+    let headers = worker(
+        lost.and_then(|l| l.job.worker_id.as_deref())
+            .unwrap_or("person"),
+    );
+    let turn = worker_run_session_loop_job(state, job.id, &headers);
+    tokio::pin!(turn);
+    tokio::select! {
+        result = &mut turn => panic!("expected one model turn, got {result:?}"),
+        _ = requested.notified() => {},
+        _ = tokio::time::sleep(Duration::from_secs(10)) => panic!("model request timed out"),
+    }
+    if let Some(lost) = lost {
+        lost.check_stale_writes().await;
+    }
+    release.notify_one();
+    let result = tokio::time::timeout(Duration::from_secs(10), turn)
+        .await
+        .unwrap();
+    server.abort();
+    if let Some(lost) = lost {
+        lost.check_stale_writes().await;
+    }
+    let step = state.get_workflow_step_run(before.id).await.unwrap();
+    let run = state.get_workflow_run(program.run.id).await.unwrap();
+    let actual = state.get_session(session).await.unwrap();
+    let requests = state
+        .list_events(session)
+        .await
+        .unwrap()
+        .iter()
+        .filter(|e| e.event_type == "llm.request")
+        .count();
+    eprintln!(
+        "follow-up: step={}, run={}, delegation={:?}, session={:?}, llm.request={requests}",
+        step.status, run.status, run.delegation_status, actual.status
+    );
+    let handled = result.expect("ordinary session job settled under its own claim");
+    assert_eq!(handled.attempt_count, 1);
+    assert_eq!(handled.status, SessionLoopJobStatus::Completed);
+    assert_eq!(requests, 1);
+    assert_eq!(
+        step.status,
+        if complete {
+            "completed"
+        } else {
+            "requires_action"
+        }
+    );
+    assert_eq!(run.status, if complete { "completed" } else { "queued" });
+    assert_eq!(
+        actual.status,
+        if complete {
+            SessionStatus::Terminated
+        } else {
+            SessionStatus::Idle
+        }
+    );
+    assert_eq!(run.delegation_status.as_deref(), Some(delegation));
+}
+
+both_stores!(
+    failed_then_answer,
+    postgres_failed_then_answer,
+    follow_up,
+    false,
+    false
+);
+both_stores!(
+    failed_then_complete,
+    postgres_failed_then_complete,
+    follow_up,
+    false,
+    true
+);
+both_stores!(
+    lost_then_answer,
+    postgres_lost_then_answer,
+    follow_up,
+    true,
+    false
+);
+both_stores!(
+    lost_then_complete,
+    postgres_lost_then_complete,
+    follow_up,
+    true,
+    true
+);
+
+async fn coalesced_input(pg: bool, route: &str) {
+    let lost = Lost::start_with_input(pg, false, Some(route)).await;
+    let events = lost.state.list_events(lost.job.session_id).await.unwrap();
+    let dispatch = events
+        .iter()
+        .find(|e| e.event_type == "workflow.delegated_runtime.dispatch_requested")
+        .unwrap();
+    assert!(events.iter().any(|e| e.seq > dispatch.seq
+        && e.event_type == "user.message"
+        && e.payload["message"].as_str().is_some_and(|m| match route {
+            "messages" => m == "Please continue",
+            _ => m.contains("Compatibility run request"),
+        })));
+    lost.expire().await;
+    let result = lost.take_over().await;
+    lost.check("requires_action", "outcome_unknown").await;
+    result.unwrap();
+    assert_eq!(lost.job.reason, "workflow.delegated_runtime.run");
+    assert_eq!(lost.job.trigger_event_id, Some(dispatch.id));
+}
+
+both_stores!(
+    message_during_dispatch,
+    postgres_message_during_dispatch,
+    coalesced_input,
+    "messages"
+);
+both_stores!(
+    run_during_dispatch,
+    postgres_run_during_dispatch,
+    coalesced_input,
+    "run"
+);
+
+// A real one-second step lease expires during each pause. The job lease is
+// longer and remains the worker's authority to publish the committed step.
+async fn settle_until(program: &ProgramRun, stop: Option<&str>) -> Option<Value> {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let turn = DELEGATED_WRITES.scope(tx, request_value(program.app.clone(), post(
+        &format!("/api/workflow-step-runs/{}/run", program.step.id),
+        json!({"agent_id": program.step.agent_id, "lease_seconds":if stop.is_some() { 300 } else { 1 }}),
+        "operator",
+    )));
+    tokio::pin!(turn);
+    let mut writes = Vec::new();
+    loop {
+        tokio::select! {
+            (status, result) = &mut turn => {
+                assert_eq!(status, StatusCode::OK, "after {writes:?}: {result}");
+                assert_eq!(writes, ["queued","step","run","session","job"]);
+                assert!(stop.is_none(), "missed stop at {stop:?}");
+                return Some(result);
+            }
+            Some((write, resume)) = rx.recv() => {
+                if write == "before_step" {
+                    resume.send(()).unwrap();
+                    continue;
+                }
+                writes.push(write);
+                if stop == Some(write) { return None; }
+                if write != "queued" && stop.is_none() {
+                    tokio::time::sleep(Duration::from_millis(1100)).await;
+                }
+                resume.send(()).unwrap();
+            }
+        }
+    }
+}
+
+async fn poll_program(state: &mut AppState) -> ProgramRun {
+    state.codex_app_server_config = Some(CodexAppServerConfig {
+        endpoint: "http://codex-app-server.test".into(),
+        timeout_seconds: 5,
+    });
+    state.codex_app_server_client =
+        Arc::new(RecordingCodexAppServerClient::with_poll_statuses(vec![
+            "running",
+        ]));
+    let app = build_router(state.clone());
+    session_creator_tests::create_agent(&app, json!({})).await;
+    let run =
+        create_delegated_runtime_test_run(app.clone(), "codex_app_server", "Wait for the answer")
+            .await;
+    let run = state
+        .get_workflow_run(serde_json::from_value(run["id"].clone()).unwrap())
+        .await
+        .unwrap();
+    let step = state
+        .list_workflow_step_runs(run.id)
+        .await
+        .unwrap()
+        .remove(0);
+    ProgramRun { app, run, step }
+}
+
+fn answer_script(dir: &Path) -> PathBuf {
+    executable(
+        dir,
+        "answer",
+        r#"#!/bin/sh
+echo start >>starts
+echo '{"type":"turn.completed","final_message":"the answer"}'
+"#,
+    )
+}
+
+async fn settlement(pg: bool, poll: bool, stop: Option<&str>, graph: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = worker_test_state(pg).await;
+    state.workspace_root = dir.path().join("workspace");
+    let path = answer_script(dir.path());
+    let _allow = EnvVarGuard::set(PROGRAMS, path.to_str().unwrap());
+    let program = if poll {
+        poll_program(&mut state).await
+    } else {
+        let steps = if graph {
+            json!({"steps":[
+                {"key":"first","type":"delegated_runtime","start":true},
+                {"key":"second","type":"delegated_runtime","depends_on":["first"]}
+            ]})
+        } else {
+            json!({})
+        };
+        ProgramRun::with_types(
+            &state,
+            "answer",
+            &path,
+            false,
+            "sdk_program",
+            "sdk_program",
+            steps,
+        )
+        .await
+    };
+    let session = program.run.primary_session_id;
+    let response = settle_until(&program, stop).await;
+    let step = state.get_workflow_step_run(program.step.id).await.unwrap();
+    assert_eq!(step.status, if poll { "running" } else { "completed" });
+    let mut jobs = state
+        .list_session_loop_jobs_for_session(session)
+        .await
+        .unwrap();
+    assert_eq!(jobs.len(), 1);
+    let mut job = jobs.pop().unwrap();
+    if response.is_none() {
+        assert_eq!(
+            job.status,
+            SessionLoopJobStatus::Running,
+            "step must be committed before queue closure"
+        );
+        expire_job(&state, job.id).await;
+        job = worker_run_session_loop_job(&state, job.id, &worker("finisher"))
+            .await
+            .unwrap();
+    }
+    assert_eq!(job.status, SessionLoopJobStatus::Completed);
+    assert_eq!(job.attempt_count, 1);
+    assert!(job.last_error.is_none(), "{job:?}");
+    let events = state.list_events(session).await.unwrap();
+    assert!(!events.iter().any(|e| matches!(
+        e.event_type.as_str(),
+        "workflow.delegated_runtime.worker_lost" | "llm.request"
+    )));
+    assert!(
+        !state
+            .list_audit_logs(Some(session))
+            .await
+            .unwrap()
+            .iter()
+            .any(|a| a.action == "workflow.delegated_runtime.worker_lost")
+    );
+    let run = state.get_workflow_run(program.run.id).await.unwrap();
+    if poll {
+        assert_eq!(
+            state.get_session(session).await.unwrap().status,
+            SessionStatus::Running
+        );
+        assert_eq!(run.delegation_status.as_deref(), Some("running"));
+        assert_eq!(step.output_payload["poll_status"], "running");
+        assert_eq!(program.execute().await["step"]["status"], "completed");
+    } else {
+        assert_eq!(
+            fs::read_to_string(
+                state
+                    .workspace_root
+                    .join(session.to_string())
+                    .join("starts")
+            )
+            .unwrap(),
+            "start\n"
+        );
+        assert!(step.output_payload.to_string().contains("the answer"));
+        let stored = state.get_workflow_step_run(step.id).await.unwrap();
+        assert_eq!(stored.output_payload, step.output_payload);
+        assert_eq!(stored.artifact_ids, step.artifact_ids);
+        if graph {
+            assert_eq!(
+                state.get_session(session).await.unwrap().status,
+                SessionStatus::Idle
+            );
+            let steps = state.list_workflow_step_runs(run.id).await.unwrap();
+            assert_eq!(steps.len(), 2);
+            let second = steps.into_iter().find(|s| s.step_key == "second").unwrap();
+            advance_workflow_graph_after_step_update(&state, &run, &step)
+                .await
+                .unwrap();
+            assert_eq!(
+                state.list_workflow_step_runs(run.id).await.unwrap().len(),
+                2
+            );
+            let next = ProgramRun {
+                step: second,
+                ..program
+            };
+            assert_eq!(next.execute().await["step"]["status"], "completed");
+        } else {
+            assert_eq!(run.delegation_status.as_deref(), Some("completed"));
+        }
+    }
+    assert_eq!(
+        state.get_workflow_run(run.id).await.unwrap().status,
+        "completed"
+    );
+    assert_eq!(
+        state.get_session(session).await.unwrap().status,
+        SessionStatus::Terminated
+    );
+}
+
+both_stores!(
+    slow_answer,
+    postgres_slow_answer,
+    settlement,
+    false,
+    None,
+    false
+);
+both_stores!(slow_poll, postgres_slow_poll, settlement, true, None, false);
+both_stores!(
+    saved_answer,
+    postgres_saved_answer,
+    settlement,
+    false,
+    Some("step"),
+    false
+);
+both_stores!(
+    saved_poll,
+    postgres_saved_poll,
+    settlement,
+    true,
+    Some("step"),
+    false
+);
+both_stores!(
+    saved_graph_answer,
+    postgres_saved_graph_answer,
+    settlement,
+    false,
+    Some("step"),
+    true
+);
+both_stores!(
+    saved_run,
+    postgres_saved_run,
+    settlement,
+    false,
+    Some("run"),
+    false
+);
+both_stores!(
+    saved_session,
+    postgres_saved_session,
+    settlement,
+    false,
+    Some("session"),
+    false
+);
+
+// Cancel after the adapter's last cancellation check while the step is
+// still leased. The API defers session termination to the settling worker.
+async fn cancel_before_step(pg: bool, poll: bool, recover: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = worker_test_state(pg).await;
+    state.workspace_root = dir.path().join("workspace");
+    let path = answer_script(dir.path());
+    let _allow = EnvVarGuard::set(PROGRAMS, path.to_str().unwrap());
+    let program = if poll {
+        poll_program(&mut state).await
+    } else {
+        ProgramRun::new(&state, "answer", &path, false).await
+    };
+    let session = program.run.primary_session_id;
+    {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let turn = DELEGATED_WRITES.scope(tx, program.execute());
+        tokio::pin!(turn);
+        for expected in ["queued", "before_step", "step"] {
+            let (write, resume) = tokio::select! {
+                result = &mut turn => panic!("missed {expected}: {result}"),
+                message = rx.recv() => message.unwrap(),
+            };
+            assert_eq!(write, expected);
+            if write == "before_step" {
+                let cancelled: WorkflowRun = request_json(
+                    program.app.clone(),
+                    post(
+                        &format!("/api/workflow-runs/{}/cancel", program.run.id),
+                        json!({}),
+                        "operator",
+                    ),
+                )
+                .await;
+                assert_eq!(
+                    cancelled.delegation_status.as_deref(),
+                    Some("cancel_requested")
+                );
+                assert!(
+                    !state
+                        .get_session(session)
+                        .await
+                        .unwrap()
+                        .status
+                        .is_terminal()
+                );
+            }
+            if write == "step" && recover {
+                break;
+            }
+            resume.send(()).unwrap();
+        }
+        if !recover {
+            drop(rx);
+            turn.await;
+        }
+    }
+    let jobs = state
+        .list_session_loop_jobs_for_session(session)
+        .await
+        .unwrap();
+    assert_eq!(jobs.len(), 1);
+    let job = &jobs[0];
+    if recover {
+        assert_eq!(job.status, SessionLoopJobStatus::Running);
+        expire_job(&state, job.id).await;
+        worker_run_session_loop_job(&state, job.id, &worker("finisher"))
+            .await
+            .unwrap();
+    }
+    let step = state.get_workflow_step_run(program.step.id).await.unwrap();
+    assert_eq!(step.status, "canceled");
+    let job = state.get_session_loop_job(job.id).await.unwrap();
+    let run = state.get_workflow_run(program.run.id).await.unwrap();
+    let actual = state.get_session(session).await.unwrap();
+    eprintln!(
+        "cancel before step: step={}, run={}, delegation={:?}, session={:?}, job={:?}",
+        step.status, run.status, run.delegation_status, actual.status, job.status
+    );
+    assert_eq!(run.status, "cancelled");
+    assert_eq!(run.delegation_status.as_deref(), Some("cancelled"));
+    assert_eq!(actual.status, SessionStatus::Terminated);
+    assert_eq!(job.status, SessionLoopJobStatus::Completed);
+    assert_eq!(job.attempt_count, 1);
+    assert!(job.last_error.is_none());
+    let events = state.list_events(session).await.unwrap();
+    let terminal = "workflow.delegated_runtime.cancelled";
+    assert_eq!(
+        events.iter().filter(|e| e.event_type == terminal).count(),
+        1
+    );
+    assert_eq!(
+        state
+            .list_audit_logs(Some(session))
+            .await
+            .unwrap()
+            .iter()
+            .filter(|a| a.action == terminal)
+            .count(),
+        1
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e.event_type == "workflow.delegated_runtime.dispatch_requested")
+            .count(),
+        1
+    );
+    assert!(!events.iter().any(|e| matches!(
+        e.event_type.as_str(),
+        "workflow.delegated_runtime.worker_lost"
+            | "workflow.delegated_runtime.completed"
+            | "workflow.delegated_runtime.poll_pending"
+            | "llm.request"
+    )));
+    if !poll {
+        assert_eq!(
+            fs::read_to_string(
+                state
+                    .workspace_root
+                    .join(session.to_string())
+                    .join("starts")
+            )
+            .unwrap(),
+            "start\n"
+        );
+    }
+}
+
+both_stores!(
+    cancel_before_answer_write,
+    postgres_cancel_before_answer_write,
+    cancel_before_step,
+    false,
+    false
+);
+both_stores!(
+    cancel_before_poll_write,
+    postgres_cancel_before_poll_write,
+    cancel_before_step,
+    true,
+    false
+);
+both_stores!(
+    recover_cancel_before_answer_write,
+    postgres_recover_cancel_before_answer_write,
+    cancel_before_step,
+    false,
+    true
+);
+both_stores!(
+    recover_cancel_before_poll_write,
+    postgres_recover_cancel_before_poll_write,
+    cancel_before_step,
+    true,
+    true
+);
+
+// Poll only this request until the selected write. Its next poll happens
+// when the test resumes it, without a second task or a scheduling race.
+async fn pause_dispatch(
+    program: &ProgramRun,
+    checkpoint: &str,
+    lease_seconds: i64,
+) -> (
+    tokio::sync::oneshot::Sender<()>,
+    impl Future<Output = (StatusCode, Value)>,
+) {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut turn = Box::pin(DELEGATED_WRITES.scope(
+        tx,
+        request_value(
+            program.app.clone(),
+            post(
+                &format!("/api/workflow-step-runs/{}/run", program.step.id),
+                json!({"agent_id":program.step.agent_id,"lease_seconds":lease_seconds}),
+                "operator",
+            ),
+        ),
+    ));
+    loop {
+        let (write, resume) = tokio::select! {
+            result = &mut turn => panic!("missed {checkpoint}: {result:?}"),
+            message = rx.recv() => message.unwrap(),
+        };
+        if write == checkpoint {
+            return (resume, turn);
+        }
+        resume.send(()).unwrap();
+    }
+}
+
+enum DispatchOrder {
+    ReplacementQueued,
+    OriginalStarted,
+    ExpiredAlone,
+}
+
+async fn dispatch_race(pg: bool, order: DispatchOrder) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = worker_test_state(pg).await;
+    state.workspace_root = dir.path().join("workspace");
+    let path = answer_script(dir.path());
+    let _allow = EnvVarGuard::set(PROGRAMS, path.to_str().unwrap());
+    let program = ProgramRun::new(&state, "answer", &path, false).await;
+    let session = program.run.primary_session_id;
+    let starts = state
+        .workspace_root
+        .join(session.to_string())
+        .join("starts");
+    let started = matches!(order, DispatchOrder::OriginalStarted);
+    let (resume_a, a) = if started {
+        pause_dispatch(&program, "before_step", 300).await
+    } else {
+        pause_dispatch(&program, "queued", 1).await
+    };
+    let first = state.get_workflow_step_run(program.step.id).await.unwrap();
+    let job = state
+        .list_session_loop_jobs_for_session(session)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    let (winner, response) = if started {
+        assert_eq!(job.status, SessionLoopJobStatus::Running);
+        let (status, body) = request_value(
+            program.app.clone(),
+            post(
+                &format!("/api/workflow-step-runs/{}/run", program.step.id),
+                json!({"agent_id":program.step.agent_id}),
+                "operator",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body["error"].as_str().unwrap().contains("already_claimed"));
+        resume_a.send(()).unwrap();
+        (first, a.await)
+    } else {
+        assert_eq!(job.status, SessionLoopJobStatus::Queued);
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        assert!(first.lease_expires_at.unwrap() <= Utc::now());
+        let b = if matches!(order, DispatchOrder::ReplacementQueued) {
+            Some(pause_dispatch(&program, "queued", 300).await)
+        } else {
+            None
+        };
+        let queued = state.get_session_loop_job(job.id).await.unwrap();
+        resume_a.send(()).unwrap();
+        let (status, body) = a.await;
+        let after = state.get_session_loop_job(job.id).await.unwrap();
+        eprintln!(
+            "old dispatch: status={status}, started={}, job={:?}, attempts={}",
+            starts.exists(),
+            after.status,
+            after.attempt_count
+        );
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(!starts.exists(), "expired dispatch started the program");
+        assert_eq!(after.status, SessionLoopJobStatus::Queued);
+        assert_eq!(after.attempt_count, 0);
+        assert_eq!(after.trigger_event_id, queued.trigger_event_id);
+        let (resume_b, b) = match b {
+            Some(paused) => paused,
+            None => pause_dispatch(&program, "queued", 300).await,
+        };
+        let second = state.get_workflow_step_run(first.id).await.unwrap();
+        assert_eq!(first.claimed_by_worker, second.claimed_by_worker);
+        assert_ne!(first.active_attempt_id, second.active_attempt_id);
+        resume_b.send(()).unwrap();
+        (second, b.await)
+    };
+    assert_eq!(response.0, StatusCode::OK, "{}", response.1);
+    let step = state.get_workflow_step_run(winner.id).await.unwrap();
+    assert_eq!(step.status, "completed");
+    assert_eq!(step.active_attempt_id, winner.active_attempt_id);
+    assert_eq!(
+        state.get_workflow_run(program.run.id).await.unwrap().status,
+        "completed"
+    );
+    let job = state.get_session_loop_job(job.id).await.unwrap();
+    assert_eq!(job.status, SessionLoopJobStatus::Completed);
+    assert_eq!(job.attempt_count, 1);
+    assert!(job.last_error.is_none());
+    let events = state.list_events(session).await.unwrap();
+    let dispatch = events
+        .iter()
+        .find(|e| Some(e.id) == job.trigger_event_id)
+        .unwrap();
+    assert_eq!(
+        dispatch.payload["attempt_id"],
+        json!(winner.active_attempt_id)
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| e.event_type == "workflow.delegated_runtime.worker_lost")
+    );
+    assert_eq!(fs::read_to_string(starts).unwrap(), "start\n");
+}
+
+both_stores!(
+    dispatch_start_after_reclaim,
+    postgres_dispatch_start_after_reclaim,
+    dispatch_race,
+    DispatchOrder::ReplacementQueued
+);
+both_stores!(
+    dispatch_start_before_reclaim,
+    postgres_dispatch_start_before_reclaim,
+    dispatch_race,
+    DispatchOrder::OriginalStarted
+);
+both_stores!(
+    dispatch_start_after_expiry,
+    postgres_dispatch_start_after_expiry,
+    dispatch_race,
+    DispatchOrder::ExpiredAlone
+);

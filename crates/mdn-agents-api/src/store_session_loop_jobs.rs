@@ -19,10 +19,22 @@ use uuid::Uuid;
 use crate::store_backend::StoreBackend;
 use crate::store_events::POSTGRES_SESSION_EVENT_CHANNEL;
 use crate::store_rows::session_loop_job_from_row;
+use crate::worker_scheduler::DELEGATED_JOB_REASON;
 use crate::{AppError, AppState, SessionLoopJob, SessionLoopJobStatus};
 
 pub(crate) const POSTGRES_WORK_AVAILABLE_CHANNEL: &str = "mf_work_available";
 pub(crate) const DEFAULT_ACTIVE_SESSION_LOOP_JOBS_LIMIT: usize = 256;
+
+struct DelegatedDispatch {
+    event_id: Uuid,
+    step_id: Uuid,
+    attempt_id: Uuid,
+}
+
+enum JobStart {
+    RunnerToken(Uuid),
+    Delegated(DelegatedDispatch),
+}
 
 #[derive(Debug, Clone)]
 pub(crate) enum WorkerEnvironmentFilter {
@@ -1002,12 +1014,7 @@ impl AppState {
                     .await
                     .session_loop_jobs
                     .values()
-                    .filter(|job| {
-                        job.attempt_count < job.max_attempts
-                            && (job.status == SessionLoopJobStatus::Queued
-                                || (job.status == SessionLoopJobStatus::Running
-                                    && job.lease_expires_at.is_none_or(|exp| exp <= now)))
-                    })
+                    .filter(|job| crate::worker_daemon::session_loop_job_ready_for_worker(job, now))
                     .cloned()
                     .collect();
                 jobs.sort_by_key(|job| job.enqueued_at);
@@ -1029,7 +1036,7 @@ impl AppState {
                              FROM session_loop_jobs
                              WHERE tenant_id = $1
                                AND status = 'running'
-                               AND attempt_count < max_attempts
+                               AND (attempt_count < max_attempts OR reason = 'workflow.delegated_runtime.run')
                                AND (lease_expires_at IS NULL OR lease_expires_at <= $2)
                              ORDER BY enqueued_at ASC
                              LIMIT $3
@@ -1043,6 +1050,7 @@ impl AppState {
                              FROM session_loop_jobs
                              WHERE tenant_id = $1
                                AND status = 'queued'
+                               AND reason <> 'workflow.delegated_runtime.run'
                                AND attempt_count < max_attempts
                              ORDER BY enqueued_at ASC
                              LIMIT $3
@@ -1061,8 +1069,8 @@ impl AppState {
         }
     }
 
-    /// Transitions any expired `running` session loop jobs whose `attempt_count >= max_attempts`
-    /// cleanly to terminal `failed` status so they neither remain stuck in `running` nor resurrect.
+    /// Retire exhausted model jobs. Delegated jobs need their step settled
+    /// by the scoped worker that discovers the expired lease.
     pub(crate) async fn expire_exhausted_session_loop_jobs(
         &self,
     ) -> Result<Vec<SessionLoopJob>, AppError> {
@@ -1077,6 +1085,7 @@ impl AppState {
                         .is_none_or(|expires_at| expires_at <= now);
                     if job.status == SessionLoopJobStatus::Running
                         && lease_expired
+                        && job.reason != DELEGATED_JOB_REASON
                         && job.attempt_count >= job.max_attempts
                     {
                         job.status = SessionLoopJobStatus::Failed;
@@ -1106,6 +1115,7 @@ impl AppState {
                      WHERE tenant_id = $1
                        AND status = 'running'
                        AND (lease_expires_at IS NULL OR lease_expires_at <= now())
+                       AND reason <> 'workflow.delegated_runtime.run'
                        AND attempt_count >= max_attempts
                      RETURNING id, session_id, environment_id, status, trigger_event_id,
                                pending_event_seq_start, pending_event_seq_end, processed_event_seq, reason,
@@ -1200,6 +1210,29 @@ impl AppState {
         .await
     }
 
+    pub(crate) async fn start_delegated_session_loop_job(
+        &self,
+        id: Uuid,
+        worker_id: &str,
+        dispatch_event_id: Uuid,
+        step_id: Uuid,
+        attempt_id: Uuid,
+    ) -> Result<SessionLoopJob, AppError> {
+        self.update_session_loop_job_status(
+            id,
+            SessionLoopJobStatus::Running,
+            Some(worker_id),
+            None,
+            None,
+            Some(JobStart::Delegated(DelegatedDispatch {
+                event_id: dispatch_event_id,
+                step_id,
+                attempt_id,
+            })),
+        )
+        .await
+    }
+
     pub(crate) async fn start_session_loop_job_with_runner_token(
         &self,
         id: Uuid,
@@ -1212,7 +1245,7 @@ impl AppState {
             Some(worker_id),
             None,
             None,
-            Some(runner_token),
+            Some(JobStart::RunnerToken(runner_token)),
         )
         .await
     }
@@ -1440,8 +1473,15 @@ impl AppState {
         worker_id: Option<&str>,
         expected_attempt_count: Option<i32>,
         last_error: Option<String>,
-        runner_token: Option<Uuid>,
+        start: Option<JobStart>,
     ) -> Result<SessionLoopJob, AppError> {
+        // Inputs can join a queued job. Restore the dispatch identity in
+        // the same write that starts the adapter, leaving those events intact.
+        let (runner_token, dispatch) = match start {
+            Some(JobStart::RunnerToken(token)) => (Some(token), None),
+            Some(JobStart::Delegated(dispatch)) => (None, Some(dispatch)),
+            None => (None, None),
+        };
         let pending_execution = if matches!(&self.store, StoreBackend::Memory(_))
             && status == SessionLoopJobStatus::Running
         {
@@ -1521,6 +1561,7 @@ impl AppState {
                         if sibling.id != id
                             && sibling.session_id == session_id
                             && sibling.status == SessionLoopJobStatus::Running
+                            && sibling.reason != DELEGATED_JOB_REASON
                             && sibling
                                 .lease_expires_at
                                 .is_none_or(|expires_at| expires_at <= now)
@@ -1544,6 +1585,13 @@ impl AppState {
                         .session_loop_jobs
                         .get(&id)
                         .ok_or_else(|| AppError::not_found("session loop job not found"))?;
+                    if (dispatch.is_some() && job.status != SessionLoopJobStatus::Queued)
+                        || (dispatch.is_none() && job.reason == DELEGATED_JOB_REASON)
+                    {
+                        return Err(AppError::conflict(
+                            "delegated job is reserved for its workflow",
+                        ));
+                    }
                     if let Some(s) = store.sessions.get(&job.session_id)
                         && s.status == crate::SessionStatus::RequiresAction
                         && store
@@ -1600,8 +1648,32 @@ impl AppState {
                             "session has a live workflow step owner",
                         ));
                     }
+                    // A replacement can reuse both the worker name and the queued
+                    // job. Only the attempt that still owns the step may start it.
+                    if let Some(dispatch) = &dispatch
+                        && !store
+                            .workflow_step_runs
+                            .get(&dispatch.step_id)
+                            .is_some_and(|step| {
+                                step.status == "running"
+                                    && step.active_attempt_id == Some(dispatch.attempt_id)
+                                    && step.claimed_by_worker.as_deref() == worker_id
+                                    && step.claim_owner_version
+                                        == crate::WORKFLOW_STEP_CLAIM_OWNER_VERSION
+                                    && step.lease_expires_at.is_some_and(|lease| lease > now)
+                                    && step.session_id.or_else(|| {
+                                        store
+                                            .workflow_runs
+                                            .get(&step.workflow_run_id)
+                                            .map(|run| run.primary_session_id)
+                                    }) == Some(session_id)
+                            })
+                    {
+                        return Err(AppError::conflict("delegated attempt is no longer active"));
+                    }
                     let exhausted_expired_lease = job.status == SessionLoopJobStatus::Running
                         && lease_expired
+                        && job.reason != DELEGATED_JOB_REASON
                         && job.attempt_count >= job.max_attempts;
                     if exhausted_expired_lease {
                         if let Some(expired_job) = store.session_loop_jobs.get_mut(&id) {
@@ -1671,6 +1743,10 @@ impl AppState {
                         .get_mut(&id)
                         .ok_or_else(|| AppError::not_found("session loop job not found"))?;
                     apply_session_loop_job_status(job, status, worker_id, last_error);
+                    if let Some(dispatch) = dispatch {
+                        job.reason = DELEGATED_JOB_REASON.to_owned();
+                        job.trigger_event_id = Some(dispatch.event_id);
+                    }
                     job.clone()
                 };
                 if cloned.status == SessionLoopJobStatus::Running {
@@ -1793,6 +1869,7 @@ impl AppState {
                                AND id <> $3
                                AND status = 'running'
                                AND (lease_expires_at IS NULL OR lease_expires_at <= now())
+                               AND reason <> 'workflow.delegated_runtime.run'
                                AND attempt_count >= max_attempts",
                         )
                         .bind(self.current_tenant_id())
@@ -1800,6 +1877,28 @@ impl AppState {
                         .bind(id)
                         .execute(&mut *tx)
                         .await?;
+                        // Step claims take the same session lock. Use the wall
+                        // clock because the lease may have expired while waiting.
+                        if let Some(dispatch) = &dispatch {
+                            sqlx::query(
+                                "SELECT 1 FROM workflow_step_runs AS step JOIN workflow_runs AS run
+                                   ON run.tenant_id = step.tenant_id AND run.id = step.workflow_run_id
+                                 WHERE step.tenant_id = $1 AND COALESCE(step.session_id, run.primary_session_id) = $2
+                                   AND step.id = $3 AND step.active_attempt_id = $4 AND step.status = 'running'
+                                   AND step.claimed_by_worker = $5 AND step.claim_owner_version = $6
+                                   AND step.lease_expires_at > clock_timestamp()
+                                 FOR UPDATE OF step",
+                            )
+                            .bind(tenant_id)
+                            .bind(session_id)
+                            .bind(dispatch.step_id)
+                            .bind(dispatch.attempt_id)
+                            .bind(worker_id)
+                            .bind(crate::WORKFLOW_STEP_CLAIM_OWNER_VERSION)
+                            .fetch_optional(&mut *tx)
+                            .await?
+                            .ok_or_else(|| AppError::conflict("delegated attempt is no longer active"))?;
+                        }
                         let direct_runner_token = runner_token.unwrap_or_else(Uuid::new_v4);
                         let row = sqlx::query(
                         "UPDATE session_loop_jobs
@@ -1809,9 +1908,12 @@ impl AppState {
                              worker_id = $1,
                              lease_expires_at = now() + interval '5 minutes',
                              attempt_count = attempt_count + 1,
-                             active_runner_token = $4
+                             active_runner_token = $4,
+                             reason = CASE WHEN $5::uuid IS NULL THEN reason ELSE $6 END,
+                             trigger_event_id = COALESCE($5, trigger_event_id)
                          WHERE tenant_id = $2
                            AND id = $3
+                           AND (($5 IS NULL AND reason <> $6) OR ($5 IS NOT NULL AND status = 'queued'))
                            AND attempt_count < max_attempts
                            AND (
                                (
@@ -1840,6 +1942,8 @@ impl AppState {
                     .bind(self.current_tenant_id())
                     .bind(id)
                     .bind(direct_runner_token)
+                    .bind(dispatch.map(|d| d.event_id))
+                    .bind(DELEGATED_JOB_REASON)
                     .fetch_optional(&mut *tx)
                     .await?;
                         if row.is_none() {
@@ -1854,6 +1958,7 @@ impl AppState {
                                    AND id = $2
                                    AND status = 'running'
                                    AND (lease_expires_at IS NULL OR lease_expires_at <= now())
+                                   AND reason <> 'workflow.delegated_runtime.run'
                                    AND attempt_count >= max_attempts",
                             )
                             .bind(self.current_tenant_id())

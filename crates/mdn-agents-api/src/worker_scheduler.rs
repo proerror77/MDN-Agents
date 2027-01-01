@@ -8,6 +8,10 @@ use std::{
 };
 use tokio::time::{Instant, sleep};
 
+// This job holds the delegated session during dispatch. Its only independent
+// worker operation is settlement of an expired claim, even at the retry cap.
+pub(crate) const DELEGATED_JOB_REASON: &str = "workflow.delegated_runtime.run";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SchedulerBulkheadCaps {
     pub(crate) max_in_flight_per_tenant: usize,
