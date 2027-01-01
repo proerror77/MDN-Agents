@@ -169,6 +169,7 @@ async fn a_request_that_names_no_person_creates_a_session_without_a_creator() {
     let session = created(&app, "/api/sessions", body, &shared_client).await;
     assert_eq!(session["created_by"], Value::Null);
     assert_eq!(session["acts_for"], Value::Null);
+    assert_eq!(session["acts_for_session_id"], Value::Null);
     assert!(can_read(&app, &session["id"], BOB).await);
 }
 
@@ -310,7 +311,20 @@ async fn assert_handoff_person(different: &str) {
         Value::Null
     };
     assert_eq!(assigned["created_by"], "alice");
-    assert_eq!(assigned["acts_for"], expected, "{different}");
+    assert_eq!(assigned["acts_for"], Value::Null, "{different}");
+    assert_eq!(
+        assigned["acts_for_session_id"], session["id"],
+        "{different}"
+    );
+    let (_, root) = send(
+        &app,
+        "GET",
+        &format!("/api/sessions/{}", session["id"].as_str().unwrap()),
+        Value::Null,
+        ALICE,
+    )
+    .await;
+    assert_eq!(root["acts_for"], expected, "{different}");
     let (_, events) = send(
         &app,
         "GET",

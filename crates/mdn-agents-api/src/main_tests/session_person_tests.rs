@@ -23,7 +23,14 @@ async fn workflow(app: &Router, agent: &Value) -> Value {
 }
 
 async fn session_person(state: &AppState, session_id: Uuid) -> Value {
-    serde_json::to_value(state.get_session(session_id).await.unwrap()).unwrap()["acts_for"].clone()
+    let row = serde_json::to_value(state.get_session(session_id).await.unwrap()).unwrap();
+    let root = &row["acts_for_session_id"];
+    if root.is_null() {
+        row["acts_for"].clone()
+    } else {
+        serde_json::to_value(state.get_session(id(root)).await.unwrap()).unwrap()["acts_for"]
+            .clone()
+    }
 }
 
 async fn check_instructions(state: &AppState) {
@@ -67,7 +74,7 @@ async fn check_instructions(state: &AppState) {
         for actor in [ALICE, BOB, &[("x-mdn-agents-roles", "operator")]] {
             let run = created(&app, "/api/workflow-runs", body.clone(), ALICE).await;
             let session = id(&run["primary_session_id"]);
-            assert_eq!(run["started_by"], "alice");
+            assert!(run.get("started_by").is_none());
             assert_eq!(session_person(state, session).await, "alice");
             assert_eq!(state.get_session(session).await.unwrap().created_by, None);
             let mut data = payload.clone();
@@ -232,9 +239,11 @@ async fn check_workflow_person(state: &AppState) {
     ] {
         let stored = state.get_workflow_run(run).await.unwrap();
         let primary = stored.primary_session_id;
-        assert_eq!(
-            serde_json::to_value(&stored).unwrap()["started_by"],
-            expected
+        assert!(
+            serde_json::to_value(&stored)
+                .unwrap()
+                .get("started_by")
+                .is_none()
         );
         let steps = state.list_workflow_step_runs(run).await.unwrap();
         let child = steps
@@ -244,6 +253,16 @@ async fn check_workflow_person(state: &AppState) {
             .session_id
             .unwrap();
         assert_ne!(primary, child);
+        let child_row = serde_json::to_value(state.get_session(child).await.unwrap()).unwrap();
+        assert_eq!(child_row["acts_for"], Value::Null);
+        assert_eq!(
+            child_row["acts_for_session_id"],
+            if expected.is_null() {
+                Value::Null
+            } else {
+                json!(primary)
+            }
+        );
         for session in [primary, child] {
             assert_eq!(session_person(state, session).await, expected);
             assert_eq!(state.get_session(session).await.unwrap().created_by, None);
@@ -286,4 +305,436 @@ async fn another_person_can_end_the_session_without_giving_it_an_instruction() {
     )
     .await;
     assert_eq!(session_person(&state, session).await, "alice");
+}
+
+const MACHINE: &[(&str, &str)] = &[
+    ("x-mdn-agents-subject", "runner"),
+    ("x-mdn-agents-roles", "worker"),
+];
+
+async fn check_signing(state: &AppState, session: Uuid, delegated: bool) {
+    // Ask the real MCP resolver at call time, independently of the storage checks.
+    let v: Value = serde_json::from_str(include_str!(
+        "../../../../contracts/on-behalf-of/mdn-on-behalf-of-v1.json"
+    ))
+    .unwrap();
+    let cfg = crate::mcp_gateway::StreamableHttpMcpServerConfig::from_config(&json!({
+        "endpoint":"http://127.0.0.1/mcp","auth_secret_ref":"vault:test#bearer",
+        "on_behalf_of":{"key_id":v["keyId"],"signing_key_ref":"vault:test#signing"}
+    }))
+    .unwrap();
+    let secrets = crate::ResolvedMcpRuntimeSecrets {
+        resolved_count: 2,
+        bearer_token: Some(crate::secrets::SecretValue::from_plaintext(
+            v["token"].as_str().unwrap(),
+        )),
+        signing_key: Some(crate::secrets::SecretValue::from_plaintext(
+            v["privateKeyPem"].as_str().unwrap(),
+        )),
+    };
+    let result =
+        crate::mcp_identity::McpIdentity::for_session(state, session, None, &cfg, &secrets).await;
+    if delegated {
+        assert_eq!(result.unwrap().subject(), Some("alice"));
+    } else {
+        let error = result.err().expect("no delegation after another writer");
+        assert_eq!(
+            error.error_code.as_deref(),
+            Some("on_behalf_of_person_required")
+        );
+        assert!(
+            error.message.contains("lost its person"),
+            "{}",
+            error.message
+        );
+    }
+}
+
+async fn check_loss(state: &AppState, root: Uuid, instructed: Uuid, route: &str) {
+    let events = state.list_events(root).await.unwrap();
+    let lost: Vec<_> = events
+        .iter()
+        .filter(|e| e.event_type == "session.acts_for_cleared")
+        .collect();
+    assert_eq!(lost.len(), 1);
+    assert_eq!(lost[0].payload["instructed_session_id"], json!(instructed));
+    assert_eq!(lost[0].payload["route"], route);
+    let logs = state.list_audit_logs(Some(root)).await.unwrap();
+    let audits: Vec<_> = logs
+        .iter()
+        .filter(|a| a.action == "session.acts_for_cleared")
+        .collect();
+    assert_eq!(audits.len(), 1);
+    assert_eq!(audits[0].details, lost[0].payload);
+    if root != instructed {
+        assert!(
+            !state
+                .list_events(instructed)
+                .await
+                .unwrap()
+                .iter()
+                .any(|e| e.event_type == "session.acts_for_cleared")
+        );
+    }
+}
+
+async fn check_step_instructions(state: AppState, output: bool) {
+    let app = build_router(state.clone());
+    let source = create_agent(&app, json!({})).await;
+    let target = create_agent(&app, json!({})).await;
+    let version = state
+        .current_agent_version(id(&target["id"]))
+        .await
+        .unwrap();
+    let definition = created(&app, "/api/workflow-definitions", json!({
+        "name":"Two reviews","entrypoint":"review","release_state":"released",
+        "default_agent_id":source["id"],
+        "step_graph":{"steps":[
+            {"key":"first","type":"agent","start":true,"agent_id":target["id"],"agent_version_id":version.id},
+            {"key":"next","type":"agent","depends_on":["first"],"agent_id":target["id"],"agent_version_id":version.id}
+        ]}
+    }), ADMIN).await;
+    let mixed = &[
+        ("x-mdn-agents-subject", "bob"),
+        ("x-mdn-agents-roles", "worker,operator"),
+    ];
+    for actor in [BOB, MACHINE, ALICE, mixed] {
+        let run = created(
+            &app,
+            "/api/workflow-runs",
+            json!({"workflow_definition_id":definition["id"]}),
+            ALICE,
+        )
+        .await;
+        let root = id(&run["primary_session_id"]);
+        let run_id = id(&run["id"]);
+        let first = state
+            .list_workflow_step_runs(run_id)
+            .await
+            .unwrap()
+            .remove(0);
+        let child = first.session_id.unwrap();
+        assert_ne!(root, child);
+        assert_eq!(session_person(&state, child).await, "alice");
+        check_signing(&state, child, true).await;
+        let path = format!("/api/workflow-step-runs/{}", first.id);
+        let mut patch = json!({"status":"completed"});
+        if output {
+            patch["output_payload"] = json!({"result":{"text":"A decision"}});
+        } else if actor == MACHINE {
+            // A worker may run the session but cannot post a user message.
+            assert_eq!(
+                send(
+                    &app,
+                    "POST",
+                    &format!("/api/sessions/{child}/messages"),
+                    json!({"message":"New instruction"}),
+                    actor
+                )
+                .await
+                .0,
+                StatusCode::FORBIDDEN
+            );
+            created(
+                &app,
+                &format!("/api/sessions/{child}/run"),
+                json!({}),
+                actor,
+            )
+            .await;
+        } else {
+            created(
+                &app,
+                &format!("/api/sessions/{child}/messages"),
+                json!({"message":"New instruction"}),
+                actor,
+            )
+            .await;
+        }
+        // Bob's status-only update must preserve an otherwise intact unit.
+        let (status, result) = send(
+            &app,
+            "PATCH",
+            &path,
+            patch,
+            if output { actor } else { BOB },
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        let steps = state.list_workflow_step_runs(run_id).await.unwrap();
+        let next = steps
+            .iter()
+            .find(|s| s.step_key == "next")
+            .unwrap()
+            .session_id
+            .unwrap();
+        assert_ne!(next, root);
+        assert_ne!(next, child);
+        let keep = actor == ALICE || actor == MACHINE;
+        let expected = if keep { json!("alice") } else { Value::Null };
+        for session in [root, child, next] {
+            assert_eq!(
+                session_person(&state, session).await,
+                expected,
+                "actor {actor:?} session {session}"
+            );
+        }
+        for session in [child, next] {
+            let stored = serde_json::to_value(state.get_session(session).await.unwrap()).unwrap();
+            assert_eq!(stored["acts_for"], Value::Null);
+            assert_eq!(stored["acts_for_session_id"], json!(root));
+        }
+        check_signing(&state, child, keep).await;
+        check_signing(&state, next, keep).await;
+        if !keep {
+            check_loss(
+                &state,
+                root,
+                child,
+                if output {
+                    "/api/workflow-step-runs/{id}"
+                } else {
+                    "/api/sessions/{id}/messages"
+                },
+            )
+            .await;
+        }
+    }
+}
+
+fn delegation(role: &str, target: &Value) -> Value {
+    json!({"agent_role":role,"runtime_config":{"handoffs":{"allowed_targets":[{
+        "target_agent_id":target["id"],"intents":["review"],"schema_versions":["handoff.v1"],
+        "risk_levels":["low"],"approval_required":false
+    }]}}})
+}
+
+async fn assign(
+    app: &Router,
+    source: Uuid,
+    target: &Value,
+    plan: Uuid,
+    reuse: Option<Uuid>,
+) -> (Uuid, Uuid) {
+    let handoff = created(
+        app,
+        &format!("/api/sessions/{source}/agent-handoffs"),
+        json!({
+            "target_agent_id":target["id"],"manager_plan_id":plan,"intent":"review",
+            "payload":{},"schema_version":"handoff.v1","risk_level":"low"
+        }),
+        ALICE,
+    )
+    .await;
+    let handoff = id(&handoff["id"]);
+    let base = format!("/api/agent-handoffs/{handoff}");
+    created(
+        app,
+        &format!("{base}/accept"),
+        json!({"reason":"ready"}),
+        ADMIN,
+    )
+    .await;
+    let body = if let Some(session) = reuse {
+        json!({"specialist_session_id":session})
+    } else {
+        json!({"message":"Review a quote"})
+    };
+    let assignment = created(app, &format!("{base}/assignment"), body, ALICE).await;
+    (handoff, id(&assignment["specialist_session_id"]))
+}
+
+enum HandoffCase {
+    Message,
+    Complete,
+    Nested,
+    Reuse,
+}
+
+async fn check_handoff_unit(state: AppState, case: HandoffCase) {
+    let app = build_router(state.clone());
+    let last = create_agent(&app, json!({"agent_role":"specialist"})).await;
+    let middle = create_agent(&app, delegation("specialist", &last)).await;
+    let manager = create_agent(&app, delegation("manager", &middle)).await;
+    let source = created(
+        &app,
+        "/api/sessions",
+        json!({"agent_id":manager["id"],"title":"Review"}),
+        ALICE,
+    )
+    .await;
+    let root = id(&source["id"]);
+    let plan=created(&app,&format!("/api/sessions/{root}/manager-plans"),json!({
+        "specialist_agent_id":middle["id"],"task_intake":{"goal":"Review"},
+        "decomposition":{"steps":["review"]},"specialist_selection":{"selected_agent_id":middle["id"]},
+        "risk_classification":"low"
+    }),ALICE).await;
+    let plan = id(&plan["id"]);
+    created(
+        &app,
+        &format!("/api/manager-plans/{plan}/review"),
+        json!({"status":"approved","review":{"status":"approved"}}),
+        ADMIN,
+    )
+    .await;
+    let reuse = if matches!(case, HandoffCase::Reuse) {
+        let other = created(
+            &app,
+            "/api/workflow-runs",
+            workflow(&app, &middle).await,
+            BOB,
+        )
+        .await;
+        let session = id(&other["primary_session_id"]);
+        assert_eq!(session_person(&state, session).await, "bob");
+        Some(session)
+    } else {
+        None
+    };
+    let (handoff, child) = assign(&app, root, &middle, plan, reuse).await;
+    if let Some(other) = reuse {
+        assert_eq!(other, child);
+        for session in [other, root] {
+            assert_eq!(session_person(&state, session).await, Value::Null);
+            check_loss(
+                &state,
+                session,
+                session,
+                "/api/agent-handoffs/{id}/assignment",
+            )
+            .await;
+        }
+        return;
+    }
+    assert_eq!(session_person(&state, root).await, "alice");
+    assert_eq!(session_person(&state, child).await, "alice");
+    let bob_admin = &[
+        ("x-mdn-agents-subject", "bob"),
+        ("x-mdn-agents-roles", "admin"),
+    ];
+    let (instructed, route) = match case {
+        HandoffCase::Complete => {
+            created(
+                &app,
+                &format!("/api/agent-handoffs/{handoff}/complete"),
+                json!({"result":{"answer":"Ready"}}),
+                bob_admin,
+            )
+            .await;
+            (root, "/api/agent-handoffs/{id}/complete")
+        }
+        HandoffCase::Message | HandoffCase::Nested => {
+            let recipient = if matches!(case, HandoffCase::Nested) {
+                // Only a manager may create a plan through HTTP. Seed the approved
+                // second plan and exercise both assignments through the real route.
+                let mut second = state.get_manager_agent_plan(plan).await.unwrap();
+                second.id = Uuid::new_v4();
+                second.session_id = child;
+                second.manager_agent_id = id(&middle["id"]);
+                second.specialist_agent_id = Some(id(&last["id"]));
+                second.audit_trace_id = None;
+                let second = state.create_manager_agent_plan(second).await.unwrap();
+                let (_, grandchild) = assign(&app, child, &last, second.id, None).await;
+                let row =
+                    serde_json::to_value(state.get_session(grandchild).await.unwrap()).unwrap();
+                assert_eq!(row["acts_for_session_id"], json!(root));
+                assert_eq!(row["acts_for"], Value::Null);
+                assert_eq!(session_person(&state, grandchild).await, "alice");
+                grandchild
+            } else {
+                child
+            };
+            created(
+                &app,
+                &format!("/api/sessions/{recipient}/messages"),
+                json!({"message":"Check again"}),
+                bob_admin,
+            )
+            .await;
+            (recipient, "/api/sessions/{id}/messages")
+        }
+        HandoffCase::Reuse => unreachable!(),
+    };
+    for session in [root, child, instructed] {
+        assert_eq!(session_person(&state, session).await, Value::Null);
+    }
+    check_loss(&state, root, instructed, route).await;
+}
+
+#[tokio::test]
+async fn a_step_instruction_clears_the_whole_run() {
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    Box::pin(check_step_instructions(state, false)).await;
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_a_step_instruction_clears_the_whole_run() {
+    let state = workflow_store_postgres_tests::postgres_workflow_store_state().await;
+    Box::pin(check_step_instructions(state, false)).await;
+}
+
+#[tokio::test]
+async fn a_step_output_checks_the_writer_for_all_sessions() {
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    Box::pin(check_step_instructions(state, true)).await;
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_a_step_output_checks_the_writer_for_all_sessions() {
+    let state = workflow_store_postgres_tests::postgres_workflow_store_state().await;
+    Box::pin(check_step_instructions(state, true)).await;
+}
+
+#[tokio::test]
+async fn a_specialist_instruction_clears_the_source() {
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    Box::pin(check_handoff_unit(state, HandoffCase::Message)).await;
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_a_specialist_instruction_clears_the_source() {
+    let state = workflow_store_postgres_tests::postgres_workflow_store_state().await;
+    Box::pin(check_handoff_unit(state, HandoffCase::Message)).await;
+}
+
+#[tokio::test]
+async fn a_handoff_result_checks_the_writer() {
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    Box::pin(check_handoff_unit(state, HandoffCase::Complete)).await;
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_a_handoff_result_checks_the_writer() {
+    let state = workflow_store_postgres_tests::postgres_workflow_store_state().await;
+    Box::pin(check_handoff_unit(state, HandoffCase::Complete)).await;
+}
+
+#[tokio::test]
+async fn nested_handoffs_point_to_the_original_root() {
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    Box::pin(check_handoff_unit(state, HandoffCase::Nested)).await;
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_nested_handoffs_point_to_the_original_root() {
+    let state = workflow_store_postgres_tests::postgres_workflow_store_state().await;
+    Box::pin(check_handoff_unit(state, HandoffCase::Nested)).await;
+}
+
+#[tokio::test]
+async fn reusing_another_persons_specialist_clears_both_units() {
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    Box::pin(check_handoff_unit(state, HandoffCase::Reuse)).await;
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_reusing_another_persons_specialist_clears_both_units() {
+    let state = workflow_store_postgres_tests::postgres_workflow_store_state().await;
+    Box::pin(check_handoff_unit(state, HandoffCase::Reuse)).await;
 }

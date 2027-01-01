@@ -571,7 +571,7 @@ async fn assert_session_origin_upgrade(
         "upgrading must leave existing workflow runs unkeyed"
     );
     let no_person: bool = sqlx::query_scalar(
-        "SELECT s.acts_for IS NULL AND w.started_by IS NULL
+        "SELECT s.acts_for IS NULL AND s.acts_for_session_id IS NULL
          FROM sessions s JOIN workflow_runs w ON w.tenant_id = s.tenant_id AND w.primary_session_id = s.id
          WHERE s.tenant_id = $1 AND s.id = $2",
     )
