@@ -881,3 +881,51 @@ both_stores!(
     first_legacy_probe,
     json!([])
 );
+
+async fn probe_during_activation(f: &Fixture, disabled: bool) {
+    let server = f.server("Connector", false).await;
+    let (target, issue) = if disabled {
+        f.patch(server.id, "/status", json!({"status":"disabled"}))
+            .await;
+        (json!({"status":"active"}), "MCP server status is disabled")
+    } else {
+        f.patch(server.id, "", json!({"tool_allowlist":[]})).await;
+        (
+            json!({"tool_allowlist":["lookup"]}),
+            "MCP server tool allowlist is empty",
+        )
+    };
+    let rollout = f.request_target(server.id, target).await;
+    let path = format!("{}/rollouts/{rollout}/apply", server.id);
+    let applied = f
+        .held(f.run(&path), async {
+            let probe = f.run("health/run-due").await;
+            assert_eq!(probe["unhealthy_count"], 1);
+            let checked = f.read(server.id).await;
+            assert_eq!(
+                checked.config["health_check"]["last_issues"],
+                json!([issue])
+            );
+        })
+        .await;
+
+    assert_eq!(applied["preflight_health"]["healthy"], true);
+    let active = f.read(server.id).await;
+    assert_eq!(active.status, "active");
+    assert!(!active.tool_allowlist.is_empty());
+    assert_eq!(active.config["health_check"], server.config["health_check"]);
+    assert!(mcp_server_health_check_is_due(&active, Utc::now()));
+    assert_eq!(f.run("health/run-due").await["healthy_count"], 1);
+}
+both_stores!(
+    activate_after_probe,
+    postgres_activate_after_probe,
+    probe_during_activation,
+    true
+);
+both_stores!(
+    add_first_tool_after_probe,
+    postgres_add_first_tool_after_probe,
+    probe_during_activation,
+    false
+);
