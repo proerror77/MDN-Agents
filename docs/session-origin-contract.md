@@ -19,7 +19,7 @@ AI FDE and Evolve use the creation path to determine origin. An AI FDE request t
 
 `created_by` is the subject of the request that created the session through `POST /api/sessions`. The server ignores a value from the client. A handoff specialist session gets the creator of its source session. Workflow sessions, Evolve sessions and sessions from before migration 0111 have no creator. A request with a shared development token and no `x-mdn-agents-subject` header names no person, so its session has no creator either. The response omits an absent creator.
 
-A session with a creator is private to that operator. This rule also applies to the events, tool calls, approvals, jobs, context packets and audit rows of the session.
+A session with a creator is private to that operator. This rule also applies to the events, tool calls, approvals, jobs, context packets and audit rows of the session. The roles in this table count within the scope of the session's agent. An `admin` role applies across the tenant.
 
 | Principal | Session of another person |
 | --- | --- |

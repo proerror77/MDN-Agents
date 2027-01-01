@@ -16,8 +16,8 @@ use crate::{
     CreateMembership, CreateOrganization, CreateProject, CreateProviderAccess,
     CreateProviderRecord, CreateSquad, CreateSquadMember, CreateTeam, CreateTenantInvitation,
     CreateWorkItem, CreateWorkItemAssignment, CreateWorkItemReview, McpServerChange,
-    McpServerRecord, Membership, Organization, Project, ProviderAccess, ProviderRecord, Role,
-    Squad, SquadMember, Team, TenantInvitation, UpdateProviderAccess, WorkItem,
+    McpServerRecord, Membership, Organization, Principal, Project, ProviderAccess, ProviderRecord,
+    Role, Squad, SquadMember, Team, TenantInvitation, UpdateProviderAccess, WorkItem,
     WorkItemActivityEntry, WorkItemAssignment, WorkItemReview,
 };
 
@@ -2103,16 +2103,51 @@ impl AppState {
         Ok(roles)
     }
 
-    pub(crate) async fn subject_can_access_team(
+    pub(crate) async fn roles_in_scope(
+        &self,
+        principal: &Principal,
+        team_id: Option<Uuid>,
+        project_id: Option<Uuid>,
+    ) -> Result<Vec<Role>, AppError> {
+        let names = if let Some(project_id) = project_id {
+            self.membership_role_names_for_project(&principal.subject_id, project_id)
+                .await?
+        } else if let Some(team_id) = team_id {
+            self.membership_role_names_for_team(&principal.subject_id, team_id)
+                .await?
+        } else {
+            return Ok(principal.roles.clone());
+        };
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Credentials still need a covering membership. For membership-based
+        // identities only keep roles both authenticated and present in this scope.
+        if principal.roles_from_credentials {
+            return Ok(principal.roles.clone());
+        }
+        Ok(principal
+            .roles
+            .iter()
+            .copied()
+            .filter(|role| {
+                names
+                    .iter()
+                    .any(|name| name.trim() == membership_role_name(*role))
+            })
+            .collect())
+    }
+
+    async fn membership_role_names_for_team(
         &self,
         subject_id: &str,
         team_id: Uuid,
-    ) -> Result<bool, AppError> {
+    ) -> Result<Vec<String>, AppError> {
         match &self.store {
             StoreBackend::Memory(inner) => {
                 let store = inner.read().await;
                 let Some(team) = store.teams.get(&team_id) else {
-                    return Ok(false);
+                    return Ok(Vec::new());
                 };
                 if team.archived_at.is_some()
                     || store
@@ -2120,21 +2155,20 @@ impl AppState {
                         .get(&team.organization_id)
                         .is_none_or(|organization| organization.archived_at.is_some())
                 {
-                    return Ok(false);
+                    return Ok(Vec::new());
                 }
-                Ok(store.memberships.values().any(|membership| {
+                Ok(store.memberships.values().filter(|membership| {
                     membership.user_id == subject_id
                         && ((membership.team_id == Some(team_id)
                             && membership.project_id.is_none())
                             || (membership.team_id.is_none()
                                 && membership.project_id.is_none()
                                 && membership.organization_id == Some(team.organization_id)))
-                }))
+                }).map(|m| m.role.clone()).collect())
             }
             StoreBackend::Postgres(pool) => {
-                let can_access: bool = sqlx::query_scalar(
-                    "SELECT EXISTS(
-                        SELECT 1
+                Ok(sqlx::query_scalar(
+                    "SELECT DISTINCT m.role
                         FROM memberships m
                         JOIN teams t ON t.id = $3 AND t.tenant_id = $1 AND t.archived_at IS NULL
                         JOIN organizations o ON o.id = t.organization_id AND o.tenant_id = $1 AND o.archived_at IS NULL
@@ -2143,35 +2177,33 @@ impl AppState {
                           AND (
                             (m.team_id = $3 AND m.project_id IS NULL)
                             OR (m.team_id IS NULL AND m.project_id IS NULL AND m.organization_id = t.organization_id)
-                          )
-                    )",
+                          )",
                 )
                 .bind(self.current_tenant_id())
                 .bind(subject_id)
                 .bind(team_id)
-                .fetch_one(pool)
-                .await?;
-                Ok(can_access)
+                .fetch_all(pool)
+                .await?)
             }
         }
     }
 
-    pub(crate) async fn subject_can_access_project(
+    async fn membership_role_names_for_project(
         &self,
         subject_id: &str,
         project_id: Uuid,
-    ) -> Result<bool, AppError> {
+    ) -> Result<Vec<String>, AppError> {
         match &self.store {
             StoreBackend::Memory(inner) => {
                 let store = inner.read().await;
                 let Some(project) = store.projects.get(&project_id) else {
-                    return Ok(false);
+                    return Ok(Vec::new());
                 };
                 if project.archived_at.is_some() {
-                    return Ok(false);
+                    return Ok(Vec::new());
                 }
                 let Some(team) = store.teams.get(&project.team_id) else {
-                    return Ok(false);
+                    return Ok(Vec::new());
                 };
                 if team.archived_at.is_some()
                     || store
@@ -2179,9 +2211,9 @@ impl AppState {
                         .get(&team.organization_id)
                         .is_none_or(|organization| organization.archived_at.is_some())
                 {
-                    return Ok(false);
+                    return Ok(Vec::new());
                 }
-                Ok(store.memberships.values().any(|membership| {
+                Ok(store.memberships.values().filter(|membership| {
                     membership.user_id == subject_id
                         && (membership.project_id == Some(project_id)
                             || (membership.project_id.is_none()
@@ -2189,12 +2221,11 @@ impl AppState {
                             || (membership.project_id.is_none()
                                 && membership.team_id.is_none()
                                 && membership.organization_id == Some(team.organization_id)))
-                }))
+                }).map(|m| m.role.clone()).collect())
             }
             StoreBackend::Postgres(pool) => {
-                let can_access: bool = sqlx::query_scalar(
-                    "SELECT EXISTS(
-                        SELECT 1
+                Ok(sqlx::query_scalar(
+                    "SELECT DISTINCT m.role
                         FROM memberships m
                         JOIN projects p ON p.id = $3 AND p.tenant_id = $1 AND p.archived_at IS NULL
                         JOIN teams t ON t.id = p.team_id AND t.tenant_id = $1 AND t.archived_at IS NULL
@@ -2205,15 +2236,13 @@ impl AppState {
                             m.project_id = $3
                             OR (m.project_id IS NULL AND m.team_id = p.team_id)
                             OR (m.project_id IS NULL AND m.team_id IS NULL AND m.organization_id = t.organization_id)
-                          )
-                    )",
+                          )",
                 )
                 .bind(self.current_tenant_id())
                 .bind(subject_id)
                 .bind(project_id)
-                .fetch_one(pool)
-                .await?;
-                Ok(can_access)
+                .fetch_all(pool)
+                .await?)
             }
         }
     }

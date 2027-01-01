@@ -964,7 +964,7 @@ async function main() {
     ]) {
       const mRes = await agents.req("POST", `/api/organizations/${orgId}/memberships`, {
         user_id: userId,
-        team_id: teamId,
+        team_id: role === "admin" ? undefined : teamId,
         role,
       });
       assert.equal(mRes.status, 200, `membership ${userId}: ${mRes.raw}`);

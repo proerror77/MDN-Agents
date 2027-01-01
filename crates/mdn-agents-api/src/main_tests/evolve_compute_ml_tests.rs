@@ -3710,6 +3710,7 @@ async fn evolve_compute_release_resource_scope_fails_closed_when_team_and_server
         tenant_id: state.current_tenant_id(),
         subject_id: "scoped-operator-bob".to_string(),
         roles: vec![Role::Operator],
+        roles_from_credentials: false,
     };
     let auth_req = AuthorizationRequest {
         tenant_id: state.current_tenant_id(),
