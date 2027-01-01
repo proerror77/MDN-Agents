@@ -89,3 +89,21 @@ declare module "node:assert/strict" {
   ): Promise<void>;
   export function fail(message?: string | Error): never;
 }
+
+declare module "node:child_process" {
+  export function execFile(
+    file: string, args: string[], options: { env: Record<string, string>; timeout: number },
+    callback: (err: { code?: string | number } | null, stdout: string, stderr: string) => void,
+  ): void;
+}
+declare module "node:process" {
+  export const execPath: string;
+}
+declare module "node:os" {
+  export function tmpdir(): string;
+}
+declare module "node:fs" {
+  export function mkdtempSync(prefix: string): string;
+  export function rmSync(path: string, options: { recursive: boolean }): void;
+  export function writeFileSync(path: string, value: string): void;
+}
