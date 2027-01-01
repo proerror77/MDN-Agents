@@ -44,7 +44,7 @@ env:
   # Candidate main commits from 2027-01-01. Both matrices use candidate Foundry
   # for native event pages, delegated reads and rule-triggered workflow starts.
   PINNED_FOUNDRY_SHA: "488d60455d72e637fd5330961446f23664951c2f"
-  PINNED_APOLLO_SHA: "cd7cab04516e88f99f1aaf09dfc445e856355bca"
+  PINNED_APOLLO_SHA: "94bb1bc6440a19dc63980bc2305383715296d8e7"
   CARGO_INCREMENTAL: "0"
   CARGO_TERM_COLOR: always
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
