@@ -213,6 +213,8 @@ export async function withSyntheticWorkbench(config, mount, verify) {
     limit: 1,
   };
   accessSync(c.bin, constants.X_OK);
+  const classification = { sensitivity: 'CONFIDENTIAL', compartments: ['evolve-suite'] };
+  c.cases[0].data_classification = classification;
   const resources = { work: mkdtempSync(join(tmpdir(), 'synthetic-workbench-')), containers: [] };
   const token = secret();
   try {
@@ -220,6 +222,16 @@ export async function withSyntheticWorkbench(config, mount, verify) {
     const setup = await bootstrap(direct, c,
       mcpId => mount({ baseUrl: resources.baseUrl, token, defaultMcpServerId: mcpId, defaultOntology: c.ontology }));
     await verify({ ...setup, direct });
+    const { run } = await direct('evolve/runs/' + setup.runId);
+    const response = await fetch(new URL('/ontology/services/get_trial_workflow_receipt', c.endpoint), {
+      method: 'POST', redirect: 'error',
+      headers: { authorization: 'Bearer ' + c.bearer, 'content-type': 'application/json' },
+      body: JSON.stringify({ receiptId: run.foundry_receipt_id }),
+    });
+    assert.equal(response.status, 200, 'Read back the labelled trial from Foundry');
+    const receipt = await response.json();
+    assert.equal(receipt.receiptDigest, run.foundry_receipt_digest);
+    assert.deepEqual(receipt.classification, classification, 'Foundry must retain the case label');
   } finally {
     resources.api?.kill();
     for (const id of resources.containers) {

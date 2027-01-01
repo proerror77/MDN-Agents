@@ -5003,6 +5003,119 @@ async fn expected_source_counts_for_both_kinds_of_trial_judge() {
     server.abort();
 }
 
+async fn workflow_trial(probe: &ReplayProbe, dataset: Uuid, server: Uuid, label: Value) -> Value {
+    let mut target = json!({"mcp_server_id":server,"workflow_id":"wf-trial","base_revision":4,"candidate_revision":5});
+    if !label.is_null() {
+        target["data_classification"] = label;
+    }
+    eval_post(
+        &probe.app,
+        &format!("/api/eval/datasets/{dataset}/runs"),
+        json!({"target_kind":"foundry_workflow_revision","target_ref":target,"execution_mode":"foundry_trial"}),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn workflow_trial_joins_only_the_inputs_policy_and_target_of_this_call() {
+    let _env = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let (probe, mock, id, server) = source_probe().await;
+    let dataset = probe
+        .case_with_expected(
+            json!({"inputs":{},"data_classification":{"sensitivity":"INTERNAL","compartments":["EU"]}}),
+            json!({"classification":{"sensitivity":"RESTRICTED","compartments":["Answer"]}}),
+            json!({"kind":"foundry_trial"}),
+        )
+        .await;
+    eval_post(
+        &probe.app,
+        &format!("/api/eval/datasets/{dataset}/cases"),
+        json!({"input":{"inputs":{}},"grading_policy":{"kind":"foundry_trial",
+            "classification":{"sensitivity":"CONFIDENTIAL","compartments":["HR"]}}}),
+    )
+    .await;
+    workflow_trial(
+        &probe,
+        dataset,
+        id,
+        json!({"sensitivity":"internal","compartments":["Ops"]}),
+    )
+    .await;
+    let requests = mock.captured_trial_requests.lock().await;
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0]["cases"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        requests[0]["classification"],
+        json!({"sensitivity":"CONFIDENTIAL","compartments":["EU","HR","Ops"]})
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn workflow_trial_blocks_invalid_sources_before_sending_case_text() {
+    let _env = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let (probe, mock, id, server) = source_probe().await;
+    for (source, field) in [
+        (
+            json!({"data_classification":"UNKNOWN"}),
+            "data_classification",
+        ),
+        (json!({"mcp_server_id":Uuid::new_v4()}), "mcp_server_id"),
+    ] {
+        let dataset = probe
+            .case(json!({"inputs":{"text":"withheld"}}), source)
+            .await;
+        let run = workflow_trial(&probe, dataset, id, Value::Null).await;
+        assert_eq!(mock.trial_calls.load(Ordering::SeqCst), 0);
+        let details = &run["details"]["cases"][0]["details"];
+        assert_eq!(details["blocked"], true, "{run}");
+        assert!(
+            details["blocked_reason"]
+                .as_str()
+                .unwrap()
+                .starts_with(&format!("clearance_denied: Foundry source field {field}."))
+        );
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn workflow_trial_omits_unlabelled_field_and_preserves_mixed_case_outcomes() {
+    let _env = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let (probe, mock, id, server) = source_probe().await;
+    let dataset = probe
+        .case(
+            json!({"inputs":{"text":"withheld"},"classification":"invalid"}),
+            json!({"kind":"foundry_trial"}),
+        )
+        .await;
+    let valid = eval_post(
+        &probe.app,
+        &format!("/api/eval/datasets/{dataset}/cases"),
+        json!({"input":{"name":"public-case","inputs":{}},"expected":{"data_classification":"RESTRICTED"},
+               "grading_policy":{"kind":"foundry_trial"}}),
+    )
+    .await;
+    let run = workflow_trial(&probe, dataset, id, Value::Null).await;
+    let requests = mock.captured_trial_requests.lock().await;
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].get("classification").is_none());
+    assert_eq!(requests[0]["cases"].as_array().unwrap().len(), 1);
+    assert_eq!(requests[0]["cases"][0]["name"], "public-case");
+    assert!(!requests[0].to_string().contains("withheld"));
+    let cases = run["details"]["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 2);
+    for case in cases {
+        if case["case_id"] == valid["id"] {
+            assert!(case["details"]["foundry_receipt_id"].is_string(), "{case}");
+        } else {
+            assert_eq!(case["details"]["blocked"], true, "{case}");
+            assert!(case["details"]["foundry_receipt_id"].is_null());
+        }
+    }
+    server.abort();
+}
+
 async fn trial_with_judge(
     probe: &ReplayProbe,
     server_id: Uuid,
