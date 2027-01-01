@@ -22,6 +22,10 @@ All decisions must allow the model. The first refusal or failed check stops disp
 The evidence lists the types checked in `target_types`.
 A malformed label, conflicting server IDs or a missing server also blocks dispatch.
 
+For each `trial_workflow_step` call, Agents combines the run label, if any, with labels from the target and the selected cases' inputs and grading policies.
+Expected answers and unselected cases do not contribute to the trial label, and Agents omits `classification` when there is no label.
+Fleet checks the baseline and each candidate with that same label for the workflow target type and every distinct selected case type.
+
 For a standalone Function trial, the judge check includes the response label from `evaluate_ontology`.
 A workflow trial adds the result item's type and the response labels from `trial_workflow_step` and its verified receipt readback.
 If any response lacks a valid label, Agents checks the available labels and records `classification_known: false`, even for a labelled case.

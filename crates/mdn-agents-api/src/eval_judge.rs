@@ -619,6 +619,41 @@ async fn resolve_builtin_provider_judge_runtime(
     })
 }
 
+impl FoundryClearanceContext {
+    /// The same local refusal applies before a replay, a judge or a workflow trial.
+    pub(crate) fn refusal(&self) -> (String, Value) {
+        let (field, code, reason) = match self {
+            Self::MissingServer => (
+                "mcp_server_id",
+                "MISSING_MCP_SERVER_ID",
+                "Specify the server for this case.",
+            ),
+            Self::ConflictingServers(field) => (
+                *field,
+                "CONFLICTING_MCP_SERVER_IDS",
+                "The server IDs differ. Use the same registered server for import and replay.",
+            ),
+            Self::Invalid(field) => {
+                let reason = match *field {
+                    "classification" | "data_classification" => {
+                        crate::eval_foundry_trial::EVAL_LABEL_FORMAT
+                    }
+                    "target_type" | "targetType" | "object.type" | "targetObject.type" => {
+                        "Specify a type name."
+                    }
+                    _ => "Specify a server UUID.",
+                };
+                (*field, "INVALID_FOUNDRY_SOURCE", reason)
+            }
+            Self::Source { .. } => unreachable!("a valid source has no local refusal"),
+        };
+        (
+            format!("clearance_denied: Foundry source field {field}. {reason}"),
+            json!({"checked":false,"allowed":false,"http_status":400,"error_code":code,"field":field}),
+        )
+    }
+}
+
 /// The candidate and the judge receive the same case. Each model needs its own decision.
 pub(crate) async fn check_eval_model_clearance(
     state: &AppState,
@@ -626,53 +661,15 @@ pub(crate) async fn check_eval_model_clearance(
     provider: &str,
     model: &str,
 ) -> Result<Value, (String, Value)> {
-    let invalid = |field: &str, code: &str, reason: &str| {
-        (
-            format!("clearance_denied: Foundry source field {field}. {reason}"),
-            json!({"checked":false,"allowed":false,"http_status":400,"error_code":code,"field":field}),
-        )
-    };
-    let (server_id, classification, classification_known, target_types, trigger_reason) = match ctx
-    {
-        FoundryClearanceContext::MissingServer => {
-            return Err(invalid(
-                "mcp_server_id",
-                "MISSING_MCP_SERVER_ID",
-                "Specify the server for this case.",
-            ));
-        }
-        FoundryClearanceContext::ConflictingServers(field) => {
-            return Err(invalid(
-                field,
-                "CONFLICTING_MCP_SERVER_IDS",
-                "The server IDs differ. Use the same registered server for import and replay.",
-            ));
-        }
-        FoundryClearanceContext::Invalid(field) => {
-            let reason = match *field {
-                "classification" | "data_classification" => {
-                    crate::eval_foundry_trial::EVAL_LABEL_FORMAT
-                }
-                "target_type" | "targetType" | "object.type" | "targetObject.type" => {
-                    "Specify a type name."
-                }
-                _ => "Specify a server UUID.",
-            };
-            return Err(invalid(field, "INVALID_FOUNDRY_SOURCE", reason));
-        }
-        FoundryClearanceContext::Source {
-            mcp_server_id,
-            classification,
-            classification_known,
-            target_types,
-            trigger_reason,
-        } => (
-            *mcp_server_id,
-            classification,
-            classification_known,
-            target_types,
-            trigger_reason,
-        ),
+    let FoundryClearanceContext::Source {
+        mcp_server_id,
+        classification,
+        classification_known,
+        target_types,
+        trigger_reason,
+    } = ctx
+    else {
+        return Err(ctx.refusal());
     };
     // An untyped source still requires one ontology and classification check.
     let mut types = target_types.iter().peekable();
@@ -682,7 +679,7 @@ pub(crate) async fn check_eval_model_clearance(
         checked_types.extend(target_type);
         let decision = check_foundry_model_clearance(
             state,
-            server_id,
+            *mcp_server_id,
             provider,
             model,
             classification.as_ref().map(|value| json!(value)),
