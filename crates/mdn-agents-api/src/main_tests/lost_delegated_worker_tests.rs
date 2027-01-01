@@ -296,6 +296,8 @@ impl Lost {
 async fn running(pg: bool) {
     let lost = Lost::start(pg, false).await;
     lost.expire().await;
+    // A worker returning in the gap before discovery has already lost authority.
+    lost.check_stale_writes().await;
     let result = lost.take_over().await;
     lost.check("requires_action", "outcome_unknown").await;
     result.unwrap();
@@ -416,15 +418,15 @@ async fn cancelled(pg: bool) {
 }
 
 async fn replaced_or_final(pg: bool) {
-    for replaced in [true, false] {
+    for replacement_lease in [Some(300), Some(-1), None] {
         let lost = Lost::start(pg, false).await;
         lost.expire().await;
         let mut step = lost.step.clone();
-        if replaced {
+        if let Some(lease) = replacement_lease {
             // Worker names are reusable. Only the attempt identity changes.
             let attempt = Uuid::new_v4();
             step.active_attempt_id = Some(attempt);
-            step.lease_expires_at = Some(Utc::now() - ChronoDuration::seconds(1));
+            step.lease_expires_at = Some(Utc::now() + ChronoDuration::seconds(lease));
             lost.state
                 .create_runtime_bridge_token(CreateRuntimeBridgeTokenInput {
                     workflow_run_id: step.workflow_run_id,
@@ -456,7 +458,7 @@ async fn replaced_or_final(pg: bool) {
         lost.take_over().await.unwrap();
         lost.check_closed().await;
         lost.check_stale_writes().await;
-        if replaced {
+        if replacement_lease.is_some() {
             let tokens = lost
                 .state
                 .list_runtime_bridge_tokens_for_workflow_run(run.id)
