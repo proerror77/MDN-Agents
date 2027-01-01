@@ -1,9 +1,13 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { once } from "node:events";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { runApolloTests } from "./verify-three-repo-live-gate.mjs";
+import { startStarterIngress } from "./lib/three-repo-live-gate-foundry-runs.mjs";
 
 test("both Apollo suites receive the gate database over an inherited URL", async (t) => {
   const apolloDir = mkdtempSync(join(tmpdir(), "apollo-gate-"));
@@ -65,4 +69,38 @@ test("delegated reads require both grants and a confirmation after restoring the
   ]) {
     await assert.rejects(check((who) => who === "observer" ? invalid : undefined));
   }
+});
+
+test("starter ingress replaces caller identity and forwards even a refusal with no body", async t => {
+  const requests = [];
+  const receiver = createServer((req, res) => {
+    requests.push(req.headers);
+    res.writeHead(400).end();
+  });
+  receiver.listen(0, "127.0.0.1");
+  await once(receiver, "listening");
+  t.after(() => new Promise(done => receiver.close(done)));
+  const bearer = randomUUID(), ingressToken = randomUUID();
+  const ingress = await startStarterIngress({
+    starterApi: "http://127.0.0.1:" + receiver.address().port, bearer, ingressToken,
+  });
+  t.after(() => ingress.close());
+  const post = token => fetch(ingress.origin + "/api/workflow-runs", {
+    method: "POST", body: "{}",
+    headers: {
+      authorization: "Bearer " + token, "idempotency-key": "test-key",
+      "x-mdn-agents-subject": "someone-else", "x-mdn-agents-roles": "admin", "x-mdn-agents-tenant-id": randomUUID(),
+    },
+  });
+  assert.equal((await post(ingressToken)).status, 401);
+  assert.equal(requests.length, 0);
+  assert.equal((await post(bearer)).status, 400);
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].authorization, "Bearer " + ingressToken);
+  assert.equal(requests[0]["x-mdn-agents-subject"], "gate-rule-starter");
+  assert.equal(requests[0]["x-mdn-agents-roles"], undefined);
+  assert.equal(requests[0]["x-mdn-agents-tenant-id"], undefined);
+  assert.equal(requests[0]["idempotency-key"], "test-key");
+  assert.equal(ingress.attempts[0].status, 400);
+  assert.equal(ingress.attempts[0].code, undefined);
 });
