@@ -30,8 +30,8 @@ impl ProgramRun {
             name,
             path,
             environment,
-            "sdk_program",
-            "sdk_program",
+            ("sdk_program", "sdk_program"),
+            "delegated_runtime",
             json!({}),
         )
         .await
@@ -42,8 +42,8 @@ impl ProgramRun {
         name: &str,
         path: &Path,
         environment: bool,
-        profile_type: &str,
-        adapter: &str,
+        (profile_type, adapter): (&str, &str),
+        strategy: &str,
         step_graph: Value,
     ) -> Self {
         let app = build_router(state.clone());
@@ -82,17 +82,23 @@ impl ProgramRun {
             ),
         )
         .await;
-        let definition: WorkflowDefinition = request_json(app.clone(), post(
-            "/api/workflow-definitions", json!({
-                "name":name, "entrypoint":name, "default_agent_id":agent.id,
-                "default_environment_id":environment_id, "execution_strategy":"delegated_runtime",
-                "runtime_adapter":adapter, "release_state":"released", "step_graph":step_graph,
-                "runtime_capability_contract":{"require_native_resume":true,
-                    "require_active_cancel":true,"min_interception_mode":"mcp_bridge"},
-                "handoff_rules":{"root_task_grant":{"tool_scope":{
-                    "read":["file.read"],"write":["file.write"],"external_write":[]}}}
-            }), "admin"
-        )).await;
+        let definition: WorkflowDefinition = request_json(
+            app.clone(),
+            post(
+                "/api/workflow-definitions",
+                json!({
+                    "name":name, "entrypoint":name, "default_agent_id":agent.id,
+                    "default_environment_id":environment_id, "execution_strategy":strategy,
+                    "runtime_adapter":adapter, "release_state":"released", "step_graph":step_graph,
+                    "runtime_capability_contract":{"require_native_resume":true,
+                        "require_active_cancel":true,"min_interception_mode":"mcp_bridge"},
+                    "handoff_rules":{"root_task_grant":{"tool_scope":{
+                        "read":["file.read"],"write":["file.write"],"external_write":[]}}}
+                }),
+                "admin",
+            ),
+        )
+        .await;
         let run: WorkflowRun = request_json(
             app.clone(),
             post(
@@ -263,6 +269,36 @@ async fn sdk_program_removed_after_enable_cannot_start_a_pinned_version() {
 
 #[tokio::test]
 async fn sdk_program_parks_and_resumes_after_approval_or_rejection() {
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    check_program_decisions(&state, "delegated_runtime", &["approve", "reject"]).await;
+}
+
+#[tokio::test]
+async fn mixed_sdk_program_resumes_after_approval() {
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    check_program_decisions(&state, "native_steps", &["approve"]).await;
+}
+
+#[tokio::test]
+async fn mixed_sdk_program_resumes_after_rejection() {
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    check_program_decisions(&state, "native_steps", &["reject"]).await;
+}
+
+#[tokio::test]
+async fn mixed_sdk_program_resumes_after_expiry() {
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    check_program_decisions(&state, "native_steps", &["expire"]).await;
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_mixed_sdk_program_resumes_after_approval_rejection_or_expiry() {
+    let state = workflow_store_postgres_tests::postgres_workflow_store_state().await;
+    check_program_decisions(&state, "native_steps", &["approve", "reject", "expire"]).await;
+}
+
+async fn check_program_decisions(state: &AppState, strategy: &str, decisions: &[&str]) {
     let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
     let _base = EnvVarGuard::remove("MDN_AGENTS_BRIDGE_BASE_URL");
     let _public = EnvVarGuard::remove("MDN_AGENTS_PUBLIC_BASE_URL");
@@ -290,9 +326,23 @@ await runGovernedProgram(async ({task, bridge, resume, setExternalRunRef}) => {
 "#,
     );
     let _allow = EnvVarGuard::set(PROGRAMS, path.to_str().unwrap());
-    for decision in ["approve", "reject"] {
-        let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
-        let program = ProgramRun::new(&state, "writer", &path, false).await;
+    for &decision in decisions {
+        let graph = if strategy == "native_steps" {
+            json!({"steps":[{"key":"write","type":"delegated_runtime","start":true}]})
+        } else {
+            json!({})
+        };
+        let program = ProgramRun::with_types(
+            state,
+            &format!("writer-{}", Uuid::new_v4()),
+            &path,
+            false,
+            ("sdk_program", "sdk_program"),
+            strategy,
+            graph,
+        )
+        .await;
+        let session = program.run.primary_session_id;
         let workspace = state
             .workspace_root
             .join(program.run.primary_session_id.to_string());
@@ -301,8 +351,18 @@ await runGovernedProgram(async ({task, bridge, resume, setExternalRunRef}) => {
         assert_eq!(parked["step"]["external_run_ref"], "report-17");
         assert!(!workspace.join("continued").exists());
         assert!(!workspace.join("report.txt").exists());
-        let approvals = state.list_approvals().await.unwrap();
+        let approvals: Vec<_> = state
+            .list_approvals()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|a| a.session_id == session)
+            .collect();
         assert_eq!(approvals.len(), 1);
+        let jobs = state
+            .list_session_loop_jobs_for_session(session)
+            .await
+            .unwrap();
         let _: Value = request_json(
             program.app.clone(),
             post(
@@ -312,12 +372,40 @@ await runGovernedProgram(async ({task, bridge, resume, setExternalRunRef}) => {
             ),
         )
         .await;
+        let step = state.get_workflow_step_run(program.step.id).await.unwrap();
+        let after = state
+            .list_session_loop_jobs_for_session(session)
+            .await
+            .unwrap();
+        assert_eq!(
+            (step.status.as_str(), after.len()),
+            ("queued", jobs.len()),
+            "{decision} must rearm the step without a native job"
+        );
+        assert_eq!(
+            state
+                .get_workflow_run(program.run.id)
+                .await
+                .unwrap()
+                .delegation_status
+                .as_deref(),
+            Some("resumable")
+        );
         let resumed = program.execute().await;
-        let expected = if decision == "approve" {
-            "decision approved"
-        } else {
-            "decision rejected"
+        let expected = match decision {
+            "approve" => "decision approved",
+            "reject" => "decision rejected",
+            "expire" => "decision expired",
+            _ => unreachable!(),
         };
+        assert!(
+            !state
+                .list_events(session)
+                .await
+                .unwrap()
+                .iter()
+                .any(|event| event.event_type == "span.model_request_start")
+        );
         assert!(
             completed(&resumed)["stdout"]
                 .as_str()
@@ -372,8 +460,8 @@ async fn sdk_program_name_alone_cannot_delegate_a_mismatched_profile() {
             adapter,
             &path,
             false,
-            profile_type,
-            adapter,
+            (profile_type, adapter),
+            "delegated_runtime",
             json!({}),
         )
         .await;
@@ -408,8 +496,8 @@ async fn run_with_output(output: &str) -> (AppState, ProgramRun, Value) {
         "emit",
         &path,
         false,
-        "sdk_program",
-        "sdk_program",
+        ("sdk_program", "sdk_program"),
+        "delegated_runtime",
         json!({"steps": [
             {"key":"first", "type":"delegated_runtime", "start":true},
             {"key":"second", "type":"delegated_runtime", "depends_on":["first"]}
@@ -646,8 +734,8 @@ echo '{"type":"result","subtype":"success","result":"legacy input"}'
         "named-claude",
         &path,
         false,
-        "claude_code",
-        "claude_code",
+        ("claude_code", "claude_code"),
+        "delegated_runtime",
         json!({}),
     )
     .await;
