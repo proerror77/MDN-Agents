@@ -11,10 +11,32 @@ struct Peer {
     reached: Notify,
     resume: Notify,
     probes: AtomicUsize,
+    unhealthy: AtomicBool,
     rollbacks: Mutex<Vec<Value>>,
 }
 
 impl Peer {
+    async fn listen() -> (Arc<Self>, String, tokio::task::JoinHandle<()>) {
+        let peer = Arc::new(Peer::default());
+        let routes = Router::new()
+            .route("/health",get(Peer::health))
+            .route("/mcp",post(Peer::list))
+            .route("/rollback",post(Peer::rollback))
+            .route("/approve",post(Peer::approve))
+            .route("/v1/secret/data/connector",get(|| async {
+                Json(json!({"data":{"data":{"token":"test-bearer","key":"test-signing-material"}}}))
+            }))
+            .with_state(peer.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let handle = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        (peer, url, handle)
+    }
+
+    fn checks(&self) -> usize {
+        self.probes.load(Ordering::SeqCst)
+    }
+
     async fn reply(&self) {
         if self.hold.swap(false, Ordering::SeqCst) {
             self.reached.notify_one();
@@ -25,7 +47,11 @@ impl Peer {
     async fn health(State(peer): State<Arc<Self>>) -> StatusCode {
         peer.probes.fetch_add(1, Ordering::SeqCst);
         peer.reply().await;
-        StatusCode::OK
+        if peer.unhealthy.load(Ordering::SeqCst) {
+            StatusCode::SERVICE_UNAVAILABLE
+        } else {
+            StatusCode::OK
+        }
     }
 
     async fn list(State(peer): State<Arc<Self>>, Json(request): Json<Value>) -> Json<Value> {
@@ -43,6 +69,11 @@ impl Peer {
         Json(json!({"jsonrpc":"2.0","id":request["id"],"result":result}))
     }
 
+    async fn approve(State(peer): State<Arc<Self>>) -> Json<Value> {
+        peer.reply().await;
+        Json(json!({"status":"approved"}))
+    }
+
     async fn rollback(State(peer): State<Arc<Self>>, Json(request): Json<Value>) -> Json<Value> {
         peer.rollbacks.lock().unwrap().push(request);
         peer.reply().await;
@@ -56,13 +87,17 @@ struct Fixture {
     team: Uuid,
     peer: Arc<Peer>,
     url: String,
-    handle: tokio::task::JoinHandle<()>,
+    other: Arc<Peer>,
+    other_url: String,
+    handles: [tokio::task::JoinHandle<()>; 2],
     _env: Vec<EnvVarGuard>,
 }
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        self.handle.abort();
+        for handle in &self.handles {
+            handle.abort();
+        }
     }
 }
 
@@ -85,18 +120,8 @@ impl Fixture {
         )
         .await;
         let team = serde_json::from_value(team["id"].clone()).unwrap();
-        let peer = Arc::new(Peer::default());
-        let routes = Router::new()
-            .route("/health",get(Peer::health))
-            .route("/mcp",post(Peer::list))
-            .route("/rollback",post(Peer::rollback))
-            .route("/v1/secret/data/connector",get(|| async {
-                Json(json!({"data":{"data":{"token":"test-bearer","key":"test-signing-material"}}}))
-            }))
-            .with_state(peer.clone());
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let handle = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        let (peer, url, handle) = Peer::listen().await;
+        let (other, other_url, other_handle) = Peer::listen().await;
         let _env = vec![
             EnvVarGuard::set("MDN_AGENTS_MCP_ALLOWED_HOSTS", "127.0.0.1"),
             EnvVarGuard::set("MDN_AGENTS_SECRET_PROVIDER", "vault"),
@@ -104,6 +129,7 @@ impl Fixture {
             EnvVarGuard::set("MDN_AGENTS_VAULT_MOUNT", "secret"),
             EnvVarGuard::set("MDN_AGENTS_VAULT_TOKEN", "test"),
             EnvVarGuard::remove("MDN_AGENTS_MCP_ROLLOUT_CONTROLLER_URL"),
+            EnvVarGuard::remove("MDN_AGENTS_MCP_ROLLOUT_CONTROLLER_TOKEN"),
             EnvVarGuard::remove("MDN_AGENTS_MCP_ROLLOUT_CONTROLLER_REQUIRED"),
             EnvVarGuard::remove("MDN_AGENTS_MCP_ROLLOUT_ROLLBACK_CONTROLLER_TOKEN"),
             EnvVarGuard::set(
@@ -117,7 +143,9 @@ impl Fixture {
             team,
             peer,
             url,
-            handle,
+            other,
+            other_url,
+            handles: [handle, other_handle],
             _env,
         }
     }
@@ -213,15 +241,13 @@ impl Fixture {
     }
 
     async fn request_rollout(&self, id: Uuid) -> Uuid {
-        let (status, body) = self
-            .post(
-                &format!("{id}/rollouts"),
-                json!({
-                    "tool_allowlist":["lookup"],"status":"active",
-                    "activate_after":Utc::now()-chrono::Duration::minutes(2)
-                }),
-            )
-            .await;
+        self.request_target(id, json!({"tool_allowlist":["lookup"]}))
+            .await
+    }
+
+    async fn request_target(&self, id: Uuid, mut target: Value) -> Uuid {
+        target["activate_after"] = json!(Utc::now() - chrono::Duration::minutes(2));
+        let (status, body) = self.post(&format!("{id}/rollouts"), target).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         serde_json::from_value(body["rollout"]["id"].clone()).unwrap()
     }
@@ -391,7 +417,7 @@ async fn health_and_patch(f: &Fixture) {
     prepared["pinned_ontology"] = json!("Products");
     let saved = f.save(&before, prepared).await.unwrap();
     assert_eq!(saved.config["pinned_ontology"], "Products");
-    assert_eq!(saved.config["health_check"], health);
+    assert_eq!(saved.config["health_check"], before.config["health_check"]);
     // An explicit replacement of health_check still resets the result.
     let mut config = saved.config;
     config["health_check"] = json!({"interval_seconds":1800});
@@ -551,6 +577,16 @@ async fn scheduled(f: &Fixture, expire: bool) {
     let after = f.read(changed).await;
     assert_eq!(after.config["pinned_ontology"], "Products");
     assert_eq!(after.tool_allowlist, ["search"]);
+    if expire {
+        // This edit finished before the second server's turn, so expire its latest record.
+        assert_eq!(run["applied_count"], 1);
+        assert_eq!(run["expired_count"], 1);
+        assert_eq!(run["skipped_count"], 0);
+        assert_eq!(run["failed_count"], 0);
+        assert_eq!(after.config["last_rollout"]["status"], "expired");
+        assert!(after.config.get("pending_rollout").is_none());
+        return;
+    }
     assert_eq!(
         after.config["pending_rollout"]["status"], "pending",
         "{run}"
@@ -559,21 +595,290 @@ async fn scheduled(f: &Fixture, expire: bool) {
     assert_eq!(run["failed_count"], 0);
     assert_eq!(run["expired_count"], 0);
     assert_eq!(run["skipped_count"], 1);
-    let skipped = &run["results"][usize::from(expire)];
+    let skipped = &run["results"][0];
     assert_eq!(skipped["server_id"], json!(changed));
     assert_eq!(skipped["status"], "skipped");
     assert_eq!(skipped["code"], "mcp_server_changed");
     f.no_success(changed, "mcp.server_rollout_expired").await;
     f.no_success(changed, "mcp.server_rollout_applied").await;
     let retry = f.run("rollouts/run-due").await;
-    assert_eq!(
-        retry[if expire {
-            "expired_count"
-        } else {
-            "applied_count"
-        }],
-        1
-    );
+    assert_eq!(retry["applied_count"], 1);
 }
 both_stores!(due_conflict, postgres_due_conflict, scheduled, false);
-both_stores!(expiry_conflict, postgres_expiry_conflict, scheduled, true);
+both_stores!(
+    expiry_after_patch,
+    postgres_expiry_after_patch,
+    scheduled,
+    true
+);
+
+fn at_address(config: &Value, url: &str) -> Value {
+    let mut config = config.clone();
+    config["endpoint"] = json!(format!("{url}/mcp"));
+    config["health_url"] = json!(format!("{url}/health"));
+    config
+}
+
+async fn next_turn(f: &Fixture, rollout: bool) {
+    let second = f.server("Second", false).await;
+    let first = f.server("First", false).await;
+    f.patch(
+        second.id,
+        "",
+        json!({"config":at_address(&second.config,&f.other_url)}),
+    )
+    .await;
+    let route = if rollout {
+        f.request_rollout(first.id).await;
+        f.request_rollout(second.id).await;
+        "rollouts/run-due"
+    } else {
+        "health/run-due"
+    };
+    f.other.probes.store(0, Ordering::SeqCst);
+    f.peer.probes.store(0, Ordering::SeqCst);
+    let run = f
+        .held(
+            f.run(route),
+            f.patch(second.id, "", json!({"config":second.config})),
+        )
+        .await;
+    assert_eq!(f.other.checks(), 0, "contacted the old address");
+    assert_eq!(f.peer.checks(), 2);
+    assert_eq!(run["results"][1]["server_id"], json!(second.id));
+    assert_eq!(run["skipped_count"], 0);
+    if rollout {
+        assert_eq!(run["applied_count"], 2);
+        assert_eq!(run["results"][1]["status"], "applied");
+        assert_eq!(f.read(second.id).await.tool_allowlist, ["lookup"]);
+    } else {
+        assert_eq!(run["healthy_count"], 2);
+    }
+    let next = f.run(route).await;
+    assert_eq!(next["skipped_count"], 2);
+    assert_eq!(f.other.checks(), 0);
+    assert_eq!(f.peer.checks(), 2);
+}
+both_stores!(fresh_preflight, postgres_fresh_preflight, next_turn, true);
+both_stores!(fresh_health, postgres_fresh_health, next_turn, false);
+
+async fn approval_changed(f: &Fixture) {
+    let s = f.server("Second", false).await;
+    f.patch(
+        s.id,
+        "",
+        json!({"config":at_address(&s.config,&f.other_url)}),
+    )
+    .await;
+    let id = f.request_rollout(s.id).await;
+    f.other.probes.store(0, Ordering::SeqCst);
+    let _controller = EnvVarGuard::set(
+        "MDN_AGENTS_MCP_ROLLOUT_CONTROLLER_URL",
+        &format!("{}/approve", f.url),
+    );
+    let run = f
+        .held(
+            f.run("rollouts/run-due"),
+            f.patch(s.id, "", json!({"config":s.config})),
+        )
+        .await;
+    assert_eq!((f.other.checks(), f.peer.checks()), (0, 0));
+    assert_eq!(run["skipped_count"], 1);
+    assert_eq!(run["failed_count"], 0);
+    assert_eq!(run["results"][0]["code"], "mcp_server_changed");
+    assert_eq!(
+        run["results"][0]["controller_execution"]["status"],
+        "approved"
+    );
+    assert_eq!(
+        f.read(s.id).await.config["pending_rollout"]["id"],
+        json!(id)
+    );
+    f.no_success(s.id, "mcp.server_rollout_applied").await;
+    // New health evidence alone leaves this allowlist-only approval valid.
+    let retry = f
+        .held(f.run("rollouts/run-due"), async {
+            assert_eq!(f.run("health/run-due").await["healthy_count"], 1);
+        })
+        .await;
+    assert_eq!(retry["controller_execution_count"], 1);
+    assert_eq!(retry["applied_count"], 1);
+    assert_eq!((f.other.checks(), f.peer.checks()), (0, 2));
+    assert_eq!(
+        f.read(s.id).await.config["health_check"]["last_healthy"],
+        true
+    );
+}
+both_stores!(held_approval, postgres_held_approval, approval_changed);
+
+async fn read_failure(f: &Fixture, rollout: bool) {
+    let last = f.server("Last", false).await;
+    let gone = f.server("Gone", false).await;
+    let first = f.server("First", false).await;
+    let path = if rollout {
+        for id in [first.id, gone.id, last.id] {
+            f.request_rollout(id).await;
+        }
+        "rollouts/run-due"
+    } else {
+        "health/run-due"
+    };
+    f.peer.probes.store(0, Ordering::SeqCst);
+    let run = f
+        .held(f.run(path), async {
+            match &f.state.store {
+                StoreBackend::Memory(inner) => {
+                    inner.write().await.mcp_servers.remove(&gone.id).unwrap();
+                }
+                StoreBackend::Postgres(pool) => {
+                    let deleted = sqlx::query("DELETE FROM mcp_servers WHERE team_id=$1 AND id=$2")
+                        .bind(f.team)
+                        .bind(gone.id)
+                        .execute(pool)
+                        .await
+                        .unwrap();
+                    assert_eq!(deleted.rows_affected(), 1);
+                }
+            }
+        })
+        .await;
+    assert_eq!(f.peer.checks(), 2);
+    assert_eq!(run["results"][1]["status"], "failed");
+    assert_eq!(run["results"][1]["server_id"], json!(gone.id));
+    assert_eq!(run["results"][2]["server_id"], json!(last.id));
+    if rollout {
+        assert_eq!(run["failed_count"], 1);
+        assert_eq!(run["applied_count"], 2);
+    } else {
+        assert_eq!(run["unhealthy_count"], 1);
+        assert_eq!(run["healthy_count"], 2);
+    }
+}
+both_stores!(
+    missing_rollout_row,
+    postgres_missing_rollout_row,
+    read_failure,
+    true
+);
+both_stores!(
+    missing_health_row,
+    postgres_missing_health_row,
+    read_failure,
+    false
+);
+
+async fn restored_evidence(f: &Fixture) {
+    let original = f.server("Original", false).await;
+    let target = at_address(&original.config, &f.other_url);
+    let id = f
+        .request_target(original.id, json!({"config":target}))
+        .await;
+    let path = format!("{}/rollouts/{id}", original.id);
+    f.run(&format!("{path}/apply")).await;
+    f.peer.unhealthy.store(true, Ordering::SeqCst);
+    let rollback = f
+        .held(f.run(&format!("{path}/rollback")), async {
+            assert_eq!(f.run("health/run-due").await["healthy_count"], 1);
+            assert_eq!(
+                f.read(original.id).await.config["health_check"]["last_healthy"],
+                true
+            );
+        })
+        .await;
+    assert_eq!(rollback["preflight_health"]["healthy"], false);
+    let restored = f.read(original.id).await;
+    assert_eq!(restored.config["endpoint"], original.config["endpoint"]);
+    assert_eq!(
+        restored.config["health_check"],
+        original.config["health_check"]
+    );
+    assert!(mcp_server_health_check_is_due(&restored, Utc::now()));
+    assert_eq!(f.run("health/run-due").await["unhealthy_count"], 1);
+    assert_eq!(
+        f.read(original.id).await.config["health_check"]["last_healthy"],
+        false
+    );
+}
+both_stores!(rollback_probe, postgres_rollback_probe, restored_evidence);
+
+async fn apply_new_address(f: &Fixture) {
+    let s = f.server("First", false).await;
+    f.patch(
+        s.id,
+        "",
+        json!({"config":at_address(&s.config,&f.other_url)}),
+    )
+    .await;
+    let mut target = s.config.clone();
+    target.as_object_mut().unwrap().remove("health_check");
+    let id = f.request_target(s.id, json!({"config":target})).await;
+    f.held(f.run(&format!("{}/rollouts/{id}/apply", s.id)), async {
+        assert_eq!(f.run("health/run-due").await["healthy_count"], 1);
+    })
+    .await;
+    let applied = f.read(s.id).await;
+    assert_eq!(applied.config["endpoint"], s.config["endpoint"]);
+    assert!(applied.config.get("health_check").is_none());
+}
+both_stores!(apply_probe, postgres_apply_probe, apply_new_address);
+
+async fn patch_address(f: &Fixture) {
+    let before = f.server("First", false).await;
+    let prepared = at_address(&before.config, &f.other_url);
+    assert_eq!(f.run("health/run-due").await["healthy_count"], 1);
+    let saved = f.save(&before, prepared).await.unwrap();
+    assert_eq!(saved.config["health_check"], before.config["health_check"]);
+    assert!(mcp_server_health_check_is_due(&saved, Utc::now()));
+    assert_eq!(f.run("health/run-due").await["healthy_count"], 1);
+    assert_eq!(f.other.checks(), 1);
+}
+both_stores!(patch_probe, postgres_patch_probe, patch_address);
+
+async fn first_legacy_probe(f: &Fixture, section: Value) {
+    let s = f.server("Gateway", false).await;
+    f.patch(
+        s.id,
+        "",
+        json!({"transport":"http+json","config":{
+            "health_check_interval_seconds":3600,"health_check":section
+        }}),
+    )
+    .await;
+    let before = f.read(s.id).await;
+    assert_eq!(before.config["health_check"], section);
+    assert_eq!(f.run("health/run-due").await["due_count"], 1);
+    let result = f.read(s.id).await.config["health_check"].clone();
+    assert!(result["last_checked_at"].is_string());
+    let edited = f
+        .state
+        .update_mcp_server(
+            &before,
+            McpServerChange::Edit(UpdateMcpServerRecord {
+                transport: None,
+                config: None,
+                tool_allowlist: Some(vec!["lookup".into()]),
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(edited.tool_allowlist, ["lookup"]);
+    assert_eq!(edited.config["health_check"], result);
+}
+both_stores!(
+    null_section,
+    postgres_null_section,
+    first_legacy_probe,
+    Value::Null
+);
+both_stores!(
+    false_section,
+    postgres_false_section,
+    first_legacy_probe,
+    json!(false)
+);
+both_stores!(
+    array_section,
+    postgres_array_section,
+    first_legacy_probe,
+    json!([])
+);
