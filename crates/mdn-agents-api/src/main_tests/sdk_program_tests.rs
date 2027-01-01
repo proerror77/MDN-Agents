@@ -326,37 +326,205 @@ await runGovernedProgram(async ({task, bridge, resume, setExternalRunRef}) => {
     }
 }
 
+async fn assert_known_failure(state: &AppState, program: &ProgramRun, response: &Value) -> String {
+    assert_eq!(response["step"]["status"], "requires_action");
+    assert_eq!(
+        state
+            .get_workflow_run(program.run.id)
+            .await
+            .unwrap()
+            .delegation_status
+            .as_deref(),
+        Some("failed")
+    );
+    assert!(
+        response["step"]["artifact_ids"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    response["step"]["output_payload"]["delegated_runtime"]["reason"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
 #[tokio::test]
-async fn sdk_program_name_alone_cannot_delegate_an_unmanaged_cli() {
+async fn sdk_program_name_alone_cannot_delegate_a_mismatched_profile() {
     let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
     let dir = tempfile::tempdir().unwrap();
     let path = executable(dir.path(), "unmanaged", "#!/bin/sh\ntouch started\n");
+    let _allow = EnvVarGuard::set(PROGRAMS, path.to_str().unwrap());
+    for (profile_type, adapter) in [("agent_cli", "sdk_program"), ("sdk_program", "claude_code")] {
+        let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+        let program =
+            ProgramRun::with_types(&state, adapter, &path, false, profile_type, adapter).await;
+        let response = program.execute().await;
+        let reason = assert_known_failure(&state, &program, &response).await;
+        assert!(
+            reason.contains(profile_type) && reason.contains(adapter),
+            "{reason}"
+        );
+        assert!(
+            !state
+                .workspace_root
+                .join(program.run.primary_session_id.to_string())
+                .join("started")
+                .exists()
+        );
+    }
+}
+
+#[tokio::test]
+async fn sdk_program_zero_exit_without_a_final_answer_fails() {
+    let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let path = executable(dir.path(), "no-answer", "#!/bin/sh\necho diagnostic\n");
+    let _allow = EnvVarGuard::set(PROGRAMS, path.to_str().unwrap());
     let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
-    let program = ProgramRun::with_types(
-        &state,
-        "sdk_program",
-        &path,
-        false,
-        "agent_cli",
-        "sdk_program",
-    )
-    .await;
+    let program = ProgramRun::new(&state, "empty", &path, false).await;
     let response = program.execute().await;
-    assert_eq!(response["step"]["status"], "requires_action");
-    let reason = response["step"]["output_payload"]["delegated_runtime"]["reason"]
-        .as_str()
+    let reason = assert_known_failure(&state, &program, &response).await;
+    assert!(reason.contains("final answer"), "{reason}");
+    let events = state
+        .list_events(program.run.primary_session_id)
+        .await
         .unwrap();
     assert!(
-        reason.contains("sdk_program") && reason.contains("agent_cli"),
-        "{reason}"
+        !events
+            .iter()
+            .any(|event| event.event_type == "workflow.delegated_runtime.completed")
     );
-    assert!(
-        !state
+}
+
+#[tokio::test]
+async fn sdk_program_records_a_late_final_answer_after_the_event_limit() {
+    let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _limit = EnvVarGuard::set("MDN_AGENTS_RUNTIME_ADAPTER_EVENT_LIMIT", "1");
+    let dir = tempfile::tempdir().unwrap();
+    let path = executable(
+        dir.path(),
+        "late",
+        r#"#!/bin/sh
+echo '{"type":"turn.started"}'
+echo '{"type":"progress"}'
+echo '{"type":"progress"}'
+echo '{"type":"turn.completed","final_message":"late answer"}'
+"#,
+    );
+    let _allow = EnvVarGuard::set(PROGRAMS, path.to_str().unwrap());
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    let program = ProgramRun::new(&state, "late", &path, false).await;
+    completed(&program.execute().await);
+    let events = state
+        .list_events(program.run.primary_session_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e.event_type == "runtime_adapter.event")
+            .count(),
+        1
+    );
+    assert!(events.iter().any(|e| e.event_type == "runtime.final" && e.payload["final_message"] == "late answer"));
+}
+
+async fn replay_decided_call(language: &str, decision: &str) {
+    let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _base = EnvVarGuard::remove("MDN_AGENTS_BRIDGE_BASE_URL");
+    let _public = EnvVarGuard::remove("MDN_AGENTS_PUBLIC_BASE_URL");
+    let dir = tempfile::tempdir().unwrap();
+    let path = match language {
+        "node" => executable(
+            dir.path(),
+            "replay.mjs",
+            r#"#!/usr/bin/env node
+import {runGovernedProgram} from "__SDK__/typescript/src/index.ts";
+await runGovernedProgram(async ({bridge}) => {
+  await bridge.invokeDelegatedTool("forge_tool_file_write", {path:"report.txt", content:"yes"},
+    {idempotencyKey:"same-write"});
+  return "unexpected";
+});
+"#,
+        ),
+        "python" => executable(
+            dir.path(),
+            "replay.py",
+            r#"#!/usr/bin/env python3
+import sys
+sys.dont_write_bytecode = True
+sys.path.insert(0, "__SDK__/python/src")
+from mdn_agent_sdk import run_governed_program
+def write(ctx):
+    ctx.bridge.invoke_delegated_tool("forge_tool_file_write", {"path":"report.txt", "content":"yes"},
+                                     idempotency_key="same-write")
+    return "unexpected"
+run_governed_program(write)
+"#,
+        ),
+        _ => unreachable!(),
+    };
+    let _allow = EnvVarGuard::set(PROGRAMS, path.to_str().unwrap());
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    let program = ProgramRun::new(&state, "retry", &path, false).await;
+    let parked = program.execute().await;
+    assert_eq!(parked["step"]["status"], "waiting_approval");
+    let approvals = state.list_approvals().await.unwrap();
+    assert_eq!(approvals.len(), 1);
+    let _: Value = request_json(
+        program.app.clone(),
+        post(
+            &format!("/api/approvals/{}/{decision}", approvals[0].id),
+            json!({"reason":"test replay"}),
+            "approver",
+        ),
+    )
+    .await;
+    let resumed = program.execute().await;
+    let reason = assert_known_failure(&state, &program, &resumed).await;
+    assert!(reason.contains("exit code Some(1)"), "{reason}");
+    assert_eq!(state.list_approvals().await.unwrap().len(), 1);
+    let session = program.run.primary_session_id;
+    assert_eq!(state.list_tool_calls(Some(session)).await.unwrap().len(), 1);
+    assert_eq!(
+        state
             .workspace_root
-            .join(program.run.primary_session_id.to_string())
-            .join("started")
-            .exists()
+            .join(session.to_string())
+            .join("report.txt")
+            .exists(),
+        decision == "approve"
     );
+    let events = state.list_events(session).await.unwrap();
+    let failure = events
+        .iter()
+        .find(|e| e.event_type == "agent_cli.task.failed")
+        .unwrap();
+    let message = failure.payload["stderr"].as_str().unwrap();
+    assert!(
+        message.contains("decided") && message.contains("resume events"),
+        "{message}"
+    );
+}
+
+#[tokio::test]
+async fn sdk_program_node_replays_rejected_call() {
+    replay_decided_call("node", "reject").await;
+}
+
+#[tokio::test]
+async fn sdk_program_node_replays_approved_call() {
+    replay_decided_call("node", "approve").await;
+}
+
+#[tokio::test]
+async fn sdk_program_python_replays_rejected_call() {
+    replay_decided_call("python", "reject").await;
+}
+
+#[tokio::test]
+async fn sdk_program_python_replays_approved_call() {
+    replay_decided_call("python", "approve").await;
 }
 
 #[tokio::test]
