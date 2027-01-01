@@ -59,7 +59,7 @@ impl Lost {
         let dir = tempfile::tempdir().unwrap();
         let path = executable(
             dir.path(),
-            if approval { "approve.py" } else { "run.py" },
+            if approval { "approve.py" } else { "claude" },
             PROGRAM,
         );
         let allow = EnvVarGuard::set(PROGRAMS, path.to_str().unwrap());
