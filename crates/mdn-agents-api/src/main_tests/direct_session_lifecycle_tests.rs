@@ -135,7 +135,7 @@ async fn nested_plan(state: &AppState, plan: Uuid, child: Uuid, target: &Value) 
     state.create_manager_agent_plan(next).await.unwrap().id
 }
 
-async fn check_depth(state: AppState, defined: bool) {
+async fn check_depth(state: AppState, defined: bool, send_message: bool) {
     state
         .policy
         .write()
@@ -176,55 +176,66 @@ async fn check_depth(state: AppState, defined: bool) {
         .unwrap()
         .unwrap();
     let id = pending.specialist_session_id;
-    let (tool, error) = send(
-        &app,
-        "POST",
-        "/api/tools/file.read/execute",
-        json!({"session_id":id,"args":{"path":"README.md"}}),
-        ALICE,
-    )
-    .await;
-    created(
-        &app,
-        &format!("/api/sessions/{id}/messages"),
-        json!({"message":"Hello"}),
-        ALICE,
-    )
-    .await;
-    // Exercise worker settlement too. A refused turn must not end the
-    // specialist before the same assignment can be retried.
-    let (turn, denied) = run_next_session_loop_job_value(app.clone(), id, "specialist").await;
-    let requested = state
-        .list_events(id)
-        .await
-        .unwrap()
-        .iter()
-        .any(|e| e.event_type == "llm.request");
-    let calls = state.list_tool_calls(Some(id)).await.unwrap();
-    assert_eq!(
-        (tool, requested, calls.len()),
-        (StatusCode::FORBIDDEN, false, 0),
-        "{error}"
-    );
-    assert!(
-        error["error"]
-            .as_str()
-            .unwrap()
-            .contains("task grant is required")
-    );
-    assert_eq!(turn, StatusCode::FORBIDDEN, "{denied}");
-    assert_eq!(
-        denied["error"],
-        "task grant is required for workflow session"
-    );
+    let run = active(&state, root).await.0;
     assert_eq!(
         workflow_run_for_session(&state, id)
             .await
             .unwrap()
             .unwrap()
             .id,
-        active(&state, root).await.0.id
+        run.id
     );
+    let base = format!("/api/agent-handoffs/{handoff}");
+    for action in ["escalate", "fail"] {
+        let (status, _) = send(&app, "POST", &format!("{base}/{action}"), json!({}), ADMIN).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+    }
+
+    if send_message {
+        let (tool, error) = send(
+            &app,
+            "POST",
+            "/api/tools/file.read/execute",
+            json!({"session_id":id,"args":{"path":"README.md"}}),
+            ALICE,
+        )
+        .await;
+        created(
+            &app,
+            &format!("/api/sessions/{id}/messages"),
+            json!({"message":"Hello"}),
+            ALICE,
+        )
+        .await;
+        let (turn, denied) = run_next_session_loop_job_value(app.clone(), id, "specialist").await;
+        let requested = state
+            .list_events(id)
+            .await
+            .unwrap()
+            .iter()
+            .any(|e| e.event_type == "llm.request");
+        let calls = state.list_tool_calls(Some(id)).await.unwrap();
+        assert_eq!(
+            (tool, requested, calls.len()),
+            (StatusCode::FORBIDDEN, false, 0),
+            "{error}"
+        );
+        assert!(
+            error["error"]
+                .as_str()
+                .unwrap()
+                .contains("task grant is required")
+        );
+        assert_eq!(turn, StatusCode::FORBIDDEN, "{denied}");
+        assert_eq!(
+            denied["error"],
+            "task grant is required for workflow session"
+        );
+        assert_eq!(
+            state.get_session(id).await.unwrap().status,
+            SessionStatus::Failed
+        );
+    }
 
     state
         .policy
@@ -233,6 +244,47 @@ async fn check_depth(state: AppState, defined: bool) {
         .baseline
         .defaults
         .max_delegation_depth = 2;
+    if send_message {
+        let (status, reason) = send(&app, "POST", &path, body, ALICE).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{reason}");
+        assert!(
+            state
+                .workflow_step_for_handoff(handoff)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            state
+                .list_task_grants_for_workflow_run(run.id)
+                .await
+                .unwrap()
+                .iter()
+                .all(|g| g.session_id != Some(id) && g.source_handoff_id != Some(handoff))
+        );
+        let escalated = created(&app, &format!("{base}/escalate"), json!({}), ADMIN).await;
+        assert_eq!(escalated["human_escalation_status"], "requested");
+        let failed = created(
+            &app,
+            &format!("{base}/fail"),
+            json!({"reason":"No grant"}),
+            ADMIN,
+        )
+        .await;
+        assert_eq!(failed["status"], "failed");
+        set_managed_session_status(&state, child, SessionStatus::Terminated, "source ended")
+            .await
+            .unwrap();
+        assert_eq!(
+            state.get_session(id).await.unwrap().status,
+            SessionStatus::Failed
+        );
+        assert_eq!(
+            state.get_agent_handoff_event(handoff).await.unwrap().status,
+            "failed"
+        );
+        return;
+    }
     let resumed = created(&app, &path, body, ALICE).await;
     assert_eq!(resumed["id"], json!(pending.id));
     assert_eq!(resumed["specialist_session_id"], json!(id));
@@ -254,10 +306,12 @@ async fn check_depth(state: AppState, defined: bool) {
 }
 
 async fn direct_depth(state: AppState) {
-    check_depth(state, false).await;
+    check_depth(state.clone(), false, false).await;
+    check_depth(state, false, true).await;
 }
 async fn defined_depth(state: AppState) {
-    check_depth(state, true).await;
+    check_depth(state.clone(), true, false).await;
+    check_depth(state, true, true).await;
 }
 
 both_stores!(
