@@ -86,6 +86,8 @@ mod execution_queue_tests;
 mod finance_controller_tests;
 #[path = "main_tests/github_security_tests.rs"]
 mod github_security_tests;
+#[path = "main_tests/mcp_update_tests.rs"]
+mod mcp_update_tests;
 #[path = "main_tests/migration_tests.rs"]
 mod migration_tests;
 #[path = "main_tests/model_clearance_tests.rs"]
