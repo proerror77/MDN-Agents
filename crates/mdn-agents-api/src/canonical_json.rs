@@ -3,7 +3,7 @@
 //! Use [`jcs_string`] for every digest another repository recomputes, such as the AI FDE
 //! proposal `artifact_digest` that MDN-Foundry verifies. The conformance vectors in
 //! `contracts/canonical-json/mdn-jcs-v1.json` are byte-identical in MDN-Agents, MDN-Foundry
-//! and MDN-Apollo; the number formatting mirrors MDN-Apollo `spoke-rs` (`canonical_json`).
+//! and MDN-Apollo.
 //!
 //! Internal identities that are recomputed against persisted values, such as
 //! `compute_agent_version_digest`, keep their own versioned serialization.

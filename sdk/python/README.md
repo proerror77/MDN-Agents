@@ -120,7 +120,10 @@ The program exits immediately, so finish cleanup before returning the answer or 
 Call `ctx.set_external_run_ref` before a tool call if you need a resume reference.
 On `approval_required` the program exits successfully and the step waits.
 After approval or rejection the worker starts the program again.
-Read the decision and result from the resume events and do not repeat the call with the same idempotency key.
+Read the decision and result from the resume events. Do not repeat the call on resume.
+By default, the bridge counts two identical tool calls separately.
+For safe retries, use a stable `idempotency_key` from the first call onward.
+With the same bridge token, you can instead supply and reuse your own `rpc_id`.
 Pass the bridge and session ID to an SDK adapter. Only `submit_context_item` needs a
 separate control-plane client. The worker supplies no such client.
 

@@ -130,7 +130,7 @@ Every digest or signature that another repository recomputes is taken over RFC 8
 | --- | --- |
 | MDN Agents | `crates/mdn-agents-api/src/canonical_json.rs` (`jcs_string`), `scripts/pack-apollo-release.mjs` (`canonicalJson`) |
 | MDN Foundry | `packages/core/canonical-json.ts` (`jcsCanonicalJson`), used by the AI FDE artifact digest, the workbench drawer and the license gate |
-| MDN Apollo | `fleet-report.mjs` (`canonicalJson`), `adapters/agents-descriptor.mjs` (`canonicalJsonString`), `spoke-rs/src/crypto.rs` (`canonical_json`) |
+| MDN Apollo | `fleet-report.mjs` (`canonicalJson`), `adapters/agents-descriptor.mjs` (`canonicalJsonString`) |
 
 Change the contract only by adding a new version, with new vectors, in all three repositories. Internal identities that are recomputed against persisted values keep their own versioned serialization and are outside this contract: MDN Agents `compute_agent_version_digest` (`mdn-agents-evolve-candidate-v1`) and MDN Foundry `packages/core/identity.ts` `canonical()`.
 
