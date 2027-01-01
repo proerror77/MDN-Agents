@@ -205,6 +205,8 @@ async fn update_mcp_server(
         let normalized = normalize_mcp_config_for_transport(&effective_transport, stripped)?;
         authorize_mcp_secret_refs_for_team(&state, team_id, &normalized).await?;
         input.config = Some(preserve_managed_metadata(normalized));
+    } else {
+        crate::validate_mcp_delegation_transport(&effective_transport, &existing.config)?;
     }
     if let Some(tool_allowlist) = input.tool_allowlist.take() {
         input.tool_allowlist = Some(normalize_mcp_tool_allowlist(tool_allowlist)?);
@@ -747,10 +749,12 @@ async fn discover_mcp_server_tools(
         };
         let discovered = discover_streamable_http_mcp_tools(
             &cfg,
-            secrets
-                .bearer_token
-                .as_ref()
-                .map(SecretValue::expose_for_provider_use),
+            &crate::mcp_identity::McpIdentity::Service(
+                secrets
+                    .bearer_token
+                    .as_ref()
+                    .map(SecretValue::expose_for_provider_use),
+            ),
             &trace,
         )
         .await?;

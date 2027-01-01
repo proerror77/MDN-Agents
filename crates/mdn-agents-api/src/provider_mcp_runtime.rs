@@ -229,10 +229,24 @@ pub(crate) fn normalize_mcp_config(config: Value) -> Result<Value, AppError> {
     Ok(Value::Object(map))
 }
 
+pub(crate) fn validate_mcp_delegation_transport(
+    transport: &str,
+    config: &Value,
+) -> Result<(), AppError> {
+    if config.get("on_behalf_of").is_some() && !is_streamable_http_transport(transport) {
+        return Err(
+            AppError::bad_request("on_behalf_of requires streamable_http transport")
+                .with_known_execution_outcome(),
+        );
+    }
+    Ok(())
+}
+
 pub(crate) fn normalize_mcp_config_for_transport(
     transport: &str,
     config: Value,
 ) -> Result<Value, AppError> {
+    validate_mcp_delegation_transport(transport, &config)?;
     let normalized = normalize_mcp_config(config)?;
     if is_streamable_http_transport(transport) {
         let parsed = StreamableHttpMcpServerConfig::from_config(&normalized)?;
@@ -245,6 +259,9 @@ pub(crate) fn normalize_mcp_config_for_transport(
             None => {
                 map.remove("health_url");
             }
+        }
+        if let Some(delegation) = parsed.on_behalf_of {
+            map.insert("on_behalf_of".into(), json!(delegation));
         }
         match parsed.auth_secret_ref {
             Some(auth_ref) => {
@@ -313,6 +330,14 @@ pub(crate) fn mcp_config_auth_secret_ref(config: &Value) -> Option<String> {
         .map(ToString::to_string)
 }
 
+fn signing_ref(config: &Value) -> Option<&str> {
+    config
+        .get("on_behalf_of")?
+        .get("signing_key_ref")?
+        .as_str()
+        .map(str::trim)
+}
+
 pub(crate) fn mcp_config_secret_refs(config: &Value) -> Vec<String> {
     let mut refs: Vec<String> = config
         .get("secret_refs")
@@ -328,6 +353,9 @@ pub(crate) fn mcp_config_secret_refs(config: &Value) -> Vec<String> {
         && !refs.contains(&auth_ref)
     {
         refs.push(auth_ref);
+    }
+    if let Some(key) = signing_ref(config) {
+        refs.push(key.to_owned());
     }
     refs.sort();
     refs.dedup();
@@ -351,6 +379,7 @@ pub(crate) fn mcp_secret_ref_from_stored_value(value: &str) -> Result<SecretRef,
 pub(crate) struct ResolvedMcpRuntimeSecrets {
     pub(crate) resolved_count: usize,
     pub(crate) bearer_token: Option<SecretValue>,
+    pub(crate) signing_key: Option<SecretValue>,
 }
 
 pub(crate) async fn authorize_mcp_secret_refs_for_team(
@@ -394,6 +423,7 @@ pub(crate) async fn resolve_mcp_runtime_secrets(
         return Ok(ResolvedMcpRuntimeSecrets {
             resolved_count: 0,
             bearer_token: None,
+            signing_key: None,
         });
     }
     if is_streamable_http_transport(&server.transport) {
@@ -413,6 +443,7 @@ pub(crate) async fn resolve_mcp_runtime_secrets(
         ))
         .with_known_execution_outcome()
     })?;
+    let mut signing_key = None;
     let mut bearer_token = None;
     for value in &refs {
         let secret_ref = mcp_secret_ref_from_stored_value(value)?;
@@ -428,11 +459,14 @@ pub(crate) async fn resolve_mcp_runtime_secrets(
             })?;
         if auth_ref.as_deref() == Some(value.as_str()) {
             bearer_token = Some(secret);
+        } else if signing_ref(&server.config) == Some(value.as_str()) {
+            signing_key = Some(secret);
         }
     }
     Ok(ResolvedMcpRuntimeSecrets {
         resolved_count: refs.len(),
         bearer_token,
+        signing_key,
     })
 }
 
@@ -1859,6 +1893,8 @@ pub(crate) async fn build_mcp_server_rollout(
     } else if is_streamable_http_transport(&effective_transport) {
         let stripped = mcp_config_without_rollout_metadata(&server.config);
         let _ = StreamableHttpMcpServerConfig::from_config(&stripped)?;
+    } else {
+        validate_mcp_delegation_transport(&effective_transport, &server.config)?;
     }
     if is_streamable_http_transport(&effective_transport) {
         let effective_config = input.config.as_ref().unwrap_or(&server.config);
@@ -1976,6 +2012,8 @@ pub(crate) async fn apply_mcp_server_rollout_inner(
     } else if is_streamable_http_transport(&candidate.transport) {
         let stripped = mcp_config_without_rollout_metadata(&candidate.config);
         candidate.config = normalize_mcp_config_for_transport(&candidate.transport, stripped)?;
+    } else {
+        validate_mcp_delegation_transport(&candidate.transport, &candidate.config)?;
     }
     if is_streamable_http_transport(&candidate.transport) {
         authorize_mcp_secret_refs_for_team(state, team_id, &candidate.config).await?;
@@ -2277,10 +2315,12 @@ pub(crate) async fn mcp_server_health(
                         };
                         match streamable_http_mcp_health_check(
                             &cfg,
-                            secrets
-                                .bearer_token
-                                .as_ref()
-                                .map(SecretValue::expose_for_provider_use),
+                            &crate::mcp_identity::McpIdentity::Service(
+                                secrets
+                                    .bearer_token
+                                    .as_ref()
+                                    .map(SecretValue::expose_for_provider_use),
+                            ),
                             &trace,
                         )
                         .await

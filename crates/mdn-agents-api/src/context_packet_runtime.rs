@@ -2249,7 +2249,7 @@ pub(crate) async fn evaluate_pre_action_dependency_gate_for_tool(
             effective_expected_revs,
             effective_expected_rel,
             request.verify_live_foundry,
-            None,
+            crate::foundry_bridge::PreActionCaller::SessionTool,
         )
         .await?;
         return Ok(Some(serde_json::to_value(receipt)?));
@@ -2295,7 +2295,7 @@ pub(crate) async fn evaluate_pre_action_dependency_gate_for_tool(
         expected_revs,
         expected_rel,
         verify_live,
-        None,
+        crate::foundry_bridge::PreActionCaller::SessionTool,
     )
     .await?;
     Ok(Some(serde_json::to_value(receipt)?))
@@ -2771,10 +2771,14 @@ impl ToolExecutor for McpCallTool {
             let pinned_ontology = server_cfg.pinned_ontology.clone();
             let pinned_organization_id = server_cfg.pinned_organization_id.clone();
             let secrets = resolve_mcp_runtime_secrets(state, server).await?;
-            let bearer_token = secrets
-                .bearer_token
-                .as_ref()
-                .map(crate::secrets::SecretValue::expose_for_provider_use);
+            let identity = Box::pin(crate::mcp_identity::McpIdentity::for_session(
+                state,
+                input.session_id,
+                Some(tool_call.id),
+                &server_cfg,
+                &secrets,
+            ))
+            .await?;
             let trace = StreamableHttpMcpTraceContext {
                 tenant_id: Some(state.current_tenant_id()),
                 session_id: Some(input.session_id),
@@ -2784,7 +2788,7 @@ impl ToolExecutor for McpCallTool {
                 server_cfg,
                 &request.tool,
                 &request.args,
-                bearer_token,
+                &identity,
                 &trace,
             )
             .await
@@ -2793,7 +2797,7 @@ impl ToolExecutor for McpCallTool {
                 Err(error) => return Err(clearance.admit_error(state, error).await),
             };
             let response =
-                execute_prepared_streamable_http_mcp_call(prepared, bearer_token, &trace).await;
+                execute_prepared_streamable_http_mcp_call(prepared, &identity, &trace).await;
             let response = clearance.admit(state, response).await?;
             return Ok(response.into_tool_result(json!({
                 "status": "called",
@@ -2802,6 +2806,9 @@ impl ToolExecutor for McpCallTool {
                 "pinned_organization_id": pinned_organization_id,
                 "secret_refs_resolved_count": secrets.resolved_count,
             })));
+        }
+        if let Some(server) = scoped_server.as_ref() {
+            crate::validate_mcp_delegation_transport(&server.transport, &server.config)?;
         }
         let config = state
             .mcp_gateway_config

@@ -2359,13 +2359,17 @@ async fn foundry_bridge_rbac_scope_hardening_redaction_and_pre_commit_teardown()
         cfg,
         "query_ontology",
         &json!({ "query": { "type": "Opportunity" } }),
-        Some(&bearer),
+        &crate::mcp_identity::McpIdentity::Service(Some(&bearer)),
         &trace,
     )
     .await
     .expect("prepare");
-    crate::mcp_gateway::teardown_prepared_streamable_http_mcp_call(prepared, Some(&bearer), &trace)
-        .await;
+    crate::mcp_gateway::teardown_prepared_streamable_http_mcp_call(
+        prepared,
+        &crate::mcp_identity::McpIdentity::Service(Some(&bearer)),
+        &trace,
+    )
+    .await;
     let teardowns_after = foundry_state.teardown_sessions.lock().await.len();
     assert_eq!(
         teardowns_after,
@@ -6618,7 +6622,7 @@ async fn concurrent_foundry_pre_action_gate_reuses_warm_mcp_session_across_objec
         None,
         None,
         Some(true),
-        None,
+        crate::foundry_bridge::PreActionCaller::SessionTool,
     )
     .await
     .expect("evaluate concurrent foundry pre-action gate");

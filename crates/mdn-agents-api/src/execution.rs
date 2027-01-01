@@ -1399,10 +1399,21 @@ async fn execute_bound_mcp_call(
         let pinned_ontology = server_cfg.pinned_ontology.clone();
         let pinned_organization_id = server_cfg.pinned_organization_id.clone();
         let secrets = resolve_mcp_runtime_secrets(state, server).await?;
-        let bearer_token = secrets
-            .bearer_token
-            .as_ref()
-            .map(crate::secrets::SecretValue::expose_for_provider_use);
+        let identity = match Box::pin(crate::mcp_identity::McpIdentity::for_session(
+            state,
+            approval.session_id,
+            Some(tool_call.id),
+            &server_cfg,
+            &secrets,
+        ))
+        .await
+        {
+            Err(err) if err.execution_outcome_known && !err.execution_retry_safe => {
+                commit.begin().await?;
+                return Err(err);
+            }
+            identity => identity?,
+        };
         let trace = StreamableHttpMcpTraceContext {
             tenant_id: Some(state.current_tenant_id()),
             session_id: Some(approval.session_id),
@@ -1412,16 +1423,22 @@ async fn execute_bound_mcp_call(
             server_cfg,
             &request.tool,
             &request.args,
-            bearer_token,
+            &identity,
             &trace,
         )
         .await
         {
             Ok(prepared) => prepared,
-            Err(error) => return Err(clearance.admit_error(state, error).await),
+            Err(error) => {
+                // A refused identity must not be retried after the unit loses its person.
+                if crate::mcp_identity::is_delegation_refusal(&error) {
+                    commit.begin().await?;
+                }
+                return Err(clearance.admit_error(state, error).await);
+            }
         };
         if let Err(err) = commit.begin().await {
-            teardown_prepared_streamable_http_mcp_call(prepared, bearer_token, &trace).await;
+            teardown_prepared_streamable_http_mcp_call(prepared, &identity, &trace).await;
             return Err(err);
         }
         let token = match crate::consume_approval_commit_token_if_required(
@@ -1431,11 +1448,11 @@ async fn execute_bound_mcp_call(
         {
             Ok(token) => token,
             Err(err) => {
-                teardown_prepared_streamable_http_mcp_call(prepared, bearer_token, &trace).await;
+                teardown_prepared_streamable_http_mcp_call(prepared, &identity, &trace).await;
                 return Err(err);
             }
         };
-        let response = execute_prepared_streamable_http_mcp_call(prepared, bearer_token, &trace)
+        let response = execute_prepared_streamable_http_mcp_call(prepared, &identity, &trace)
             .await
             .map_err(|err| {
                 if err.execution_outcome_known {
@@ -1487,6 +1504,13 @@ async fn execute_bound_mcp_call(
         return Ok(());
     }
 
+    if let Some(server) = scoped_server
+        && let Err(error) =
+            crate::validate_mcp_delegation_transport(&server.transport, &server.config)
+    {
+        commit.begin().await?;
+        return Err(error);
+    }
     let config = state
         .mcp_gateway_config
         .as_ref()

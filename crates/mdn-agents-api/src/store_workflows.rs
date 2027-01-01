@@ -54,7 +54,7 @@ pub(crate) async fn lock_wake_rows(
         .ok_or_else(denied)?,
     )?;
     let session = crate::store_rows::session_from_row(sqlx::query(
-                    "SELECT id, agent_id, agent_version_id, environment_id, title, status, fde_mode, mcp_server_id, target_ontology, origin, origin_ref, created_by, created_at, updated_at
+                    "SELECT id, agent_id, agent_version_id, environment_id, title, status, fde_mode, mcp_server_id, target_ontology, origin, origin_ref, created_by, created_at, updated_at, acts_for, acts_for_session_id
                      FROM sessions WHERE tenant_id = $1 AND id = $2 FOR SHARE"
                 ).bind(tenant).bind(session_id).fetch_optional(&mut *conn).await?.ok_or_else(denied)?)?;
     let grant = task_grant_from_row(

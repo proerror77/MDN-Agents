@@ -2492,6 +2492,13 @@ pub(crate) async fn transition_agent_handoff_event(
                 input.result.is_some(),
             )
             .await?;
+            Box::pin(crate::session_person::before_instruction(
+                &state,
+                current.source_session_id,
+                &headers,
+                "/api/agent-handoffs/{id}/complete",
+            ))
+            .await?;
         }
         let (updated, _) = commit_completed_handoff(
             &state,

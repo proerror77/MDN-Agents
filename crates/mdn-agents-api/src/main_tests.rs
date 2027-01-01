@@ -100,6 +100,8 @@ mod session_creator_tests;
 pub(crate) mod session_end_tests;
 #[path = "main_tests/session_interaction_tests.rs"]
 mod session_interaction_tests;
+#[path = "main_tests/session_person_tests.rs"]
+mod session_person_tests;
 #[path = "main_tests/workflow_start_tests.rs"]
 mod workflow_start_tests;
 
@@ -24869,6 +24871,8 @@ async fn worker_task_board_and_execution_authorization_follow_step_session_scope
     let visible_agent_id = visible_agent.id;
     let hidden_agent_id = hidden_agent.id;
     let visible_session = Session {
+        acts_for: None,
+        acts_for_session_id: None,
         id: Uuid::new_v4(),
         agent_id: visible_agent.id,
         agent_version_id: None,
@@ -24885,6 +24889,8 @@ async fn worker_task_board_and_execution_authorization_follow_step_session_scope
         updated_at: now,
     };
     let hidden_session = Session {
+        acts_for: None,
+        acts_for_session_id: None,
         id: Uuid::new_v4(),
         agent_id: hidden_agent.id,
         agent_version_id: None,

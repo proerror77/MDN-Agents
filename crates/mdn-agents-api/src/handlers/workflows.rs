@@ -1273,11 +1273,17 @@ async fn start_workflow_run(
         title,
         message: None,
     };
+    let acts_for = if starter {
+        None
+    } else {
+        crate::session_person::named_subject(&headers)
+    };
     let session = state
         .create_workflow_session(
             session_input,
             definition.id,
             workflow_definition_agent_version_id(&definition, definition.default_agent_id)?,
+            acts_for,
         )
         .await?;
     if let Err(error) = ensure_primary_session_thread(&state, session.id).await {
@@ -1693,6 +1699,13 @@ async fn create_workflow_step_run(
             )?;
         }
     }
+    Box::pin(crate::session_person::before_instruction(
+        &state,
+        session_id,
+        &headers,
+        "/api/workflow-runs/{id}/steps",
+    ))
+    .await?;
     let now = Utc::now();
     let step = state
         .create_workflow_step_run_if_key_absent(WorkflowStepRun {
@@ -1755,7 +1768,7 @@ async fn update_workflow_step_run(
 ) -> Result<Json<WorkflowStepRun>, AppError> {
     let current = state.get_workflow_step_run(id).await?;
     let run = state.get_workflow_run(current.workflow_run_id).await?;
-    authorize_workflow_step_session(&state, &headers, &current, &run).await?;
+    let session_id = authorize_workflow_step_session(&state, &headers, &current, &run).await?;
 
     if workflow_step_run_is_handoff_approval_blocked(&current) {
         return Err(AppError::forbidden(
@@ -1861,6 +1874,13 @@ async fn update_workflow_step_run(
         if let Some(evidence) = next.output_payload.get("worker_execution") {
             fields.insert("worker_execution".into(), evidence.clone());
         }
+        Box::pin(crate::session_person::before_instruction(
+            &state,
+            session_id,
+            &headers,
+            "/api/workflow-step-runs/{id}",
+        ))
+        .await?;
         next.output_payload = output_payload;
     }
     if let Some(artifact_ids) = input.artifact_ids {
@@ -2137,10 +2157,11 @@ async fn create_workflow_task_grant(
         .issuer_subject
         .filter(|subject| !subject.trim().is_empty())
         .unwrap_or(principal.subject_id);
-    let objective = input
+    let instruction = input
         .objective
-        .filter(|objective| !objective.trim().is_empty())
-        .unwrap_or_else(|| parent.objective.clone());
+        .filter(|objective| !objective.trim().is_empty());
+    let supplied_objective = instruction.is_some();
+    let objective = instruction.unwrap_or_else(|| parent.objective.clone());
     let grant = TaskGrant {
         id: Uuid::new_v4(),
         workflow_run_id: run.id,
@@ -2193,6 +2214,15 @@ async fn create_workflow_task_grant(
     };
     validate_task_grant_scope_objects(&grant)?;
     ensure_child_task_grant_within_parent_with_defaults(&parent, &grant, &policy_defaults)?;
+    if supplied_objective {
+        Box::pin(crate::session_person::before_instruction(
+            &state,
+            session_id,
+            &headers,
+            "/api/workflow-runs/{id}/task-grants",
+        ))
+        .await?;
+    }
     let grant = state.create_task_grant(grant).await?;
     record_task_grant_issued(&state, &grant, session_id).await?;
     Ok(Json(grant))

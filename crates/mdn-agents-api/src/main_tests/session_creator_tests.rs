@@ -76,6 +76,7 @@ async fn assert_direct_sessions_are_private(state: AppState) {
     let body = json!({"agent_id": agent["id"], "title": "Alice asks", "created_by": "bob"});
     let session = created(&app, "/api/sessions", body, ALICE).await;
     assert_eq!(session["created_by"], "alice");
+    assert_eq!(session["acts_for"], "alice");
     let id = &session["id"];
     let base = format!("/api/sessions/{}", id.as_str().expect("session id"));
     let body = json!({"session_id": id, "args": {"action": "manual.review"}});
@@ -167,6 +168,8 @@ async fn a_request_that_names_no_person_creates_a_session_without_a_creator() {
     let shared_client = [("x-mdn-agents-roles", "operator")];
     let session = created(&app, "/api/sessions", body, &shared_client).await;
     assert_eq!(session["created_by"], Value::Null);
+    assert_eq!(session["acts_for"], Value::Null);
+    assert_eq!(session["acts_for_session_id"], Value::Null);
     assert!(can_read(&app, &session["id"], BOB).await);
 }
 
@@ -228,7 +231,19 @@ async fn a_workflow_session_stays_visible_to_every_operator() {
 
 #[tokio::test]
 async fn a_handoff_session_has_the_creator_of_its_source_session() {
+    assert_handoff_person("none").await;
+}
+
+#[tokio::test]
+async fn a_second_manager_cannot_delegate_the_creator() {
+    for route in ["plan", "handoff", "assignment"] {
+        assert_handoff_person(route).await;
+    }
+}
+
+async fn assert_handoff_person(different: &str) {
     let app = test_app().await;
+    let actor = |route: &str| if route == different { ADMIN } else { ALICE };
     let target = create_agent(&app, json!({"agent_role": "specialist"})).await;
     let rule = json!({
         "target_agent_id": target["id"],
@@ -256,7 +271,7 @@ async fn a_handoff_session_has_the_creator_of_its_source_session() {
         "specialist_selection": {"selected_agent_id": target["id"]},
         "risk_classification": "low"
     });
-    let plan = created(&app, &format!("{path}/manager-plans"), body, ALICE).await;
+    let plan = created(&app, &format!("{path}/manager-plans"), body, actor("plan")).await;
     let review = format!(
         "/api/manager-plans/{}/review",
         plan["id"].as_str().expect("plan id")
@@ -273,15 +288,59 @@ async fn a_handoff_session_has_the_creator_of_its_source_session() {
         "schema_version": "handoff.v1",
         "risk_level": "low"
     });
-    let handoff = created(&app, &path, body, ALICE).await;
+    let handoff = created(&app, &path, body, actor("handoff")).await;
     let base = format!(
         "/api/agent-handoffs/{}",
         handoff["id"].as_str().expect("handoff id")
     );
     created(&app, &format!("{base}/accept"), json!({}), ALICE).await;
-    let assignment = created(&app, &format!("{base}/assignment"), json!({}), ALICE).await;
+    let assignment = created(
+        &app,
+        &format!("{base}/assignment"),
+        json!({"message":"Review the quote"}),
+        actor("assignment"),
+    )
+    .await;
 
     let specialist = &assignment["specialist_session_id"];
+    let path = format!("/api/sessions/{}", specialist.as_str().unwrap());
+    let (_, assigned) = send(&app, "GET", &path, Value::Null, ALICE).await;
+    let expected = if different == "none" {
+        json!("alice")
+    } else {
+        Value::Null
+    };
+    assert_eq!(assigned["created_by"], "alice");
+    assert_eq!(assigned["acts_for"], Value::Null, "{different}");
+    assert_eq!(
+        assigned["acts_for_session_id"], session["id"],
+        "{different}"
+    );
+    let (_, root) = send(
+        &app,
+        "GET",
+        &format!("/api/sessions/{}", session["id"].as_str().unwrap()),
+        Value::Null,
+        ALICE,
+    )
+    .await;
+    assert_eq!(root["acts_for"], expected, "{different}");
+    let (_, events) = send(
+        &app,
+        "GET",
+        &format!("/api/sessions/{}/events", session["id"].as_str().unwrap()),
+        Value::Null,
+        ALICE,
+    )
+    .await;
+    let rows = events.as_array().unwrap();
+    assert_eq!(
+        rows.iter()
+            .filter(|e| e["event_type"] == "session.acts_for_cleared")
+            .count(),
+        usize::from(different != "none"),
+        "{different}"
+    );
     assert!(can_read(&app, specialist, ALICE).await);
     assert!(!can_read(&app, specialist, BOB).await);
 }

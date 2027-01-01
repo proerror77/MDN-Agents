@@ -2,6 +2,9 @@
 
 use super::*;
 use axum::routing::post;
+
+#[path = "foundry_identity_tests.rs"]
+mod foundry_identity_tests;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The mock Foundry returns this text in each result and in each error.
@@ -12,6 +15,7 @@ const SALARY: &str = "salary-9000";
 struct LabellingFoundry {
     calls: Mutex<Vec<String>>,
     clearance_answer: Mutex<Option<Value>>,
+    identity: foundry_identity_tests::ObservedCalls,
     fail_initialize: AtomicBool,
     fail_check: AtomicBool,
 }
@@ -111,6 +115,7 @@ async fn labelling_foundry(
 }
 
 struct Setup {
+    on_behalf_of: Option<&'static str>,
     model_clearance: &'static str,
     /// The provider of the agent as Foundry knows it. `None`: MDN-Agents does not know it either.
     provider: Option<&'static str>,
@@ -122,6 +127,7 @@ struct Setup {
 impl Default for Setup {
     fn default() -> Self {
         Self {
+            on_behalf_of: None,
             model_clearance: "strict",
             provider: Some("anthropic"),
             server_tools: &[
@@ -187,7 +193,14 @@ impl StaffSession {
         // A recycled local port must not reuse an earlier mock's warm MCP session.
         let path = format!("/mcp/{}", Uuid::new_v4());
         let router = Router::new()
-            .route(&path, post(labelling_foundry))
+            .route(
+                &path,
+                if setup.on_behalf_of.is_some() {
+                    post(foundry_identity_tests::respond)
+                } else {
+                    post(labelling_foundry)
+                },
+            )
             .with_state(foundry.clone());
         let server = tokio::spawn(async move {
             axum::serve(listener, router).await.expect("serve foundry");
@@ -236,6 +249,9 @@ impl StaffSession {
         )
         .await;
         let mut config = json!({ "endpoint": format!("http://{address}{path}") });
+        if let Some(mode) = setup.on_behalf_of {
+            foundry_identity_tests::configure(&state, team_id, mode, &mut config).await;
+        }
         if let Some(ontology) = setup.pinned_ontology {
             config["pinned_ontology"] = json!(ontology);
         }
@@ -1725,7 +1741,7 @@ async fn recovery_uses_the_label_from_the_error_event_when_the_row_write_stopped
     assert_eq!(session.foundry.calls("ontology_check_model_clearance"), 4);
 }
 
-async fn postgres_staff_session(pinned_ontology: Option<&'static str>) -> StaffSession {
+async fn postgres_staff_state() -> AppState {
     let mut state = workflow_store_postgres_tests::postgres_workflow_store_state().await;
     let StoreBackend::Postgres(pool) = &state.store else {
         unreachable!()
@@ -1739,6 +1755,10 @@ async fn postgres_staff_session(pinned_ontology: Option<&'static str>) -> StaffS
         .await
         .unwrap();
     state.execution_queue = ExecutionQueue::postgres(pool.clone(), state.tenant_id);
+    state
+}
+
+async fn postgres_staff_session(pinned_ontology: Option<&'static str>) -> StaffSession {
     StaffSession::with_state(
         Setup {
             model_clearance: "off",
@@ -1746,7 +1766,7 @@ async fn postgres_staff_session(pinned_ontology: Option<&'static str>) -> StaffS
             approval_required: &["query_ontology"],
             ..Setup::default()
         },
-        state,
+        postgres_staff_state().await,
     )
     .await
 }

@@ -373,6 +373,13 @@ async fn run_session(
 ) -> Result<Json<Session>, AppError> {
     authorize_session_run(&state, &headers, id).await?;
     crate::readonly_wake::ensure_ordinary_session(&state, id).await?;
+    Box::pin(crate::session_person::before_instruction(
+        &state,
+        id,
+        &headers,
+        "/api/sessions/{id}/run",
+    ))
+    .await?;
     let event = append_user_message_event(
         &state,
         id,
@@ -399,14 +406,22 @@ async fn add_message(
     .await?;
     crate::readonly_wake::ensure_not_bridge(&principal.subject_id)?;
     crate::readonly_wake::ensure_ordinary_session(&state, id).await?;
-    let active_mode = match input.mode.as_deref() {
-        Some(raw_mode) => {
-            let profile = validate_fde_mode(raw_mode)?;
-            state.update_session_mode(id, &profile.id).await?;
-            Some(profile.id)
-        }
-        None => None,
-    };
+    let active_mode = input
+        .mode
+        .as_deref()
+        .map(validate_fde_mode)
+        .transpose()?
+        .map(|profile| profile.id);
+    Box::pin(crate::session_person::before_instruction(
+        &state,
+        id,
+        &headers,
+        "/api/sessions/{id}/messages",
+    ))
+    .await?;
+    if let Some(mode) = &active_mode {
+        state.update_session_mode(id, mode).await?;
+    }
     let event =
         append_user_message_event_with_mode(&state, id, input.message, active_mode.as_deref())
             .await?;
@@ -645,6 +660,26 @@ async fn send_session_events(
             ))
             .await?,
         ));
+    }
+    if input.events.iter().any(|e| {
+        matches!(
+            e.event_type.as_str(),
+            "user.message"
+                | "user.interaction"
+                | "user.custom_tool_result"
+                | "session.goal.created"
+                | "session.goal.updated"
+                | "session.goal.completed"
+                | "session.goal.blocked"
+        )
+    }) {
+        Box::pin(crate::session_person::before_instruction(
+            &state,
+            id,
+            &headers,
+            "/api/sessions/{id}/events",
+        ))
+        .await?;
     }
     let mut stored_events = Vec::new();
     for (event, body_key) in input.events.into_iter().zip(body_idempotency_keys) {

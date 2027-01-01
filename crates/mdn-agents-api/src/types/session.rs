@@ -20,6 +20,12 @@ pub(crate) struct Session {
     /// The person who created the session directly. Workflow, Evolve and older sessions have none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) created_by: Option<String>,
+    /// Only the root stores the person. Visibility still follows created_by.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) acts_for: Option<String>,
+    /// Step and handoff sessions point directly to their root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) acts_for_session_id: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -68,6 +74,8 @@ pub(crate) struct SessionOrigin {
     kind: SessionOriginKind,
     reference: Option<String>,
     pub(crate) created_by: Option<String>,
+    pub(crate) acts_for: Option<String>,
+    pub(crate) acts_for_session_id: Option<Uuid>,
 }
 
 impl SessionOrigin {
@@ -81,16 +89,25 @@ impl SessionOrigin {
     /// A session from `POST /api/sessions`. `created_by` is the person whom the request names.
     pub(crate) fn direct(created_by: Option<String>) -> Self {
         Self {
+            acts_for: created_by.clone(),
             created_by,
             ..Self::api()
         }
     }
 
-    pub(crate) fn workflow(definition_id: Uuid) -> Self {
+    pub(crate) fn workflow(definition_id: Uuid, acts_for: Option<String>) -> Self {
         Self {
             kind: SessionOriginKind::Workflow,
+            acts_for,
             reference: Some(definition_id.to_string()),
             ..Self::default()
+        }
+    }
+
+    pub(crate) fn workflow_step(definition_id: Uuid, root: Option<Uuid>) -> Self {
+        Self {
+            acts_for_session_id: root,
+            ..Self::workflow(definition_id, None)
         }
     }
 

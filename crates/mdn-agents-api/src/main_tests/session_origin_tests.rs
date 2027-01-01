@@ -570,6 +570,19 @@ async fn assert_session_origin_upgrade(
         unkeyed,
         "upgrading must leave existing workflow runs unkeyed"
     );
+    let no_person: bool = sqlx::query_scalar(
+        "SELECT s.acts_for IS NULL AND s.acts_for_session_id IS NULL
+         FROM sessions s JOIN workflow_runs w ON w.tenant_id = s.tenant_id AND w.primary_session_id = s.id
+         WHERE s.tenant_id = $1 AND s.id = $2",
+    )
+    .bind(tenant)
+    .bind(legacy)
+    .fetch_one(&restarted)
+    .await?;
+    assert!(
+        no_person,
+        "upgrading cannot infer a person from an existing session or run"
+    );
     for (id, kind, reference, mode) in [
         (
             legacy,

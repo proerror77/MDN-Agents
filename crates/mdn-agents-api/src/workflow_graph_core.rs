@@ -997,6 +997,7 @@ pub(crate) async fn create_workflow_run_from_definition(
             session_input,
             definition.id,
             workflow_definition_agent_version_id(definition, definition.default_agent_id)?,
+            None,
         )
         .await?;
     ensure_primary_session_thread(state, session.id).await?;
@@ -1308,16 +1309,17 @@ pub(crate) async fn materialize_workflow_graph_step_with_policy_context(
             &child_grant,
             &policy_defaults,
         )?;
+        let root = crate::session_person::child_root(state, session).await?;
         let child_session = state
-            .create_workflow_session(
+            .create_session_for_agent_version(
                 CreateSession {
                     agent_id,
                     environment_id,
                     title: format!("{} / {}", run.id, step_key),
                     message: None,
                 },
-                definition.id,
-                Some(agent_version_id),
+                agent_version_id,
+                crate::types::session::SessionOrigin::workflow_step(definition.id, root),
             )
             .await?;
         let child_thread = match ensure_primary_session_thread(state, child_session.id).await {

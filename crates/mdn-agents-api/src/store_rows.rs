@@ -80,6 +80,8 @@ pub(crate) fn session_from_row(row: PgRow) -> Result<Session, AppError> {
         )));
     }
     Ok(Session {
+        acts_for: row.try_get("acts_for")?,
+        acts_for_session_id: row.try_get("acts_for_session_id")?,
         id: row.try_get("id")?,
         agent_id: row.try_get("agent_id")?,
         agent_version_id: row.try_get("agent_version_id")?,

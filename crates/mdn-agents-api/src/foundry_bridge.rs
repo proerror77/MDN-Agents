@@ -397,7 +397,7 @@ pub(crate) async fn record_workflow_run_foundry_trace_correlation(
         server_cfg,
         FOUNDRY_TOOL_RECORD_TRACE_CORRELATION,
         &Value::Object(payload),
-        bearer_token,
+        &crate::mcp_identity::McpIdentity::Service(bearer_token),
         &trace,
     )
     .await?;
@@ -839,7 +839,7 @@ pub(crate) async fn record_evolve_proposal_foundry_bundle_evaluation(
         server_cfg,
         FOUNDRY_TOOL_RECORD_BUNDLE_EVALUATION,
         &Value::Object(payload),
-        bearer_token,
+        &crate::mcp_identity::McpIdentity::Service(bearer_token),
         &trace,
     )
     .await?;
@@ -1569,7 +1569,12 @@ pub(crate) async fn sync_semantic_source_from_foundry(
 
     let max_inspected_items =
         (max_pages as usize).saturating_mul(MAX_FOUNDRY_LIMIT_PER_PAGE as usize);
-    let mut mcp_session = StreamableHttpMcpSession::open(server_cfg, bearer_token, &trace).await?;
+    let mut mcp_session = StreamableHttpMcpSession::open(
+        server_cfg,
+        &crate::mcp_identity::McpIdentity::Service(bearer_token),
+        &trace,
+    )
+    .await?;
 
     let mut collected: Vec<ProjectedFoundryObject> = Vec::new();
     let mut seen_keys_lower: HashSet<String> = HashSet::new();
@@ -1611,7 +1616,7 @@ pub(crate) async fn sync_semantic_source_from_foundry(
                 .call_tool(
                     FOUNDRY_TOOL_QUERY_ONTOLOGY,
                     &json!({ "query": Value::Object(query) }),
-                    bearer_token,
+                    &crate::mcp_identity::McpIdentity::Service(bearer_token),
                     &trace,
                 )
                 .await?;
@@ -1751,7 +1756,12 @@ pub(crate) async fn sync_semantic_source_from_foundry(
     }
     .await;
 
-    mcp_session.teardown(bearer_token, &trace).await;
+    mcp_session
+        .teardown(
+            &crate::mcp_identity::McpIdentity::Service(bearer_token),
+            &trace,
+        )
+        .await;
     fetch_result?;
 
     if has_more || next_cursor.is_some() {
@@ -2157,12 +2167,21 @@ fn is_dependency_semantic_relation(relation_type: &str) -> bool {
     )
 }
 
+/// A standalone request can supply a session for visibility and tracing.
+/// Only a check attached to that session's tool call may act for its person.
+#[derive(Clone, Copy)]
+pub(crate) enum PreActionCaller<'a> {
+    Standalone(&'a Principal),
+    SessionTool,
+}
+
 async fn fetch_live_foundry_object_revision(
     state: &AppState,
     server: &McpServerRecord,
     foundry_object_type: &str,
     foundry_object_id: &str,
     session_id: Option<Uuid>,
+    caller: PreActionCaller<'_>,
 ) -> Result<Option<(String, Option<String>)>, AppError> {
     let server_cfg = validate_governed_foundry_server(server, FOUNDRY_TOOL_QUERY_ONTOLOGY)?;
     if server_cfg.pinned_organization_id.is_some() {
@@ -2175,10 +2194,24 @@ async fn fetch_live_foundry_object_revision(
         .clone()
         .unwrap_or_else(|| "default".to_string());
     let secrets = resolve_mcp_runtime_secrets(state, server).await?;
-    let bearer_token = secrets
-        .bearer_token
-        .as_ref()
-        .map(SecretValue::expose_for_provider_use);
+    let identity = match (caller, session_id) {
+        (PreActionCaller::SessionTool, Some(id)) => {
+            Box::pin(crate::mcp_identity::McpIdentity::for_session(
+                state,
+                id,
+                None,
+                &server_cfg,
+                &secrets,
+            ))
+            .await?
+        }
+        _ => crate::mcp_identity::McpIdentity::Service(
+            secrets
+                .bearer_token
+                .as_ref()
+                .map(SecretValue::expose_for_provider_use),
+        ),
+    };
     let trace = StreamableHttpMcpTraceContext {
         tenant_id: Some(state.current_tenant_id()),
         session_id,
@@ -2197,7 +2230,7 @@ async fn fetch_live_foundry_object_revision(
             server_cfg.clone(),
             FOUNDRY_TOOL_QUERY_ONTOLOGY,
             &json!({ "query": Value::Object(query) }),
-            bearer_token,
+            &identity,
             &trace,
         )
         .await?;
@@ -2273,7 +2306,7 @@ pub(crate) async fn evaluate_foundry_pre_action_gate(
     expected_source_revisions: Option<&Value>,
     expected_release_id: Option<&str>,
     verify_live_foundry: Option<bool>,
-    principal_for_rbac: Option<&Principal>,
+    caller: PreActionCaller<'_>,
 ) -> Result<FoundryPreActionGateReceipt, AppError> {
     let checked_at = Utc::now();
     let expected_specs = parse_expected_source_revisions(expected_source_revisions)?;
@@ -2296,7 +2329,7 @@ pub(crate) async fn evaluate_foundry_pre_action_gate(
                 ag.project_id,
             )
             .await?
-        } else if let Some(principal) = principal_for_rbac {
+        } else if let PreActionCaller::Standalone(principal) = caller {
             if let Some(source_id) = obj.source_id {
                 if let Some(scope) = source_scopes.get(&source_id) {
                     crate::scope_visible_to_principal(state, principal, scope.clone())
@@ -2728,7 +2761,7 @@ pub(crate) async fn evaluate_foundry_pre_action_gate(
                 {
                     server_resolution_err = Some("source_server_mismatch");
                 } else {
-                    let rbac_res = if let Some(principal) = principal_for_rbac {
+                    let rbac_res = if let PreActionCaller::Standalone(principal) = caller {
                         let visible = crate::scope_visible_to_principal(
                             state,
                             principal,
@@ -2789,7 +2822,7 @@ pub(crate) async fn evaluate_foundry_pre_action_gate(
             if let (Some(srv), Some(ft), Some(fid)) =
                 (candidate_server.as_ref(), foundry_type, foundry_id)
             {
-                match fetch_live_foundry_object_revision(state, srv, ft, fid, session_id).await {
+                match fetch_live_foundry_object_revision(state, srv, ft, fid, session_id, caller).await {
                     Ok(Some((live_rev, live_rel))) => {
                         live_checked = true;
                         actual_rev_for_report = Some(live_rev.clone());
@@ -2839,6 +2872,7 @@ pub(crate) async fn evaluate_foundry_pre_action_gate(
                             reasons.push("source_object_missing_in_foundry");
                         }
                     }
+                    Err(err) if crate::mcp_identity::is_delegation_refusal(&err) => return Err(err),
                     Err(_) => {
                         if !reasons.contains(&"live_foundry_verification_failed") {
                             reasons.push("live_foundry_verification_failed");
@@ -2886,10 +2920,12 @@ pub(crate) async fn evaluate_foundry_pre_action_gate(
             "passed": !is_blocker,
             "reasons": reasons,
         });
-                (idx, eval_entry, is_blocker, live_checked)
+                Ok((idx, eval_entry, is_blocker, live_checked))
             });
         }
-        if let Some((idx, eval_entry, is_blocker, live_checked)) = in_flight.next().await {
+        if let Some((idx, eval_entry, is_blocker, live_checked)) =
+            in_flight.next().await.transpose()?
+        {
             ordered_outcomes[idx] = Some((eval_entry, is_blocker, live_checked));
         }
     }
@@ -3007,7 +3043,7 @@ pub(crate) async fn verify_foundry_pre_action_dependencies(
         input.expected_source_revisions.as_ref(),
         input.expected_release_id.as_deref(),
         input.verify_live_foundry,
-        Some(principal),
+        PreActionCaller::Standalone(principal),
     )
     .await?;
 
@@ -3692,7 +3728,7 @@ pub(crate) async fn plan_foundry_impact_evolve(
         server_cfg,
         FOUNDRY_TOOL_ANALYZE_CHANGE_IMPACT,
         &Value::Object(payload),
-        bearer_token,
+        &crate::mcp_identity::McpIdentity::Service(bearer_token),
         &trace,
     )
     .await?;
@@ -4262,7 +4298,7 @@ async fn execute_foundry_impact_evolve_with_plan(
             cfg,
             FOUNDRY_TOOL_RECORD_BUNDLE_EVALUATION,
             &Value::Object(payload),
-            bearer_token,
+            &crate::mcp_identity::McpIdentity::Service(bearer_token),
             &trace,
         )
         .await?;
@@ -4600,7 +4636,7 @@ pub(crate) async fn create_foundry_unified_candidate_bundle(
         server_cfg,
         FOUNDRY_TOOL_CREATE_CANDIDATE_BUNDLE,
         &Value::Object(payload),
-        bearer_token,
+        &crate::mcp_identity::McpIdentity::Service(bearer_token),
         &trace,
     )
     .await?;
@@ -5008,7 +5044,7 @@ pub(crate) async fn synthesize_fde_change_proposal(
             cfg,
             FOUNDRY_TOOL_LIST_RESOURCES,
             &Value::Object(cat_args),
-            bearer_token,
+            &crate::mcp_identity::McpIdentity::Service(bearer_token),
             &trace,
         )
         .await?;
@@ -5108,7 +5144,7 @@ pub(crate) async fn synthesize_fde_change_proposal(
             cfg,
             FOUNDRY_TOOL_COMPARE_SAMPLE_BUILDS,
             &Value::Object(diff_args),
-            bearer_token,
+            &crate::mcp_identity::McpIdentity::Service(bearer_token),
             &trace,
         )
         .await?;
@@ -5619,7 +5655,7 @@ pub(crate) async fn continue_fde_proposal(
             cfg,
             FOUNDRY_TOOL_LIST_RESOURCES,
             &Value::Object(cat_args),
-            bearer_token,
+            &crate::mcp_identity::McpIdentity::Service(bearer_token),
             &trace,
         )
         .await?;
@@ -5656,7 +5692,7 @@ pub(crate) async fn continue_fde_proposal(
             cfg,
             FOUNDRY_TOOL_ANALYZE_CHANGE_IMPACT,
             &Value::Object(probe_args),
-            bearer_token,
+            &crate::mcp_identity::McpIdentity::Service(bearer_token),
             &trace,
         )
         .await?;
@@ -6622,9 +6658,14 @@ async fn verify_workflow_revision_apply_readback(
     if let Some(scope) = &ontology {
         inspect_args["_ontology"] = json!(scope);
     }
-    let inspect_resp =
-        call_streamable_http_mcp_tool(cfg, inspect_tool, &inspect_args, bearer_token, &trace)
-            .await?;
+    let inspect_resp = call_streamable_http_mcp_tool(
+        cfg,
+        inspect_tool,
+        &inspect_args,
+        &crate::mcp_identity::McpIdentity::Service(bearer_token),
+        &trace,
+    )
+    .await?;
 
     // A revision can be republished. Only the generation read from Foundry may
     // identify the publication for subsequent adoption measurements.
@@ -6721,7 +6762,7 @@ async fn verify_workflow_revision_apply_readback(
             snap_cfg,
             inspect_tool,
             &inspect_args,
-            bearer_token,
+            &crate::mcp_identity::McpIdentity::Service(bearer_token),
             &trace,
         )
         .await

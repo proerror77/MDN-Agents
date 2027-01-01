@@ -42,6 +42,13 @@ async fn execute_tool(
         Some(input.session_id),
     )
     .await?;
+    Box::pin(crate::session_person::before_instruction(
+        &state,
+        input.session_id,
+        &headers,
+        "/api/tools/{name}/execute",
+    ))
+    .await?;
     Ok(Json(
         execute_tool_invocation(&state, &name, input, ToolInvocationOrigin::ManualRoute).await?,
     ))

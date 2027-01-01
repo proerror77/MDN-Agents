@@ -104,6 +104,13 @@ async fn modify_approval(
         expire_approval_record(&state, id).await?;
         return Err(AppError::bad_request("approval expired"));
     }
+    Box::pin(crate::session_person::before_instruction(
+        &state,
+        approval.session_id,
+        &headers,
+        "/api/approvals/{id}/modify",
+    ))
+    .await?;
     let updated = state
         .modify_approval(id, input.args.clone(), input.comment.clone())
         .await?;

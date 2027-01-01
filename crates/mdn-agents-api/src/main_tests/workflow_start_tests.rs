@@ -491,6 +491,7 @@ async fn assert_late_start(state: &AppState, outcome: DuringStart, graph: Value)
             },
             definition.id,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -959,6 +960,10 @@ async fn run_starter_requires_ingress_scope_api_and_an_explicit_request() {
         .await
         .unwrap();
     assert_eq!(session.created_by, None);
+    let primary = serde_json::to_value(session).unwrap();
+    assert_eq!(primary["acts_for"], Value::Null);
+    assert_eq!(primary["acts_for_session_id"], Value::Null);
+    assert!(first.get("started_by").is_none());
     let again = created(&app, RUNS, body.clone(), HEADERS).await;
     assert_eq!(first["id"], again["id"]);
     let mut invalid = body.clone();

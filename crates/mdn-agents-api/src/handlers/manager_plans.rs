@@ -169,6 +169,13 @@ async fn create_manager_agent_plan(
         state.ensure_work_item_exists(work_item_id).await?;
     }
     let now = Utc::now();
+    Box::pin(crate::session_person::before_instruction(
+        &state,
+        session_id,
+        &headers,
+        "/api/sessions/{id}/manager-plans",
+    ))
+    .await?;
     let plan = state
         .create_manager_agent_plan(ManagerAgentPlan {
             id: Uuid::new_v4(),
