@@ -41,7 +41,11 @@ test("program initializes the scoped bridge, reads a large task file and resumes
     const result = await run(server, `
       if (task.length !== 200004 || !task.endsWith("done") || resume) throw Error();
       setExternalRunRef("report-17");
-      return (await bridge.readContext()).status;
+      const response = await bridge.readContext();
+      if (step.context_packet_id !== response.structuredContent.context_packet_id) {
+        throw Error("bridge packet does not match initialize");
+      }
+      return response.status;
     `, { MDN_AGENTS_AGENT_TASK_FILE: dir + "/task" });
     assert.equal(result.code, 0, result.stderr);
     assert.deepEqual(result.events, [
@@ -88,6 +92,9 @@ test("program stops inside the adapter on approval and needs a control-plane cli
 test("program names missing input and never prints credentials on success or failure", async () => {
   const server = await createLocalMockServer();
   try {
+    const token = await run(server, "return task;", { MDN_AGENTS_BRIDGE_TOKEN: "" });
+    assert.equal(token.code, 1);
+    assert.match(token.stderr, /MDN_AGENTS_BRIDGE_TOKEN/);
     const missing = await run(server, "return task;", {});
     assert.equal(missing.code, 1);
     assert.match(missing.stderr, /MDN_AGENTS_AGENT_TASK/);

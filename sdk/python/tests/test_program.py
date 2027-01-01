@@ -28,6 +28,7 @@ class ProgramTests(unittest.TestCase):
         result = subprocess.run(
             [sys.executable, "-c", source],
             env={
+                "PYTHONDONTWRITEBYTECODE": "1",
                 "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src"),
                 "MDN_AGENTS_BRIDGE_TOKEN": self.server.bridge_token,
                 "MDN_AGENTS_BRIDGE_URL": self.server.base_url + "/api/runtime-bridge",
@@ -47,7 +48,9 @@ class ProgramTests(unittest.TestCase):
                 assert len(ctx.task) == 200004 and ctx.task.endswith("done")
                 assert ctx.resume is None
                 ctx.set_external_run_ref("report-17")
-                return ctx.bridge.read_context()["status"]
+                response = ctx.bridge.read_context()
+                assert ctx.step["context_packet_id"] == response["structuredContent"]["context_packet_id"]
+                return response["status"]
             """, MDN_AGENTS_AGENT_TASK_FILE=str(path))
             self.assertEqual(events, [
                 {"type": "turn.started"},
@@ -82,6 +85,8 @@ class ProgramTests(unittest.TestCase):
         self.assertEqual(events, [{"type": "turn.started"}])
 
     def test_missing_variables_files_and_token_redaction(self):
+        _, error = self.program("return ctx.task", 1, MDN_AGENTS_BRIDGE_TOKEN="")
+        self.assertIn("MDN_AGENTS_BRIDGE_TOKEN", error)
         _, error = self.program("return ctx.task", 1)
         self.assertIn("MDN_AGENTS_AGENT_TASK", error)
         _, error = self.program("return ctx.task", 1, MDN_AGENTS_AGENT_TASK_FILE="/missing-sdk-task")
