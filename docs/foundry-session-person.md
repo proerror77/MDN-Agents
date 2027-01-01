@@ -55,11 +55,11 @@ A later failure to store the instruction cannot restore the person. A caller wit
 | POST `approvals/{id}/approve`, `/reject`, `/expire` or `/escalate` | Keep the person. The approver never becomes the caller. |
 | POST `sessions/{id}/manager-plans` or `/agent-handoffs` | Check the source. |
 | POST `manager-plans/{id}/review` | Keep the person. |
-| POST `agent-handoffs/{id}/assignment` | Check the writer in both units. Different roots lose both people, even for the same starter. |
+| POST `agent-handoffs/{id}/assignment` | Check run membership first. Reusing a session across two legacy units clears both people, even for the same starter. |
 | POST `agent-handoffs/{id}/complete` | Check the writer of the result. |
 | POST `agent-handoffs/{id}/accept`, `/reject`, `/fail` or `/escalate` | Keep the person. |
 | POST `workflow-runs/{id}/steps` or `/task-grants` | Check new steps and explicitly supplied grant objectives. |
-| PATCH `workflow-step-runs/{id}` | Check the writer when the patch supplies `output_payload`. Other patches keep the person. |
+| PATCH `workflow-step-runs/{id}` | Reject direct steps. For defined workflows, check the writer when the patch supplies `output_payload`. Other patches keep the person. |
 | POST `workflow-step-runs/{id}/claim` or `/run`, `workflow-runs/{id}/scheduled-steps/run-due` or `/cancel` | Keep the person for prepared work and cancellation. |
 | POST `foundry/pre-action-check` | Use the service even with a session ID. No identity event. |
 | POST `foundry/bridge/ingest` | Use the service. System events keep the person. |
@@ -68,7 +68,10 @@ A later failure to store the instruction cannot restore the person. A caller wit
 | PATCH `workflow-definitions/{id}` | Keep the person. Later steps may use the updated definition. |
 | Reads, context rendering, memory projections, job control, runtime attachment, grant revocation and internal worker writes | Keep the person. |
 
-Release enforcement disallows specialist reuse. Otherwise, reuse within one unit keeps the person after the writer check.
+Release enforcement disallows specialist reuse. Otherwise, the source and the named specialist must belong
+to the same run or both have no run. A mismatch returns HTTP 409 with `specialist_session_in_other_run`
+before either unit changes.
+Reuse within one unit keeps the person after the writer check.
 Administrators control definitions, agents, prompts, skills and policies. Changes can affect later steps of active runs without clearing the person.
 
 If another person completes a human step with output, all later steps lose the starter's identity.
@@ -77,6 +80,79 @@ Have the starter complete that step or explicitly choose `without_person: servic
 The default `refuse` stops a call with `on_behalf_of_person_required`. Start a new session.
 Choose `service` explicitly only where work without a person should get the service's own access.
 Foundry's `invalid_on_behalf_of` and `on_behalf_of_not_allowed` stop the call. MDN-Agents does not retry these calls as the service.
+
+## Direct conversations
+
+`POST /api/sessions` stores the session and a native run without a workflow definition in one transaction.
+It issues the root TaskGrant before appending the first message. If the process dies between these writes,
+the session refuses model turns and tool calls without a grant. Create a new session.
+The session remains the root for identity and access.
+The owner can read the run by ID. Direct runs stay out of workflow lists, the task board and agent inboxes.
+
+The pinned version determines which tools and Foundry servers the session may use. The grant disallows
+declared external effects and connector commits. It cannot tell what an MCP tool does in another system.
+The server binding, the version's tool rules and the approval rules govern those calls.
+
+Once a packet is bound, an API tool call may name only that packet. Before binding, the high-risk check
+examines freshness and trust of objects in the agent's scope. It does not verify that a named object belongs
+to that set. Arguments changed by an approver receive no second packet check. These limits also affect
+existing workflows where the same checks apply. See [issue #238](https://github.com/proerror77/MDN-Agents/issues/238).
+
+A handoff session belongs to its source's run immediately. Until its step and grant exist, the specialist
+cannot call tools or run the model. This also applies to defined workflows. If the specialist is still idle,
+correct the cause of the refusal and retry the same assignment. A message sent before the grant exists ends
+the specialist when the worker refuses the turn. Retrying then returns 409. The handoff can be escalated or
+marked failed. If the specialist waits for a Remote Computer, an early message does not end it.
+It keeps waiting, and the same assignment can be retried. The default `max_delegation_depth` limits a
+direct chain to three handoffs.
+
+Direct specialists use the native session queue. Their steps record the outcome and cannot be claimed, run
+or patched through the workflow API. Each specialist uses its own version's tools and the semantic scopes
+shared by that version and the handoff. It inherits the remaining budget. Incomplete provider pricing uses
+conservative rates under the default budget. Usage charges both the specialist and its parent.
+
+A final reply leaves the grant open for the next message. Policy budgets cover the whole conversation.
+Runtime starts at session creation, including time between turns. Raise `max_runtime_seconds` above the default
+600 seconds for longer conversations. A successful root `complete_task` completes the run and root grant.
+Failure marks the run failed and cancels active grants. Interruption cancels both. Cancelling the run ends
+the session. Ending any direct session also ends its descendants and closes their pending work.
+An unfinished specialist's grant is cancelled with its step. A delivered result keeps its completed status.
+
+Existing sessions without runs keep their previous behavior. With release enforcement their model turns
+are still refused. Tool calls through the API follow the rules for sessions without a run, as before.
+Upgrade the API and workers together.
+
+### Roll back direct runs
+
+Older binaries read all runs of a tenant during session lookup. One run with a null definition can break
+every session for that tenant. End all direct sessions, then stop the API and workers. Use a connection
+that sees every tenant. Run this statement before starting the older binaries. It creates one archived
+placeholder per affected tenant, uses an agent from that tenant and retains every run and grant.
+These runs will appear as historical workflow runs. Repeating the statement leaves assigned runs alone.
+
+```sql
+WITH roots AS (
+    SELECT DISTINCT ON (r.tenant_id) r.tenant_id, s.agent_id
+    FROM workflow_runs r
+    JOIN sessions s ON s.tenant_id = r.tenant_id AND s.id = r.primary_session_id
+    WHERE r.workflow_definition_id IS NULL
+    ORDER BY r.tenant_id, r.id
+), placeholders AS (
+    INSERT INTO workflow_definitions
+        (id, tenant_id, name, entrypoint, default_agent_id, release_state, archived_at)
+    SELECT gen_random_uuid(), tenant_id, 'Historical direct sessions',
+           'direct-session-history', agent_id, 'archived', now()
+    FROM roots
+    RETURNING tenant_id, id
+)
+UPDATE workflow_runs r
+SET workflow_definition_id = p.id
+FROM placeholders p
+WHERE r.tenant_id = p.tenant_id AND r.workflow_definition_id IS NULL;
+```
+
+Verify that `SELECT count(*) FROM workflow_runs WHERE workflow_definition_id IS NULL` returns zero
+before restarting. Keep the nullable column and the migration ledger intact.
 
 ## Limits and rollback
 

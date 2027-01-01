@@ -371,6 +371,31 @@ async fn assign_agent_handoff_event(
         Some(handoff.source_session_id),
     )
     .await?;
+    if let Some(session_id) = input.specialist_session_id {
+        authorize_request(
+            &state,
+            &headers,
+            Permission::SessionsRun,
+            "session",
+            Some(session_id),
+        )
+        .await?;
+        // Check ownership before the initialization lock, thread repair or any
+        // instruction that could clear the person of either unit.
+        let source = crate::workflow_run_for_session(&state, handoff.source_session_id).await?;
+        let other = crate::workflow_run_for_session(&state, session_id).await?;
+        if source.map(|run| run.id) != other.map(|run| run.id) {
+            return Err(
+                AppError::conflict("specialist session belongs to another run")
+                    .with_error_code("specialist_session_in_other_run"),
+            );
+        }
+        if crate::store_entities::agent_release_enforcement_required() {
+            return Err(AppError::forbidden(
+                "production handoff assignment cannot reuse an existing specialist session",
+            ));
+        }
+    }
     let initialization = AssignmentInitialization::acquire(&state, id).await?;
     let result = assign_agent_handoff_event_locked(&state, id, &headers, &principal, input).await;
     initialization.release().await;
@@ -479,14 +504,15 @@ async fn assign_agent_handoff_event_locked(
     }
     let source_session = state.get_session(handoff.source_session_id).await?;
     state.ensure_session_runnable(source_session.id).await?;
-    if release_enforced {
-        let (_, parent_grant) =
-            require_active_task_grant_for_session(state, source_session.id).await?;
-        let parent_defaults = state.policy_defaults_for_task_grant(&parent_grant).await?;
-        task_grant_remaining_budgets(&parent_grant, Utc::now(), &parent_defaults)?;
-    } else if let Some((_, parent_grant)) =
+    let parent = if release_enforced {
+        Some(require_active_task_grant_for_session(state, source_session.id).await?)
+    } else {
         active_task_grant_for_session(state, source_session.id).await?
-    {
+    };
+    let direct = parent
+        .as_ref()
+        .is_some_and(|(run, _)| run.workflow_definition_id.is_none());
+    if let Some((_, parent_grant)) = parent {
         let parent_defaults = state.policy_defaults_for_task_grant(&parent_grant).await?;
         task_grant_remaining_budgets(&parent_grant, Utc::now(), &parent_defaults)?;
     }
@@ -508,41 +534,13 @@ async fn assign_agent_handoff_event_locked(
     });
     let new_specialist = existing.is_none() && input.specialist_session_id.is_none();
     let specialist_session = match (existing.as_ref(), input.specialist_session_id) {
-        (Some(assignment), explicit_session_id) => {
-            if let Some(session_id) = explicit_session_id {
-                if release_enforced {
-                    return Err(AppError::forbidden(
-                        "production handoff assignment cannot reuse an existing specialist session",
-                    ));
-                }
-                authorize_request(
-                    state,
-                    headers,
-                    Permission::SessionsRun,
-                    "session",
-                    Some(session_id),
-                )
-                .await?;
-            }
+        (Some(assignment), _) => {
             state
                 .ensure_session_runnable(assignment.specialist_session_id)
                 .await?;
             state.get_session(assignment.specialist_session_id).await?
         }
         (None, Some(session_id)) => {
-            if crate::store_entities::agent_release_enforcement_required() {
-                return Err(AppError::forbidden(
-                    "production handoff assignment cannot reuse an existing specialist session",
-                ));
-            }
-            authorize_request(
-                state,
-                headers,
-                Permission::SessionsRun,
-                "session",
-                Some(session_id),
-            )
-            .await?;
             if session_id == source_session.id
                 || state
                     .list_agent_handoff_assignments(Some(session_id))
@@ -645,7 +643,14 @@ async fn assign_agent_handoff_event_locked(
                     specialist_session_id: specialist_session.id,
                     source_agent_id: handoff.source_agent_id,
                     target_agent_id: handoff.target_agent_id,
-                    semantic_scopes: handoff.semantic_scopes.clone(),
+                    semantic_scopes: if direct {
+                        crate::intersect_semantic_scopes(
+                            &specialist_version.semantic_scopes,
+                            &handoff.semantic_scopes,
+                        )
+                    } else {
+                        handoff.semantic_scopes.clone()
+                    },
                     runtime_profile_id: if release_enforced {
                         None
                     } else {
@@ -667,6 +672,7 @@ async fn assign_agent_handoff_event_locked(
                     updated_at: now,
                 },
                 new_specialist.then_some(&specialist_session),
+                direct,
             )
             .await?
     };
@@ -912,6 +918,7 @@ async fn escalate_agent_handoff_event(
         .await?
         && assignment.request_digest.is_some()
         && assignment.audit_trace_id.is_none()
+        && !crate::ended_workflow_specialist(&state, &assignment).await?
     {
         return Err(AppError::conflict(
             "agent handoff assignment initialization in progress",

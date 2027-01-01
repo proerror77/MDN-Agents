@@ -123,7 +123,7 @@ Neither `off` nor `audit` changes the stored results sent to the model.
 - Foundry change events (`foundry.ontology_changes`, `foundry.machinery_replanned` and `foundry.bridge.event`) reach the model without a classification label.
 - Only an MCP server with `config.pinned_ontology` counts as Foundry. A result without a label from another server enters the session. `mode: strict` with `require_foundry_pinned_mcp: true` allows only pinned servers.
 - The check uses the provider and model of the agent version. MDN-Agents does not know which model an external runtime, such as a coding CLI, really uses.
-- Foundry objects that the semantic source sync stores have no label.
+- Foundry objects that the semantic source sync stores have no label. This also affects direct sessions, which send up to five object summaries from the rendered context packet to the model.
 - Text that a model writes has no label, for example a handoff to an agent with another model.
 - `DeterministicDiagnosticSynthesizer` can copy required and forbidden terms from a case into a candidate prompt. Other models can receive that prompt without a label.
 - Cases generated or captured from sessions or workflow runs can include Foundry data in prompts or summaries without a Foundry marker. Such cases do not trigger a check.
