@@ -13,6 +13,25 @@ struct Dispatch {
     worker: String,
 }
 
+enum Recovery {
+    Saved(WorkflowStepRun),
+    Lost(Option<WorkflowStepRun>),
+}
+
+impl Dispatch {
+    // A poll leaves the step running. Its result belongs to this exact
+    // job, not a later poll that inherited the same step's output.
+    fn saved(&self, step: &WorkflowStepRun, job: &SessionLoopJob) -> bool {
+        step.workflow_run_id == self.run
+            && step.id == self.step
+            && step.active_attempt_id == Some(self.attempt)
+            && step.output_payload["session_loop_job_id"] == json!(job.id)
+            && step.output_payload.get("delegated_runtime").is_some()
+            && (step.status == "completed"
+                || (step.status == "running" && step.output_payload.get("poll_status").is_some()))
+    }
+}
+
 fn uuid_field(event: &SessionEvent, key: &str) -> Option<Uuid> {
     event.payload[key].as_str()?.parse().ok()
 }
@@ -111,12 +130,19 @@ async fn claim_expired(
     job: &SessionLoopJob,
     dispatch: Option<&Dispatch>,
     owner: &str,
-) -> Result<(SessionLoopJob, Option<WorkflowStepRun>), AppError> {
+) -> Result<(SessionLoopJob, Recovery), AppError> {
     let conflict = || AppError::conflict("delegated job is not available for recovery");
     match &state.store {
         StoreBackend::Memory(inner) => {
             let mut store = inner.write().await;
             let now = Utc::now();
+            let saved = dispatch.and_then(|d| {
+                let run = store.workflow_runs.get(&d.run)?;
+                let step = store.workflow_step_runs.get(&d.step)?;
+                (step.session_id.unwrap_or(run.primary_session_id) == job.session_id
+                    && d.saved(step, job))
+                .then(|| step.clone())
+            });
             let current = store
                 .session_loop_jobs
                 .get_mut(&job.id)
@@ -132,9 +158,12 @@ async fn claim_expired(
             current.worker_id = Some(owner.to_owned());
             current.lease_expires_at =
                 Some(now + ChronoDuration::seconds(WORKER_JOB_LEASE_SECONDS));
-            current.last_error = Some(LOST.to_owned());
+            current.last_error = saved.is_none().then(|| LOST.to_owned());
             let claimed = current.clone();
             store.session_loop_active_runners.remove(&job.id);
+            if let Some(step) = saved {
+                return Ok((claimed, Recovery::Saved(step)));
+            }
             let step = dispatch.and_then(|d| {
                 let run = store.workflow_runs.get(&d.run)?;
                 let session = run.primary_session_id;
@@ -158,11 +187,32 @@ async fn claim_expired(
                 step.updated_at = now;
                 Some(step.clone())
             });
-            Ok((claimed, step))
+            Ok((claimed, Recovery::Lost(step)))
         }
         StoreBackend::Postgres(pool) => {
             let mut tx = pool.begin().await?;
             let tenant = state.current_tenant_id();
+            // Serialize with the original worker's step write. A committed
+            // poll must retain its expired step lease so it can be polled again.
+            let saved = if let Some(d) = dispatch {
+                sqlx::query(
+                    "SELECT s.* FROM workflow_step_runs AS s JOIN workflow_runs AS r
+                       ON r.tenant_id = s.tenant_id AND r.id = s.workflow_run_id
+                     WHERE s.tenant_id = $1 AND s.id = $2
+                       AND COALESCE(s.session_id, r.primary_session_id) = $3
+                     FOR UPDATE OF s",
+                )
+                .bind(tenant)
+                .bind(d.step)
+                .bind(job.session_id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .map(workflow_step_run_from_row)
+                .transpose()?
+                .filter(|step| d.saved(step, job))
+            } else {
+                None
+            };
             let row = sqlx::query(
                 "UPDATE session_loop_jobs
                  SET worker_id = $6, lease_expires_at = now() + $7 * interval '1 second',
@@ -180,12 +230,16 @@ async fn claim_expired(
             .bind(job.trigger_event_id)
             .bind(owner)
             .bind(WORKER_JOB_LEASE_SECONDS)
-            .bind(LOST)
+            .bind(saved.is_none().then_some(LOST))
             .bind(DELEGATED_JOB_REASON)
             .fetch_optional(&mut *tx)
             .await?
             .ok_or_else(conflict)?;
             let claimed = session_loop_job_from_row(row)?;
+            if let Some(step) = saved {
+                tx.commit().await?;
+                return Ok((claimed, Recovery::Saved(step)));
+            }
             let step = if let Some(d) = dispatch {
                 sqlx::query(
                     "UPDATE workflow_step_runs AS s
@@ -217,7 +271,7 @@ async fn claim_expired(
                 None
             };
             tx.commit().await?;
-            Ok((claimed, step))
+            Ok((claimed, Recovery::Lost(step)))
         }
     }
 }
@@ -235,7 +289,14 @@ pub(crate) async fn recover_lost_delegated_worker(
     }
     let dispatch = dispatch(state, job).await?;
     let owner = format!("recovery:{}", Uuid::new_v4());
-    let (claimed, step) = claim_expired(state, job, dispatch.as_ref(), &owner).await?;
+    let (claimed, recovery) = claim_expired(state, job, dispatch.as_ref(), &owner).await?;
+    let step = match recovery {
+        Recovery::Saved(step) => {
+            let run = state.get_workflow_run(step.workflow_run_id).await?;
+            return finish_saved_delegated_step(state, &run, &step, &claimed, &owner).await;
+        }
+        Recovery::Lost(step) => step,
+    };
     if let Some(d) = &dispatch {
         state
             .revoke_runtime_bridge_tokens_for_attempt(d.step, Some(d.attempt), LOST)

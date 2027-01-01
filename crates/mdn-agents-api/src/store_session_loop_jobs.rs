@@ -25,6 +25,11 @@ use crate::{AppError, AppState, SessionLoopJob, SessionLoopJobStatus};
 pub(crate) const POSTGRES_WORK_AVAILABLE_CHANNEL: &str = "mf_work_available";
 pub(crate) const DEFAULT_ACTIVE_SESSION_LOOP_JOBS_LIMIT: usize = 256;
 
+enum JobStart {
+    RunnerToken(Uuid),
+    DelegatedDispatch(Uuid),
+}
+
 #[derive(Debug, Clone)]
 pub(crate) enum WorkerEnvironmentFilter {
     Any,
@@ -1199,6 +1204,23 @@ impl AppState {
         .await
     }
 
+    pub(crate) async fn start_delegated_session_loop_job(
+        &self,
+        id: Uuid,
+        worker_id: &str,
+        dispatch_event_id: Uuid,
+    ) -> Result<SessionLoopJob, AppError> {
+        self.update_session_loop_job_status(
+            id,
+            SessionLoopJobStatus::Running,
+            Some(worker_id),
+            None,
+            None,
+            Some(JobStart::DelegatedDispatch(dispatch_event_id)),
+        )
+        .await
+    }
+
     pub(crate) async fn start_session_loop_job_with_runner_token(
         &self,
         id: Uuid,
@@ -1211,7 +1233,7 @@ impl AppState {
             Some(worker_id),
             None,
             None,
-            Some(runner_token),
+            Some(JobStart::RunnerToken(runner_token)),
         )
         .await
     }
@@ -1439,8 +1461,15 @@ impl AppState {
         worker_id: Option<&str>,
         expected_attempt_count: Option<i32>,
         last_error: Option<String>,
-        runner_token: Option<Uuid>,
+        start: Option<JobStart>,
     ) -> Result<SessionLoopJob, AppError> {
+        // Inputs can join a queued job. Restore the dispatch identity in
+        // the same write that starts the adapter, leaving those events intact.
+        let (runner_token, dispatch) = match start {
+            Some(JobStart::RunnerToken(token)) => (Some(token), None),
+            Some(JobStart::DelegatedDispatch(id)) => (None, Some(id)),
+            None => (None, None),
+        };
         let pending_execution = if matches!(&self.store, StoreBackend::Memory(_))
             && status == SessionLoopJobStatus::Running
         {
@@ -1544,10 +1573,8 @@ impl AppState {
                         .session_loop_jobs
                         .get(&id)
                         .ok_or_else(|| AppError::not_found("session loop job not found"))?;
-                    // The initial dispatch is the only ordinary start of this
-                    // job. Check under the lock in case a queued row coalesced.
-                    if job.reason == DELEGATED_JOB_REASON
-                        && (runner_token.is_some() || job.status != SessionLoopJobStatus::Queued)
+                    if (dispatch.is_some() && job.status != SessionLoopJobStatus::Queued)
+                        || (dispatch.is_none() && job.reason == DELEGATED_JOB_REASON)
                     {
                         return Err(AppError::conflict(
                             "delegated job is reserved for its workflow",
@@ -1681,6 +1708,10 @@ impl AppState {
                         .get_mut(&id)
                         .ok_or_else(|| AppError::not_found("session loop job not found"))?;
                     apply_session_loop_job_status(job, status, worker_id, last_error);
+                    if let Some(event) = dispatch {
+                        job.reason = DELEGATED_JOB_REASON.to_owned();
+                        job.trigger_event_id = Some(event);
+                    }
                     job.clone()
                 };
                 if cloned.status == SessionLoopJobStatus::Running {
@@ -1820,10 +1851,12 @@ impl AppState {
                              worker_id = $1,
                              lease_expires_at = now() + interval '5 minutes',
                              attempt_count = attempt_count + 1,
-                             active_runner_token = $4
+                             active_runner_token = $4,
+                             reason = CASE WHEN $5::uuid IS NULL THEN reason ELSE $6 END,
+                             trigger_event_id = COALESCE($5, trigger_event_id)
                          WHERE tenant_id = $2
                            AND id = $3
-                           AND (reason <> 'workflow.delegated_runtime.run' OR ($5 AND status = 'queued'))
+                           AND (($5 IS NULL AND reason <> $6) OR ($5 IS NOT NULL AND status = 'queued'))
                            AND attempt_count < max_attempts
                            AND (
                                (
@@ -1852,7 +1885,8 @@ impl AppState {
                     .bind(self.current_tenant_id())
                     .bind(id)
                     .bind(direct_runner_token)
-                    .bind(runner_token.is_none())
+                    .bind(dispatch)
+                    .bind(DELEGATED_JOB_REASON)
                     .fetch_optional(&mut *tx)
                     .await?;
                         if row.is_none() {

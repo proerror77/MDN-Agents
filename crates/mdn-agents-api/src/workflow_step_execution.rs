@@ -1117,7 +1117,9 @@ pub(crate) async fn run_workflow_delegated_runtime_step(
     .await?;
     #[cfg(test)]
     delegated_write_completed("queued").await;
-    let running_job = state.start_session_loop_job(queued.id, &worker_id).await?;
+    let running_job = state
+        .start_delegated_session_loop_job(queued.id, &worker_id, dispatch_event.id)
+        .await?;
     state
         .append_event(
             "worker",
@@ -1726,31 +1728,6 @@ pub(crate) async fn run_workflow_delegated_runtime_step(
                 .await;
             }
             let delegated_status = delegated_runtime_output_status(&output_payload);
-            state
-                .update_workflow_run_delegation_state(
-                    run.id,
-                    Some(DelegationStatus::Running.as_str().to_string()),
-                    external_run_ref.clone(),
-                    cursor.clone(),
-                )
-                .await?;
-            #[cfg(test)]
-            delegated_write_completed("run").await;
-            let completed_job = state
-                .complete_session_loop_job(running_job.id, &worker_id, running_job.attempt_count)
-                .await?;
-            #[cfg(test)]
-            delegated_write_completed("job").await;
-            let session = set_managed_session_status(
-                state,
-                session_id,
-                SessionStatus::Running,
-                "delegated runtime is still running",
-            )
-            .await?;
-            #[cfg(test)]
-            delegated_write_completed("session").await;
-            let previous_status = latest_step.status.clone();
             let now = Utc::now();
             let mut pending_step = latest_step.clone();
             pending_step.status = "running".to_string();
@@ -1760,9 +1737,9 @@ pub(crate) async fn run_workflow_delegated_runtime_step(
             pending_step.output_payload = json!({
                 "delegated_runtime": output_payload,
                 "worker_id": worker_id,
-                "session_loop_job_id": completed_job.id,
+                "session_loop_job_id": running_job.id,
                 "context_packet_id": pending_step.context_packet_id,
-                "poll_status": delegated_status.clone()
+                "poll_status": delegated_status
             });
             pending_step.lease_expires_at = Some(now);
             pending_step.updated_at = now;
@@ -1771,33 +1748,10 @@ pub(crate) async fn run_workflow_delegated_runtime_step(
                 .await?;
             #[cfg(test)]
             delegated_write_completed("step").await;
-            record_workflow_step_run_updated(state, &run, &pending_step, &previous_status).await?;
-            record_workflow_step_worker_completed(
-                state,
-                &run,
-                &pending_step,
-                &worker_id,
-                &completed_job,
-            )
-            .await?;
-            state
-                .append_event(
-                    "worker",
-                    Some(pending_step.id),
-                    session_id,
-                    "workflow.delegated_runtime.poll_pending",
-                    json!({
-                        "workflow_run_id": run.id,
-                        "workflow_step_run_id": pending_step.id,
-                        "worker_id": worker_id,
-                        "runtime_adapter": adapter_name,
-                        "status": delegated_status.clone(),
-                        "external_run_ref": pending_step.external_run_ref,
-                        "runtime_event_cursor": pending_step.runtime_event_cursor,
-                        "output": pending_step.output_payload
-                    }),
-                )
-                .await?;
+            let completed_job =
+                finish_saved_delegated_step(state, &run, &pending_step, &running_job, &worker_id)
+                    .await?;
+            let session = state.get_session(session_id).await?;
             Ok(Json(RunWorkflowStepRunResponse {
                 step: pending_step,
                 task_grant: claim.task_grant,
@@ -1877,43 +1831,6 @@ pub(crate) async fn run_workflow_delegated_runtime_step(
                 output_payload.clone(),
             )
             .await?;
-            let completed_job = state
-                .complete_session_loop_job(running_job.id, &worker_id, running_job.attempt_count)
-                .await?;
-            #[cfg(test)]
-            delegated_write_completed("job").await;
-            let keeps_session_open =
-                workflow_step_keeps_session_open(state, session_id, Some(claim.task_grant.id))
-                    .await?;
-            set_managed_session_status(
-                state,
-                session_id,
-                if keeps_session_open {
-                    SessionStatus::Idle
-                } else {
-                    SessionStatus::Terminated
-                },
-                "delegated runtime completed",
-            )
-            .await?;
-            #[cfg(test)]
-            delegated_write_completed("session").await;
-            let next_delegation_status = if keeps_session_open {
-                DelegationStatus::Running
-            } else {
-                DelegationStatus::Completed
-            };
-            state
-                .update_workflow_run_delegation_state(
-                    run.id,
-                    Some(next_delegation_status.as_str().to_string()),
-                    external_run_ref.clone(),
-                    cursor.clone(),
-                )
-                .await?;
-            #[cfg(test)]
-            delegated_write_completed("run").await;
-            let previous_status = latest_step.status.clone();
             let now = Utc::now();
             let mut completed_step = latest_step.clone();
             completed_step.status = "completed".to_string();
@@ -1925,45 +1842,20 @@ pub(crate) async fn run_workflow_delegated_runtime_step(
                 "delegated_runtime": output_payload,
                 "artifact_ids": completed_step.artifact_ids,
                 "worker_id": worker_id,
-                "session_loop_job_id": completed_job.id,
+                "session_loop_job_id": running_job.id,
                 "context_packet_id": completed_step.context_packet_id
             });
             completed_step.completed_at = Some(now);
+            completed_step.lease_expires_at = None;
             completed_step.updated_at = now;
             let completed_step = state
                 .update_claimed_workflow_step_run(completed_step, &worker_id)
                 .await?;
             #[cfg(test)]
             delegated_write_completed("step").await;
-            record_workflow_step_run_updated(state, &run, &completed_step, &previous_status)
-                .await?;
-            record_workflow_step_worker_completed(
-                state,
-                &run,
-                &completed_step,
-                &worker_id,
-                &completed_job,
-            )
-            .await?;
-            state
-                .append_event(
-                    "worker",
-                    Some(completed_step.id),
-                    session_id,
-                    "workflow.delegated_runtime.completed",
-                    json!({
-                        "workflow_run_id": run.id,
-                        "workflow_step_run_id": completed_step.id,
-                        "worker_id": worker_id,
-                        "runtime_adapter": adapter_name,
-                        "external_run_ref": completed_step.external_run_ref,
-                        "runtime_event_cursor": completed_step.runtime_event_cursor,
-                        "artifact_id": artifact.id,
-                        "output": completed_step.output_payload
-                    }),
-                )
-                .await?;
-            advance_workflow_graph_after_step_update(state, &run, &completed_step).await?;
+            let completed_job =
+                finish_saved_delegated_step(state, &run, &completed_step, &running_job, &worker_id)
+                    .await?;
             let session = state.get_session(session_id).await?;
             Ok(Json(RunWorkflowStepRunResponse {
                 step: completed_step,
@@ -2071,6 +1963,88 @@ pub(crate) async fn run_workflow_delegated_runtime_step(
             .await
         }
     }
+}
+
+// The step is the durable answer (or poll checkpoint). Until the job closes,
+// a replacement can finish publishing it without calling the adapter again.
+async fn finish_saved_delegated_step(
+    state: &AppState,
+    run: &WorkflowRun,
+    step: &WorkflowStepRun,
+    job: &SessionLoopJob,
+    owner: &str,
+) -> Result<SessionLoopJob, AppError> {
+    let polling = step.status == "running";
+    let keep_open = !polling
+        && workflow_step_keeps_session_open(state, job.session_id, step.task_grant_id).await?;
+    let delegation = if polling || keep_open {
+        DelegationStatus::Running
+    } else {
+        DelegationStatus::Completed
+    };
+    let current = state
+        .update_workflow_run_delegation_state(
+            run.id,
+            Some(delegation.as_str().to_owned()),
+            step.external_run_ref.clone(),
+            step.runtime_event_cursor.clone(),
+        )
+        .await?;
+    #[cfg(test)]
+    delegated_write_completed("run").await;
+    if matches!(current.status.as_str(), "cancelled" | "canceled")
+        || matches!(
+            current.delegation_status.as_deref(),
+            Some("cancel_requested" | "cancelled")
+        )
+    {
+        return state
+            .complete_session_loop_job(job.id, owner, job.attempt_count)
+            .await;
+    }
+    let (status, reason) = if polling {
+        (SessionStatus::Running, "delegated runtime is still running")
+    } else if keep_open {
+        (SessionStatus::Idle, "delegated runtime completed")
+    } else {
+        (SessionStatus::Terminated, "delegated runtime completed")
+    };
+    set_managed_session_status(state, job.session_id, status, reason).await?;
+    #[cfg(test)]
+    delegated_write_completed("session").await;
+    let completed_job = state
+        .complete_session_loop_job(job.id, owner, job.attempt_count)
+        .await?;
+    #[cfg(test)]
+    delegated_write_completed("job").await;
+
+    let worker_id = step.output_payload["worker_id"].as_str().unwrap_or(owner);
+    record_workflow_step_run_updated(state, run, step, "running").await?;
+    record_workflow_step_worker_completed(state, run, step, worker_id, &completed_job).await?;
+    let mut payload = json!({
+        "workflow_run_id": run.id,
+        "workflow_step_run_id": step.id,
+        "worker_id": worker_id,
+        "runtime_adapter": run.runtime_adapter.as_deref().unwrap_or("unconfigured"),
+        "external_run_ref": step.external_run_ref,
+        "runtime_event_cursor": step.runtime_event_cursor,
+        "output": step.output_payload
+    });
+    let event = if polling {
+        payload["status"] = step.output_payload["poll_status"].clone();
+        "workflow.delegated_runtime.poll_pending"
+    } else {
+        payload["artifact_id"] = json!(step.artifact_ids.first());
+        "workflow.delegated_runtime.completed"
+    };
+    state
+        .append_event("worker", Some(step.id), job.session_id, event, payload)
+        .await?;
+    if !polling {
+        // A running job excludes another step claim in the same session.
+        advance_workflow_graph_after_step_update(state, &current, step).await?;
+    }
+    Ok(completed_job)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3413,7 +3387,7 @@ pub(crate) async fn update_workflow_step_after_worker_session(
     }
     next.updated_at = now;
     let updated = state
-        .update_claimed_workflow_step_run(next, worker_id)
+        .update_workflow_step_for_claim(next, worker_id, Some(session_loop_job))
         .await?;
     record_workflow_step_run_updated(state, run, &updated, &previous_status).await?;
     record_workflow_step_worker_completed(state, run, &updated, worker_id, session_loop_job)
