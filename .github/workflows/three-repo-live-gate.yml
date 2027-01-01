@@ -11,6 +11,7 @@ on:
       - "scripts/lib/three-repo-live-gate-matrix.mjs"
       - "scripts/lib/three-repo-live-gate-foundry-runtime.mjs"
       - "scripts/lib/three-repo-live-gate-foundry-pages.mjs"
+      - "scripts/lib/three-repo-live-gate-foundry-runs.mjs"
       - "scripts/pack-apollo-release.mjs"
       - "scripts/pack-apollo-release.test.mjs"
       - "deploy/apollo/**"
@@ -40,9 +41,10 @@ permissions:
   contents: read
 
 env:
-  # Test delegated reads against Foundry main from 2027-01-01. Keep the existing Apollo pin.
+  # Candidate main commits from 2027-01-01. Both matrices use candidate Foundry
+  # for native event pages, delegated reads and rule-triggered workflow starts.
   PINNED_FOUNDRY_SHA: "2f15090961697cd32e8e6a737526310350791875"
-  PINNED_APOLLO_SHA: "4c91200ceeec7133f1d646f5409907063e92f185"
+  PINNED_APOLLO_SHA: "bd6bd495d0ef969316e46eb1d24eba7afc173a4e"
   CARGO_INCREMENTAL: "0"
   CARGO_TERM_COLOR: always
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
@@ -132,7 +134,7 @@ jobs:
           ref: ${{ steps.manifest.outputs.foundry_sha }}
           path: _siblings/MDN-Foundry
 
-      - name: Checkout native event-page provider
+      - name: Checkout candidate MDN-Foundry
         uses: actions/checkout@v6
         with:
           repository: ${{ steps.manifest.outputs.foundry_repo }}
@@ -161,7 +163,7 @@ jobs:
           npm ci
           npm run build
 
-      - name: Build native event-page provider
+      - name: Build candidate MDN-Foundry
         working-directory: _siblings/MDN-Foundry-events
         run: |
           test "$(git rev-parse HEAD)" = "$MDN_EVENT_PAGE_FOUNDRY_SHA"
