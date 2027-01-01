@@ -74,7 +74,7 @@ async fn keys_are_single_visible_ascii_values_and_optional_for_ordinary_callers(
     assert_ne!(first["id"], second["id"]);
 }
 
-async fn in_another_tenant(mut state: AppState) -> AppState {
+pub(super) async fn in_another_tenant(mut state: AppState) -> AppState {
     state.tenant_id = Uuid::new_v4();
     if let StoreBackend::Postgres(pool) = &state.store {
         sqlx::query("INSERT INTO tenants (id, name, slug) VALUES ($1, 'Workflow start', $2)")
