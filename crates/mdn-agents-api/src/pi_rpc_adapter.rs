@@ -308,7 +308,8 @@ async fn run_pi_rpc_turn(
     let profile = normalize_agent_cli_profile(&req.profile)?;
     let config =
         agent_cli_profile_config_for_session(state, ctx.session_id, Some(&profile), Some("pi"))
-            .await?;
+            .await
+            .map_err(AppError::with_known_execution_outcome)?;
     let runtime_type = config.runtime_type.clone();
     let effective_args = pi_rpc_profile_args(&config, &profile, &req.extra_args)?;
     if ctx.bridge.is_none() {

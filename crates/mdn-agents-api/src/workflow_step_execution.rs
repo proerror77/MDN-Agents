@@ -679,7 +679,7 @@ impl RuntimeAdapter for CliRuntimeAdapter {
                 timeout_seconds: req.timeout_seconds,
             },
             AgentCliExecutionOptions {
-                delegated_adapter: Some(self.name()),
+                delegated: Some((self.name(), ctx)),
                 ingestion_policy: ctx.event_ingestion_policy,
                 event_sink: Some(sink),
                 cancel_rx: Some(cancel_rx),
@@ -758,7 +758,7 @@ impl RuntimeAdapter for CliRuntimeAdapter {
                 timeout_seconds: req.timeout_seconds,
             },
             AgentCliExecutionOptions {
-                delegated_adapter: Some(self.name()),
+                delegated: Some((self.name(), ctx)),
                 ingestion_policy: ctx.event_ingestion_policy,
                 event_sink: Some(sink),
                 cancel_rx: Some(cancel_rx),

@@ -34,7 +34,7 @@ use crate::remote_computer_runner::{
 };
 use crate::shell_runner::{SAFE_CHILD_ENV_ALLOWLIST, run_shell_command, shell_runner};
 use crate::{
-    AppError, AppState, Approval, Artifact, CreateRemoteComputer,
+    AdapterExecutionContext, AppError, AppState, Approval, Artifact, CreateRemoteComputer,
     CreateRemoteComputerJobAssignment, CreateRemoteComputerLease, Environment,
     EventIngestionPolicy, ExecuteTool, RemoteComputer, RemoteComputerJobAssignment,
     RemoteComputerLease, RemoteComputerRuntimeIdentity, RemoteComputerSubstrate,
@@ -5522,7 +5522,7 @@ fn non_empty_string(value: &str) -> Option<String> {
 }
 
 pub(crate) struct AgentCliExecutionOptions<'a> {
-    pub(crate) delegated_adapter: Option<&'a str>,
+    pub(crate) delegated: Option<(&'a str, &'a AdapterExecutionContext)>,
     pub(crate) ingestion_policy: EventIngestionPolicy,
     pub(crate) event_sink: Option<&'a dyn RuntimeEventSink>,
     pub(crate) cancel_rx: Option<watch::Receiver<bool>>,
@@ -5534,7 +5534,7 @@ pub(crate) struct AgentCliExecutionOptions<'a> {
 impl Default for AgentCliExecutionOptions<'_> {
     fn default() -> Self {
         Self {
-            delegated_adapter: None,
+            delegated: None,
             ingestion_policy: EventIngestionPolicy::Normalized,
             event_sink: None,
             cancel_rx: None,
@@ -5720,11 +5720,12 @@ async fn run_agent_cli_inner(
         state,
         session_id,
         Some(&profile),
-        options.delegated_adapter,
+        options.delegated.map(|(adapter, _)| adapter),
     )
     .await
     .map_err(|error| {
-        if options.delegated_adapter == Some("sdk_program") {
+        // Non-delegated approval jobs still retry profile lookup before their commit point.
+        if options.delegated.is_some() {
             error.with_known_execution_outcome()
         } else {
             error
@@ -5852,6 +5853,7 @@ async fn run_agent_cli_inner(
     let mut stdout_full = String::new();
     let mut adapter_events = Vec::new();
     let mut parsed_event_count = 0usize;
+    let mut sdk_answer_seen = false;
     let mut truncation_recorded = false;
     let mut external_run_ref: Option<String> = None;
     let mut latest_cursor: Option<String> = None;
@@ -5905,6 +5907,13 @@ async fn run_agent_cli_inner(
         let cursor = format!("event:{parsed_event_count}");
         latest_cursor = Some(cursor.clone());
 
+        if runtime_type == "sdk_program"
+            && runtime_adapter_final_message(&adapter_event_type, &event).is_some()
+        {
+            // Reserve the extra metadata slot for a late answer without expanding the raw log.
+            sdk_answer_seen = true;
+            adapter_events.truncate(event_limit);
+        }
         if adapter_events.len() < parse_limit {
             adapter_events.push(RuntimeAdapterEvent {
                 index: event_index,
@@ -6062,7 +6071,18 @@ async fn run_agent_cli_inner(
         AgentCliProfileConfigSource::Managed => "managed",
         AgentCliProfileConfigSource::Environment => "environment",
     };
-    let event_type = if status.success() {
+    // A real approval parks this attempt in the bridge before the program exits.
+    // A replay of a previous attempt's approval does not park it again.
+    let missing_answer = match options.delegated {
+        Some(("sdk_program", ctx)) if status.success() && !sdk_answer_seen => {
+            let step = state
+                .get_workflow_step_run(ctx.workflow_step_run_id)
+                .await?;
+            step.status != "waiting_approval" || step.active_attempt_id != Some(ctx.attempt_id)
+        }
+        _ => false,
+    };
+    let event_type = if status.success() && !missing_answer {
         "agent_cli.task.completed"
     } else {
         "agent_cli.task.failed"
@@ -6093,6 +6113,12 @@ async fn run_agent_cli_inner(
             }),
         )
         .await?;
+    if missing_answer {
+        return Err(AppError::bad_request(
+            "sdk_program exited without a final answer or a pending approval for this attempt",
+        )
+        .with_known_execution_outcome());
+    }
     if !status.success() {
         return Err(AppError::bad_request(format!(
             "agent CLI execution failed with exit code {:?}",
