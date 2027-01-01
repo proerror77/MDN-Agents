@@ -818,10 +818,10 @@ async fn check_pending_cancel(strategy: &str) {
 }
 
 #[derive(Default)]
-struct GatedPollCodexAppServerClient {
+pub(super) struct GatedPollCodexAppServerClient {
     calls: tokio::sync::Mutex<Vec<String>>,
-    poll_entered: tokio::sync::Notify,
-    release_poll: tokio::sync::Notify,
+    pub(super) poll_entered: tokio::sync::Notify,
+    pub(super) release_poll: tokio::sync::Notify,
 }
 
 #[async_trait]
