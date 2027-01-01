@@ -202,34 +202,33 @@ pub(crate) async fn build_context_packet_for_task_grant(
     );
 
     let generated_at = Utc::now();
+    // Direct sessions get their context from the pinned version or handoff.
+    // Keep run and grant evidence in source_refs and task_grant_authority,
+    // outside the prompt budget for the conversation's semantic objects.
+    let defined_run = context_workflow_run
+        .as_ref()
+        .filter(|run| run.workflow_definition_id.is_some());
+    let defined_grant = defined_run.and(context_task_grant.as_ref());
     let context_layers = context_packet_layer_projection(
         &session,
         &context_agent_version,
         runtime_profile.as_ref(),
-        context_workflow_run.as_ref(),
-        context_task_grant.as_ref(),
+        defined_run,
+        defined_grant,
     );
     let task = json!({
         "title": session.title,
         "status": session.status.as_str(),
-        "objective": context_task_grant.as_ref().map(|grant| grant.objective.as_str()),
-        "workflow_run_id": context_workflow_run.as_ref().map(|run| run.id),
-        "workflow_step_run_id": context_task_grant.as_ref().and_then(|grant| grant.workflow_step_run_id),
+        "objective": defined_grant.map(|grant| grant.objective.as_str()),
+        "workflow_run_id": defined_run.map(|run| run.id),
+        "workflow_step_run_id": defined_grant.and_then(|grant| grant.workflow_step_run_id),
         "last_user_message": last_user_message,
         "event_count": events.len(),
         "created_at": session.created_at,
         "updated_at": session.updated_at,
     });
     let policy_reminders = build_context_policy_reminders(&policy, &context_agent_version);
-    // Direct packets retain the version's policy shape. The grant is
-    // recorded separately in replay_summary.task_grant_authority.
-    let tool_policy = context_task_grant
-        .as_ref()
-        .filter(|_| {
-            context_workflow_run
-                .as_ref()
-                .is_some_and(|run| run.workflow_definition_id.is_some())
-        })
+    let tool_policy = defined_grant
         .map(|grant| {
             json!({
                 "agent_version_policy": agent_version.approval_policy.clone(),
@@ -247,7 +246,7 @@ pub(crate) async fn build_context_packet_for_task_grant(
         "policy_reminder_count": policy_reminders.len(),
         "freshness_warning_count": freshness_warnings.len(),
         "semantic_scope_keys": semantic_scope_keys(&effective_semantic_scopes),
-        "effective_context_source": if context_task_grant.is_some() {
+        "effective_context_source": if defined_grant.is_some() {
             "task_grant"
         } else if handoff_assignment_context.is_some() {
             "agent_handoff_assignment"

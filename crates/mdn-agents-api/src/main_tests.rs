@@ -6942,7 +6942,7 @@ async fn assert_manager_handoff_assignment_origin(reuse: bool) {
     });
     let reused = if reuse {
         let existing = state
-            .create_session_with_mode(
+            .create_session_with_scope(
                 CreateSession {
                     agent_id: specialist.id,
                     environment_id: None,
@@ -6950,6 +6950,9 @@ async fn assert_manager_handoff_assignment_origin(reuse: bool) {
                     message: None,
                 },
                 Some("ontology_assistant".into()),
+                None,
+                None,
+                crate::types::session::SessionOrigin::api(),
             )
             .await
             .unwrap();
