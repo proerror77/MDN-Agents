@@ -39,21 +39,25 @@ struct Lost {
     _allow: EnvVarGuard,
 }
 
+async fn worker_test_state(pg: bool) -> AppState {
+    if pg {
+        let mut state = workflow_start_tests::in_another_tenant(
+            workflow_store_postgres_tests::postgres_workflow_store_state().await,
+        )
+        .await;
+        let StoreBackend::Postgres(pool) = &state.store else {
+            unreachable!()
+        };
+        state.execution_queue = ExecutionQueue::postgres(pool.clone(), state.tenant_id);
+        state
+    } else {
+        test_state_with_worker(Arc::new(InlineExecutionWorker))
+    }
+}
+
 impl Lost {
     async fn start(pg: bool, approval: bool) -> Self {
-        let mut state = if pg {
-            let mut state = workflow_start_tests::in_another_tenant(
-                workflow_store_postgres_tests::postgres_workflow_store_state().await,
-            )
-            .await;
-            let StoreBackend::Postgres(pool) = &state.store else {
-                unreachable!()
-            };
-            state.execution_queue = ExecutionQueue::postgres(pool.clone(), state.tenant_id);
-            state
-        } else {
-            test_state_with_worker(Arc::new(InlineExecutionWorker))
-        };
+        let mut state = worker_test_state(pg).await;
         let dir = tempfile::tempdir().unwrap();
         state.workspace_root = dir.path().join("workspace");
         let _base = EnvVarGuard::remove("MDN_AGENTS_BRIDGE_BASE_URL");
@@ -584,20 +588,25 @@ async fn exhausted(pg: bool) {
 }
 
 async fn ordinary(pg: bool) {
-    let lost = Lost::start(pg, false).await;
-    lost.expire().await;
-    lost.take_over().await.unwrap();
-    let state = &lost.state;
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = worker_test_state(pg).await;
+    state.workspace_root = dir.path().join("workspace");
+    // Give the ordinary mock provider its standard diagnostics tools.
+    let agent = session_creator_tests::create_agent(
+        &build_router(state.clone()),
+        json!({"tools":["file.read","sql.get_schema","sql.query","shell.exec","approval.request"]}),
+    )
+    .await;
     let session = state
         .create_session(CreateSession {
-            agent_id: lost.step.agent_id.unwrap(),
+            agent_id: serde_json::from_value(agent["id"].clone()).unwrap(),
             environment_id: None,
             title: "ordinary".into(),
             message: None,
         })
         .await
         .unwrap();
-    let event = append_user_message_event(state, session.id, "hello".into())
+    let event = append_user_message_event(&state, session.id, "hello".into())
         .await
         .unwrap();
     let queued = state
@@ -623,7 +632,7 @@ async fn ordinary(pg: bool) {
                 .bind(job.id).execute(pool).await.unwrap();
         }
     }
-    let handled = worker_run_session_loop_job(state, job.id, &worker("replacement"))
+    let handled = worker_run_session_loop_job(&state, job.id, &worker("replacement"))
         .await
         .unwrap();
     assert_eq!(handled.attempt_count, job.attempt_count + 1);
