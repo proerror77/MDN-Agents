@@ -104,6 +104,9 @@ async fn modify_approval(
         expire_approval_record(&state, id).await?;
         return Err(AppError::bad_request("approval expired"));
     }
+    if let Some(call_id) = approval.tool_call_id {
+        crate::check_modified_tool_args(&state, call_id, &input.args).await?;
+    }
     Box::pin(crate::session_person::before_instruction(
         &state,
         approval.session_id,
