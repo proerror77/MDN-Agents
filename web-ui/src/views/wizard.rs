@@ -1,6 +1,6 @@
-use crate::api::{Session, api_post, create_session_body};
+use crate::api::{Session, api_post};
 use crate::components::{KeyMetrics, OverviewButton, Panel};
-use crate::state::{ConsoleData, View, storage_get, storage_set};
+use crate::state::{ConsoleData, UiLang, View, storage_get, storage_set};
 use crate::{
     first_lane_blocker, json_gate_tone, json_status, label_or, pack_card_models,
     pack_has_external_writes, pack_metric_count, pack_requires_approval, session_title, short_id,
@@ -69,10 +69,9 @@ pub(crate) fn WizardView(props: &WizardProps) -> Html {
     let token_saved = storage_get("mdn-agents.adminToken")
         .map(|value| !value.trim().is_empty())
         .unwrap_or(false);
-    let has_runtime = data.agents.data.iter().any(|agent| agent.is_runnable())
-        && data.environments.data.iter().any(|environment| {
-            environment.is_runnable_for_release(data.agent_release_environment())
-        });
+    let pilot_environment = use_state(String::new);
+    let pilot = data.direct_session_options(View::Wizard, "", &pilot_environment);
+    let has_runtime = !pilot.agents.is_empty() && !pilot.environments.is_empty();
     let fallback_pack_id = cards
         .iter()
         .find(|card| card.id == "aip-evolve")
@@ -130,7 +129,15 @@ pub(crate) fn WizardView(props: &WizardProps) -> Html {
         .cloned()
         .or_else(|| first_lane_blocker(enterprise))
         .unwrap_or_else(|| "No enterprise readiness next action reported.".to_string());
-    let can_start_session = has_runtime && data.direct_session_launch_allowed();
+    let pilot_status = if !pilot.allowed {
+        data.direct_session_unavailable_reason(UiLang::En)
+    } else if !has_runtime {
+        "Needs a runnable agent and environment"
+    } else if !pilot.can_start {
+        "Choose an environment"
+    } else {
+        "Ready to start"
+    };
 
     let choose_mode = |mode: &'static str, access_mode: UseStateHandle<String>| {
         Callback::from(move |_| {
@@ -150,35 +157,15 @@ pub(crate) fn WizardView(props: &WizardProps) -> Html {
     };
 
     let start_session = {
-        let data = data.clone();
+        let request = pilot.request(
+            "First-run governed pilot session",
+            "Run a first-run pilot smoke task inside MDN Agents policy, approval, audit, and evidence boundaries. Do not perform external writes.",
+        );
         let on_status = props.on_status.clone();
         Callback::from(move |_| {
-            let Some(agent) = data
-                .agents
-                .data
-                .iter()
-                .find(|agent| agent.is_runnable())
-                .cloned()
-            else {
-                on_status.emit(
-                    "Wizard cannot start a pilot session: no agent is registered.".to_string(),
-                );
+            let Some(body) = request.clone() else {
                 return;
             };
-            let environment_id = data
-                .environments
-                .data
-                .iter()
-                .find(|environment| {
-                    environment.is_runnable_for_release(data.agent_release_environment())
-                })
-                .map(|environment| environment.id.as_str());
-            let body = create_session_body(
-                &agent.id,
-                environment_id,
-                "First-run governed pilot session",
-                "Run a first-run pilot smoke task inside MDN Agents policy, approval, audit, and evidence boundaries. Do not perform external writes.",
-            );
             let on_status = on_status.clone();
             spawn_local(async move {
                 on_status.emit("Wizard is starting a governed pilot session...".to_string());
@@ -255,9 +242,9 @@ pub(crate) fn WizardView(props: &WizardProps) -> Html {
                 <WizardStep
                     number="7"
                     title="Governed pilot"
-                    status={if can_start_session { "ready to start" } else if has_runtime { "workflow required" } else { "blocked by runtime inventory" }}
+                    status={pilot_status.to_owned()}
                     detail={"Creates a normal managed session through /api/sessions; it does not bypass policy, approval, audit, or connector gates."}
-                    tone={if can_start_session { "info" } else { "warn" }}
+                    tone={if pilot.can_start { "info" } else { "warn" }}
                 />
                 <WizardStep
                     number="8"
@@ -305,11 +292,19 @@ pub(crate) fn WizardView(props: &WizardProps) -> Html {
                         <div class="settings-row">
                             <div>
                                 <span>{ "Start pilot session" }</span>
-                                <strong>{ if can_start_session { "available" } else if has_runtime { "workflow required" } else { "needs agent and environment" } }</strong>
+                                <strong>{ pilot_status }</strong>
+                                if pilot.allowed {
+                                    if let Some(agent) = pilot.agents.first() {
+                                        <p>{ format!("Agent · {}", agent.name) }</p>
+                                    }
+                                }
                                 <p>{ "The first-run session is an internal smoke task. It creates no external writes and remains visible in session, worker, approval, and audit surfaces." }</p>
                             </div>
-                            if data.direct_session_launch_allowed() {
-                                <button disabled={!can_start_session} onclick={start_session}>{ "Start session" }</button>
+                            if pilot.allowed {
+                                if pilot.enforced || !pilot_environment.is_empty() {
+                                    { crate::components::session_environment_select(&pilot, "pilot-environment", UiLang::En, crate::state_select(pilot_environment.clone())) }
+                                }
+                                <button disabled={!pilot.can_start} onclick={start_session}>{ "Start session" }</button>
                             } else {
                                 <OverviewButton label="Open tasks" target={View::Workflows} on_view={props.on_view.clone()} />
                             }

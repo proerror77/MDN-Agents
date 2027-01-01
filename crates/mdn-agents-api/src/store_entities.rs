@@ -98,10 +98,12 @@ fn apply_effective_agent_release_state(agent: &mut Agent, releases: &[crate::Age
         .iter()
         .filter(|release| release.agent_id == agent.id && release.status == "promoted")
         .collect::<Vec<_>>();
+    let enforced = agent_release_enforcement_required();
     let target_promoted = promoted.iter().any(|release| {
-        target_environment
-            .as_ref()
-            .is_none_or(|environment| release.environment.eq_ignore_ascii_case(environment))
+        (!enforced || crate::store_releases::agent_release_is_independent(release))
+            && target_environment
+                .as_ref()
+                .is_none_or(|environment| release.environment.eq_ignore_ascii_case(environment))
     });
     if target_promoted {
         agent.release_state = "active".to_string();
@@ -1702,6 +1704,31 @@ impl AppState {
         )
         .await
         .map(Some)
+    }
+
+    pub(crate) async fn default_direct_session_environment_id(&self) -> Result<Uuid, AppError> {
+        let target = production_agent_release_environment()?;
+        let mut matching = self
+            .list_environments()
+            .await?
+            .into_iter()
+            .filter(|environment| {
+                environment.status == "enabled"
+                    && environment.release_state == "active"
+                    && environment_release_environment(environment)
+                        .is_ok_and(|actual| actual == target)
+            });
+        let environment = matching.next().ok_or_else(|| {
+            AppError::forbidden(format!(
+                "no enabled and active environment matches release environment {target}"
+            ))
+        })?;
+        if matching.next().is_some() {
+            return Err(AppError::forbidden(format!(
+                "multiple environments match release environment {target}, specify environment_id"
+            )));
+        }
+        Ok(environment.id)
     }
 
     async fn governed_runtime_environment(

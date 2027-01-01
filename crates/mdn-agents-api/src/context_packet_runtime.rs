@@ -3832,6 +3832,7 @@ pub(crate) async fn execute_tool_invocation_with_id(
             "terminal session cannot accept new tool calls",
         ));
     }
+    state.ensure_session_runnable(session.id).await?;
     let agent_version = state.agent_version_for_session(input.session_id).await?;
     if crate::readonly_wake::configured(&agent_version) {
         return Err(AppError::forbidden(

@@ -293,7 +293,7 @@ async fn list_sessions(
 async fn create_session(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(input): Json<CreateSessionRequest>,
+    Json(mut input): Json<CreateSessionRequest>,
 ) -> Result<Json<Session>, AppError> {
     let principal = crate::request_auth::authorized_resource_principal(
         &state,
@@ -313,10 +313,10 @@ async fn create_session(
         )
         .await?;
     }
-    if crate::store_entities::agent_release_enforcement_required() {
-        return Err(AppError::forbidden(
-            "production sessions require a WorkflowRun-issued TaskGrant",
-        ));
+    if input.session.environment_id.is_none()
+        && crate::store_entities::agent_release_enforcement_required()
+    {
+        input.session.environment_id = Some(state.default_direct_session_environment_id().await?);
     }
     // A shared token without a subject header names no person. Such a session has no creator.
     let names_person = crate::header_value(&headers, "x-mdn-agents-subject")

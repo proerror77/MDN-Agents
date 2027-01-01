@@ -89,6 +89,16 @@ the session refuses model turns and tool calls without a grant. Create a new ses
 The session remains the root for identity and access.
 The owner can read the run by ID. Direct runs stay out of workflow lists, the task board and agent inboxes.
 
+With release enforcement, the session pins an independently promoted agent version for the configured release
+environment. A workflow pack promotion alone does not qualify. If the request omits `environment_id`, exactly
+one enabled, active environment must match. With several matches, choose one explicitly. With no match, or no
+promoted version, the API returns 403 before creating the session. By default, a worker must serve the
+matching environment's pool or ID. With `MDN_AGENTS_REQUIRE_WORKER_ENVIRONMENT_SCOPE=0`, a worker without
+a scope can also claim the job.
+Withdrawing the release blocks the next model turn and new tool calls. A call already running finishes.
+The model can still report its result with `complete_task`.
+Builder preview uses the released version under enforcement. Test drafts where enforcement is off.
+
 The pinned version determines which tools and Foundry servers the session may use. The grant disallows
 declared external effects and connector commits. It cannot tell what an MCP tool does in another system.
 The server binding, the version's tool rules and the approval rules govern those calls.
@@ -118,8 +128,9 @@ Failure marks the run failed and cancels active grants. Interruption cancels bot
 the session. Ending any direct session also ends its descendants and closes their pending work.
 An unfinished specialist's grant is cancelled with its step. A delivered result keeps its completed status.
 
-Existing sessions without runs keep their previous behavior. With release enforcement their model turns
-are still refused. Tool calls through the API follow the rules for sessions without a run, as before.
+Existing sessions without runs keep their previous behavior while release enforcement is off.
+With enforcement on, their model turns are still refused. API tool calls now also require a bound
+environment and a promoted release for the pinned agent version.
 Upgrade the API and workers together.
 
 ### Roll back direct runs

@@ -13,10 +13,10 @@ use crate::agent_manager_model::{
 use crate::api::{
     Agent, AgentRuntimeProfileInfo, AgentVersionInfo, ContextPacket, EvalDatasetInfo, EvalRunInfo,
     McpServerInfo, OrganizationInfo, Session, TeamInfo, ToolDescriptorInfo, api_get, api_post,
-    create_session_body, parse_tool_allowlist_csv,
+    parse_tool_allowlist_csv,
 };
 use crate::components::{ApprovalRows, JsonPreview, KeyMetrics, Panel, StatusLogo};
-use crate::state::{ConsoleData, UiLang};
+use crate::state::{ConsoleData, UiLang, View};
 use crate::{label_or, short_id, status_tone};
 
 const AGENTS_ROUTE: &str = "/api/agents";
@@ -728,6 +728,7 @@ pub(crate) fn AgentBuilderView(props: &AgentBuilderProps) -> Html {
 
     // Preview sandbox state
     let preview_session_id = use_state(String::new);
+    let preview_environment = use_state(String::new);
     let preview_message = use_state(String::new);
     let preview_busy = use_state(|| false);
     let preview_notice = use_state(String::new);
@@ -1119,23 +1120,22 @@ pub(crate) fn AgentBuilderView(props: &AgentBuilderProps) -> Html {
         })
     };
 
+    let preview =
+        data.direct_session_options(View::AgentBuilder, &selected_agent_id, &preview_environment);
     let on_create_preview_session = {
-        let selected_agent_id = selected_agent_id.clone();
+        let request = preview.request("Builder preview sandbox session", "");
         let preview_busy = preview_busy.clone();
         let preview_notice = preview_notice.clone();
         let preview_session_id = preview_session_id.clone();
         let preview_refresh = preview_refresh.clone();
         let on_status = props.on_status.clone();
         Callback::from(move |_| {
-            if *preview_busy || selected_agent_id.is_empty() {
+            if *preview_busy {
                 return;
             }
-            let body = create_session_body(
-                &selected_agent_id,
-                None,
-                "Builder preview sandbox session",
-                "",
-            );
+            let Some(body) = request.clone() else {
+                return;
+            };
             preview_busy.set(true);
             preview_notice.set(
                 lang.text("Creating preview sandbox session…", "正在创建预览沙箱会话…")
@@ -2066,18 +2066,26 @@ pub(crate) fn AgentBuilderView(props: &AgentBuilderProps) -> Html {
                     if *right_tab == RightPaneTab::Sandbox {
                         <div class="stack-vertical-gap">
                             <div class="stack-actions-row">
-                                if data.direct_session_launch_allowed() {
+                                if preview.enforced {
+                                    <small class="stack-inline-note">
+                                        { lang.text("Preview runs the released version. Draft previews require release enforcement to be off.", "预览运行已发布的版本。仅在未强制发布时可预览草稿。") }
+                                    </small>
+                                }
+                                if !preview.allowed {
+                                    <small class="stack-inline-note">{ data.direct_session_unavailable_reason(lang) }</small>
+                                } else if preview.enforced && preview.agent_id.is_empty() {
+                                    <small class="stack-inline-note">{ lang.text("Select an agent with a released version.", "请选择有已发布版本的智能体。") }</small>
+                                } else {
+                                    if preview.enforced || !preview_environment.is_empty() {
+                                        { crate::components::session_environment_select(&preview, "preview-environment", lang, crate::state_select(preview_environment.clone())) }
+                                    }
                                     <button
                                         type="button"
-                                        disabled={*preview_busy || selected_agent_id.is_empty()}
+                                        disabled={*preview_busy || !preview.can_start}
                                         onclick={on_create_preview_session}
                                     >
                                         { lang.text("+ New Preview Session", "+ 新建预览会话") }
                                     </button>
-                                } else {
-                                    <small class="stack-inline-note">
-                                        { lang.text("Direct session creation disabled by release enforcement; select an existing session below.", "生产门禁下禁止直接创建会话，请在下方选择现有会话。") }
-                                    </small>
                                 }
                             </div>
 
