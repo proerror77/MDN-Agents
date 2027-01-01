@@ -129,6 +129,9 @@ mod remote_computer_lifecycle_tests;
 mod runtime_adapter_contract_tests;
 #[path = "main_tests/runtime_bridge_tests.rs"]
 mod runtime_bridge_tests;
+#[cfg(unix)]
+#[path = "main_tests/sdk_program_tests.rs"]
+mod sdk_program_tests;
 #[path = "main_tests/scheduler_deployment_tests.rs"]
 mod scheduler_deployment_tests;
 #[path = "main_tests/scheduler_due_run_tests.rs"]
