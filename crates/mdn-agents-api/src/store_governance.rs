@@ -15,11 +15,17 @@ use crate::{
     AgentTeammate, AgentVersion, AppError, AppState, CreateAgentTeammate, CreateMcpServerRecord,
     CreateMembership, CreateOrganization, CreateProject, CreateProviderAccess,
     CreateProviderRecord, CreateSquad, CreateSquadMember, CreateTeam, CreateTenantInvitation,
-    CreateWorkItem, CreateWorkItemAssignment, CreateWorkItemReview, McpServerRecord, Membership,
-    Organization, Principal, Project, ProviderAccess, ProviderRecord, Role, Squad, SquadMember,
-    Team, TenantInvitation, UpdateMcpServerRecord, UpdateProviderAccess, WorkItem,
+    CreateWorkItem, CreateWorkItemAssignment, CreateWorkItemReview, McpServerChange,
+    McpServerRecord, Membership, Organization, Principal, Project, ProviderAccess, ProviderRecord,
+    Role, Squad, SquadMember, Team, TenantInvitation, UpdateProviderAccess, WorkItem,
     WorkItemActivityEntry, WorkItemAssignment, WorkItemReview,
 };
+
+// Pause just the selected request after preparation and before either store locks.
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static MCP_WRITE_GATE: (Uuid, std::sync::Arc<tokio::sync::Barrier>);
+}
 
 impl AppState {
     pub(crate) async fn list_organizations(&self) -> Result<Vec<Organization>, AppError> {
@@ -3103,80 +3109,62 @@ impl AppState {
         }
     }
 
-    pub(crate) async fn update_mcp_server_tool_allowlist(
-        &self,
-        team_id: Uuid,
-        server_id: Uuid,
-        tool_allowlist: Vec<String>,
-    ) -> Result<McpServerRecord, AppError> {
-        match &self.store {
-            StoreBackend::Memory(inner) => {
-                let mut store = inner.write().await;
-                let server = store
-                    .mcp_servers
-                    .get_mut(&server_id)
-                    .filter(|server| server.team_id == team_id)
-                    .ok_or_else(|| AppError::not_found("mcp server not found"))?;
-                server.tool_allowlist = tool_allowlist;
-                Ok(server.clone())
-            }
-            StoreBackend::Postgres(pool) => {
-                let row = sqlx::query(
-                    "UPDATE mcp_servers
-                     SET tool_allowlist = $1
-                     WHERE tenant_id = $2 AND team_id = $3 AND id = $4
-                     RETURNING id, team_id, name, transport, config, tool_allowlist, status, created_at",
-                )
-                .bind(serde_json::json!(tool_allowlist))
-                .bind(self.current_tenant_id())
-                .bind(team_id)
-                .bind(server_id)
-                .fetch_optional(pool)
-                .await?
-                .ok_or_else(|| AppError::not_found("mcp server not found"))?;
-                mcp_server_from_row(row)
-            }
-        }
-    }
-
     pub(crate) async fn update_mcp_server(
         &self,
-        team_id: Uuid,
-        server_id: Uuid,
-        input: UpdateMcpServerRecord,
+        expected: &McpServerRecord,
+        change: McpServerChange<'_>,
     ) -> Result<McpServerRecord, AppError> {
-        let current = self.get_mcp_server(team_id, server_id).await?;
-        let updated = McpServerRecord {
-            transport: input.transport.unwrap_or(current.transport),
-            config: input.config.unwrap_or(current.config),
-            tool_allowlist: input.tool_allowlist.unwrap_or(current.tool_allowlist),
-            ..current
-        };
+        #[cfg(test)]
+        if let Ok((id, gate)) = MCP_WRITE_GATE.try_with(Clone::clone)
+            && expected.id == id
+        {
+            gate.wait().await;
+            gate.wait().await;
+        }
         match &self.store {
             StoreBackend::Memory(inner) => {
                 let mut store = inner.write().await;
-                store.mcp_servers.insert(server_id, updated.clone());
-                Ok(updated)
+                let current = store
+                    .mcp_servers
+                    .get_mut(&expected.id)
+                    .filter(|server| server.team_id == expected.team_id)
+                    .ok_or_else(|| AppError::not_found("mcp server not found"))?;
+                apply_mcp_server_change(current, expected, change)?;
+                Ok(current.clone())
             }
             StoreBackend::Postgres(pool) => {
+                let mut tx = pool.begin().await?;
                 let row = sqlx::query(
-                    "UPDATE mcp_servers
-                     SET transport = $1,
-                         config = $2,
-                         tool_allowlist = $3
-                     WHERE tenant_id = $4 AND team_id = $5 AND id = $6
-                     RETURNING id, team_id, name, transport, config, tool_allowlist, status, created_at",
+                    "SELECT id, team_id, name, transport, config, tool_allowlist, status, created_at
+                     FROM mcp_servers
+                     WHERE tenant_id = $1 AND team_id = $2 AND id = $3
+                     FOR UPDATE",
                 )
-                .bind(&updated.transport)
-                .bind(&updated.config)
-                .bind(serde_json::json!(updated.tool_allowlist))
                 .bind(self.current_tenant_id())
-                .bind(team_id)
-                .bind(server_id)
-                .fetch_optional(pool)
+                .bind(expected.team_id)
+                .bind(expected.id)
+                .fetch_optional(&mut *tx)
                 .await?
                 .ok_or_else(|| AppError::not_found("mcp server not found"))?;
-                mcp_server_from_row(row)
+                let mut current = mcp_server_from_row(row)?;
+                if apply_mcp_server_change(&mut current, expected, change)? {
+                    sqlx::query(
+                        "UPDATE mcp_servers
+                     SET transport = $1, config = $2, tool_allowlist = $3, status = $4
+                     WHERE tenant_id = $5 AND team_id = $6 AND id = $7",
+                    )
+                    .bind(&current.transport)
+                    .bind(&current.config)
+                    .bind(serde_json::json!(current.tool_allowlist))
+                    .bind(&current.status)
+                    .bind(self.current_tenant_id())
+                    .bind(expected.team_id)
+                    .bind(expected.id)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+                tx.commit().await?;
+                Ok(current)
             }
         }
     }
@@ -3453,4 +3441,131 @@ fn membership_role_name(role: Role) -> &'static str {
         Role::ReadonlyWake => "readonly_wake",
         Role::RunStarter => "run_starter",
     }
+}
+
+const MCP_PROBE_FIELDS: [&str; 4] = [
+    "last_checked_at",
+    "last_healthy",
+    "last_status",
+    "last_issues",
+];
+
+fn copy_mcp_probe_result(source: &Value, target: &mut Value) {
+    let Some(result) = source.get("health_check").and_then(Value::as_object) else {
+        return;
+    };
+    let Some(config) = target.as_object_mut() else {
+        return;
+    };
+    for key in MCP_PROBE_FIELDS {
+        if let Some(value) = result.get(key) {
+            // The first probe with a top-level interval replaces a missing or
+            // non-object section. An empty section alone is still an edit.
+            let health = config.entry("health_check").or_insert(Value::Null);
+            if !health.is_object() {
+                *health = Value::Object(Default::default());
+            }
+            health[key] = value.clone();
+        } else if let Some(health) = config
+            .get_mut("health_check")
+            .and_then(Value::as_object_mut)
+        {
+            health.remove(key);
+        }
+    }
+}
+
+impl McpServerRecord {
+    pub(crate) fn ensure_unchanged_since(&self, expected: &Self) -> Result<(), AppError> {
+        let conflict = || {
+            AppError::conflict("MCP server changed. Read the server again and repeat the change.")
+                .with_error_code("mcp_server_changed")
+        };
+        if self.transport != expected.transport
+            || self.tool_allowlist != expected.tool_allowlist
+            || self.status != expected.status
+        {
+            return Err(conflict());
+        }
+        if self.config != expected.config {
+            let mut comparable = expected.config.clone();
+            copy_mcp_probe_result(&self.config, &mut comparable);
+            if comparable != self.config {
+                return Err(conflict());
+            }
+        }
+        Ok(())
+    }
+}
+
+fn mcp_probe_settings(config: &Value) -> Value {
+    let mut settings = crate::mcp_config_without_rollout_metadata(config);
+    if let Some(check) = settings
+        .get_mut("health_check")
+        .and_then(Value::as_object_mut)
+    {
+        for key in MCP_PROBE_FIELDS {
+            check.remove(key);
+        }
+    }
+    settings
+}
+
+// Return false if another probe has already recorded the result for this interval.
+fn apply_mcp_server_change(
+    current: &mut McpServerRecord,
+    expected: &McpServerRecord,
+    change: McpServerChange<'_>,
+) -> Result<bool, AppError> {
+    current.ensure_unchanged_since(expected)?;
+    // After the locked comparison only a probe result can differ. A change
+    // without a replacement config leaves the current result (or reset) intact.
+    let result_changed = current.config != expected.config;
+    let replace_health = matches!(change, McpServerChange::ReplaceHealthCheck(_));
+    let replacement = match change {
+        McpServerChange::Probe(health, checked_at) => {
+            if result_changed {
+                return Ok(false);
+            }
+            Some(crate::mcp_server_config_with_health_result(
+                &current.config,
+                health,
+                checked_at,
+            ))
+        }
+        McpServerChange::Edit(input) | McpServerChange::ReplaceHealthCheck(input) => {
+            if let Some(transport) = input.transport {
+                current.transport = transport;
+            }
+            if let Some(tools) = input.tool_allowlist {
+                current.tool_allowlist = tools;
+            }
+            input.config
+        }
+        McpServerChange::Rollout {
+            transport,
+            config,
+            tool_allowlist,
+            status,
+        } => {
+            current.transport = transport;
+            current.tool_allowlist = tool_allowlist;
+            current.status = status;
+            Some(config)
+        }
+    };
+    if let Some(mut config) = replacement {
+        // Health checks test whether the allowlist is empty.
+        if result_changed
+            && !replace_health
+            && current.transport == expected.transport
+            && current.status == expected.status
+            && current.tool_allowlist.is_empty() == expected.tool_allowlist.is_empty()
+            && mcp_probe_settings(&config) == mcp_probe_settings(&expected.config)
+        {
+            copy_mcp_probe_result(&current.config, &mut config);
+        }
+        current.config = config;
+    }
+    Ok(true)
 }
