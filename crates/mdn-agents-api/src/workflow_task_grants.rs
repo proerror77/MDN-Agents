@@ -768,7 +768,25 @@ pub(crate) async fn workflow_run_for_session(
     state: &AppState,
     session_id: Uuid,
 ) -> Result<Option<WorkflowRun>, AppError> {
-    state.workflow_run_for_session(session_id).await
+    if let Some(run) = state.workflow_run_for_session(session_id).await? {
+        return Ok(Some(run));
+    }
+    // The assignment and specialist commit before the step and grant. Its
+    // source already owns a run (or is a standalone, pre-run session).
+    let session = match state.get_session(session_id).await {
+        Ok(session) => session,
+        Err(error) if error.status == axum::http::StatusCode::NOT_FOUND => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if session.origin != crate::types::session::SessionOriginKind::Handoff {
+        return Ok(None);
+    }
+    let source = session
+        .origin_ref
+        .as_deref()
+        .and_then(|id| id.parse().ok())
+        .ok_or_else(|| AppError::internal("handoff session has no valid source"))?;
+    state.workflow_run_for_session(source).await
 }
 
 async fn session_grant_in_run(
