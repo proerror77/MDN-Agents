@@ -76,7 +76,19 @@ fn end_direct_run(store: &mut MemoryStore, session: &Session, completed: bool) {
             .values_mut()
             .filter(|g| g.workflow_run_id == id && g.status == "active")
         {
-            grant.status = grant_status.into();
+            grant.status = match grant.workflow_step_run_id {
+                None => grant_status,
+                Some(step_id)
+                    if store
+                        .workflow_step_runs
+                        .get(&step_id)
+                        .is_some_and(|step| step.status == "completed") =>
+                {
+                    "completed"
+                }
+                Some(_) => "cancelled",
+            }
+            .into();
             grant.updated_at = session.updated_at;
         }
     }
@@ -101,7 +113,8 @@ async fn lock_direct_session_end(
     .bind(tenant_id)
     .bind(session_id)
     .fetch_optional(&mut *conn)
-    .await? else {
+    .await?
+    else {
         return Ok(());
     };
     sqlx::query(
@@ -156,9 +169,12 @@ async fn end_direct_run_pg(
                          AND r.workflow_definition_id IS NULL)))
             RETURNING s.task_grant_id
          )
-         UPDATE task_grants
-         SET status = CASE WHEN id IN (SELECT task_grant_id FROM closed_steps)
-                           THEN 'cancelled' ELSE $5 END, updated_at = $4
+         UPDATE task_grants g
+         SET status = CASE WHEN g.workflow_step_run_id IS NULL THEN $5
+                           WHEN EXISTS (SELECT 1 FROM workflow_step_runs s
+                                WHERE s.tenant_id = $1 AND s.id = g.workflow_step_run_id
+                                  AND s.status = 'completed') THEN 'completed'
+                           ELSE 'cancelled' END, updated_at = $4
          WHERE tenant_id = $1 AND status = 'active'
            AND (workflow_run_id IN (SELECT id FROM ended) OR id IN (SELECT task_grant_id FROM closed_steps))",
     )
