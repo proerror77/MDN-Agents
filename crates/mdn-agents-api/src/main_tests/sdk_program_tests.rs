@@ -125,6 +125,42 @@ impl ProgramRun {
         assert!(queued.next().is_none());
     }
 
+    async fn execute_native(&self, state: &AppState) -> Value {
+        // Observe Postgres projection before the explicit enqueue in the step handler.
+        let session = self.run.primary_session_id;
+        let projected = if matches!(state.store, StoreBackend::Postgres(_)) {
+            let event = state
+                .append_event(
+                    "user",
+                    None,
+                    session,
+                    "session.goal.updated",
+                    json!({"goal": self.step.step_key}),
+                )
+                .await
+                .unwrap();
+            let jobs = state
+                .list_session_loop_jobs_for_session(session)
+                .await
+                .unwrap();
+            let mut queued = jobs
+                .iter()
+                .filter(|job| job.status == SessionLoopJobStatus::Queued);
+            let job = queued.next().expect("trigger queued native job");
+            assert_eq!(job.trigger_event_id, Some(event.id));
+            assert!(queued.next().is_none());
+            Some(job.id)
+        } else {
+            None
+        };
+        let response = self.execute().await;
+        assert_eq!(response["step"]["status"], "completed", "{response}");
+        if let Some(id) = projected {
+            assert_eq!(response["session_loop_job"]["id"], json!(id));
+        }
+        response
+    }
+
     async fn execute(&self) -> Value {
         request_json(
             self.app.clone(),
@@ -319,10 +355,14 @@ async fn check_program_decisions(state: &AppState, strategy: &str, decisions: &[
         "write.mjs",
         r#"#!/usr/bin/env node
 import {runGovernedProgram} from "__SDK__/typescript/src/index.ts";
-import {writeFileSync} from "node:fs";
+import {existsSync, writeFileSync} from "node:fs";
 await runGovernedProgram(async ({task, bridge, resume, setExternalRunRef}) => {
   if (!resume) {
     setExternalRunRef("report-17");
+    if (existsSync("hold")) {
+      writeFileSync("started", "");
+      while (existsSync("hold")) await new Promise(resolve => setTimeout(resolve, 10));
+    }
     await bridge.invokeDelegatedTool("forge_tool_file_write", {path:"report.txt", content:"accepted"});
     writeFileSync("continued", "unexpected");
     return "unexpected";
@@ -374,12 +414,50 @@ await runGovernedProgram(async ({task, bridge, resume, setExternalRunRef}) => {
         let session = program.run.primary_session_id;
         let workspace = state.workspace_root.join(session.to_string());
         if mixed {
-            let before = program.execute().await;
-            assert_eq!(before["step"]["status"], "completed", "{before}");
+            program.execute_native(state).await;
             assert_eq!(requests.lock().await.len(), 1);
             program.next_step(state, "write").await;
         }
-        let parked = program.execute().await;
+        let message = "Keep the receipt with the report";
+        let check_message =
+            matches!(state.store, StoreBackend::Postgres(_)) && decision == "approve";
+        let parked = if check_message {
+            fs::create_dir_all(&workspace).unwrap();
+            fs::write(workspace.join("hold"), "").unwrap();
+            let send = async {
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    while !workspace.join("started").exists() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                let event = append_user_message_event(state, session, message.into())
+                    .await
+                    .unwrap();
+                let jobs = state
+                    .list_session_loop_jobs_for_session(session)
+                    .await
+                    .unwrap();
+                fs::remove_file(workspace.join("hold")).unwrap();
+                assert_eq!(
+                    jobs.len(),
+                    2,
+                    "a message during delegation must not queue a native turn"
+                );
+                assert!(
+                    state
+                        .list_events(session)
+                        .await
+                        .unwrap()
+                        .iter()
+                        .any(|e| e.id == event.id)
+                );
+            };
+            tokio::join!(program.execute(), send).0
+        } else {
+            program.execute().await
+        };
         assert_eq!(parked["step"]["status"], "waiting_approval");
         assert_eq!(parked["step"]["external_run_ref"], "report-17");
         assert!(!workspace.join("continued").exists());
@@ -446,9 +524,15 @@ await runGovernedProgram(async ({task, bridge, resume, setExternalRunRef}) => {
         );
         if mixed {
             program.next_step(state, "after").await;
-            let after = program.execute().await;
-            assert_eq!(after["step"]["status"], "completed", "{after}");
+            let after = program.execute_native(state).await;
             assert_eq!(requests.lock().await.len(), 2);
+            if check_message {
+                assert_eq!(
+                    after["context_packet"]["task"]["last_user_message"],
+                    message
+                );
+                assert!(requests.lock().await[1].to_string().contains(message));
+            }
             assert_eq!(
                 state.get_workflow_run(program.run.id).await.unwrap().status,
                 "completed"
