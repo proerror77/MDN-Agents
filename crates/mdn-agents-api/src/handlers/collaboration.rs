@@ -65,14 +65,26 @@ async fn create_work_item(
     headers: HeaderMap,
     Json(input): Json<CreateWorkItem>,
 ) -> Result<Json<WorkItem>, AppError> {
-    let principal = principal_from_request(&state, &headers).await?;
-    let request = AuthorizationRequest {
-        tenant_id: state.current_tenant_id(),
-        permission: Permission::SessionsWrite,
-        resource_type: "work_item".to_string(),
-        resource_id: None,
-    };
-    state.authorizer.authorize(&principal, &request).await?;
+    let permission = Permission::SessionsWrite;
+    let principal = authorize_collection_request(&state, &headers, permission, "work_item").await?;
+    crate::enforce_work_item_scope(
+        &state,
+        &principal,
+        permission,
+        input.team_id,
+        input.project_id,
+    )
+    .await?;
+    if input.metadata.get("semantic_scopes").is_some() {
+        authorize_request(
+            &state,
+            &headers,
+            Permission::AgentsWrite,
+            "semantic_objects",
+            None,
+        )
+        .await?;
+    }
     validate_work_item_semantic_scopes(&input.metadata)?;
     let work_item = state.create_work_item(input).await?;
     state
@@ -278,14 +290,14 @@ async fn create_work_item_assignment(
     headers: HeaderMap,
     Json(input): Json<CreateWorkItemAssignment>,
 ) -> Result<Json<WorkItemAssignment>, AppError> {
-    let principal = principal_from_request(&state, &headers).await?;
-    let request = AuthorizationRequest {
-        tenant_id: state.current_tenant_id(),
-        permission: Permission::SessionsWrite,
-        resource_type: "work_item".to_string(),
-        resource_id: Some(id),
-    };
-    state.authorizer.authorize(&principal, &request).await?;
+    let principal = crate::authorized_resource_principal(
+        &state,
+        &headers,
+        Permission::SessionsWrite,
+        "work_item",
+        Some(id),
+    )
+    .await?;
     let assignment = state
         .create_work_item_assignment(id, input, Some(principal.subject_id.clone()))
         .await?;
@@ -352,14 +364,14 @@ async fn create_work_item_review(
     headers: HeaderMap,
     Json(input): Json<CreateWorkItemReview>,
 ) -> Result<Json<WorkItemReview>, AppError> {
-    let principal = principal_from_request(&state, &headers).await?;
-    let request = AuthorizationRequest {
-        tenant_id: state.current_tenant_id(),
-        permission: Permission::SessionsWrite,
-        resource_type: "work_item".to_string(),
-        resource_id: Some(id),
-    };
-    state.authorizer.authorize(&principal, &request).await?;
+    let principal = crate::authorized_resource_principal(
+        &state,
+        &headers,
+        Permission::SessionsWrite,
+        "work_item",
+        Some(id),
+    )
+    .await?;
     let review = state.create_work_item_review(id, input).await?;
     state
         .append_work_item_activity_entry(
