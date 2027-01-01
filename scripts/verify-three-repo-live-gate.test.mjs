@@ -42,21 +42,27 @@ test("both Apollo suites receive the gate database over an inherited URL", async
 test("delegated reads require both grants and a confirmation after restoring them", async () => {
   const { checkDelegatedReads } = await import("./lib/three-repo-live-gate-foundry-pages.mjs");
   const allowed = { status: 200, json: { result: { items: [{ properties: { title: "shared order" } }] } } };
-  const denied = { status: 403, json: { code: "FORBIDDEN" } };
-  const check = async (override) => {
+  const hidden = { status: 200, json: { result: { items: [] } } };
+  const check = async (override, restore = true) => {
     const grants = new Set(["reader", "service"]);
     const read = async (who) => {
-      if (override?.(who, grants)) return allowed;
-      return grants.has(who) && grants.has("service") ? allowed : denied;
+      const visible = grants.has(who) && grants.has("service");
+      return override?.(who, grants) ?? (visible ? allowed : hidden);
     };
     await checkDelegatedReads(read, async (yes) => {
-      if (yes) grants.add("service");
+      if (yes && restore) grants.add("service");
       else grants.delete("service");
     });
-    assert.ok(grants.has("service"));
   };
   await check();
-  await assert.rejects(check((who) => who !== "reader"));
-  await assert.rejects(check((_, grants) => !grants.has("service")));
-  await assert.rejects(checkDelegatedReads(async () => ({ status: 500 }), async () => {}));
+  await assert.rejects(check((who) => who === "observer" ? allowed : undefined));
+  await assert.rejects(check((_, grants) => !grants.has("service") ? allowed : undefined));
+  await assert.rejects(check(undefined, false));
+  for (const invalid of [
+    { status: 403, json: { code: "FORBIDDEN" } },
+    { status: 500 },
+    { status: 200, json: { result: null } },
+  ]) {
+    await assert.rejects(check((who) => who === "observer" ? invalid : undefined));
+  }
 });
