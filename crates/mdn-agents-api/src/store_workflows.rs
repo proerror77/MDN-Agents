@@ -255,7 +255,7 @@ pub(crate) fn task_grant_tool_call_reservation_denial_with_defaults(
 
 // Match tool start and interruption: take the session before the run. Waiting
 // for the session foreign key at INSERT time would invert this order.
-async fn lock_grant_session(
+pub(crate) async fn lock_grant_session(
     conn: &mut sqlx::PgConnection,
     tenant_id: Uuid,
     session_id: Uuid,

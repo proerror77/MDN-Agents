@@ -850,6 +850,16 @@ async fn blocked_by(pool: &sqlx::PgPool, blockers: &[i32], exclude: i32) -> i32 
 #[tokio::test]
 #[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
 async fn postgres_end_sees_assignment_that_commits_while_waiting() {
+    end_during_assignment(false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_completion_during_assignment() {
+    end_during_assignment(true).await;
+}
+
+async fn end_during_assignment(complete: bool) {
     let state = postgres_workflow_store_state().await;
     let StoreBackend::Postgres(pool) = &state.store else {
         unreachable!()
@@ -863,10 +873,18 @@ async fn postgres_end_sees_assignment_that_commits_while_waiting() {
     .fetch_one(&mut *barrier)
     .await
     .unwrap();
+    let parent = grant.parent_grant_id.unwrap();
     let assignment = state.create_workflow_step_run_with_task_grant(step, grant);
     let interrupt = async {
         let writer = blocked_by(pool, &[pid], 0).await;
-        let end = set_managed_session_status(&state, root, SessionStatus::Terminated, "interrupt");
+        let end = async {
+            if complete {
+                apply_provider_completion(&state, root, Some(parent), "completed", "Done").await
+            } else {
+                set_managed_session_status(&state, root, SessionStatus::Terminated, "interrupt")
+                    .await
+            }
+        };
         let release = async {
             blocked_by(pool, &[writer], 0).await;
             barrier.commit().await.unwrap();
@@ -881,7 +899,7 @@ async fn postgres_end_sees_assignment_that_commits_while_waiting() {
             .await
             .unwrap()
             .status,
-        "cancelled"
+        if complete { "completed" } else { "cancelled" }
     );
     let saved = state.get_workflow_step_run(step.id).await.unwrap();
     let issued = state.get_task_grant(grant.id).await.unwrap();
@@ -1012,3 +1030,341 @@ async fn postgres_documented_direct_run_rollback() {
     }
     tx.rollback().await.unwrap();
 }
+
+fn running_call(session: Uuid, grant: Uuid) -> ToolCall {
+    ToolCall {
+        event_id: Some(Uuid::new_v4()),
+        tool_name: "file.read".into(),
+        task_grant_id: Some(grant),
+        status: "running".into(),
+        risk_level: "low".into(),
+        policy_decision: json!({"decision":"allowed"}),
+        started_at: Some(Utc::now()),
+        ..provider_harness_tests::waiting_approval_tool_call(session)
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_specialist_interrupt_during_nested_tool_start() {
+    let state = postgres_workflow_store_state().await;
+    let StoreBackend::Postgres(pool) = &state.store else {
+        unreachable!()
+    };
+    let app = build_router(state.clone());
+    let leaf = create_agent(&app, json!({"agent_role":"specialist"})).await;
+    let target = create_agent(&app, delegation("specialist", &leaf)).await;
+    let manager = create_agent(&app, delegation("manager", &target)).await;
+    let root = direct(&app, &manager).await;
+    let plan = review_plan(&app, root, &target).await;
+    let (_, child) = assign(&app, root, &target, plan, None).await;
+    let (_, nested) = assign(
+        &app,
+        child,
+        &leaf,
+        nested_plan(&state, plan, child, &leaf).await,
+        None,
+    )
+    .await;
+    let (_, grant) = active(&state, nested).await;
+    let version = state.agent_version_for_session(nested).await.unwrap();
+
+    // Pause the tool after it locks its grants, before checking the parent step.
+    let mut barrier = pool.begin().await.unwrap();
+    let pid: i32 = sqlx::query_scalar(
+        "SELECT pg_backend_pid() FROM workflow_step_runs WHERE id=$1 FOR UPDATE",
+    )
+    .bind(grant.workflow_step_run_id)
+    .fetch_one(&mut *barrier)
+    .await
+    .unwrap();
+    let start = state.commit_tool_invocation_start(
+        running_call(nested, grant.id),
+        version.id,
+        version.version,
+    );
+    let interrupt = async {
+        let writer = blocked_by(pool, &[pid], 0).await;
+        let end = set_managed_session_status(&state, child, SessionStatus::Terminated, "interrupt");
+        let release = async {
+            blocked_by(pool, &[writer], 0).await;
+            barrier.commit().await.unwrap();
+        };
+        tokio::join!(end, release).0.unwrap();
+    };
+    let (started, ()) = tokio::join!(start, interrupt);
+    started.unwrap();
+    assert_eq!(
+        state.get_session(child).await.unwrap().status,
+        SessionStatus::Terminated
+    );
+    assert_eq!(
+        state.get_session(nested).await.unwrap().status,
+        SessionStatus::Terminated
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_root_completion_during_specialist_charge() {
+    let state = postgres_workflow_store_state().await;
+    let StoreBackend::Postgres(pool) = &state.store else {
+        unreachable!()
+    };
+    let app = build_router(state.clone());
+    let target = create_agent(&app, json!({"agent_role":"specialist"})).await;
+    let manager = create_agent(&app, delegation("manager", &target)).await;
+    let root = direct(&app, &manager).await;
+    let (_, child) = assign(
+        &app,
+        root,
+        &target,
+        review_plan(&app, root, &target).await,
+        None,
+    )
+    .await;
+    let (_, parent) = active(&state, root).await;
+    let (_, grant) = active(&state, child).await;
+
+    // Pause completion just after the tool call takes its grant reference.
+    let mut barrier = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE audit_logs IN SHARE MODE")
+        .execute(&mut *barrier)
+        .await
+        .unwrap();
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *barrier)
+        .await
+        .unwrap();
+    let complete = apply_provider_completion(&state, root, Some(parent.id), "completed", "Done");
+    let charge = async {
+        let writer = blocked_by(pool, &[pid], 0).await;
+        let cost = state.add_task_grant_cost(grant.id, 1);
+        let release = async {
+            blocked_by(pool, &[writer], 0).await;
+            barrier.commit().await.unwrap();
+        };
+        tokio::join!(cost, release).0.unwrap();
+    };
+    let (completed, ()) = tokio::join!(complete, charge);
+    completed.unwrap();
+    for previous in [parent, grant] {
+        assert_eq!(
+            state
+                .get_task_grant(previous.id)
+                .await
+                .unwrap()
+                .cost_usd_micros_used,
+            previous.cost_usd_micros_used + 1
+        );
+    }
+}
+
+async fn check_failed_step_grant(state: AppState) {
+    let app = build_router(state.clone());
+    let target = create_agent(&app, json!({"agent_role":"specialist"})).await;
+    let manager = create_agent(&app, delegation("manager", &target)).await;
+    let root = direct(&app, &manager).await;
+    let (_, child) = assign(
+        &app,
+        root,
+        &target,
+        review_plan(&app, root, &target).await,
+        None,
+    )
+    .await;
+    let (_, grant) = active(&state, child).await;
+    let step = grant.workflow_step_run_id.unwrap();
+    // /fail has written the failed step but has yet to cancel the grant.
+    match &state.store {
+        StoreBackend::Memory(inner) => {
+            let mut store = inner.write().await;
+            let step = store.workflow_step_runs.get_mut(&step).unwrap();
+            step.status = "failed".into();
+            step.completed_at = Some(Utc::now());
+        }
+        StoreBackend::Postgres(pool) => {
+            sqlx::query(
+                "UPDATE workflow_step_runs SET status='failed',completed_at=now() WHERE id=$1",
+            )
+            .bind(step)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+    }
+    assert_eq!(
+        state.get_task_grant(grant.id).await.unwrap().status,
+        "active"
+    );
+    apply_provider_completion(&state, root, grant.parent_grant_id, "completed", "Done")
+        .await
+        .unwrap();
+    assert_eq!(
+        state.get_task_grant(grant.id).await.unwrap().status,
+        "cancelled"
+    );
+}
+both_stores!(
+    failed_step_grant,
+    postgres_failed_step_grant,
+    check_failed_step_grant
+);
+
+async fn check_late_assignment(state: AppState) {
+    let app = build_router(state.clone());
+    let target = create_agent(&app, json!({"agent_role":"specialist"})).await;
+    let manager = create_agent(&app, delegation("manager", &target)).await;
+    let root = direct(&app, &manager).await;
+    let handoff =
+        accepted_handoff(&app, root, &target, review_plan(&app, root, &target).await).await;
+    let count = state.list_sessions().await.unwrap().len();
+    let base = format!("/api/agent-handoffs/{handoff}");
+    let path = format!("{base}/assignment");
+    let gate = Arc::new(tokio::sync::Barrier::new(2));
+    let request = crate::store_agent_handoffs::BEFORE_ASSIGNMENT_WRITE
+        .scope(gate.clone(), send(&app, "POST", &path, json!({}), ALICE));
+    tokio::pin!(request);
+    tokio::select! {
+        early = &mut request => panic!("assignment did not reach store: {early:?}"),
+        _ = gate.wait() => {}
+    }
+    set_managed_session_status(&state, root, SessionStatus::Terminated, "interrupt")
+        .await
+        .unwrap();
+    let (_, (status, reason)) = tokio::join!(gate.wait(), request);
+    assert_eq!(status, StatusCode::CONFLICT, "{reason}");
+    assert_eq!(state.list_sessions().await.unwrap().len(), count);
+    assert!(
+        state
+            .get_agent_handoff_assignment_for_handoff(handoff)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let failed = created(
+        &app,
+        &format!("{base}/fail"),
+        json!({"reason":"Source ended"}),
+        ADMIN,
+    )
+    .await;
+    assert_eq!(failed["status"], "failed");
+}
+both_stores!(
+    late_assignment,
+    postgres_late_assignment,
+    check_late_assignment
+);
+
+async fn check_replayed_root_completion(mut state: AppState) {
+    state.execution_worker = Arc::new(QueueBackedExecutionWorker);
+    if let StoreBackend::Postgres(pool) = &state.store {
+        state.execution_queue = ExecutionQueue::postgres(pool.clone(), state.tenant_id);
+    }
+    let app = build_router(state.clone());
+    let target = create_agent(
+        &app,
+        json!({"agent_role":"specialist","tools":["file.write","approval.request"]}),
+    )
+    .await;
+    let manager = create_agent(&app, delegation("manager", &target)).await;
+    let root = direct(&app, &manager).await;
+    let (_, child) = assign(
+        &app,
+        root,
+        &target,
+        review_plan(&app, root, &target).await,
+        None,
+    )
+    .await;
+    let queued = session_end_tests::enqueue(&state, &app, child).await;
+    let approval = session_end_tests::pending(&state, &app, child).await;
+    let event = state
+        .append_event(
+            "user",
+            None,
+            root,
+            "user.message",
+            json!({"message":"Done"}),
+        )
+        .await
+        .unwrap();
+    let job = state
+        .enqueue_session_loop_job(root, Some(event.id), "user.message")
+        .await
+        .unwrap();
+    state.start_session_loop_job(job.id, "lost").await.unwrap();
+    let (_, grant) = active(&state, root).await;
+    let args = json!({"summary":"Done","status":"completed"});
+    let call = ToolCall {
+        tool_name: "complete_task".into(),
+        args: args.clone(),
+        result: Some(args),
+        status: "completed".into(),
+        completed_at: Some(Utc::now()),
+        ..running_call(root, grant.id)
+    };
+    let thread = ensure_primary_session_thread(&state, root).await.unwrap();
+    let status = SessionStatus::Terminated;
+    let thread_status = managed_thread_status_for_session(&status);
+    state
+        .commit_provider_completion(call, thread.id, status, thread_status, "completed", "Done")
+        .await
+        .unwrap();
+    assert_eq!(
+        state.get_approval(approval.id).await.unwrap().status,
+        "pending"
+    );
+    // Lose the worker after the transaction commits, before it closes child work.
+    match &state.store {
+        StoreBackend::Memory(inner) => {
+            inner
+                .write()
+                .await
+                .session_loop_jobs
+                .get_mut(&job.id)
+                .unwrap()
+                .lease_expires_at = Some(Utc::now() - chrono::Duration::seconds(1));
+        }
+        StoreBackend::Postgres(pool) => {
+            sqlx::query("UPDATE session_loop_jobs SET lease_expires_at=now()-interval '1 second' WHERE id=$1").bind(job.id).execute(pool).await.unwrap();
+        }
+    }
+    let settled = run_next_session_loop_job(app.clone(), root, "replacement").await;
+    assert_eq!(settled.id, job.id);
+    assert_eq!(settled.status, SessionLoopJobStatus::Completed);
+    assert!(
+        !state
+            .list_events(root)
+            .await
+            .unwrap()
+            .iter()
+            .any(|e| e.event_type == "llm.request")
+    );
+    assert_eq!(
+        state.get_session(child).await.unwrap().status,
+        SessionStatus::Terminated
+    );
+    assert_eq!(
+        state.get_approval(approval.id).await.unwrap().status,
+        "rejected"
+    );
+    assert_eq!(
+        state
+            .get_tool_call(approval.tool_call_id.unwrap())
+            .await
+            .unwrap()
+            .status,
+        "denied"
+    );
+    assert_eq!(
+        state.execution_queue.get(queued.id).await.unwrap().status,
+        ExecutionJobStatus::Canceled
+    );
+}
+both_stores!(
+    replayed_root_completion,
+    postgres_replayed_root_completion,
+    check_replayed_root_completion
+);

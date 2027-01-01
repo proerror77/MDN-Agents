@@ -13,6 +13,11 @@ use crate::{
     WORKFLOW_STEP_CLAIM_OWNER_VERSION, WorkflowRun, WorkflowStepRun, workflow_run_execution_denial,
 };
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static BEFORE_ASSIGNMENT_WRITE: std::sync::Arc<tokio::sync::Barrier>;
+}
+
 pub(crate) struct AtomicHandoffCompletion {
     pub(crate) handoff: AgentHandoffEvent,
     pub(crate) step_and_run: Option<(WorkflowStepRun, WorkflowRun)>,
@@ -884,10 +889,25 @@ impl AppState {
         &self,
         assignment: AgentHandoffAssignment,
         new_specialist_session: Option<&Session>,
+        direct: bool,
     ) -> Result<AgentHandoffAssignment, AppError> {
+        #[cfg(test)]
+        if let Ok(gate) = BEFORE_ASSIGNMENT_WRITE.try_with(Clone::clone) {
+            gate.wait().await;
+            gate.wait().await;
+        }
+        let ended = || AppError::conflict("direct handoff source session has ended");
         match &self.store {
             StoreBackend::Memory(inner) => {
                 let mut store = inner.write().await;
+                if direct
+                    && store
+                        .sessions
+                        .get(&assignment.source_session_id)
+                        .is_none_or(|session| session.status.is_terminal())
+                {
+                    return Err(ended());
+                }
                 let handoff = store
                     .agent_handoff_events
                     .get(&assignment.agent_handoff_event_id)
@@ -914,6 +934,17 @@ impl AppState {
             }
             StoreBackend::Postgres(pool) => {
                 let mut tx = pool.begin().await?;
+                if direct
+                    && crate::store_workflows::lock_grant_session(
+                        &mut tx,
+                        self.current_tenant_id(),
+                        assignment.source_session_id,
+                    )
+                    .await?
+                    .is_terminal()
+                {
+                    return Err(ended());
+                }
                 let handoff_row = sqlx::query(
                     "SELECT status, completion
                      FROM agent_handoff_events

@@ -3134,6 +3134,16 @@ pub(crate) async fn resume_recorded_workflow_completion(
             session.status,
             SessionStatus::Terminated | SessionStatus::Failed
         ) {
+            // A direct root can commit complete_task and lose its worker before cleanup.
+            if workflow_run_for_session(state, session.id)
+                .await?
+                .is_some_and(|run| {
+                    run.workflow_definition_id.is_none() && run.primary_session_id == session.id
+                })
+            {
+                let reason = call.args["summary"].as_str().unwrap_or("task completed");
+                close_session_work(state, session.id, reason).await?;
+            }
             return Ok(Some(session));
         }
         if !workflow_step_keeps_session_open(state, job.session_id, call.task_grant_id).await? {

@@ -109,7 +109,9 @@ A handoff session belongs to its source's run immediately. Until its step and gr
 cannot call tools or run the model. This also applies to defined workflows. If the specialist is still idle,
 correct the cause of the refusal and retry the same assignment. A message sent before the grant exists ends
 the specialist when the worker refuses the turn. Retrying then returns 409. The handoff can be escalated or
-marked failed. The default `max_delegation_depth` limits a direct chain to three handoffs.
+marked failed. If the specialist waits for a Remote Computer, an early message does not end it.
+It keeps waiting, and the same assignment can be retried. The default `max_delegation_depth` limits a
+direct chain to three handoffs.
 
 Direct specialists use the native session queue. Their steps record the outcome and cannot be claimed, run
 or patched through the workflow API. Each specialist uses its own version's tools and the semantic scopes
@@ -123,7 +125,8 @@ Failure marks the run failed and cancels active grants. Interruption cancels bot
 the session. Ending any direct session also ends its descendants and closes their pending work.
 An unfinished specialist's grant is cancelled with its step. A delivered result keeps its completed status.
 
-Existing sessions without runs keep their previous behavior. Release enforcement still requires a grant.
+Existing sessions without runs keep their previous behavior. With release enforcement their model turns
+are still refused. Tool calls through the API follow the rules for sessions without a run, as before.
 Upgrade the API and workers together.
 
 ### Roll back direct runs

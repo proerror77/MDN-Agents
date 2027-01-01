@@ -672,6 +672,7 @@ async fn assign_agent_handoff_event_locked(
                     updated_at: now,
                 },
                 new_specialist.then_some(&specialist_session),
+                direct,
             )
             .await?
     };

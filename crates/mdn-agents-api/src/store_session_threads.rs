@@ -76,10 +76,69 @@ fn end_direct_run(store: &mut MemoryStore, session: &Session, completed: bool) {
             .values_mut()
             .filter(|g| g.workflow_run_id == id && g.status == "active")
         {
-            grant.status = grant_status.into();
+            grant.status = match grant.workflow_step_run_id {
+                None => grant_status,
+                Some(step_id)
+                    if store
+                        .workflow_step_runs
+                        .get(&step_id)
+                        .is_some_and(|step| step.status == "completed") =>
+                {
+                    "completed"
+                }
+                Some(_) => "cancelled",
+            }
+            .into();
             grant.updated_at = session.updated_at;
         }
     }
+}
+
+// Both writers hold the session. Lock the direct run before any tool-call
+// foreign key can lock its grant. Assignments may commit while we wait, so
+// read grants in a second statement and match the cost writer's child-first order.
+async fn lock_direct_session_end(
+    conn: &mut sqlx::PgConnection,
+    tenant_id: Uuid,
+    session_id: Uuid,
+) -> Result<(), AppError> {
+    let Some((run_id, root)) = sqlx::query_as::<_, (Uuid, bool)>(
+        "SELECT id, primary_session_id = $2 FROM workflow_runs
+         WHERE tenant_id = $1 AND workflow_definition_id IS NULL
+           AND (primary_session_id = $2 OR id IN (
+               SELECT workflow_run_id FROM workflow_step_runs
+               WHERE tenant_id = $1 AND session_id = $2))
+         FOR UPDATE",
+    )
+    .bind(tenant_id)
+    .bind(session_id)
+    .fetch_optional(&mut *conn)
+    .await?
+    else {
+        return Ok(());
+    };
+    sqlx::query(
+        "WITH RECURSIVE lineage(id, depth) AS (
+            SELECT id, 0 FROM task_grants
+            WHERE tenant_id = $1 AND workflow_run_id = $2 AND parent_grant_id IS NULL
+            UNION ALL
+            SELECT g.id, l.depth + 1 FROM task_grants g
+            JOIN lineage l ON l.id = g.parent_grant_id
+            WHERE g.tenant_id = $1 AND g.workflow_run_id = $2
+         )
+         SELECT g.id FROM task_grants g JOIN lineage l ON l.id = g.id
+         WHERE g.tenant_id = $1 AND g.status = 'active'
+           AND ($3 OR g.id IN (SELECT task_grant_id FROM workflow_step_runs
+               WHERE tenant_id = $1 AND workflow_run_id = $2 AND session_id = $4))
+         ORDER BY l.depth DESC, g.id FOR UPDATE OF g",
+    )
+    .bind(tenant_id)
+    .bind(run_id)
+    .bind(root)
+    .bind(session_id)
+    .execute(conn)
+    .await?;
+    Ok(())
 }
 
 async fn end_direct_run_pg(
@@ -91,16 +150,6 @@ async fn end_direct_run_pg(
     let Some((status, grant_status)) = direct_run_outcome(session, completed) else {
         return Ok(());
     };
-    // A concurrent assignment holds this row until its step and grant commit.
-    // Take the cleanup snapshot in a new statement after that wait.
-    sqlx::query(
-        "SELECT id FROM workflow_runs WHERE tenant_id = $1 AND primary_session_id = $2
-            AND workflow_definition_id IS NULL FOR UPDATE",
-    )
-    .bind(tenant_id)
-    .bind(session.id)
-    .execute(&mut *conn)
-    .await?;
     sqlx::query(
         "WITH ended AS (
             UPDATE workflow_runs SET status = $3, completed_at = $4, updated_at = $4
@@ -120,9 +169,12 @@ async fn end_direct_run_pg(
                          AND r.workflow_definition_id IS NULL)))
             RETURNING s.task_grant_id
          )
-         UPDATE task_grants
-         SET status = CASE WHEN id IN (SELECT task_grant_id FROM closed_steps)
-                           THEN 'cancelled' ELSE $5 END, updated_at = $4
+         UPDATE task_grants g
+         SET status = CASE WHEN g.workflow_step_run_id IS NULL THEN $5
+                           WHEN EXISTS (SELECT 1 FROM workflow_step_runs s
+                                WHERE s.tenant_id = $1 AND s.id = g.workflow_step_run_id
+                                  AND s.status = 'completed') THEN 'completed'
+                           ELSE 'cancelled' END, updated_at = $4
          WHERE tenant_id = $1 AND status = 'active'
            AND (workflow_run_id IN (SELECT id FROM ended) OR id IN (SELECT task_grant_id FROM closed_steps))",
     )
@@ -340,6 +392,9 @@ impl AppState {
                     tx.commit().await?;
                     return Ok((current, None));
                 }
+                if session_status.is_terminal() {
+                    lock_direct_session_end(&mut tx, self.current_tenant_id(), session_id).await?;
+                }
                 let session_row = sqlx::query(
                     "UPDATE sessions
                      SET status = $1, updated_at = $2
@@ -547,6 +602,9 @@ impl AppState {
                     return Err(AppError::bad_request(
                         "session is terminal and cannot complete again",
                     ));
+                }
+                if session_status.is_terminal() {
+                    lock_direct_session_end(&mut tx, tenant_id, tool_call.session_id).await?;
                 }
                 if let Some(revision) = observed_revision {
                     let latest = sqlx::query_scalar::<_, i64>(
