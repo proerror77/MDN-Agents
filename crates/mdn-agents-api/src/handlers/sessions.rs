@@ -318,18 +318,13 @@ async fn create_session(
             "production sessions require a WorkflowRun-issued TaskGrant",
         ));
     }
-    let mut session_input = input.session;
-    let message = session_input
-        .message
-        .take()
-        .filter(|m| !m.trim().is_empty());
     // A shared token without a subject header names no person. Such a session has no creator.
     let names_person = crate::header_value(&headers, "x-mdn-agents-subject")
         .is_some_and(|subject| !subject.trim().is_empty());
     let created_by = names_person.then_some(principal.subject_id);
     let session = state
-        .create_session_with_scope(
-            session_input,
+        .insert_scoped_session(
+            &input.session,
             input.mode,
             input.mcp_server_id,
             input.target_ontology,
@@ -340,14 +335,8 @@ async fn create_session(
         // In PostgreSQL inserting user.message wakes a worker immediately.
         crate::start_direct_session_run(&state, &session).await?;
         ensure_primary_session_thread(&state, session.id).await?;
-        if let Some(message) = message {
-            let event = append_user_message_event_with_mode(
-                &state,
-                session.id,
-                message,
-                session.mode.as_deref(),
-            )
-            .await?;
+        let message = input.session.message.filter(|m| !m.trim().is_empty());
+        if let Some(event) = state.append_session_start_events(&session, message).await? {
             project_session_event_to_loop(&state, &event).await?;
         }
         Ok(())

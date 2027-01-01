@@ -1385,6 +1385,23 @@ impl AppState {
         target_ontology: Option<String>,
         origin: SessionOrigin,
     ) -> Result<Session, AppError> {
+        let session = self
+            .insert_scoped_session(&input, mode, mcp_server_id, target_ontology, origin)
+            .await?;
+        self.append_session_start_events(&session, input.message)
+            .await?;
+        Ok(session)
+    }
+
+    // Return the persisted session before any event can fail or wake a worker.
+    pub(crate) async fn insert_scoped_session(
+        &self,
+        input: &CreateSession,
+        mode: Option<String>,
+        mcp_server_id: Option<Uuid>,
+        target_ontology: Option<String>,
+        origin: SessionOrigin,
+    ) -> Result<Session, AppError> {
         let validated_mode = crate::validate_optional_fde_mode(mode.as_deref())?.map(|m| m.id);
         let validated_ontology = target_ontology
             .as_deref()
@@ -1485,8 +1502,12 @@ impl AppState {
             None,
         )
         .await?;
-        self.persist_session(input, agent_version, None, None, None, origin)
-            .await
+        let session = self
+            .persist_session(&input, agent_version, None, None, None, origin)
+            .await?;
+        self.append_session_start_events(&session, input.message)
+            .await?;
+        Ok(session)
     }
 
     pub(crate) async fn update_session_mode(
@@ -1565,7 +1586,7 @@ impl AppState {
 
     async fn persist_session(
         &self,
-        input: CreateSession,
+        input: &CreateSession,
         agent_version: AgentVersion,
         mode: Option<String>,
         mcp_server_id: Option<Uuid>,
@@ -1590,12 +1611,12 @@ impl AppState {
             agent_id: input.agent_id,
             agent_version_id: Some(agent_version.id),
             environment_id: input.environment_id,
-            title: input.title,
+            title: input.title.clone(),
             status: SessionStatus::Idle,
             origin: origin_kind,
             origin_ref,
             created_by,
-            mode: mode.clone(),
+            mode,
             mcp_server_id,
             target_ontology,
             created_at: now,
@@ -1613,6 +1634,14 @@ impl AppState {
                 insert_session_row(pool, self.current_tenant_id(), &session).await?;
             }
         }
+        Ok(session)
+    }
+
+    pub(crate) async fn append_session_start_events(
+        &self,
+        session: &Session,
+        message: Option<String>,
+    ) -> Result<Option<crate::SessionEvent>, AppError> {
         if let Some(environment_id) = session.environment_id {
             self.append_event(
                 "system",
@@ -1623,16 +1652,17 @@ impl AppState {
             )
             .await?;
         }
-        if let Some(message) = input.message {
-            let payload = if let Some(ref active_mode) = session.mode {
-                json!({ "message": message, "mode": active_mode })
-            } else {
-                json!({ "message": message })
-            };
-            self.append_event("user", None, session.id, "user.message", payload)
-                .await?;
-        }
-        Ok(session)
+        let Some(message) = message else {
+            return Ok(None);
+        };
+        crate::append_user_message_event_with_mode(
+            self,
+            session.id,
+            message,
+            session.mode.as_deref(),
+        )
+        .await
+        .map(Some)
     }
 
     async fn governed_runtime_environment(

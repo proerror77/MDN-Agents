@@ -278,3 +278,68 @@ async fn postgres_direct_final_messages_keep_one_grant_and_turn_budget() {
     let state = workflow_store_postgres_tests::postgres_workflow_store_state().await;
     Box::pin(check_direct_turns(state)).await;
 }
+
+async fn check_grant_failure(mut state: AppState) {
+    // Invalid policy budgets fail after the run has been created.
+    let mut policy = PolicyConfig::default();
+    policy.defaults.max_turns = 0;
+    state.policy = runtime_policy(policy);
+    let app = build_router(state.clone());
+    let agent = create_agent(&app, json!({})).await;
+    let (status, error) = send(
+        &app,
+        "POST",
+        "/api/sessions",
+        json!({"agent_id":agent["id"],"message":"Must never run"}),
+        ALICE,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+    assert_eq!(error["error"], "task grant max_turns must be positive");
+    let session = state
+        .list_sessions()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|s| json!(s.agent_id) == agent["id"])
+        .unwrap();
+    assert_eq!(session.status, SessionStatus::Failed);
+    let run = workflow_run_for_session(&state, session.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(run.status, "failed");
+    assert!(run.root_task_grant_id.is_none());
+    assert!(
+        state
+            .list_events(session.id)
+            .await
+            .unwrap()
+            .iter()
+            .all(|e| e.event_type != "user.message")
+    );
+    assert!(
+        state
+            .list_session_loop_jobs_for_session(session.id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn direct_grant_failure_ends_the_session_before_dispatch() {
+    Box::pin(check_grant_failure(test_state_with_worker(Arc::new(
+        InlineExecutionWorker,
+    ))))
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_direct_grant_failure_ends_the_session_before_dispatch() {
+    Box::pin(check_grant_failure(
+        workflow_store_postgres_tests::postgres_workflow_store_state().await,
+    ))
+    .await;
+}

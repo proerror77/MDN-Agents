@@ -67,7 +67,9 @@ A later failure to store the instruction cannot restore the person. A caller wit
 | PATCH `workflow-definitions/{id}` | Keep the person. Later steps may use the updated definition. |
 | Reads, context rendering, memory projections, job control, runtime attachment, grant revocation and internal worker writes | Keep the person. |
 
-Release enforcement disallows specialist reuse. Otherwise, reuse within one unit keeps the person after the writer check.
+Release enforcement disallows specialist reuse. Otherwise, an assignment can name a session in the same run or a session without a run.
+A session in another run returns HTTP 409 with `specialist_session_in_other_run` before either unit changes.
+Reuse within one unit keeps the person after the writer check.
 Administrators control definitions, agents, prompts, skills and policies. Changes can affect later steps of active runs without clearing the person.
 
 If another person completes a human step with output, all later steps lose the starter's identity.
@@ -76,6 +78,26 @@ Have the starter complete that step or explicitly choose `without_person: servic
 The default `refuse` stops a call with `on_behalf_of_person_required`. Start a new session.
 Choose `service` explicitly only where work without a person should get the service's own access.
 Foundry's `invalid_on_behalf_of` and `on_behalf_of_not_allowed` stop the call. MDN-Agents does not retry these calls as the service.
+
+## Direct conversations
+
+`POST /api/sessions` creates the session, a native run without a workflow definition and a root TaskGrant.
+Only then does it append the first message. The session remains the root for identity and access.
+The owner can read the run by ID. Direct runs stay out of workflow lists, the task board and agent inboxes.
+
+The pinned agent version determines which tools and Foundry servers the session may use.
+A handoff runs on the specialist's native session queue. Its step records completion, and its child grant charges
+calls to both the specialist and its parent. The specialist uses its own version's tools and semantic scopes.
+Approval rules still apply. The root grant allows no external effects or connector commits.
+
+A final reply leaves the grant open for the next message. The policy budgets cover the whole conversation.
+Runtime starts at session creation, including time between turns. Raise `max_runtime_seconds` above the default
+600 seconds for longer conversations. A successful `complete_task` completes the run and active grants.
+Failure marks the run failed and cancels active grants. Interruption cancels both. Cancelling the run ends the session.
+
+Existing sessions without runs keep their previous behavior. Release enforcement still requires a grant.
+Upgrade the API and workers together. Before rolling back, end direct sessions and account for stored runs
+without a definition. Older binaries cannot read those rows.
 
 ## Limits and rollback
 
