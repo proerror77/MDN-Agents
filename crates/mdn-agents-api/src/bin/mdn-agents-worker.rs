@@ -956,6 +956,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn remote_worker_recovers_expired_delegated_jobs_even_at_the_limit() {
+        let base_url = serve_once(Router::new()
+            .route("/api/session-loop-jobs", get(|| async {
+                Json(json!([
+                    {"id":"expired", "session_id":"one", "status":"running",
+                     "reason":"workflow.delegated_runtime.run", "attempt_count":1, "max_attempts":3,
+                     "lease_expires_at":Utc::now() - chrono::Duration::seconds(1)},
+                    {"id":"last", "session_id":"two", "status":"running",
+                     "reason":"workflow.delegated_runtime.run", "attempt_count":3, "max_attempts":3,
+                     "lease_expires_at":Utc::now() - chrono::Duration::seconds(1)},
+                    {"id":"live", "session_id":"three", "status":"running",
+                     "reason":"workflow.delegated_runtime.run",
+                     "lease_expires_at":Utc::now() + chrono::Duration::minutes(1)},
+                    {"id":"dispatch", "session_id":"four", "status":"queued",
+                     "reason":"workflow.delegated_runtime.run"}
+                ]))
+            }))
+            .route("/api/execution-jobs", get(|| async { Json(json!([])) }))
+            .route("/api/task-board", get(|| async { Json(json!({"items":[]})) }))
+            .route("/api/session-loop-jobs/{id}/run", post(|Path(id): Path<String>| async move {
+                Json(json!({"id":id,"status":"completed","last_error":"delegated_worker_lost"}))
+            }))).await;
+        let worker = test_worker(base_url);
+        let jobs = worker.discover().await.unwrap();
+        assert_eq!(
+            jobs.iter().map(|job| job.id.as_str()).collect::<Vec<_>>(),
+            ["expired", "last"]
+        );
+        for job in jobs {
+            assert!(worker.run(&job).await.unwrap());
+        }
+    }
+
+    #[tokio::test]
     async fn worker_does_not_deadlock_on_expired_exhausted_session_loop_job() {
         let expired = (Utc::now() - chrono::Duration::seconds(60)).to_rfc3339();
         let base_url = serve_once(
