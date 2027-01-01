@@ -522,6 +522,15 @@ async fn check_live_identity(state: AppState) {
     let app = &session.app;
     let state = &session.state;
     let server = staff_server(&session).await;
+    let team = state.get_team(server.team_id).await.unwrap();
+    for user in ["alice", "bob"] {
+        create(
+            app,
+            &format!("/api/organizations/{}/memberships", team.organization_id),
+            json!({"user_id":user,"team_id":server.team_id,"role":"operator"}),
+        )
+        .await;
+    }
     let source = create(app,"/api/semantic-sources",json!({
         "source_type":"mcp_source","source_uri":format!("mcp://foundry/Staff/Employee/{}",server.id),
         "display_name":"Staff","owner_type":"team","owner_id":server.team_id,
@@ -541,7 +550,10 @@ async fn check_live_identity(state: AppState) {
     let agent = state.get_session(session.id).await.unwrap().agent_id;
     let definition = create(app,"/api/workflow-definitions",json!({
         "name":"Check staff","entrypoint":"review","release_state":"released","default_agent_id":agent,
-        "handoff_rules":{"root_task_grant":{"tool_scope":{"read":["mcp.call"],"write":[],"external_write":[]}}}
+        "handoff_rules":{"root_task_grant":{
+            "tool_scope":{"read":["mcp.call"],"write":[],"external_write":[]},
+            "connector_scope":{"mode":"read_only","allowed_connector_ids":["foundry"],"allowed_tool_names":["query_ontology"]}
+        }}
     })).await;
     let run = created(
         app,

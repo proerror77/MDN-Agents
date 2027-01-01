@@ -4276,28 +4276,40 @@ async fn exercise_fleet_model_turns_in(mode: &str, mut state: AppState) {
         )
         .await
         .unwrap();
-    for action in ["prepare-ontology", "handoff-ontology"] {
-        assert_eq!(
-            state
-                .get_session(other.id)
-                .await
-                .unwrap()
-                .acts_for
-                .as_deref(),
-            Some("other-admin")
-        );
-        let (status, body) = request_value(
-            app.clone(),
-            json_request_with_headers(
-                "POST",
-                &format!("{url}/{action}"),
-                json!({"session_id":other.id}),
-                &headers,
-            ),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-    }
+    // Preparation needs the prior handoff. Even this request by a different
+    // administrator supplies no instruction to the session.
+    let (status, body) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &prepare_url,
+            json!({"session_id":other.id}),
+            &headers,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "requires a matching ontology handoff first");
+    assert_eq!(
+        state
+            .get_session(other.id)
+            .await
+            .unwrap()
+            .acts_for
+            .as_deref(),
+        Some("other-admin")
+    );
+    let (status, body) = request_value(
+        app.clone(),
+        json_request_with_headers(
+            "POST",
+            &format!("{url}/handoff-ontology"),
+            json!({"session_id":other.id}),
+            &headers,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
     assert!(
         state
             .get_session(other.id)
