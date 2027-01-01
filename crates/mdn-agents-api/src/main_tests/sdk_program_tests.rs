@@ -25,7 +25,16 @@ struct ProgramRun {
 
 impl ProgramRun {
     async fn new(state: &AppState, name: &str, path: &Path, environment: bool) -> Self {
-        Self::with_types(state, name, path, environment, "sdk_program", "sdk_program").await
+        Self::with_types(
+            state,
+            name,
+            path,
+            environment,
+            "sdk_program",
+            "sdk_program",
+            json!({}),
+        )
+        .await
     }
 
     async fn with_types(
@@ -35,6 +44,7 @@ impl ProgramRun {
         environment: bool,
         profile_type: &str,
         adapter: &str,
+        step_graph: Value,
     ) -> Self {
         let app = build_router(state.clone());
         let profile: AgentRuntimeProfile = request_json(
@@ -76,7 +86,7 @@ impl ProgramRun {
             "/api/workflow-definitions", json!({
                 "name":name, "entrypoint":name, "default_agent_id":agent.id,
                 "default_environment_id":environment_id, "execution_strategy":"delegated_runtime",
-                "runtime_adapter":adapter, "release_state":"released",
+                "runtime_adapter":adapter, "release_state":"released", "step_graph":step_graph,
                 "runtime_capability_contract":{"require_native_resume":true,
                     "require_active_cancel":true,"min_interception_mode":"mcp_bridge"},
                 "handoff_rules":{"root_task_grant":{"tool_scope":{
@@ -357,8 +367,16 @@ async fn sdk_program_name_alone_cannot_delegate_a_mismatched_profile() {
     let _allow = EnvVarGuard::set(PROGRAMS, path.to_str().unwrap());
     for (profile_type, adapter) in [("agent_cli", "sdk_program"), ("sdk_program", "claude_code")] {
         let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
-        let program =
-            ProgramRun::with_types(&state, adapter, &path, false, profile_type, adapter).await;
+        let program = ProgramRun::with_types(
+            &state,
+            adapter,
+            &path,
+            false,
+            profile_type,
+            adapter,
+            json!({}),
+        )
+        .await;
         let response = program.execute().await;
         let reason = assert_known_failure(&state, &program, &response).await;
         assert!(
@@ -375,26 +393,109 @@ async fn sdk_program_name_alone_cannot_delegate_a_mismatched_profile() {
     }
 }
 
-#[tokio::test]
-async fn sdk_program_zero_exit_without_a_final_answer_fails() {
+async fn run_with_output(output: &str) -> (AppState, ProgramRun, Value) {
     let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
     let dir = tempfile::tempdir().unwrap();
-    let path = executable(dir.path(), "no-answer", "#!/bin/sh\necho diagnostic\n");
+    let path = executable(
+        dir.path(),
+        "emit",
+        &format!("#!/bin/sh\nprintf '%s\\n' '{output}'\n"),
+    );
     let _allow = EnvVarGuard::set(PROGRAMS, path.to_str().unwrap());
     let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
-    let program = ProgramRun::new(&state, "empty", &path, false).await;
+    let program = ProgramRun::with_types(
+        &state,
+        "emit",
+        &path,
+        false,
+        "sdk_program",
+        "sdk_program",
+        json!({"steps": [
+            {"key":"first", "type":"delegated_runtime", "start":true},
+            {"key":"second", "type":"delegated_runtime", "depends_on":["first"]}
+        ]}),
+    )
+    .await;
     let response = program.execute().await;
+    (state, program, response)
+}
+
+async fn assert_missing_answer(output: &str) {
+    let (state, program, response) = run_with_output(output).await;
     let reason = assert_known_failure(&state, &program, &response).await;
     assert!(reason.contains("final answer"), "{reason}");
-    let events = state
-        .list_events(program.run.primary_session_id)
-        .await
-        .unwrap();
+    let session = program.run.primary_session_id;
+    let steps = state.list_workflow_step_runs(program.run.id).await.unwrap();
+    assert_eq!(steps.len(), 1);
+    assert_eq!(steps[0].step_key, "first");
+    let events = state.list_events(session).await.unwrap();
+    assert!(!events.iter().any(|e| matches!(
+        e.event_type.as_str(),
+        "runtime.final" | "workflow.delegated_runtime.completed"
+    )));
     assert!(
-        !events
+        !state
+            .list_artifacts(session)
+            .await
+            .unwrap()
             .iter()
-            .any(|event| event.event_type == "workflow.delegated_runtime.completed")
+            .any(|a| a.name == "runtime-final-message.md")
     );
+}
+
+#[tokio::test]
+async fn sdk_program_zero_exit_without_a_final_answer_fails() {
+    assert_missing_answer("diagnostic").await;
+}
+
+#[tokio::test]
+async fn sdk_program_turn_failed_is_not_an_answer() {
+    assert_missing_answer(r#"{"type":"turn.failed","message":"upstream unavailable"}"#).await;
+}
+
+#[tokio::test]
+async fn sdk_program_message_output_is_not_an_answer() {
+    assert_missing_answer(r#"{"type":"message.output","text":"diagnostic"}"#).await;
+}
+
+#[tokio::test]
+async fn sdk_program_requires_the_exact_answer_fields() {
+    for line in [
+        r#"{"type":"turn.completed","final_message":"   ","message":"fallback"}"#,
+        r#"{"type":"turn.completed","final_message":{"content":"nested"}}"#,
+        r#"{"event":"turn.completed","final_message":"alias"}"#,
+        r#"{"type":"turn.failed","final_message":"diagnostic"}"#,
+    ] {
+        assert_missing_answer(line).await;
+    }
+}
+
+#[tokio::test]
+async fn sdk_program_diagnostics_do_not_replace_the_answer() {
+    let (state, program, response) = run_with_output(
+        r#"{"type":"turn.completed","final_message":"the answer"}
+{"type":"turn.failed","message":"upstream unavailable"}
+{"type":"message.output","text":"diagnostic"}"#,
+    )
+    .await;
+    completed(&response);
+    let steps = state.list_workflow_step_runs(program.run.id).await.unwrap();
+    assert!(steps.iter().any(|step| step.step_key == "second"));
+    let session = program.run.primary_session_id;
+    let events = state.list_events(session).await.unwrap();
+    let answer = events
+        .iter()
+        .find(|e| e.event_type == "runtime.final")
+        .unwrap();
+    assert_eq!(answer.payload["final_message"], "the answer");
+    assert_eq!(answer.payload["source_event_index"], 0);
+    let artifacts = state.list_artifacts(session).await.unwrap();
+    let artifact = artifacts
+        .iter()
+        .find(|a| a.name == "runtime-final-message.md")
+        .unwrap();
+    assert_eq!(artifact.content["markdown"], "the answer");
+    assert_eq!(answer.payload["artifact_id"], json!(artifact.id));
 }
 
 #[tokio::test]
@@ -547,6 +648,7 @@ echo '{"type":"result","subtype":"success","result":"legacy input"}'
         false,
         "claude_code",
         "claude_code",
+        json!({}),
     )
     .await;
     let response = program.execute().await;
