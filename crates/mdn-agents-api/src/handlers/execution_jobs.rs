@@ -335,7 +335,8 @@ async fn run_execution_job_as_worker(
                 .claim_cancellation(id, worker_id)
                 .await?
         };
-        return finalize_execution_cancellation(state, &claimed).await;
+        let settled = finalize_execution_cancellation(state, &claimed).await?;
+        return Box::pin(crate::execution::settle_ended_session_job(state, settled)).await;
     }
     if job.status == ExecutionJobStatus::Executing {
         if job
@@ -420,7 +421,8 @@ async fn run_execution_job_as_worker(
         result?
     };
     if finished.status == ExecutionJobStatus::CancelRequested {
-        return finalize_execution_cancellation(state, &finished).await;
+        let settled = finalize_execution_cancellation(state, &finished).await?;
+        return Box::pin(crate::execution::settle_ended_session_job(state, settled)).await;
     }
     Ok(finished)
 }
@@ -444,7 +446,8 @@ pub(crate) async fn worker_recover_execution_cancellation(
         .execution_queue
         .claim_cancellation(job.id, &worker_id)
         .await?;
-    finalize_execution_cancellation(state, &claimed).await
+    let settled = finalize_execution_cancellation(state, &claimed).await?;
+    Box::pin(crate::execution::settle_ended_session_job(state, settled)).await
 }
 
 pub(crate) async fn worker_record_execution_outcome_unknown(
@@ -470,7 +473,7 @@ pub(crate) async fn worker_record_execution_outcome_unknown(
     recover_expired_execution_with_durable_outcome(state, &job, &worker_id).await
 }
 
-async fn finalize_execution_cancellation(
+pub(crate) async fn finalize_execution_cancellation(
     state: &AppState,
     job: &crate::execution_queue::ExecutionJob,
 ) -> Result<crate::execution_queue::ExecutionJob, AppError> {
@@ -854,17 +857,43 @@ async fn cancel_execution_job_route(
         record_execution_cancel_requested(&state, &cancel_requested).await?;
         return Ok(Json(cancel_requested));
     }
+    Ok(Json(
+        finish_queued_cancellation(&state, cancel_requested.id).await?,
+    ))
+}
+
+pub(crate) async fn cancel_queued_session_jobs(
+    state: &AppState,
+    session_id: Uuid,
+) -> Result<(), AppError> {
+    for job in state.execution_queue.list_for_session(session_id).await? {
+        // A worker can claim the job between the list and the write. Recovery
+        // can only claim a cancellation that has no live worker.
+        let current = if job.status == ExecutionJobStatus::Queued {
+            state.execution_queue.cancel_if_queued(job.id).await?
+        } else {
+            job
+        };
+        if current.status == ExecutionJobStatus::CancelRequested {
+            finish_queued_cancellation(state, current.id).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn finish_queued_cancellation(
+    state: &AppState,
+    id: Uuid,
+) -> Result<crate::execution_queue::ExecutionJob, AppError> {
     let claimed = match state
         .execution_queue
-        .claim_cancellation(cancel_requested.id, "api-cancel")
+        .claim_cancellation(id, "api-cancel")
         .await
     {
         Ok(claimed) => claimed,
-        Err(_) => return Ok(Json(state.execution_queue.get(cancel_requested.id).await?)),
+        Err(_) => return state.execution_queue.get(id).await,
     };
-    Ok(Json(
-        finalize_execution_cancellation(&state, &claimed).await?,
-    ))
+    finalize_execution_cancellation(state, &claimed).await
 }
 
 async fn record_execution_cancel_requested(

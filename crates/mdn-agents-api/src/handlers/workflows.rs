@@ -910,11 +910,10 @@ async fn cancel_workflow_run(
         state.request_workflow_run_cancellation(id).await?;
     let revoked_bridge_tokens = state
         .revoke_runtime_bridge_tokens_for_run(updated.id, "workflow_run_cancelled")
-        .await?;
+        .await;
+    let remote_cancel_pending =
+        has_running_step && updated.execution_strategy == "delegated_runtime";
     if newly_cancelled {
-        state
-            .close_active_task_grants_for_workflow_run(updated.id, "cancelled")
-            .await?;
         let mut remote_interrupt_state: Option<String> = None;
         if !has_running_step
             && updated.execution_strategy == "delegated_runtime"
@@ -935,16 +934,10 @@ async fn cancel_workflow_run(
                 Err(error) => Some(format!("interrupt_error:{}", error.message)),
             };
         }
-        if !has_running_step {
-            let _ = set_managed_session_status(
-                &state,
-                updated.primary_session_id,
-                SessionStatus::Terminated,
-                "workflow run cancelled",
-            )
-            .await;
-        }
-        let event_type = if has_running_step && updated.execution_strategy == "delegated_runtime" {
+        // Only the caller that changed the run records the decision. Record
+        // it before returning any cleanup error so a retry can finish the work.
+        let revoked_bridge_tokens = revoked_bridge_tokens.as_ref().ok();
+        let event_type = if remote_cancel_pending {
             "workflow.run.cancel_requested"
         } else {
             "workflow.run.cancelled"
@@ -989,6 +982,19 @@ async fn cancel_workflow_run(
             ))
             .await?;
     }
+    revoked_bridge_tokens?;
+    state
+        .close_active_task_grants_for_workflow_run(updated.id, "cancelled")
+        .await?;
+    if !remote_cancel_pending {
+        end_unfinished_workflow_sessions(
+            &state,
+            &updated,
+            SessionStatus::Terminated,
+            "workflow run cancelled",
+        )
+        .await?;
+    }
     Ok(Json(updated))
 }
 
@@ -1032,6 +1038,32 @@ pub(crate) fn workflow_start_key(
     }))
 }
 
+async fn end_unfinished_workflow_sessions(
+    state: &AppState,
+    run: &WorkflowRun,
+    status: SessionStatus,
+    reason: &str,
+) -> Result<(), AppError> {
+    let mut sessions = HashSet::from([run.primary_session_id]);
+    // On cancellation the store has already changed queued and waiting steps
+    // to cancelled. On a failed start, earlier steps can still be queued.
+    sessions.extend(
+        state
+            .list_workflow_step_runs(run.id)
+            .await?
+            .into_iter()
+            .filter(|step| !matches!(step.status.as_str(), "completed" | "failed" | "skipped"))
+            .filter_map(|step| step.session_id),
+    );
+    let mut first_error = None;
+    for id in sessions {
+        if let Err(err) = set_managed_session_status(state, id, status.clone(), reason).await {
+            first_error.get_or_insert(err);
+        }
+    }
+    first_error.map_or(Ok(()), Err)
+}
+
 async fn fail_workflow_initialization(
     state: &AppState,
     run: &WorkflowRun,
@@ -1050,17 +1082,12 @@ async fn fail_workflow_initialization(
         state
             .close_active_task_grants_for_workflow_run(ended.id, "cancelled")
             .await?;
-        Box::pin(crate::set_managed_session_status_with_event(
+        end_unfinished_workflow_sessions(
             state,
-            ended.primary_session_id,
+            &ended,
             SessionStatus::Failed,
             "workflow run initialization failed",
-            Some(crate::deterministic_record_id(
-                ended.id,
-                "workflow-start-session-ended",
-                &[],
-            )),
-        ))
+        )
         .await?;
     }
     Ok((ended, changed))

@@ -136,6 +136,10 @@ pub(crate) enum SessionStatus {
 }
 
 impl SessionStatus {
+    pub(crate) fn is_terminal(&self) -> bool {
+        matches!(self, Self::Terminated | Self::Failed)
+    }
+
     pub(crate) fn as_str(&self) -> &'static str {
         match self {
             Self::Idle => "idle",

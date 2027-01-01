@@ -3206,17 +3206,10 @@ pub(crate) fn managed_workflow_step_outcome(
     job: &SessionLoopJob,
     error: Option<&str>,
 ) -> &'static str {
-    if session.status == SessionStatus::Terminated
-        && error == Some("session is terminal and cannot run session loop work")
-    {
-        return "canceled";
-    }
-    if error.is_some() || job.status == SessionLoopJobStatus::Failed {
-        return "failed";
-    }
     match session.status {
-        SessionStatus::Failed => "failed",
         SessionStatus::Terminated => "canceled",
+        SessionStatus::Failed => "failed",
+        _ if error.is_some() || job.status == SessionLoopJobStatus::Failed => "failed",
         SessionStatus::Running => "running",
         _ => "requires_action",
     }
@@ -3281,11 +3274,16 @@ pub(crate) async fn update_workflow_step_after_worker_session(
             _ => {}
         }
     }
-    if next_status == "completed" {
-        let live_run = state.get_workflow_run(run.id).await?;
-        if workflow_run_execution_denial(&live_run.status).is_some() {
-            return state.get_workflow_step_run(step.id).await;
-        }
+    // The worker can hold a snapshot from before the operator canceled the run.
+    let live_run = state.get_workflow_run(run.id).await?;
+    let canceled = matches!(live_run.status.as_str(), "cancelled" | "canceled");
+    if canceled {
+        next_status = "canceled";
+        business_output = None;
+    } else if next_status == "completed"
+        && workflow_run_execution_denial(&live_run.status).is_some()
+    {
+        return state.get_workflow_step_run(step.id).await;
     }
     let mut next = step.clone();
     next.status = next_status.to_string();
@@ -3325,7 +3323,12 @@ pub(crate) async fn update_workflow_step_after_worker_session(
     record_workflow_step_worker_completed(state, run, &updated, worker_id, session_loop_job)
         .await?;
     if previous_status != updated.status {
-        advance_workflow_graph_after_step_update(state, run, &updated).await?;
+        // An interrupted session follows the failure policy of a live run.
+        // The run itself may have been canceled while the step was saved.
+        let current = state.get_workflow_run(run.id).await?;
+        if !matches!(current.status.as_str(), "cancelled" | "canceled") {
+            advance_workflow_graph_after_step_update(state, &current, &updated).await?;
+        }
     }
     Ok(updated)
 }
@@ -3455,7 +3458,10 @@ pub(crate) async fn record_agent_inbox_claimed(
 }
 
 pub(crate) fn workflow_step_status_terminal(status: &str) -> bool {
-    matches!(status, "completed" | "failed" | "canceled" | "skipped")
+    matches!(
+        status,
+        "completed" | "failed" | "canceled" | "cancelled" | "skipped"
+    )
 }
 
 pub(crate) fn workflow_step_status_successful(status: &str) -> bool {

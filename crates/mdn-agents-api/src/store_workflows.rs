@@ -71,6 +71,25 @@ pub(crate) async fn lock_wake_rows(
     Ok((run, session, grant))
 }
 
+fn respect_run_cancellation(step: &mut WorkflowStepRun, run_status: &str, now: DateTime<Utc>) {
+    // Delegated adapters record their own terminal cancellation and evidence.
+    if !matches!(run_status, "cancelled" | "canceled") || step.status == "cancelled" {
+        return;
+    }
+    step.status = "canceled".into();
+    step.completed_at = Some(now);
+    step.lease_expires_at = None;
+    if let Some(payload) = step.output_payload.as_object_mut() {
+        payload.remove("result");
+        if let Some(worker) = payload
+            .get_mut("worker_execution")
+            .and_then(|v| v.as_object_mut())
+        {
+            worker.insert("status".into(), json!("canceled"));
+        }
+    }
+}
+
 fn workflow_step_status_is_work_ready(status: &str) -> bool {
     matches!(status, "queued" | "ready")
 }
@@ -933,9 +952,25 @@ impl AppState {
         started_at: Option<chrono::DateTime<chrono::Utc>>,
         completed_at: Option<chrono::DateTime<chrono::Utc>>,
     ) -> Result<WorkflowRun, AppError> {
-        self.set_workflow_run_status(id, status, started_at, completed_at, false, None)
+        match self
+            .try_update_workflow_run_status(id, status, started_at, completed_at)
             .await?
-            .ok_or_else(|| AppError::not_found("workflow run not found"))
+        {
+            Some(updated) => Ok(updated),
+            None => self.get_workflow_run(id).await,
+        }
+    }
+
+    // Only the writer that changed the status should publish its consequences.
+    pub(crate) async fn try_update_workflow_run_status(
+        &self,
+        id: Uuid,
+        status: String,
+        started_at: Option<DateTime<Utc>>,
+        completed_at: Option<DateTime<Utc>>,
+    ) -> Result<Option<WorkflowRun>, AppError> {
+        self.set_workflow_run_status(id, status, started_at, completed_at, false, None)
+            .await
     }
 
     // Only one initializer or timeout can finish the run. A late start must
@@ -987,6 +1022,9 @@ impl AppState {
                 if only_initializing && run.status != "initializing" {
                     return Ok(None);
                 }
+                if run.status == status || matches!(run.status.as_str(), "cancelled" | "canceled") {
+                    return Ok(None);
+                }
                 run.status = status;
                 run.started_at = started_at;
                 run.completed_at = completed_at;
@@ -1002,6 +1040,7 @@ impl AppState {
                     "UPDATE workflow_runs
                      SET status = $3, started_at = $4, completed_at = $5, updated_at = now()
                      WHERE tenant_id = $1 AND id = $2 AND (NOT $6 OR status = 'initializing')
+                       AND status <> $3 AND status NOT IN ('cancelled', 'canceled')
                      RETURNING {WORKFLOW_RUN_COLUMNS}"
                 );
                 let query = sqlx::query(&sql)
@@ -1138,11 +1177,13 @@ impl AppState {
                 let updated_run = run.clone();
                 for step in store.workflow_step_runs.values_mut() {
                     if step.workflow_run_id == id
-                        && (matches!(step.status.as_str(), "queued" | "scheduled")
-                            || (matches!(step.status.as_str(), "running" | "waiting_approval")
-                                && step
-                                    .lease_expires_at
-                                    .is_none_or(|expires_at| expires_at <= now)))
+                        && (matches!(
+                            step.status.as_str(),
+                            "queued" | "scheduled" | "requires_action"
+                        ) || (matches!(step.status.as_str(), "running" | "waiting_approval")
+                            && step
+                                .lease_expires_at
+                                .is_none_or(|expires_at| expires_at <= now)))
                     {
                         step.status = "cancelled".to_string();
                         step.claimed_by_worker = None;
@@ -1230,7 +1271,7 @@ impl AppState {
                          updated_at = $3
                      WHERE tenant_id = $1
                        AND workflow_run_id = $2
-                       AND (status IN ('queued', 'scheduled')
+                       AND (status IN ('queued', 'scheduled', 'requires_action')
                          OR (status IN ('running', 'waiting_approval') AND (lease_expires_at IS NULL OR lease_expires_at <= $3)))",
                 )
                 .bind(tenant_id)
@@ -1665,6 +1706,13 @@ impl AppState {
         match &self.store {
             StoreBackend::Memory(inner) => {
                 let mut store = inner.write().await;
+                if store
+                    .sessions
+                    .get(&session_id)
+                    .is_none_or(|session| session.status.is_terminal())
+                {
+                    return Ok(None);
+                }
                 let Some(stored_step) = store.workflow_step_runs.get_mut(&step.id) else {
                     return Ok(None);
                 };
@@ -1696,6 +1744,19 @@ impl AppState {
             }
             StoreBackend::Postgres(pool) => {
                 let mut tx = pool.begin().await?;
+                // Serialize the last rearm check with the session's terminal write.
+                let status = sqlx::query_scalar::<_, String>(
+                    "SELECT status FROM sessions WHERE tenant_id = $1 AND id = $2 FOR SHARE",
+                )
+                .bind(tenant_id)
+                .bind(session_id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(|| AppError::not_found("session not found"))?;
+                if crate::SessionStatus::try_from(status.as_str())?.is_terminal() {
+                    tx.commit().await?;
+                    return Ok(None);
+                }
                 let sql = format!(
                     "UPDATE workflow_step_runs
                      SET status = 'queued',
@@ -2561,7 +2622,7 @@ impl AppState {
 
     pub(crate) async fn update_claimed_workflow_step_run(
         &self,
-        step: WorkflowStepRun,
+        mut step: WorkflowStepRun,
         worker_id: &str,
     ) -> Result<WorkflowStepRun, AppError> {
         if step.claimed_by_worker.as_deref() != Some(worker_id)
@@ -2576,6 +2637,7 @@ impl AppState {
                 store
                     .workflow_step_runs
                     .get(&step.id)
+                    .filter(|current| current.workflow_run_id == step.workflow_run_id)
                     .filter(|current| {
                         (current.status == "running"
                             && current.claimed_by_worker.as_deref() == Some(worker_id)
@@ -2587,14 +2649,32 @@ impl AppState {
                                     .is_none_or(|expires_at| expires_at <= now))
                     })
                     .ok_or_else(|| AppError::not_found("workflow step run not found"))?;
+                let run = store
+                    .workflow_runs
+                    .get(&step.workflow_run_id)
+                    .ok_or_else(|| AppError::not_found("workflow run not found"))?;
+                respect_run_cancellation(&mut step, &run.status, now);
                 store.workflow_step_runs.insert(step.id, step.clone());
                 Ok(step)
             }
             StoreBackend::Postgres(pool) => {
+                // Cancellation takes FOR UPDATE. KEY SHARE waits for it but allows
+                // the bridge, trigger and rearm to update non-key fields of the
+                // run while holding the step that this worker needs next.
+                let mut tx = pool.begin().await?;
+                let status = sqlx::query_scalar::<_, String>(
+                    "SELECT status FROM workflow_runs WHERE tenant_id = $1 AND id = $2 FOR KEY SHARE",
+                )
+                .bind(self.current_tenant_id())
+                .bind(step.workflow_run_id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(|| AppError::not_found("workflow run not found"))?;
+                respect_run_cancellation(&mut step, &status, now);
                 let sql = format!(
                     "UPDATE workflow_step_runs
                      SET status = $3, output_payload = $4, artifact_ids = $5, approval_ids = $6, tool_call_ids = $7, claimed_by_worker = $8, lease_expires_at = $9, context_packet_id = $10, started_at = $11, completed_at = $12, scheduled_at = $13, updated_at = $14, claim_owner_version = $15, external_run_ref = $17, runtime_event_cursor = $18, resume_after_event_seq = $19, active_attempt_id = $20
-                     WHERE tenant_id = $1 AND id = $2
+                     WHERE tenant_id = $1 AND id = $2 AND workflow_run_id = $21
                        AND ((status = 'running' AND claimed_by_worker = $16 AND claim_owner_version = $15)
                          OR (status = 'requires_action' AND (lease_expires_at IS NULL OR lease_expires_at <= now())))
                      RETURNING {WORKFLOW_STEP_RUN_COLUMNS}"
@@ -2620,10 +2700,13 @@ impl AppState {
                     .bind(&step.runtime_event_cursor)
                     .bind(step.resume_after_event_seq)
                     .bind(step.active_attempt_id)
-                    .fetch_optional(pool)
+                    .bind(step.workflow_run_id)
+                    .fetch_optional(&mut *tx)
                     .await?
                     .ok_or_else(|| AppError::not_found("workflow step run not found"))?;
-                workflow_step_run_from_row(row)
+                let saved = workflow_step_run_from_row(row);
+                tx.commit().await?;
+                saved
             }
         }?;
         self.finalize_workflow_step_task_grant(&updated).await?;

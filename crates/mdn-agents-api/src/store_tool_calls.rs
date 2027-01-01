@@ -644,6 +644,22 @@ impl AppState {
             StoreBackend::Postgres(pool) => {
                 let tenant_id = self.current_tenant_id();
                 let mut tx = pool.begin().await?;
+                // Approval decisions take the session event lock before the tool row.
+                let session_id = sqlx::query_scalar::<_, Uuid>(
+                    "SELECT session_id FROM tool_calls WHERE tenant_id = $1 AND id = $2",
+                )
+                .bind(tenant_id)
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(|| AppError::not_found("tool call not found"))?;
+                sqlx::query(
+                    "SELECT pg_advisory_xact_lock(hashtextextended($1::uuid::text || ':' || $2::uuid::text, 0))",
+                )
+                .bind(tenant_id)
+                .bind(session_id)
+                .execute(&mut *tx)
+                .await?;
                 let current = sqlx::query(
                     "SELECT id, session_id, event_id, tool_name, args, task_grant_id, normalized_args_hash, target_binding, status, risk_level, policy_decision, result, error, started_at, completed_at, created_at
                      FROM tool_calls
@@ -676,13 +692,6 @@ impl AppState {
                 let tool_call = tool_call_from_row(row)?;
                 let (mut events, audit) =
                     tool_invocation_result_records(&tool_call, status, &result, origin);
-                sqlx::query(
-                    "SELECT pg_advisory_xact_lock(hashtextextended($1::uuid::text || ':' || $2::uuid::text, 0))",
-                )
-                .bind(tenant_id)
-                .bind(tool_call.session_id)
-                .execute(&mut *tx)
-                .await?;
                 let next_seq = sqlx::query_scalar::<_, i64>(
                     "SELECT COALESCE(MAX(seq), 0) + 1
                      FROM session_events
@@ -874,6 +883,13 @@ impl AppState {
                     .tool_calls
                     .get_mut(&id)
                     .ok_or_else(|| AppError::not_found("tool call not found"))?;
+                // This write attaches the approval id. It cannot reopen a
+                // call that an approval decision or session cleanup settled.
+                if status == "waiting_approval" && tool_call.status != status {
+                    return Err(AppError::conflict(
+                        "tool call is no longer waiting for approval",
+                    ));
+                }
                 tool_call.status = status.to_string();
                 tool_call.completed_at = Some(Utc::now());
                 tool_call.result = result;
@@ -885,6 +901,7 @@ impl AppState {
                     "UPDATE tool_calls
                      SET status = $1, result = $2, error = $3, completed_at = now()
                      WHERE tenant_id = $4 AND id = $5
+                       AND ($1 <> 'waiting_approval' OR status = 'waiting_approval')
                      RETURNING id, session_id, event_id, tool_name, args, task_grant_id, normalized_args_hash, target_binding, status, risk_level, policy_decision, result, error, started_at, completed_at, created_at",
                 )
                 .bind(status)
@@ -894,7 +911,13 @@ impl AppState {
                 .bind(id)
                 .fetch_optional(pool)
                 .await?
-                .ok_or_else(|| AppError::not_found("tool call not found"))?;
+                .ok_or_else(|| {
+                    if status == "waiting_approval" {
+                        AppError::conflict("tool call is no longer waiting for approval")
+                    } else {
+                        AppError::not_found("tool call not found")
+                    }
+                })?;
                 tool_call_from_row(row)
             }
         }

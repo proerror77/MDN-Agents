@@ -802,6 +802,22 @@ async fn attach_agent_handoff_remote_computer_assignment(
     if handoff.status != "accepted" || handoff.completion.is_some() {
         return Err(AppError::conflict("handoff is no longer accepted"));
     }
+    if state
+        .get_session(assignment.specialist_session_id)
+        .await?
+        .status
+        .is_terminal()
+        || crate::verified_workflow_step_for_handoff(
+            &state,
+            &handoff,
+            Some(assignment.specialist_session_id),
+        )
+        .await?
+        .as_ref()
+        .is_some_and(crate::handoff_step_cancelled)
+    {
+        return Err(AppError::conflict("handoff is no longer active"));
+    }
     if assignment.remote_computer_job_assignment_id == Some(remote_assignment.id) {
         if let Some(thread) = state
             .session_thread_for_handoff(assignment.agent_handoff_event_id)
