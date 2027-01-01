@@ -38,7 +38,8 @@ A direct session is the root of its own work. A workflow run uses its primary se
 Only the root stores `acts_for`. Steps and handoffs link to it through `acts_for_session_id` only if the unit has or had a person.
 Session JSON includes each field when set.
 A call reads the root at execution time, including after an approval. A missing root gives no person.
-A call already in progress keeps its person across retries and pages. Its arguments predate the new instruction.
+Within one attempt, the call keeps its person across retries and pages. Its arguments predate the new instruction.
+Each new attempt from the queue selects the identity again.
 Schedules, webhooks, events, Evolve, evals and the [run starter](run-starter-membership.md) have no person.
 
 An instruction from another subject or an unnamed caller clears the person for the whole unit before the write.

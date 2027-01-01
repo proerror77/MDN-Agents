@@ -681,29 +681,50 @@ pub(crate) async fn execute_due_mcp_server_health_checks(
     let servers = state.list_mcp_servers(team_id).await?;
     let mut skipped_count = 0usize;
     let mut results = Vec::new();
-    for server in servers {
+    let mut conflicts = Vec::new();
+    let failed = |server: McpServerRecord, reason: &str, error: AppError| McpServerHealth {
+        server_id: server.id,
+        team_id,
+        name: server.name,
+        status: "failed".into(),
+        healthy: false,
+        issues: vec![error.message],
+        checks: json!({"reason": reason}),
+        checked_at,
+    };
+    // Earlier checks may have waited on the network. Use the list only for
+    // membership and order, not for the address or credentials of this check.
+    for listed in servers {
+        let server = match state.get_mcp_server(team_id, listed.id).await {
+            Ok(server) => server,
+            Err(error) => {
+                results.push(failed(listed, "server_read_failed", error));
+                continue;
+            }
+        };
         if !mcp_server_health_check_is_due(&server, checked_at) {
             skipped_count += 1;
             continue;
         }
         let health = mcp_server_health(state, &server).await;
-        let config = mcp_server_config_with_health_result(&server.config, &health, checked_at);
-        state
-            .update_mcp_server(
-                team_id,
-                server.id,
-                UpdateMcpServerRecord {
-                    transport: None,
-                    config: Some(config),
-                    tool_allowlist: None,
-                },
-            )
-            .await?;
-        results.push(health);
+        match state
+            .update_mcp_server(&server, McpServerChange::Probe(&health, checked_at))
+            .await
+        {
+            Ok(_) => results.push(health),
+            Err(error) if error.error_code.as_deref() == Some("mcp_server_changed") => {
+                skipped_count += 1;
+                conflicts.push(json!({
+                    "server_id": server.id, "status": "skipped", "code": error.error_code, "error": error.message,
+                }));
+            }
+            Err(error) => results.push(failed(server, "server_write_failed", error)),
+        }
     }
     let healthy_count = results.iter().filter(|health| health.healthy).count();
     let run = McpServerScheduledHealthRun {
         team_id,
+        conflicts,
         due_count: results.len(),
         skipped_count,
         healthy_count,
@@ -723,6 +744,7 @@ pub(crate) async fn execute_due_mcp_server_health_checks(
                 "team_id": team_id,
                 "due_count": run.due_count,
                 "skipped_count": run.skipped_count,
+                "conflicts": run.conflicts,
                 "healthy_count": run.healthy_count,
                 "unhealthy_count": run.unhealthy_count,
             }),
@@ -757,7 +779,20 @@ where
     let mut controller_execution_count = 0usize;
     let mut controller_failed_count = 0usize;
     let mut results = Vec::new();
-    for server in servers {
+    for listed in servers {
+        let server = match state.get_mcp_server(team_id, listed.id).await {
+            Ok(server) => server,
+            Err(error) => {
+                failed_count += 1;
+                results.push(json!({
+                    "server_id": listed.id,
+                    "status": "failed",
+                    "reason": "server_read_failed",
+                    "error": error.message,
+                }));
+                continue;
+            }
+        };
         let Some(rollout) = mcp_pending_rollout(&server).cloned() else {
             skipped_count += 1;
             continue;
@@ -776,9 +811,27 @@ where
             continue;
         };
         if mcp_rollout_is_expired(&rollout, checked_at) {
-            expired_count += 1;
             let expired =
-                mark_mcp_server_rollout_expired(state, team_id, &server, &rollout).await?;
+                match mark_mcp_server_rollout_expired(state, team_id, &server, &rollout).await {
+                    Ok(expired) => expired,
+                    Err(error) if error.error_code.as_deref() == Some("mcp_server_changed") => {
+                        skipped_count += 1;
+                        results.push(json!({
+                            "server_id": server.id, "rollout_id": rollout_id,
+                            "status": "skipped", "code": error.error_code, "error": error.message,
+                        }));
+                        continue;
+                    }
+                    Err(error) => {
+                        failed_count += 1;
+                        results.push(json!({
+                            "server_id": server.id, "rollout_id": rollout_id,
+                            "status": "failed", "reason": "expiry_failed", "error": error.message,
+                        }));
+                        continue;
+                    }
+                };
+            expired_count += 1;
             results.push(json!({
                 "server_id": server.id,
                 "rollout_id": rollout_id,
@@ -850,8 +903,16 @@ where
                 }
             }
         }
-        match apply_mcp_server_rollout_inner(state, team_id, server.id, rollout_id, "system").await
-        {
+        let apply = async {
+            if controller_configured {
+                // Approval covers the record sent to the controller. Recheck
+                // before preflight as well as under the final write lock.
+                let current = state.get_mcp_server(team_id, server.id).await?;
+                current.ensure_unchanged_since(&server)?;
+            }
+            apply_mcp_server_rollout_inner(state, &server, rollout_id, "system").await
+        };
+        match apply.await {
             Ok(response) => {
                 applied_count += 1;
                 results.push(json!({
@@ -859,6 +920,14 @@ where
                     "rollout_id": rollout_id,
                     "status": "applied",
                     "rollout": response.rollout,
+                    "controller_execution": controller_execution,
+                }));
+            }
+            Err(error) if error.error_code.as_deref() == Some("mcp_server_changed") => {
+                skipped_count += 1;
+                results.push(json!({
+                    "server_id": server.id, "rollout_id": rollout_id,
+                    "status": "skipped", "code": error.error_code, "error": error.message,
                     "controller_execution": controller_execution,
                 }));
             }
@@ -1980,13 +2049,13 @@ pub(crate) async fn build_mcp_server_rollout(
 
 pub(crate) async fn apply_mcp_server_rollout_inner(
     state: &AppState,
-    team_id: Uuid,
-    server_id: Uuid,
+    server: &McpServerRecord,
     rollout_id: Uuid,
     applied_by: &str,
 ) -> Result<McpServerRolloutResponse, AppError> {
-    let server = state.get_mcp_server(team_id, server_id).await?;
-    let rollout = mcp_pending_rollout(&server)
+    let team_id = server.team_id;
+    let server_id = server.id;
+    let rollout = mcp_pending_rollout(server)
         .cloned()
         .ok_or_else(|| AppError::bad_request("MCP server has no pending rollout"))?;
     if rollout.get("id").and_then(Value::as_str) != Some(&rollout_id.to_string()) {
@@ -2043,22 +2112,15 @@ pub(crate) async fn apply_mcp_server_rollout_inner(
     config.insert("last_rollout".to_string(), applied_rollout.clone());
     let updated = state
         .update_mcp_server(
-            team_id,
-            server_id,
-            UpdateMcpServerRecord {
-                transport: Some(candidate.transport),
-                config: Some(Value::Object(config)),
-                tool_allowlist: Some(candidate.tool_allowlist),
+            server,
+            McpServerChange::Rollout {
+                transport: candidate.transport,
+                config: Value::Object(config),
+                tool_allowlist: candidate.tool_allowlist,
+                status: candidate.status,
             },
         )
         .await?;
-    let updated = if updated.status != candidate.status {
-        state
-            .update_mcp_server_status(team_id, server_id, &candidate.status)
-            .await?
-    } else {
-        updated
-    };
     state
         .append_audit_log(new_audit_log(
             None,
@@ -2096,13 +2158,12 @@ pub(crate) async fn mark_mcp_server_rollout_expired(
     config.insert("last_rollout".to_string(), expired.clone());
     state
         .update_mcp_server(
-            team_id,
-            server.id,
-            UpdateMcpServerRecord {
+            server,
+            McpServerChange::Edit(UpdateMcpServerRecord {
                 transport: None,
                 config: Some(Value::Object(config)),
                 tool_allowlist: None,
-            },
+            }),
         )
         .await?;
     state

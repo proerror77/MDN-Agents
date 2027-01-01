@@ -42,6 +42,8 @@ pub(crate) struct McpServerHealthRun {
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct McpServerScheduledHealthRun {
     pub(crate) team_id: Uuid,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) conflicts: Vec<Value>,
     pub(crate) due_count: usize,
     pub(crate) skipped_count: usize,
     pub(crate) healthy_count: usize,
@@ -83,6 +85,18 @@ pub(crate) struct UpdateMcpServerRecord {
     pub(crate) config: Option<Value>,
     #[serde(default)]
     pub(crate) tool_allowlist: Option<Vec<String>>,
+}
+
+pub(crate) enum McpServerChange<'a> {
+    Edit(UpdateMcpServerRecord),
+    ReplaceHealthCheck(UpdateMcpServerRecord),
+    Probe(&'a McpServerHealth, DateTime<Utc>),
+    Rollout {
+        transport: String,
+        config: Value,
+        tool_allowlist: Vec<String>,
+        status: String,
+    },
 }
 
 #[derive(Debug, Deserialize)]

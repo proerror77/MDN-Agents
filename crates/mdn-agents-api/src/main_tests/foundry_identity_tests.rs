@@ -789,22 +789,18 @@ async fn bearer_only(setup: Setup) -> StaffSession {
         ..setup
     })
     .await;
-    let mut server = staff_server(&session).await;
-    server
-        .config
-        .as_object_mut()
-        .unwrap()
-        .remove("on_behalf_of");
+    let server = staff_server(&session).await;
+    let mut config = server.config.clone();
+    config.as_object_mut().unwrap().remove("on_behalf_of");
     session
         .state
         .update_mcp_server(
-            server.team_id,
-            server.id,
-            UpdateMcpServerRecord {
-                config: Some(server.config),
+            &server,
+            McpServerChange::Edit(UpdateMcpServerRecord {
+                config: Some(config),
                 transport: None,
                 tool_allowlist: None,
-            },
+            }),
         )
         .await
         .unwrap();

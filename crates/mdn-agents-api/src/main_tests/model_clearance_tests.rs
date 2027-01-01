@@ -1366,7 +1366,7 @@ impl StaffSession {
             .await
             .unwrap()
             .unwrap();
-        let mut config = server.config;
+        let mut config = server.config.clone();
         if let Some(name) = pin {
             config["pinned_ontology"] = json!(name);
         } else {
@@ -1374,13 +1374,12 @@ impl StaffSession {
         }
         self.state
             .update_mcp_server(
-                server.team_id,
-                server.id,
-                UpdateMcpServerRecord {
+                &server,
+                McpServerChange::Edit(UpdateMcpServerRecord {
                     config: Some(config),
                     transport: None,
                     tool_allowlist: None,
-                },
+                }),
             )
             .await
             .unwrap();

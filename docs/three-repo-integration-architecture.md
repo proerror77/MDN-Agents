@@ -157,6 +157,21 @@ Change the contract only by adding a new version, with new vectors, in all three
 }
 ```
 
+PATCH, discovery, rollout requests, apply and rollback return HTTP 409 (`mcp_server_changed`) if the write detects a changed server.
+Read the server again with `GET /api/teams/{team_id}/mcp-servers`, check the new values and repeat the change if still appropriate.
+Scheduled runs read each server at its turn. If a server cannot be read or stored at its turn, only that server fails.
+A change detected after controller approval or at the write skips that server with the same code.
+
+A new health result alone does not block a change.
+Without a replacement configuration, the store keeps the latest result or reset.
+A replacement inherits a concurrent result only if transport, status, checked settings and whether the allowlist is empty all stay the same.
+Checked settings exclude rollout metadata and the four probe result fields.
+Switching to `streamable_http` supplies a normalized configuration after the team secret checks.
+An explicit `health_check` in a PATCH replaces that section.
+
+A pending rollout with `config` replaces the whole configuration on apply, including later edits, and rollback restores the snapshot taken at request time.
+A controller may have acted before a conflict. A retry can send the same rollout ID again.
+
 Recommended activation workflow:
 1. Run `POST /api/teams/{team_id}/mcp-servers/{server_id}/discover` with `"discovery_mode": "read_only"` to verify MCP reachability under the fail-closed default (note: on MDN Foundry `v0.10.0` operator `/mcp`, only `execute_ontology` carries `readOnlyHint: true`, whereas `query_ontology` and `ontology_*` services omit `readOnlyHint`; verify full catalog visibility with `"discovery_mode": "all"` only during controlled onboarding, then tighten back to `"discovery_mode": "read_only"` with an explicit minimal `tool_allowlist`).
 2. Run `GET /api/teams/{team_id}/mcp-servers/{server_id}/health` to verify same-origin endpoint reachability and catalog-authorized Vault secret resolvability (secret values are never exposed).
