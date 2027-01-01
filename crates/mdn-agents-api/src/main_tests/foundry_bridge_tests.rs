@@ -6622,7 +6622,7 @@ async fn concurrent_foundry_pre_action_gate_reuses_warm_mcp_session_across_objec
         None,
         None,
         Some(true),
-        None,
+        crate::foundry_bridge::PreActionCaller::SessionTool,
     )
     .await
     .expect("evaluate concurrent foundry pre-action gate");
