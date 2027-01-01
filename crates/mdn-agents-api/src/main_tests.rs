@@ -68,6 +68,8 @@ mod codex_app_server_tests;
 mod core_gaps_tests;
 #[path = "main_tests/critical_risk_tests.rs"]
 mod critical_risk_tests;
+#[path = "main_tests/direct_session_tests.rs"]
+mod direct_session_tests;
 #[path = "main_tests/environment_tests.rs"]
 mod environment_tests;
 #[path = "main_tests/eval_aip_platform_tests.rs"]
