@@ -333,6 +333,7 @@ async fn recommendation_handler(
     }
     let result = crate::evolve_fleet::recommendations::dispatch(
         &state,
+        &headers,
         &principal,
         &run,
         &action,

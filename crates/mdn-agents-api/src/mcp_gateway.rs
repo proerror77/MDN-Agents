@@ -1793,7 +1793,9 @@ async fn post_streamable_http_jsonrpc_classified(
             .unwrap_or_default()
         };
         let raw_body = redact_assertion(String::from_utf8_lossy(&bytes), assertion.as_ref());
-        if let Some(error) = crate::mcp_identity::foundry_refusal(status, &raw_body) {
+        if assertion.is_some()
+            && let Some(error) = crate::mcp_identity::foundry_refusal(status, &raw_body)
+        {
             return Err(StreamableHttpRpcError::Other(error));
         }
         let detail = sanitize_and_redact_error(&raw_body, identity.bearer(), 200);

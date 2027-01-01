@@ -230,6 +230,18 @@ impl<'a> McpIdentity<'a> {
     }
 }
 
+pub(crate) fn is_delegation_refusal(error: &AppError) -> bool {
+    matches!(
+        error.error_code.as_deref(),
+        Some(
+            "invalid_on_behalf_of"
+                | "on_behalf_of_not_allowed"
+                | "on_behalf_of_person_required"
+                | "on_behalf_of_unavailable"
+        )
+    )
+}
+
 pub(crate) fn foundry_refusal(status: reqwest::StatusCode, body: &str) -> Option<AppError> {
     if !matches!(status.as_u16(), 401 | 403) {
         return None;

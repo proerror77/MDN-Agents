@@ -2167,12 +2167,21 @@ fn is_dependency_semantic_relation(relation_type: &str) -> bool {
     )
 }
 
+/// A standalone request can supply a session for visibility and tracing.
+/// Only a check attached to that session's tool call may act for its person.
+#[derive(Clone, Copy)]
+pub(crate) enum PreActionCaller<'a> {
+    Standalone(&'a Principal),
+    SessionTool,
+}
+
 async fn fetch_live_foundry_object_revision(
     state: &AppState,
     server: &McpServerRecord,
     foundry_object_type: &str,
     foundry_object_id: &str,
     session_id: Option<Uuid>,
+    caller: PreActionCaller<'_>,
 ) -> Result<Option<(String, Option<String>)>, AppError> {
     let server_cfg = validate_governed_foundry_server(server, FOUNDRY_TOOL_QUERY_ONTOLOGY)?;
     if server_cfg.pinned_organization_id.is_some() {
@@ -2185,8 +2194,8 @@ async fn fetch_live_foundry_object_revision(
         .clone()
         .unwrap_or_else(|| "default".to_string());
     let secrets = resolve_mcp_runtime_secrets(state, server).await?;
-    let identity = match session_id {
-        Some(id) => {
+    let identity = match (caller, session_id) {
+        (PreActionCaller::SessionTool, Some(id)) => {
             Box::pin(crate::mcp_identity::McpIdentity::for_session(
                 state,
                 id,
@@ -2196,7 +2205,7 @@ async fn fetch_live_foundry_object_revision(
             ))
             .await?
         }
-        None => crate::mcp_identity::McpIdentity::Service(
+        _ => crate::mcp_identity::McpIdentity::Service(
             secrets
                 .bearer_token
                 .as_ref()
@@ -2297,7 +2306,7 @@ pub(crate) async fn evaluate_foundry_pre_action_gate(
     expected_source_revisions: Option<&Value>,
     expected_release_id: Option<&str>,
     verify_live_foundry: Option<bool>,
-    principal_for_rbac: Option<&Principal>,
+    caller: PreActionCaller<'_>,
 ) -> Result<FoundryPreActionGateReceipt, AppError> {
     let checked_at = Utc::now();
     let expected_specs = parse_expected_source_revisions(expected_source_revisions)?;
@@ -2320,7 +2329,7 @@ pub(crate) async fn evaluate_foundry_pre_action_gate(
                 ag.project_id,
             )
             .await?
-        } else if let Some(principal) = principal_for_rbac {
+        } else if let PreActionCaller::Standalone(principal) = caller {
             if let Some(source_id) = obj.source_id {
                 if let Some(scope) = source_scopes.get(&source_id) {
                     crate::scope_visible_to_principal(state, principal, scope.clone())
@@ -2752,7 +2761,7 @@ pub(crate) async fn evaluate_foundry_pre_action_gate(
                 {
                     server_resolution_err = Some("source_server_mismatch");
                 } else {
-                    let rbac_res = if let Some(principal) = principal_for_rbac {
+                    let rbac_res = if let PreActionCaller::Standalone(principal) = caller {
                         let visible = crate::scope_visible_to_principal(
                             state,
                             principal,
@@ -2813,7 +2822,7 @@ pub(crate) async fn evaluate_foundry_pre_action_gate(
             if let (Some(srv), Some(ft), Some(fid)) =
                 (candidate_server.as_ref(), foundry_type, foundry_id)
             {
-                match fetch_live_foundry_object_revision(state, srv, ft, fid, session_id).await {
+                match fetch_live_foundry_object_revision(state, srv, ft, fid, session_id, caller).await {
                     Ok(Some((live_rev, live_rel))) => {
                         live_checked = true;
                         actual_rev_for_report = Some(live_rev.clone());
@@ -2863,11 +2872,7 @@ pub(crate) async fn evaluate_foundry_pre_action_gate(
                             reasons.push("source_object_missing_in_foundry");
                         }
                     }
-                    Err(err) if matches!(
-                        err.error_code.as_deref(),
-                        Some("invalid_on_behalf_of" | "on_behalf_of_not_allowed"
-                            | "on_behalf_of_person_required" | "on_behalf_of_unavailable")
-                    ) => return Err(err),
+                    Err(err) if crate::mcp_identity::is_delegation_refusal(&err) => return Err(err),
                     Err(_) => {
                         if !reasons.contains(&"live_foundry_verification_failed") {
                             reasons.push("live_foundry_verification_failed");
@@ -3038,7 +3043,7 @@ pub(crate) async fn verify_foundry_pre_action_dependencies(
         input.expected_source_revisions.as_ref(),
         input.expected_release_id.as_deref(),
         input.verify_live_foundry,
-        Some(principal),
+        PreActionCaller::Standalone(principal),
     )
     .await?;
 

@@ -2080,12 +2080,6 @@ async fn commit_completed_handoff(
             }
             None => (None, None),
         };
-        if let Some(assignment) = assignment {
-            Box::pin(crate::session_person::before_handoff_return(
-                state, assignment,
-            ))
-            .await?;
-        }
         let atomic = state
             .commit_agent_handoff_completion_atomically(
                 handoff.id,

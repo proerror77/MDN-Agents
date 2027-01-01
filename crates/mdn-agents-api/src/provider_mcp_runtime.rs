@@ -229,10 +229,24 @@ pub(crate) fn normalize_mcp_config(config: Value) -> Result<Value, AppError> {
     Ok(Value::Object(map))
 }
 
+pub(crate) fn validate_mcp_delegation_transport(
+    transport: &str,
+    config: &Value,
+) -> Result<(), AppError> {
+    if config.get("on_behalf_of").is_some() && !is_streamable_http_transport(transport) {
+        return Err(
+            AppError::bad_request("on_behalf_of requires streamable_http transport")
+                .with_known_execution_outcome(),
+        );
+    }
+    Ok(())
+}
+
 pub(crate) fn normalize_mcp_config_for_transport(
     transport: &str,
     config: Value,
 ) -> Result<Value, AppError> {
+    validate_mcp_delegation_transport(transport, &config)?;
     let normalized = normalize_mcp_config(config)?;
     if is_streamable_http_transport(transport) {
         let parsed = StreamableHttpMcpServerConfig::from_config(&normalized)?;
@@ -1879,6 +1893,8 @@ pub(crate) async fn build_mcp_server_rollout(
     } else if is_streamable_http_transport(&effective_transport) {
         let stripped = mcp_config_without_rollout_metadata(&server.config);
         let _ = StreamableHttpMcpServerConfig::from_config(&stripped)?;
+    } else {
+        validate_mcp_delegation_transport(&effective_transport, &server.config)?;
     }
     if is_streamable_http_transport(&effective_transport) {
         let effective_config = input.config.as_ref().unwrap_or(&server.config);
@@ -1996,6 +2012,8 @@ pub(crate) async fn apply_mcp_server_rollout_inner(
     } else if is_streamable_http_transport(&candidate.transport) {
         let stripped = mcp_config_without_rollout_metadata(&candidate.config);
         candidate.config = normalize_mcp_config_for_transport(&candidate.transport, stripped)?;
+    } else {
+        validate_mcp_delegation_transport(&candidate.transport, &candidate.config)?;
     }
     if is_streamable_http_transport(&candidate.transport) {
         authorize_mcp_secret_refs_for_team(state, team_id, &candidate.config).await?;

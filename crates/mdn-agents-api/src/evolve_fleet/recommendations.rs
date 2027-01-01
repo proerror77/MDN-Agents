@@ -426,7 +426,7 @@ async fn handoff(
     session_id: Uuid,
     ontology: &str,
     advice: &Value,
-    prepare: bool,
+    message_writer: Option<&axum::http::HeaderMap>,
 ) -> Result<Value, AppError> {
     let session = state.get_session(session_id).await?;
     let agent = state.get_agent(session.agent_id).await?;
@@ -445,7 +445,7 @@ async fn handoff(
             "requires a runnable branch-only FDE session scoped to the same team, MCP server and ontology",
         ));
     }
-    if prepare {
+    if message_writer.is_none() {
         if advice["kind"] != "property" || !advice["value_type"].is_string() {
             return Err(AppError::conflict(
                 "only typed optional property additions can be prepared",
@@ -529,9 +529,16 @@ async fn handoff(
     );
     let payload =
         json!({"message":message,"mode":"ontology_editing","requested_by":run.created_by});
-    if prepare {
+    let Some(headers) = message_writer else {
         return prepare_branch(state, server, run, session_id, event_id, &payload, &packet).await;
-    }
+    };
+    crate::session_person::before_instruction(
+        state,
+        session_id,
+        headers,
+        "/api/evolve/runs/{id}/recommendations/handoff-ontology",
+    )
+    .await?;
     let event = state
         .append_event_once(event_id, "user", None, session_id, "user.message", payload)
         .await?;
@@ -543,6 +550,7 @@ async fn handoff(
 
 pub(crate) async fn dispatch(
     state: &AppState,
+    headers: &axum::http::HeaderMap,
     principal: &Principal,
     run: &EvolveFleetRun,
     action: &str,
@@ -578,7 +586,7 @@ pub(crate) async fn dispatch(
                 id,
                 ontology,
                 advice,
-                action == "prepare-ontology",
+                (action == "handoff-ontology").then_some(headers),
             )
             .await?
         }

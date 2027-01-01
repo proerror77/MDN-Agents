@@ -1379,6 +1379,22 @@ async fn execute_bound_mcp_call(
     if let Some(server) =
         scoped_server.filter(|server| is_streamable_http_transport(&server.transport))
     {
+        let clearance = match ModelClearance::for_call(
+            state,
+            approval.session_id,
+            tool_call.id,
+            server,
+            &request.tool,
+        )
+        .await
+        {
+            // A refusal is final. A check that failed before dispatch can be retried.
+            Err(err) if err.execution_outcome_known && !err.execution_retry_safe => {
+                commit.begin().await?;
+                return Err(err);
+            }
+            clearance => clearance?,
+        };
         let server_cfg = StreamableHttpMcpServerConfig::from_config(&server.config)?;
         let pinned_ontology = server_cfg.pinned_ontology.clone();
         let pinned_organization_id = server_cfg.pinned_organization_id.clone();
@@ -1398,22 +1414,6 @@ async fn execute_bound_mcp_call(
             }
             identity => identity?,
         };
-        let clearance = match ModelClearance::for_call(
-            state,
-            approval.session_id,
-            tool_call.id,
-            server,
-            &request.tool,
-        )
-        .await
-        {
-            // A refusal is final. A check that failed before dispatch can be retried.
-            Err(err) if err.execution_outcome_known && !err.execution_retry_safe => {
-                commit.begin().await?;
-                return Err(err);
-            }
-            clearance => clearance?,
-        };
         let trace = StreamableHttpMcpTraceContext {
             tenant_id: Some(state.current_tenant_id()),
             session_id: Some(approval.session_id),
@@ -1429,7 +1429,13 @@ async fn execute_bound_mcp_call(
         .await
         {
             Ok(prepared) => prepared,
-            Err(error) => return Err(clearance.admit_error(state, error).await),
+            Err(error) => {
+                // A refused identity must not be retried after the unit loses its person.
+                if crate::mcp_identity::is_delegation_refusal(&error) {
+                    commit.begin().await?;
+                }
+                return Err(clearance.admit_error(state, error).await);
+            }
         };
         if let Err(err) = commit.begin().await {
             teardown_prepared_streamable_http_mcp_call(prepared, &identity, &trace).await;
@@ -1498,6 +1504,13 @@ async fn execute_bound_mcp_call(
         return Ok(());
     }
 
+    if let Some(server) = scoped_server
+        && let Err(error) =
+            crate::validate_mcp_delegation_transport(&server.transport, &server.config)
+    {
+        commit.begin().await?;
+        return Err(error);
+    }
     let config = state
         .mcp_gateway_config
         .as_ref()

@@ -551,6 +551,8 @@ async fn check_live_identity(state: AppState) {
     let definition = create(app,"/api/workflow-definitions",json!({
         "name":"Check staff","entrypoint":"review","release_state":"released","default_agent_id":agent,
         "handoff_rules":{"root_task_grant":{
+            "semantic_scopes":{"domain_scope":"staff"},
+            "memory_scope":{"mode":"snapshot_only","allowed_object_ids":[object["id"]],"max_objects":1,"minimum_trust_level":"verified"},
             "tool_scope":{"read":["mcp.call"],"write":[],"external_write":[]},
             "connector_scope":{"mode":"read_only","allowed_connector_ids":["foundry"],"allowed_tool_names":["query_ontology"]}
         }}
@@ -610,11 +612,27 @@ async fn check_live_identity(state: AppState) {
                     .iter()
                     .any(|a| a.action.starts_with("mcp.identity."))
             );
+            let packet = created(
+                app,
+                &format!("/api/sessions/{id}/context-packet"),
+                json!({}),
+                ALICE,
+            )
+            .await;
+            assert_eq!(packet["retrieved_objects"][0]["id"], object["id"]);
+            let mut grant = state
+                .get_task_grant(serde_json::from_value(run["root_task_grant_id"].clone()).unwrap())
+                .await
+                .unwrap();
+            grant.parent_grant_id = Some(grant.id);
+            grant.id = Uuid::new_v4();
+            grant.context_packet_id = Some(serde_json::from_value(packet["id"].clone()).unwrap());
+            let grant = state.create_task_grant(grant).await.unwrap();
             let result = created(
                 app,
                 "/api/tools/mcp.call/execute",
                 json!({
-                    "session_id":id,"task_grant_id":run["root_task_grant_id"],
+                    "session_id":id,"task_grant_id":grant.id,
                     "args":{"server":"foundry","tool":"query_ontology","args":query(),
                         "dependency_object_ids":[object["id"]],"verify_live_foundry":true}
                 }),
