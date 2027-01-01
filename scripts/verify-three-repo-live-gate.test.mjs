@@ -49,12 +49,12 @@ test("delegated reads require both grants and a confirmation after restoring the
       const visible = grants.has(who) && grants.has("service");
       return override?.(who, grants) ?? (visible ? allowed : hidden);
     };
-    await checkDelegatedReads(read, async (yes) => {
+    return checkDelegatedReads(read, async (yes) => {
       if (yes && restore) grants.add("service");
       else grants.delete("service");
     });
   };
-  await check();
+  assert.deepEqual(await check(), [1, 0, 0, 1]);
   await assert.rejects(check((who) => who === "observer" ? allowed : undefined));
   await assert.rejects(check((_, grants) => !grants.has("service") ? allowed : undefined));
   await assert.rejects(check(undefined, false));

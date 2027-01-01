@@ -333,25 +333,24 @@ export async function verifyNativeEventPages({ apiReq, apiBaseUrl, teamId, vault
   });
 }
 
-// A network or authentication error cannot stand in for an authorization decision.
+// query_ontology filters unreadable types. An HTTP error cannot prove that the row was hidden.
 export async function checkDelegatedReads(read, grantService) {
-  const visible = async () => {
-    const res = await read("reader");
-    assert.equal(res.status, 200);
-    assert.deepEqual(res.json.result.items.map((item) => item.properties.title), ["shared order"]);
-  };
-  const denied = async (who) => {
+  const rowCounts = [];
+  const expectTitles = async (who, titles) => {
     const { status, json } = await read(who);
-    assert.ok((status === 403 && json.code === "FORBIDDEN") ||
-      (status === 400 && /view_objects|permission denied|not permitted|forbidden/i.test(json.error)),
-    "Expected a Foundry permission refusal for a one-sided grant");
+    assert.equal(status, 200, `Expected a successful query for ${who}`);
+    const items = json?.result?.items;
+    assert.ok(Array.isArray(items), `Missing query page for ${who}`);
+    assert.deepEqual(items.map((item) => item.properties.title), titles);
+    rowCounts.push(items.length);
   };
-  await visible();
-  await denied("observer");
+  await expectTitles("reader", ["shared order"]);
+  await expectTitles("observer", []);
   await grantService(false);
-  await denied("reader");
+  await expectTitles("reader", []);
   await grantService(true);
-  await visible();
+  await expectTitles("reader", ["shared order"]);
+  return rowCounts;
 }
 
 async function delegatedFixture({ load, foundryDir, db, model, principal, Access, Objects, businessGrants, setGrants }) {
@@ -408,14 +407,14 @@ async function delegatedFixture({ load, foundryDir, db, model, principal, Access
         }, { subject });
         sessions.set(subject, session.id);
       }
-      await checkDelegatedReads((subject) => apiReq("POST", "/api/tools/mcp.call/execute", {
+      const rowCounts = await checkDelegatedReads((subject) => apiReq("POST", "/api/tools/mcp.call/execute", {
         session_id: sessions.get(subject),
         args: { server: server.name, tool: "query_ontology", args: { query: { type: "Order", where: { id: "shared" } } } },
       }, { subject }), grantService);
       const { rows } = await db.query("SELECT DISTINCT person_owner FROM " + db.schema +
         ".on_behalf_of_audit WHERE client_id=$1 AND service_owner=$2 AND key_id=$3", [client, service, "gate"]);
       assert.deepEqual(rows.map((row) => row.person_owner).sort(), [owner("reader"), owner("observer")].sort());
-      return { subjects: sessions.size, oneSidedGrantsRefused: 2, restoredRead: true };
+      return { subjects: sessions.size, rowCounts };
     },
   };
 }
