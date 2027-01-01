@@ -547,6 +547,7 @@ enum HandoffCase {
     Complete,
     Nested,
     Reuse,
+    ReuseThenReturn { other_writer: bool },
 }
 
 async fn check_handoff_unit(state: AppState, case: HandoffCase) {
@@ -586,11 +587,22 @@ async fn check_handoff_unit(state: AppState, case: HandoffCase) {
         let session = id(&other["primary_session_id"]);
         assert_eq!(session_person(&state, session).await, "bob");
         Some(session)
+    } else if matches!(case, HandoffCase::ReuseThenReturn { .. }) {
+        let existing = created(
+            &app,
+            "/api/sessions",
+            json!({"agent_id":middle["id"],"title":"Existing specialist"}),
+            ALICE,
+        )
+        .await;
+        Some(id(&existing["id"]))
     } else {
         None
     };
     let (handoff, child) = assign(&app, root, &middle, plan, reuse).await;
-    if let Some(other) = reuse {
+    if let Some(other) = reuse
+        && matches!(case, HandoffCase::Reuse)
+    {
         assert_eq!(other, child);
         for session in [root, other] {
             assert_eq!(session_person(&state, session).await, Value::Null);
@@ -611,6 +623,71 @@ async fn check_handoff_unit(state: AppState, case: HandoffCase) {
         ("x-mdn-agents-roles", "admin"),
     ];
     let (instructed, route) = match case {
+        HandoffCase::ReuseThenReturn { other_writer } => {
+            assert_eq!(reuse, Some(child));
+            assert!(
+                state
+                    .get_session(child)
+                    .await
+                    .unwrap()
+                    .acts_for_session_id
+                    .is_none()
+            );
+            created(
+                &app,
+                &format!("/api/sessions/{child}/messages"),
+                json!({"message":"Check again"}),
+                if other_writer { bob_admin } else { ALICE },
+            )
+            .await;
+            check_signing(&state, child, !other_writer).await;
+            let queued = state
+                .enqueue_session_loop_job(child, None, "handoff")
+                .await
+                .unwrap();
+            let job = state
+                .start_session_loop_job(queued.id, "specialist")
+                .await
+                .unwrap();
+            let result = json!({"answer":"Reviewed"});
+            Box::pin(apply_provider_completion_with_step(
+                &state,
+                child,
+                None,
+                "completed",
+                "Reviewed",
+                None,
+                None,
+                Some((handoff, job.id, &result)),
+            ))
+            .await
+            .unwrap();
+            Box::pin(
+                crate::session_handoff_runtime::finish_specialist_handoff_from_outputs(
+                    &state,
+                    &job,
+                    "specialist",
+                ),
+            )
+            .await
+            .unwrap();
+            let saved = state.get_agent_handoff_event(handoff).await.unwrap();
+            assert_eq!(saved.status, "completed");
+            assert_eq!(saved.completion.unwrap().result, Some(result));
+            check_signing(&state, root, !other_writer).await;
+            if other_writer {
+                check_loss(&state, child, child, "/api/sessions/{id}/messages").await;
+                let logs = state.list_audit_logs(Some(root)).await.unwrap();
+                let lost = logs
+                    .iter()
+                    .find(|row| row.action == "session.acts_for_cleared")
+                    .unwrap();
+                assert_eq!(lost.details["subject"], "bob");
+                assert_eq!(lost.details["instructed_session_id"], json!(child));
+                assert_eq!(lost.details["route"], "/api/sessions/{id}/messages");
+            }
+            return;
+        }
         HandoffCase::Complete => {
             created(
                 &app,
@@ -735,4 +812,27 @@ async fn reusing_another_persons_specialist_clears_both_units() {
 async fn postgres_reusing_another_persons_specialist_clears_both_units() {
     let state = workflow_store_postgres_tests::postgres_workflow_store_state().await;
     Box::pin(check_handoff_unit(state, HandoffCase::Reuse)).await;
+}
+
+#[tokio::test]
+async fn reused_specialist_rechecks_the_person_before_returning_work() {
+    for other_writer in [false, true] {
+        let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+        Box::pin(check_handoff_unit(
+            state,
+            HandoffCase::ReuseThenReturn { other_writer },
+        ))
+        .await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_reused_specialist_rechecks_the_person_before_returning_work() {
+    let state = workflow_store_postgres_tests::postgres_workflow_store_state().await;
+    Box::pin(check_handoff_unit(
+        state,
+        HandoffCase::ReuseThenReturn { other_writer: true },
+    ))
+    .await;
 }
