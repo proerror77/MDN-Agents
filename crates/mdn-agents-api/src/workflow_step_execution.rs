@@ -15,6 +15,22 @@ pub(crate) use lost_worker::recover_lost_delegated_worker;
 
 pub(crate) const WORKFLOW_STEP_CLAIM_OWNER_VERSION: i16 = 1;
 
+// Tests can pause or drop a single dispatch at a durable write boundary.
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static DELEGATED_WRITES: tokio::sync::mpsc::UnboundedSender<(&'static str, tokio::sync::oneshot::Sender<()>)>;
+}
+
+#[cfg(test)]
+async fn delegated_write_completed(write: &'static str) {
+    if let Ok(tx) = DELEGATED_WRITES.try_with(Clone::clone) {
+        let (resume, wait) = tokio::sync::oneshot::channel();
+        if tx.send((write, resume)).is_ok() {
+            let _ = wait.await;
+        }
+    }
+}
+
 fn delegated_cancel_poll_interval() -> Duration {
     std::env::var("MDN_AGENTS_DELEGATED_CANCEL_POLL_MS")
         .ok()
@@ -1099,6 +1115,8 @@ pub(crate) async fn run_workflow_delegated_runtime_step(
         worker_scheduler::DELEGATED_JOB_REASON,
     )
     .await?;
+    #[cfg(test)]
+    delegated_write_completed("queued").await;
     let running_job = state.start_session_loop_job(queued.id, &worker_id).await?;
     state
         .append_event(
@@ -1716,9 +1734,13 @@ pub(crate) async fn run_workflow_delegated_runtime_step(
                     cursor.clone(),
                 )
                 .await?;
+            #[cfg(test)]
+            delegated_write_completed("run").await;
             let completed_job = state
                 .complete_session_loop_job(running_job.id, &worker_id, running_job.attempt_count)
                 .await?;
+            #[cfg(test)]
+            delegated_write_completed("job").await;
             let session = set_managed_session_status(
                 state,
                 session_id,
@@ -1726,6 +1748,8 @@ pub(crate) async fn run_workflow_delegated_runtime_step(
                 "delegated runtime is still running",
             )
             .await?;
+            #[cfg(test)]
+            delegated_write_completed("session").await;
             let previous_status = latest_step.status.clone();
             let now = Utc::now();
             let mut pending_step = latest_step.clone();
@@ -1745,6 +1769,8 @@ pub(crate) async fn run_workflow_delegated_runtime_step(
             let pending_step = state
                 .update_claimed_workflow_step_run(pending_step, &worker_id)
                 .await?;
+            #[cfg(test)]
+            delegated_write_completed("step").await;
             record_workflow_step_run_updated(state, &run, &pending_step, &previous_status).await?;
             record_workflow_step_worker_completed(
                 state,
@@ -1854,6 +1880,8 @@ pub(crate) async fn run_workflow_delegated_runtime_step(
             let completed_job = state
                 .complete_session_loop_job(running_job.id, &worker_id, running_job.attempt_count)
                 .await?;
+            #[cfg(test)]
+            delegated_write_completed("job").await;
             let keeps_session_open =
                 workflow_step_keeps_session_open(state, session_id, Some(claim.task_grant.id))
                     .await?;
@@ -1868,6 +1896,8 @@ pub(crate) async fn run_workflow_delegated_runtime_step(
                 "delegated runtime completed",
             )
             .await?;
+            #[cfg(test)]
+            delegated_write_completed("session").await;
             let next_delegation_status = if keeps_session_open {
                 DelegationStatus::Running
             } else {
@@ -1881,6 +1911,8 @@ pub(crate) async fn run_workflow_delegated_runtime_step(
                     cursor.clone(),
                 )
                 .await?;
+            #[cfg(test)]
+            delegated_write_completed("run").await;
             let previous_status = latest_step.status.clone();
             let now = Utc::now();
             let mut completed_step = latest_step.clone();
@@ -1901,6 +1933,8 @@ pub(crate) async fn run_workflow_delegated_runtime_step(
             let completed_step = state
                 .update_claimed_workflow_step_run(completed_step, &worker_id)
                 .await?;
+            #[cfg(test)]
+            delegated_write_completed("step").await;
             record_workflow_step_run_updated(state, &run, &completed_step, &previous_status)
                 .await?;
             record_workflow_step_worker_completed(

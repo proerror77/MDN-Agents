@@ -57,6 +57,10 @@ async fn worker_test_state(pg: bool) -> AppState {
 
 impl Lost {
     async fn start(pg: bool, approval: bool) -> Self {
+        Self::start_with_input(pg, approval, None).await
+    }
+
+    async fn start_with_input(pg: bool, approval: bool, route: Option<&str>) -> Self {
         let mut state = worker_test_state(pg).await;
         let dir = tempfile::tempdir().unwrap();
         state.workspace_root = dir.path().join("workspace");
@@ -88,8 +92,32 @@ impl Lost {
             .workspace_root
             .join(session.to_string())
             .join("started");
+        let execute = async {
+            let Some(route) = route else {
+                return program.execute().await;
+            };
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let attempt = DELEGATED_WRITES.scope(tx, program.execute());
+            tokio::pin!(attempt);
+            let (write, resume) = tokio::select! {
+                result = &mut attempt => panic!("dispatch did not enqueue: {result}"),
+                message = rx.recv() => message.unwrap(),
+            };
+            assert_eq!(write, "queued");
+            let _: Value = request_json(
+                program.app.clone(),
+                post(
+                    &format!("/api/sessions/{session}/{route}"),
+                    json!({"message": "Please continue"}),
+                    "operator",
+                ),
+            )
+            .await;
+            resume.send(()).unwrap();
+            attempt.await
+        };
         tokio::select! {
-            result = program.execute() => panic!("adapter returned before worker loss: {result}"),
+            result = execute => panic!("adapter returned before worker loss: {result}"),
             ready = tokio::time::timeout(Duration::from_secs(15), async {
                 while !marker.exists() {
                     tokio::time::sleep(Duration::from_millis(10)).await;
@@ -110,11 +138,13 @@ impl Lost {
             .list_session_loop_jobs_for_session(session)
             .await
             .unwrap()
-            .into_iter()
-            .find(|j| j.reason == "workflow.delegated_runtime.run")
+            .pop()
             .unwrap();
         assert_eq!(job.status, SessionLoopJobStatus::Running);
         assert_eq!(job.worker_id, step.claimed_by_worker);
+        if route.is_none() {
+            assert_eq!(job.reason, "workflow.delegated_runtime.run");
+        }
         Self {
             state,
             program,
@@ -587,6 +617,24 @@ async fn exhausted(pg: bool) {
     lost.resume("received rejected").await;
 }
 
+async fn expire_job(state: &AppState, job_id: Uuid) {
+    match &state.store {
+        StoreBackend::Memory(inner) => {
+            inner
+                .write()
+                .await
+                .session_loop_jobs
+                .get_mut(&job_id)
+                .unwrap()
+                .lease_expires_at = Some(Utc::now() - ChronoDuration::seconds(1));
+        }
+        StoreBackend::Postgres(pool) => {
+            sqlx::query("UPDATE session_loop_jobs SET lease_expires_at=now()-interval '1 second' WHERE id=$1")
+                .bind(job_id).execute(pool).await.unwrap();
+        }
+    }
+}
+
 async fn ordinary(pg: bool) {
     let dir = tempfile::tempdir().unwrap();
     let mut state = worker_test_state(pg).await;
@@ -617,21 +665,7 @@ async fn ordinary(pg: bool) {
         .start_session_loop_job(queued.id, "old")
         .await
         .unwrap();
-    match &state.store {
-        StoreBackend::Memory(inner) => {
-            inner
-                .write()
-                .await
-                .session_loop_jobs
-                .get_mut(&job.id)
-                .unwrap()
-                .lease_expires_at = Some(Utc::now() - ChronoDuration::seconds(1));
-        }
-        StoreBackend::Postgres(pool) => {
-            sqlx::query("UPDATE session_loop_jobs SET lease_expires_at=now()-interval '1 second' WHERE id=$1")
-                .bind(job.id).execute(pool).await.unwrap();
-        }
-    }
+    expire_job(&state, job.id).await;
     let handled = worker_run_session_loop_job(&state, job.id, &worker("replacement"))
         .await
         .unwrap();
@@ -648,17 +682,17 @@ async fn ordinary(pg: bool) {
 }
 
 macro_rules! both_stores {
-    ($test:ident, $pg:ident, $case:ident) => {
+    ($test:ident, $pg:ident, $case:ident $(, $arg:expr)* $(,)?) => {
         #[tokio::test]
         async fn $test() {
             let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
-            $case(false).await;
+            $case(false $(, $arg)*).await;
         }
         #[tokio::test]
         #[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
         async fn $pg() {
             let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
-            $case(true).await;
+            $case(true $(, $arg)*).await;
         }
     };
 }
@@ -694,3 +728,6 @@ both_stores!(
 );
 
 both_stores!(legacy_job, postgres_legacy_job, legacy_dispatch);
+
+#[path = "delegated_settlement_tests.rs"]
+mod delegated_settlement_tests;
