@@ -99,8 +99,9 @@ to the private backend. The API resolves roles from tenant membership records.
 Store the credential outside release packages and browser assets.
 Use loopback locally or a private encrypted link between hosts.
 
-For a team or project resource, a membership covering that resource must grant
-the action. An organization membership covers its teams and projects, and a
+When the API checks an action against a stored or named resource in a team or
+project, a membership covering that resource must grant the action.
+An organization membership covers its teams and projects, and a
 team membership covers its projects. Resources without a team or project use
 all the subject's tenant roles. An `admin` membership applies to the entire
 tenant even if it names a team or project. The membership and invitation
