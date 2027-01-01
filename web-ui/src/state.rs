@@ -464,10 +464,76 @@ mod direct_session_tests {
                     _ => None,
                 };
                 assert_eq!(request.environment_id.as_deref(), expected);
-                let choice = data.direct_session_options(view, "active", "test");
+                let selected = if enforced { "production" } else { "test" };
+                let choice = data.direct_session_options(view, "active", selected);
+                assert_eq!(choice.environment_id, Some(selected));
+            }
+        }
+    }
+
+    #[test]
+    fn a_removed_agent_requires_a_new_selection() {
+        for enforced in [true, false] {
+            let mut data = launch_data(enforced);
+            let mut other = data.agents.data.last().unwrap().clone();
+            other.id = "other".into();
+            data.agents.data.push(other);
+            for view in [View::Agents, View::AgentManager, View::AgentBuilder] {
                 assert_eq!(
-                    choice.environment_id,
-                    Some(if enforced { "production" } else { "test" })
+                    data.direct_session_options(view, "other", "production")
+                        .agent_id,
+                    "other"
+                );
+            }
+            data.agents.data.pop();
+            for view in [View::Agents, View::AgentManager, View::AgentBuilder] {
+                let stale = data.direct_session_options(view, "other", "production");
+                assert_eq!(stale.agent_id, "");
+                assert_eq!(stale.environment_id, Some("production"));
+                assert!(stale.request("Demo", "Keep my text").is_none());
+                let selected = data.direct_session_options(view, "active", "production");
+                assert_eq!(
+                    selected.request("Demo", "Keep my text").unwrap().agent_id,
+                    "active"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_removed_environment_requires_a_new_selection() {
+        for enforced in [true, false] {
+            let mut data = launch_data(enforced);
+            let mut other = data.environments.data.last().unwrap().clone();
+            other.id = "other".into();
+            data.environments.data.push(other);
+            let views = [
+                View::Agents,
+                View::AgentManager,
+                View::AgentBuilder,
+                View::Wizard,
+            ];
+            for view in views {
+                assert_eq!(
+                    data.direct_session_options(view, "active", "other")
+                        .environment_id,
+                    Some("other")
+                );
+            }
+            data.environments.data.pop();
+            for view in views {
+                let stale = data.direct_session_options(view, "active", "other");
+                assert_eq!(stale.environment_id, None);
+                assert_eq!(stale.agent_id, "active");
+                assert!(stale.request("Demo", "Keep my text").is_none());
+                let selected = data.direct_session_options(view, "active", "production");
+                assert_eq!(
+                    selected
+                        .request("Demo", "Keep my text")
+                        .unwrap()
+                        .environment_id
+                        .as_deref(),
+                    Some("production")
                 );
             }
         }

@@ -23,6 +23,30 @@ use crate::{
     status_tone,
 };
 
+fn launch_agent_label(agent: &crate::api::Agent, _enforced: bool) -> String {
+    format!(
+        "{} ({} / {})",
+        agent.name,
+        label_or(&agent.provider, "provider"),
+        label_or(&agent.model, "model")
+    )
+}
+
+#[test]
+fn manager_hides_current_provider_and_model_for_released_agents() {
+    let agent = crate::api::Agent {
+        name: "Reports".into(),
+        provider: "draft-provider".into(),
+        model: "draft-model".into(),
+        ..Default::default()
+    };
+    assert_eq!(launch_agent_label(&agent, true), "Reports");
+    assert_eq!(
+        launch_agent_label(&agent, false),
+        "Reports (draft-provider / draft-model)"
+    );
+}
+
 type ReadResult<T> = Option<Rc<Result<T, String>>>;
 
 #[hook]
@@ -278,7 +302,7 @@ pub(crate) fn AgentManagerView(props: &AgentManagerProps) -> Html {
                                     >
                                         { for launch.agents.iter().map(|agent| html! {
                                             <option value={agent.id.clone()} selected={agent.id == launch.agent_id}>
-                                                { format!("{} ({} / {})", agent.name, label_or(&agent.provider, "provider"), label_or(&agent.model, "model")) }
+                                                { launch_agent_label(agent, launch.enforced) }
                                             </option>
                                         }) }
                                     </select>
