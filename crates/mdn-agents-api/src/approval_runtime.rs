@@ -1961,10 +1961,9 @@ pub(crate) async fn authorize_approval_decision(
     state.authorizer.authorize(&principal, &request).await?;
     let approval = state.get_approval(approval_id).await?;
     let session_request = AuthorizationRequest {
-        tenant_id: state.current_tenant_id(),
-        permission: Permission::SessionsRead,
         resource_type: "session".to_string(),
         resource_id: Some(approval.session_id),
+        ..request
     };
     enforce_resource_scope(state, &principal, &session_request).await?;
     enforce_delegated_approver(state, &principal, &approval).await?;

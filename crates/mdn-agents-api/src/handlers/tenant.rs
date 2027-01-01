@@ -710,6 +710,19 @@ async fn list_memberships(
     Ok(Json(state.list_memberships(id).await?))
 }
 
+fn validate_admin_scope(
+    role: &str,
+    team_id: Option<Uuid>,
+    project_id: Option<Uuid>,
+) -> Result<(), AppError> {
+    if role.trim() == "admin" && (team_id.is_some() || project_id.is_some()) {
+        return Err(AppError::bad_request(
+            "admin applies to the entire tenant and cannot specify a team or project",
+        ));
+    }
+    Ok(())
+}
+
 async fn create_membership(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
@@ -724,6 +737,7 @@ async fn create_membership(
         Some(id),
     )
     .await?;
+    validate_admin_scope(&input.role, input.team_id, input.project_id)?;
     Ok(Json(state.create_membership(id, input).await?))
 }
 
@@ -793,6 +807,7 @@ async fn create_tenant_invitation(
     };
     state.authorizer.authorize(&principal, &request).await?;
     enforce_resource_scope(&state, &principal, &request).await?;
+    validate_admin_scope(&input.role, input.team_id, input.project_id)?;
     let invitation = state
         .create_tenant_invitation(id, input, principal.subject_id.clone())
         .await?;

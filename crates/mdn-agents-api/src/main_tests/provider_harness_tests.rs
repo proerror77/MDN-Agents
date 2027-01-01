@@ -3125,7 +3125,7 @@ async fn create_harness_test_team(app: Router, name: &str, slug: &str) -> Team {
                 &format!("/api/organizations/{}/memberships", org.id),
                 json!({
                     "user_id": user_id,
-                    "team_id": team.id,
+                    "team_id": (role != "admin").then_some(team.id),
                     "role": role
                 }),
                 &[
@@ -5932,11 +5932,13 @@ async fn foundry_change_wake_atomic_audit_commit_rollback_and_replay_backfill_in
         tenant_id: state.tenant_id,
         subject_id: "svc:foundry-bridge-1".to_string(),
         roles: vec![Role::Operator],
+        roles_from_credentials: false,
     };
     let principal2 = Principal {
         tenant_id: state.tenant_id,
         subject_id: "svc:foundry-bridge-2".to_string(),
         roles: vec![Role::Operator],
+        roles_from_credentials: false,
     };
 
     // 1. If the dedicated audit write fails, the wake event is NOT committed.
@@ -6231,11 +6233,13 @@ async fn postgres_foundry_change_wake_atomic_audit_commit_rollback_and_replay_ba
         tenant_id: state.tenant_id,
         subject_id: "svc:foundry-pg-bridge-1".to_string(),
         roles: vec![Role::Operator],
+        roles_from_credentials: false,
     };
     let principal2 = Principal {
         tenant_id: state.tenant_id,
         subject_id: "svc:foundry-pg-bridge-2".to_string(),
         roles: vec![Role::Operator],
+        roles_from_credentials: false,
     };
 
     let req1 = format!("subscription:{subscription}:100");
@@ -6455,11 +6459,13 @@ fn foundry_wake_service_identity_policy_fails_closed_in_strict_and_production_mo
         tenant_id: Uuid::new_v4(),
         subject_id: "regular-operator".to_string(),
         roles: vec![Role::Operator],
+        roles_from_credentials: false,
     };
     let service = Principal {
         tenant_id: operator.tenant_id,
         subject_id: "svc:foundry-bridge".to_string(),
         roles: vec![Role::Operator],
+        roles_from_credentials: false,
     };
 
     // 1. Default strict mode (MDN_AGENTS_INSECURE_DEV_AUTH unset) with unset allowlist fails closed.

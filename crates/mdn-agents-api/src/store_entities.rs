@@ -5,7 +5,7 @@ use chrono::Utc;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::authorization::session_open_to;
+use crate::authorization::scope_allows_permission;
 use crate::store_backend::StoreBackend;
 use crate::store_rows::{agent_from_row, agent_version_from_row, session_from_row};
 use crate::types::session::{SessionOrigin, SessionOriginKind};
@@ -191,21 +191,11 @@ impl AppState {
         }
         let mut visible = Vec::new();
         for agent in agents {
-            if let Some(project_id) = agent.project_id {
-                if self
-                    .subject_can_access_project(&principal.subject_id, project_id)
-                    .await?
-                {
-                    visible.push(agent);
-                }
-            } else if let Some(team_id) = agent.team_id {
-                if self
-                    .subject_can_access_team(&principal.subject_id, team_id)
-                    .await?
-                {
-                    visible.push(agent);
-                }
-            } else {
+            if !self
+                .roles_in_scope(principal, agent.team_id, agent.project_id)
+                .await?
+                .is_empty()
+            {
                 visible.push(agent);
             }
         }
@@ -1084,50 +1074,37 @@ impl AppState {
         if principal.roles.contains(&Role::Admin) {
             return Ok(sessions);
         }
-        sessions.retain(|session| session_open_to(principal, session, permission));
+        // A hidden session may refer to an archived agent. Only look up agents
+        // for candidates, then check again with the roles covering each agent.
+        sessions.retain(|session| {
+            scope_allows_permission(
+                &principal.subject_id,
+                &principal.roles,
+                Some(session),
+                permission,
+            )
+        });
         let agents_by_id: HashMap<Uuid, Agent> = self
             .list_agents()
             .await?
             .into_iter()
             .map(|agent| (agent.id, agent))
             .collect();
-        let mut project_access_cache: HashMap<Uuid, bool> = HashMap::new();
-        let mut team_access_cache: HashMap<Uuid, bool> = HashMap::new();
+        let mut roles_by_scope = HashMap::new();
         let mut visible = Vec::with_capacity(sessions.len());
         for session in sessions {
-            let agent = match agents_by_id.get(&session.agent_id) {
-                Some(agent) => agent,
-                None => return Err(AppError::not_found("agent not found")),
+            let agent = agents_by_id
+                .get(&session.agent_id)
+                .ok_or_else(|| AppError::not_found("agent not found"))?;
+            let scope = (agent.team_id, agent.project_id);
+            let roles = match roles_by_scope.entry(scope) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => entry.insert(
+                    self.roles_in_scope(principal, agent.team_id, agent.project_id)
+                        .await?,
+                ),
             };
-            if let Some(project_id) = agent.project_id {
-                let allowed = match project_access_cache.get(&project_id).copied() {
-                    Some(cached) => cached,
-                    None => {
-                        let fetched = self
-                            .subject_can_access_project(&principal.subject_id, project_id)
-                            .await?;
-                        project_access_cache.insert(project_id, fetched);
-                        fetched
-                    }
-                };
-                if allowed {
-                    visible.push(session);
-                }
-            } else if let Some(team_id) = agent.team_id {
-                let allowed = match team_access_cache.get(&team_id).copied() {
-                    Some(cached) => cached,
-                    None => {
-                        let fetched = self
-                            .subject_can_access_team(&principal.subject_id, team_id)
-                            .await?;
-                        team_access_cache.insert(team_id, fetched);
-                        fetched
-                    }
-                };
-                if allowed {
-                    visible.push(session);
-                }
-            } else {
+            if scope_allows_permission(&principal.subject_id, roles, Some(&session), permission) {
                 visible.push(session);
             }
         }

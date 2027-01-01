@@ -41,6 +41,9 @@ pub(crate) struct Principal {
     pub(crate) tenant_id: Uuid,
     pub(crate) subject_id: String,
     pub(crate) roles: Vec<Role>,
+    /// Worker tokens and development credentials supply their own roles.
+    #[serde(skip)]
+    pub(crate) roles_from_credentials: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -112,24 +115,20 @@ impl Authorizer for RoleBasedAuthorizer {
     }
 }
 
-/// A direct session is private to the operator who created it. Any other role of the principal
-/// that has the permission keeps access to every session of the team. The wake policy, not the
-/// creator, decides who can deliver a Foundry change wake.
-pub(crate) fn session_open_to(
-    principal: &Principal,
-    session: &Session,
+/// A role must grant the action here. An operator can only use that role on
+/// shared sessions or their own direct sessions.
+pub(crate) fn scope_allows_permission(
+    subject: &str,
+    roles: &[Role],
+    session: Option<&Session>,
     permission: Permission,
 ) -> bool {
-    let is_creator_or_shared = session
-        .created_by
-        .as_deref()
-        .is_none_or(|creator| creator == principal.subject_id);
-    is_creator_or_shared
-        || permission == Permission::DeliverBoundWake
-        || principal
-            .roles
-            .iter()
-            .any(|role| *role != Role::Operator && role_allows_permission(*role, permission))
+    let another_creator = session
+        .and_then(|session| session.created_by.as_deref())
+        .is_some_and(|creator| creator != subject);
+    roles.iter().any(|role| {
+        role_allows_permission(*role, permission) && (!another_creator || *role != Role::Operator)
+    })
 }
 
 #[allow(dead_code)]
@@ -225,6 +224,7 @@ mod tests {
             tenant_id,
             subject_id: "delivery".into(),
             roles: vec![Role::ReadonlyWake],
+            roles_from_credentials: false,
         };
         let mut request = AuthorizationRequest {
             tenant_id,
@@ -261,6 +261,7 @@ mod tests {
             tenant_id,
             subject_id: "operator-1".to_string(),
             roles: vec![Role::Operator],
+            roles_from_credentials: false,
         };
         let request = AuthorizationRequest {
             tenant_id,
@@ -283,6 +284,7 @@ mod tests {
             tenant_id,
             subject_id: "viewer-1".to_string(),
             roles: vec![Role::Viewer],
+            roles_from_credentials: false,
         };
         let request = AuthorizationRequest {
             tenant_id,
@@ -301,6 +303,7 @@ mod tests {
             tenant_id: Uuid::new_v4(),
             subject_id: "admin-1".to_string(),
             roles: vec![Role::Admin],
+            roles_from_credentials: false,
         };
         let request = AuthorizationRequest {
             tenant_id: Uuid::new_v4(),
