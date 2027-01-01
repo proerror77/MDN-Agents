@@ -1009,14 +1009,19 @@ async fn evolve_fleet_end_to_end_six_specialists_agent_graph_four_eyes_and_apply
             trial_pos < receipt_readback_pos,
             "ontology_get_trial_workflow_receipt must verify receipt right after ontology_trial_workflow_step"
         );
-        // Verify Foundry clearance sensitivity is uppercased for Foundry sensitivitySchema!
-        assert_eq!(
-            calls[clearance_pos]
-                .1
-                .pointer("/classification/sensitivity"),
-            Some(&json!("CONFIDENTIAL")),
-            "check_model_clearance must uppercase classification.sensitivity for Foundry sensitivitySchema"
-        );
+        // The object-set response is stricter than the run, including on reuse.
+        for (tool, args) in calls.iter() {
+            if matches!(
+                tool.as_str(),
+                "ontology_check_model_clearance" | "ontology_trial_workflow_step"
+            ) {
+                assert_eq!(
+                    args["classification"],
+                    json!({"sensitivity":"RESTRICTED","compartments":["HR"]}),
+                    "{tool} must retain the generated cases' label"
+                );
+            }
+        }
         // Verify Foundry trialBudgetSchema maxCostUsd <= 100 clamp & maxCalls >= 1
         let trial_args = &calls[trial_pos].1;
         // Iteration 1 must NOT send local EvalCase hash as datasetSnapshot.snapshotDigest;
