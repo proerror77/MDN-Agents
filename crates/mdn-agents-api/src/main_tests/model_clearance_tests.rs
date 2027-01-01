@@ -190,9 +190,10 @@ impl StaffSession {
             .await
             .expect("bind foundry");
         let address = listener.local_addr().expect("foundry address");
+        let path = format!("/mcp/{}", Uuid::new_v4());
         let router = Router::new()
             .route(
-                "/mcp",
+                &path,
                 if setup.on_behalf_of.is_some() {
                     post(foundry_identity_tests::respond)
                 } else {
@@ -246,7 +247,7 @@ impl StaffSession {
             json!({ "provider_name": "staff-llm", "model_allowlist": ["mock-1"] }),
         )
         .await;
-        let mut config = json!({ "endpoint": format!("http://{address}/mcp") });
+        let mut config = json!({ "endpoint": format!("http://{address}{path}") });
         if let Some(mode) = setup.on_behalf_of {
             foundry_identity_tests::configure(&state, team_id, mode, &mut config).await;
         }
@@ -1739,7 +1740,7 @@ async fn recovery_uses_the_label_from_the_error_event_when_the_row_write_stopped
     assert_eq!(session.foundry.calls("ontology_check_model_clearance"), 4);
 }
 
-async fn postgres_staff_session(pinned_ontology: Option<&'static str>) -> StaffSession {
+async fn postgres_staff_state() -> AppState {
     let mut state = workflow_store_postgres_tests::postgres_workflow_store_state().await;
     let StoreBackend::Postgres(pool) = &state.store else {
         unreachable!()
@@ -1753,6 +1754,10 @@ async fn postgres_staff_session(pinned_ontology: Option<&'static str>) -> StaffS
         .await
         .unwrap();
     state.execution_queue = ExecutionQueue::postgres(pool.clone(), state.tenant_id);
+    state
+}
+
+async fn postgres_staff_session(pinned_ontology: Option<&'static str>) -> StaffSession {
     StaffSession::with_state(
         Setup {
             model_clearance: "off",
@@ -1760,7 +1765,7 @@ async fn postgres_staff_session(pinned_ontology: Option<&'static str>) -> StaffS
             approval_required: &["query_ontology"],
             ..Setup::default()
         },
-        state,
+        postgres_staff_state().await,
     )
     .await
 }

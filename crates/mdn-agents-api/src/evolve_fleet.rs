@@ -847,7 +847,14 @@ async fn invoke_foundry_mcp_tool_with_label(
         session_id,
         tool_call_id: None,
     };
-    call_streamable_http_mcp_tool(cfg, tool_name, &args, bearer_token, &trace).await
+    call_streamable_http_mcp_tool(
+        cfg,
+        tool_name,
+        &args,
+        &crate::mcp_identity::McpIdentity::Service(bearer_token),
+        &trace,
+    )
+    .await
 }
 
 /// Fail-closed Foundry model clearance check (Section 5 Model Egress).
@@ -2445,6 +2452,7 @@ async fn dispatch_specialist_node(
         crate::types::session::SessionOrigin::handoff(run.session_id).into_parts();
     let specialist_session_id = Uuid::new_v4();
     let specialist_session = Session {
+        acts_for: None,
         id: specialist_session_id,
         agent_id: resolved.agent.id,
         agent_version_id: Some(resolved.agent_version_id),

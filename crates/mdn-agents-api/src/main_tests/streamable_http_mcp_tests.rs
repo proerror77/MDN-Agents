@@ -535,6 +535,13 @@ fn on_behalf_of_is_opt_in_and_checks_both_secret_references() {
         config["on_behalf_of"][name] = value;
         assert!(parse(&config).is_err(), "invalid {name}");
     }
+    for value in [
+        Value::Null,
+        json!(["vault:gateway#signer", "agents-1", "refuse"]),
+    ] {
+        config["on_behalf_of"] = value;
+        assert!(parse(&config).is_err());
+    }
     config["on_behalf_of"] = signer;
     config.as_object_mut().unwrap().remove("auth_secret_ref");
     assert!(parse(&config).is_err());
@@ -1750,7 +1757,7 @@ async fn streamable_http_mcp_blocks_redirects_and_works_through_runtime_bridge()
     .expect("valid redirect test cfg");
     let health_err = crate::mcp_gateway::streamable_http_mcp_health_check(
         &cfg,
-        None,
+        &crate::mcp_identity::McpIdentity::Service(None),
         &StreamableHttpMcpTraceContext::default(),
     )
     .await
@@ -1761,7 +1768,7 @@ async fn streamable_http_mcp_blocks_redirects_and_works_through_runtime_bridge()
         cfg,
         "query_ontology",
         &json!({}),
-        None,
+        &crate::mcp_identity::McpIdentity::Service(None),
         &StreamableHttpMcpTraceContext::default(),
     )
     .await
@@ -2349,7 +2356,7 @@ async fn warm_streamable_http_mcp_session_pool_reuses_handshake_and_recovers_on_
             cfg.clone(),
             "query_ontology",
             &json!({ "query": { "type": "Opportunity" } }),
-            Some("warm-pool-bearer-1"),
+            &crate::mcp_identity::McpIdentity::Service(Some("warm-pool-bearer-1")),
             &trace,
         )
         .await
@@ -2369,7 +2376,7 @@ async fn warm_streamable_http_mcp_session_pool_reuses_handshake_and_recovers_on_
         cfg.clone(),
         "query_ontology",
         &json!({ "query": { "type": "Opportunity" } }),
-        Some("warm-pool-bearer-1"),
+        &crate::mcp_identity::McpIdentity::Service(Some("warm-pool-bearer-1")),
         &trace,
     )
     .await
@@ -2383,7 +2390,7 @@ async fn warm_streamable_http_mcp_session_pool_reuses_handshake_and_recovers_on_
         cfg.clone(),
         "query_ontology",
         &json!({ "query": { "type": "Opportunity" } }),
-        Some("warm-pool-bearer-1"),
+        &crate::mcp_identity::McpIdentity::Service(Some("warm-pool-bearer-1")),
         &trace,
     )
     .await
@@ -2398,7 +2405,7 @@ async fn warm_streamable_http_mcp_session_pool_reuses_handshake_and_recovers_on_
         cfg.clone(),
         "query_ontology",
         &json!({ "query": { "type": "Opportunity" } }),
-        Some("warm-pool-bearer-1"),
+        &crate::mcp_identity::McpIdentity::Service(Some("warm-pool-bearer-1")),
         &trace,
     )
     .await
@@ -2420,7 +2427,7 @@ async fn warm_streamable_http_mcp_session_pool_reuses_handshake_and_recovers_on_
         cfg.clone(),
         "query_ontology",
         &json!({ "query": { "type": "Opportunity" } }),
-        Some("warm-pool-bearer-1"),
+        &crate::mcp_identity::McpIdentity::Service(Some("warm-pool-bearer-1")),
         &trace,
     )
     .await
@@ -2429,20 +2436,20 @@ async fn warm_streamable_http_mcp_session_pool_reuses_handshake_and_recovers_on_
         cfg.clone(),
         "query_ontology",
         &json!({ "query": { "type": "Opportunity" } }),
-        Some("warm-pool-bearer-1"),
+        &crate::mcp_identity::McpIdentity::Service(Some("warm-pool-bearer-1")),
         &trace,
     )
     .await
     .expect("prepare B");
     crate::mcp_gateway::teardown_prepared_streamable_http_mcp_call(
         prep_a,
-        Some("warm-pool-bearer-1"),
+        &crate::mcp_identity::McpIdentity::Service(Some("warm-pool-bearer-1")),
         &trace,
     )
     .await;
     let sibling_resp = crate::mcp_gateway::execute_prepared_streamable_http_mcp_call(
         prep_b,
-        Some("warm-pool-bearer-1"),
+        &crate::mcp_identity::McpIdentity::Service(Some("warm-pool-bearer-1")),
         &trace,
     )
     .await
@@ -2454,7 +2461,7 @@ async fn warm_streamable_http_mcp_session_pool_reuses_handshake_and_recovers_on_
         cfg,
         "query_ontology",
         &json!({ "query": { "type": "Opportunity" } }),
-        Some("warm-pool-bearer-2"),
+        &crate::mcp_identity::McpIdentity::Service(Some("warm-pool-bearer-2")),
         &trace,
     )
     .await
@@ -2694,7 +2701,7 @@ async fn wave1_a3_error_classification_graph_limits_and_warm_mcp_circuit_breaker
         cfg.clone(),
         "ontology_follow_links",
         &json!({ "object": { "type": "Account", "id": "acc-1" }, "link": "hasOpportunities" }),
-        None,
+        &crate::mcp_identity::McpIdentity::Service(None),
         &trace,
     )
     .await
@@ -2705,7 +2712,7 @@ async fn wave1_a3_error_classification_graph_limits_and_warm_mcp_circuit_breaker
         cfg.clone(),
         "ontology_explore_graph",
         &json!({ "object": { "type": "Account", "id": "acc-1" }, "limit": 50000 }),
-        None,
+        &crate::mcp_identity::McpIdentity::Service(None),
         &trace,
     )
     .await
@@ -2716,7 +2723,7 @@ async fn wave1_a3_error_classification_graph_limits_and_warm_mcp_circuit_breaker
         cfg.clone(),
         "query_ontology",
         &json!({ "query": { "type": "Account" } }),
-        None,
+        &crate::mcp_identity::McpIdentity::Service(None),
         &trace,
     )
     .await
@@ -2731,7 +2738,7 @@ async fn wave1_a3_error_classification_graph_limits_and_warm_mcp_circuit_breaker
         cfg.clone(),
         "query_ontology",
         &json!({ "query": { "type": "Account" } }),
-        None,
+        &crate::mcp_identity::McpIdentity::Service(None),
         &trace,
     )
     .await
@@ -2749,7 +2756,7 @@ async fn wave1_a3_error_classification_graph_limits_and_warm_mcp_circuit_breaker
         cfg.clone(),
         "apply_ontology_action",
         &json!({ "action": "AdvanceStage" }),
-        None,
+        &crate::mcp_identity::McpIdentity::Service(None),
         &trace,
     )
     .await
@@ -2778,7 +2785,7 @@ async fn wave1_a3_error_classification_graph_limits_and_warm_mcp_circuit_breaker
         cfg.clone(),
         "apply_ontology_action",
         &json!({ "action": "AdvanceStage" }),
-        None,
+        &crate::mcp_identity::McpIdentity::Service(None),
         &trace,
     )
     .await
@@ -2796,7 +2803,7 @@ async fn wave1_a3_error_classification_graph_limits_and_warm_mcp_circuit_breaker
         cfg.clone(),
         "ontology_follow_links",
         &json!({ "object": { "type": "Account", "id": "acc-1" }, "link": "hasOpportunities" }),
-        None,
+        &crate::mcp_identity::McpIdentity::Service(None),
         &trace,
     )
     .await
@@ -2816,7 +2823,7 @@ async fn wave1_a3_error_classification_graph_limits_and_warm_mcp_circuit_breaker
         cfg.clone(),
         "ontology_follow_links",
         &json!({ "object": { "type": "Account", "id": "acc-1" }, "link": "hasOpportunities" }),
-        None,
+        &crate::mcp_identity::McpIdentity::Service(None),
         &trace,
     )
     .await
@@ -2834,7 +2841,7 @@ async fn wave1_a3_error_classification_graph_limits_and_warm_mcp_circuit_breaker
             cfg.clone(),
             "apply_ontology_action",
             &json!({ "action": "AdvanceStage" }),
-            None,
+            &crate::mcp_identity::McpIdentity::Service(None),
             &trace,
         )
         .await
@@ -2855,7 +2862,7 @@ async fn wave1_a3_error_classification_graph_limits_and_warm_mcp_circuit_breaker
             cfg.clone(),
             "apply_ontology_action",
             &json!({ "action": "AdvanceStage" }),
-            None,
+            &crate::mcp_identity::McpIdentity::Service(None),
             &trace,
         )
         .await
@@ -2872,7 +2879,7 @@ async fn wave1_a3_error_classification_graph_limits_and_warm_mcp_circuit_breaker
         cfg.clone(),
         "apply_ontology_action",
         &json!({ "action": "AdvanceStage" }),
-        None,
+        &crate::mcp_identity::McpIdentity::Service(None),
         &trace,
     )
     .await
@@ -3000,7 +3007,7 @@ async fn wave1_a3_error_classification_graph_limits_and_warm_mcp_circuit_breaker
         cfg.clone(),
         "query_ontology",
         &json!({ "query": { "type": "Account" } }),
-        None,
+        &crate::mcp_identity::McpIdentity::Service(None),
         &trace,
     )
     .await
@@ -3017,7 +3024,7 @@ async fn wave1_a3_error_classification_graph_limits_and_warm_mcp_circuit_breaker
         cfg.clone(),
         "query_ontology",
         &json!({ "query": { "type": "Account" } }),
-        None,
+        &crate::mcp_identity::McpIdentity::Service(None),
         &trace,
     )
     .await
@@ -3034,7 +3041,7 @@ async fn wave1_a3_error_classification_graph_limits_and_warm_mcp_circuit_breaker
         cfg.clone(),
         "apply_ontology_action",
         &json!({ "action": "AdvanceStage" }),
-        None,
+        &crate::mcp_identity::McpIdentity::Service(None),
         &trace,
     )
     .await
@@ -3882,21 +3889,26 @@ async fn wave1_a3_streamable_http_session_init_does_not_reset_tool_call_failure_
 
     // 3 fresh StreamableHttpMcpSession::open (200) -> call_tool (503) cycles MUST trip breaker to Open!
     for expected_failures in 1..=3u32 {
-        let mut session =
-            crate::mcp_gateway::StreamableHttpMcpSession::open(cfg.clone(), None, &trace)
-                .await
-                .expect("initialize returns 200 before breaker trips");
+        let mut session = crate::mcp_gateway::StreamableHttpMcpSession::open(
+            cfg.clone(),
+            &crate::mcp_identity::McpIdentity::Service(None),
+            &trace,
+        )
+        .await
+        .expect("initialize returns 200 before breaker trips");
         let err = session
             .call_tool(
                 "query_ontology",
                 &json!({ "query": { "type": "Opportunity" } }),
-                None,
+                &crate::mcp_identity::McpIdentity::Service(None),
                 &trace,
             )
             .await
             .expect_err("tools/call must fail with 503");
         assert!(!err.execution_outcome_known);
-        session.teardown(None, &trace).await;
+        session
+            .teardown(&crate::mcp_identity::McpIdentity::Service(None), &trace)
+            .await;
 
         let snap = crate::mcp_circuit_breaker::global_warm_mcp_circuit_breaker()
             .snapshot_for_endpoint(&endpoint_url);
@@ -3911,10 +3923,14 @@ async fn wave1_a3_streamable_http_session_init_does_not_reset_tool_call_failure_
     // 4th StreamableHttpMcpSession::open MUST fail fast with MCP_CIRCUIT_OPEN and 0 wire calls!
     let inits_before_open = init_calls.load(std::sync::atomic::Ordering::SeqCst);
     let tools_before_open = tool_calls.load(std::sync::atomic::Ordering::SeqCst);
-    let open_err = crate::mcp_gateway::StreamableHttpMcpSession::open(cfg.clone(), None, &trace)
-        .await
-        .err()
-        .expect("open breaker must reject new session immediately");
+    let open_err = crate::mcp_gateway::StreamableHttpMcpSession::open(
+        cfg.clone(),
+        &crate::mcp_identity::McpIdentity::Service(None),
+        &trace,
+    )
+    .await
+    .err()
+    .expect("open breaker must reject new session immediately");
     assert_eq!(open_err.status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(open_err.error_code.as_deref(), Some("MCP_CIRCUIT_OPEN"));
     assert!(open_err.execution_outcome_known);
@@ -3932,10 +3948,13 @@ async fn wave1_a3_streamable_http_session_init_does_not_reset_tool_call_failure_
     // Wait past cooldown -> HalfOpen probe: initialize=200 alone MUST NOT close breaker;
     // failing tools/call=503 MUST re-open it!
     tokio::time::sleep(Duration::from_millis(140)).await;
-    let mut half_open_sess =
-        crate::mcp_gateway::StreamableHttpMcpSession::open(cfg.clone(), None, &trace)
-            .await
-            .expect("HalfOpen probe initialize admitted");
+    let mut half_open_sess = crate::mcp_gateway::StreamableHttpMcpSession::open(
+        cfg.clone(),
+        &crate::mcp_identity::McpIdentity::Service(None),
+        &trace,
+    )
+    .await
+    .expect("HalfOpen probe initialize admitted");
     let snap_mid_probe = crate::mcp_circuit_breaker::global_warm_mcp_circuit_breaker()
         .snapshot_for_endpoint(&endpoint_url);
     assert_eq!(
@@ -3946,12 +3965,14 @@ async fn wave1_a3_streamable_http_session_init_does_not_reset_tool_call_failure_
         .call_tool(
             "query_ontology",
             &json!({ "query": { "type": "Opportunity" } }),
-            None,
+            &crate::mcp_identity::McpIdentity::Service(None),
             &trace,
         )
         .await
         .expect_err("HalfOpen probe tools/call 503 fails");
-    half_open_sess.teardown(None, &trace).await;
+    half_open_sess
+        .teardown(&crate::mcp_identity::McpIdentity::Service(None), &trace)
+        .await;
     let snap_reopened = crate::mcp_circuit_breaker::global_warm_mcp_circuit_breaker()
         .snapshot_for_endpoint(&endpoint_url);
     assert_eq!(snap_reopened.state, "open");
@@ -3960,21 +3981,26 @@ async fn wave1_a3_streamable_http_session_init_does_not_reset_tool_call_failure_
     // Recover tools/call -> wait past cooldown -> probe succeeds -> Closed!
     fail_tools.store(false, std::sync::atomic::Ordering::SeqCst);
     tokio::time::sleep(Duration::from_millis(140)).await;
-    let mut recover_sess =
-        crate::mcp_gateway::StreamableHttpMcpSession::open(cfg.clone(), None, &trace)
-            .await
-            .expect("recovery probe session opens");
+    let mut recover_sess = crate::mcp_gateway::StreamableHttpMcpSession::open(
+        cfg.clone(),
+        &crate::mcp_identity::McpIdentity::Service(None),
+        &trace,
+    )
+    .await
+    .expect("recovery probe session opens");
     let ok = recover_sess
         .call_tool(
             "query_ontology",
             &json!({ "query": { "type": "Opportunity" } }),
-            None,
+            &crate::mcp_identity::McpIdentity::Service(None),
             &trace,
         )
         .await
         .expect("recovery tools/call succeeds");
     assert_eq!(ok.result["items"], json!([]));
-    recover_sess.teardown(None, &trace).await;
+    recover_sess
+        .teardown(&crate::mcp_identity::McpIdentity::Service(None), &trace)
+        .await;
     let snap_closed = crate::mcp_circuit_breaker::global_warm_mcp_circuit_breaker()
         .snapshot_for_endpoint(&endpoint_url);
     assert_eq!(snap_closed.state, "closed");
@@ -4095,7 +4121,7 @@ async fn wave1_a3_stalled_error_response_body_enforces_remaining_deadline() {
         stream_cfg,
         "query_ontology",
         &json!({ "query": { "type": "Account" } }),
-        None,
+        &crate::mcp_identity::McpIdentity::Service(None),
         &crate::mcp_gateway::StreamableHttpMcpTraceContext::default(),
     )
     .await
@@ -4497,7 +4523,7 @@ async fn wave1_a3_round2_deterministic_428_431_and_non_retryable_429_wire_behavi
             cfg.clone(),
             "apply_ontology_action",
             &json!({ "action": "AdvanceStage" }),
-            None,
+            &crate::mcp_identity::McpIdentity::Service(None),
             &trace,
         )
         .await
@@ -4522,7 +4548,7 @@ async fn wave1_a3_round2_deterministic_428_431_and_non_retryable_429_wire_behavi
         cfg.clone(),
         "query_ontology",
         &json!({ "query": { "type": "Opportunity" } }),
-        None,
+        &crate::mcp_identity::McpIdentity::Service(None),
         &trace,
     )
     .await
@@ -4543,19 +4569,24 @@ async fn wave1_a3_round2_deterministic_428_431_and_non_retryable_429_wire_behavi
 
     // Also test via StreamableHttpMcpSession::call_tool path (used by foundry_bridge)!
     let calls_before_sess = tool_wire_calls.load(std::sync::atomic::Ordering::SeqCst);
-    let mut sess = crate::mcp_gateway::StreamableHttpMcpSession::open(cfg.clone(), None, &trace)
-        .await
-        .expect("open session");
+    let mut sess = crate::mcp_gateway::StreamableHttpMcpSession::open(
+        cfg.clone(),
+        &crate::mcp_identity::McpIdentity::Service(None),
+        &trace,
+    )
+    .await
+    .expect("open session");
     let sess_err_429 = sess
         .call_tool(
             "query_ontology",
             &json!({ "query": { "type": "Opportunity" } }),
-            None,
+            &crate::mcp_identity::McpIdentity::Service(None),
             &trace,
         )
         .await
         .expect_err("session 429 retryable:false must return error");
-    sess.teardown(None, &trace).await;
+    sess.teardown(&crate::mcp_identity::McpIdentity::Service(None), &trace)
+        .await;
     assert_eq!(
         tool_wire_calls.load(std::sync::atomic::Ordering::SeqCst),
         calls_before_sess + 1,
@@ -4574,7 +4605,7 @@ async fn wave1_a3_round2_deterministic_428_431_and_non_retryable_429_wire_behavi
         cfg.clone(),
         "apply_ontology_action",
         &json!({ "action": "AdvanceStage" }),
-        None,
+        &crate::mcp_identity::McpIdentity::Service(None),
         &trace,
     )
     .await

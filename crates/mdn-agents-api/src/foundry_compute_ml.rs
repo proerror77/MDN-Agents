@@ -1279,9 +1279,14 @@ impl McpFoundryComputeMlClient {
             .bearer_token
             .as_ref()
             .map(SecretValue::expose_for_provider_use);
-        let response =
-            call_streamable_http_mcp_tool(server_cfg, tool_name, &args, bearer_token, &self.trace)
-                .await?;
+        let response = call_streamable_http_mcp_tool(
+            server_cfg,
+            tool_name,
+            &args,
+            &crate::mcp_identity::McpIdentity::Service(bearer_token),
+            &self.trace,
+        )
+        .await?;
         if !response.result.is_object() {
             return Err(AppError::bad_gateway(format!(
                 "MDN Foundry {tool_name} returned a non-object response"

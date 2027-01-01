@@ -747,10 +747,12 @@ async fn discover_mcp_server_tools(
         };
         let discovered = discover_streamable_http_mcp_tools(
             &cfg,
-            secrets
-                .bearer_token
-                .as_ref()
-                .map(SecretValue::expose_for_provider_use),
+            &crate::mcp_identity::McpIdentity::Service(
+                secrets
+                    .bearer_token
+                    .as_ref()
+                    .map(SecretValue::expose_for_provider_use),
+            ),
             &trace,
         )
         .await?;

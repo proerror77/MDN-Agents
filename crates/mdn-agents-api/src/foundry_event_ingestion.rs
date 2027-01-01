@@ -1112,9 +1112,14 @@ pub(crate) async fn ingest_foundry_bridge_events(
         session_id: Some(input.session_id),
         tool_call_id: None,
     };
-    let response =
-        call_streamable_http_mcp_tool(server_cfg, &tool_name, &rpc_args, bearer_token, &trace)
-            .await?;
+    let response = call_streamable_http_mcp_tool(
+        server_cfg,
+        &tool_name,
+        &rpc_args,
+        &crate::mcp_identity::McpIdentity::Service(bearer_token),
+        &trace,
+    )
+    .await?;
 
     let now = Utc::now();
 

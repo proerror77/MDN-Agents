@@ -997,6 +997,7 @@ pub(crate) async fn create_workflow_run_from_definition(
             session_input,
             definition.id,
             workflow_definition_agent_version_id(definition, definition.default_agent_id)?,
+            None,
         )
         .await?;
     ensure_primary_session_thread(state, session.id).await?;
@@ -1014,6 +1015,7 @@ pub(crate) async fn create_workflow_run_from_definition(
     );
     let run = state
         .create_workflow_run(WorkflowRun {
+            started_by: None,
             id: Uuid::new_v4(),
             workflow_definition_id: definition.id,
             pack_installation_id: definition.pack_installation_id,
@@ -1318,6 +1320,7 @@ pub(crate) async fn materialize_workflow_graph_step_with_policy_context(
                 },
                 definition.id,
                 Some(agent_version_id),
+                run.started_by.clone(),
             )
             .await?;
         let child_thread = match ensure_primary_session_thread(state, child_session.id).await {

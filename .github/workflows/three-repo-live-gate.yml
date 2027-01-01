@@ -41,7 +41,7 @@ permissions:
 
 env:
   # The candidate for pull requests and pushes: main of both siblings on 2026-12-31.
-  PINNED_FOUNDRY_SHA: "30458cc168c642f8a96fb2bc0cb89f35bfcd507a"
+  PINNED_FOUNDRY_SHA: "50e452805a097479bd88d4451689a507f1acec36"
   PINNED_APOLLO_SHA: "4c91200ceeec7133f1d646f5409907063e92f185"
   CARGO_INCREMENTAL: "0"
   CARGO_TERM_COLOR: always

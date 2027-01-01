@@ -485,6 +485,7 @@ async fn assert_late_start(state: &AppState, outcome: DuringStart, graph: Value)
             },
             definition.id,
             None,
+            None,
         )
         .await
         .unwrap();

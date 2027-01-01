@@ -2759,6 +2759,18 @@ impl ToolExecutor for McpCallTool {
             .as_ref()
             .filter(|server| is_streamable_http_transport(&server.transport))
         {
+            let server_cfg = StreamableHttpMcpServerConfig::from_config(&server.config)?;
+            let pinned_ontology = server_cfg.pinned_ontology.clone();
+            let pinned_organization_id = server_cfg.pinned_organization_id.clone();
+            let secrets = resolve_mcp_runtime_secrets(state, server).await?;
+            let identity = Box::pin(crate::mcp_identity::McpIdentity::for_session(
+                state,
+                input.session_id,
+                Some(tool_call.id),
+                &server_cfg,
+                &secrets,
+            ))
+            .await?;
             let clearance = ModelClearance::for_call(
                 state,
                 input.session_id,
@@ -2767,14 +2779,6 @@ impl ToolExecutor for McpCallTool {
                 &request.tool,
             )
             .await?;
-            let server_cfg = StreamableHttpMcpServerConfig::from_config(&server.config)?;
-            let pinned_ontology = server_cfg.pinned_ontology.clone();
-            let pinned_organization_id = server_cfg.pinned_organization_id.clone();
-            let secrets = resolve_mcp_runtime_secrets(state, server).await?;
-            let bearer_token = secrets
-                .bearer_token
-                .as_ref()
-                .map(crate::secrets::SecretValue::expose_for_provider_use);
             let trace = StreamableHttpMcpTraceContext {
                 tenant_id: Some(state.current_tenant_id()),
                 session_id: Some(input.session_id),
@@ -2784,7 +2788,7 @@ impl ToolExecutor for McpCallTool {
                 server_cfg,
                 &request.tool,
                 &request.args,
-                bearer_token,
+                &identity,
                 &trace,
             )
             .await
@@ -2793,7 +2797,7 @@ impl ToolExecutor for McpCallTool {
                 Err(error) => return Err(clearance.admit_error(state, error).await),
             };
             let response =
-                execute_prepared_streamable_http_mcp_call(prepared, bearer_token, &trace).await;
+                execute_prepared_streamable_http_mcp_call(prepared, &identity, &trace).await;
             let response = clearance.admit(state, response).await?;
             return Ok(response.into_tool_result(json!({
                 "status": "called",

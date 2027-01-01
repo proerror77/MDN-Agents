@@ -20,6 +20,9 @@ pub(crate) struct Session {
     /// The person who created the session directly. Workflow, Evolve and older sessions have none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) created_by: Option<String>,
+    /// The person this session currently acts for, independently of visibility.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) acts_for: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -68,6 +71,7 @@ pub(crate) struct SessionOrigin {
     kind: SessionOriginKind,
     reference: Option<String>,
     pub(crate) created_by: Option<String>,
+    pub(crate) acts_for: Option<String>,
 }
 
 impl SessionOrigin {
@@ -81,14 +85,16 @@ impl SessionOrigin {
     /// A session from `POST /api/sessions`. `created_by` is the person whom the request names.
     pub(crate) fn direct(created_by: Option<String>) -> Self {
         Self {
+            acts_for: created_by.clone(),
             created_by,
             ..Self::api()
         }
     }
 
-    pub(crate) fn workflow(definition_id: Uuid) -> Self {
+    pub(crate) fn workflow(definition_id: Uuid, acts_for: Option<String>) -> Self {
         Self {
             kind: SessionOriginKind::Workflow,
+            acts_for,
             reference: Some(definition_id.to_string()),
             ..Self::default()
         }

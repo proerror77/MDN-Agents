@@ -31,6 +31,7 @@ use crate::{
         CircuitBreakerPermit, WarmMcpCircuitBreakerConfig, WarmMcpCircuitBreakerRegistry,
         global_warm_mcp_circuit_breaker,
     },
+    mcp_identity::{HEADER as ON_BEHALF_OF, McpIdentity},
     model_clearance::{CLASSIFICATION_META_KEY, Classification},
 };
 
@@ -56,6 +57,7 @@ const ALLOWED_STREAMABLE_HTTP_CONFIG_KEYS: &[&str] = &[
     "endpoint",
     "health_url",
     "auth_secret_ref",
+    "on_behalf_of",
     "secret_refs",
     "timeout_seconds",
     "discovery_mode",
@@ -413,6 +415,7 @@ pub(crate) struct StreamableHttpMcpServerConfig {
     pub(crate) endpoint: String,
     pub(crate) health_url: Option<String>,
     pub(crate) auth_secret_ref: Option<String>,
+    pub(crate) on_behalf_of: Option<crate::mcp_identity::OnBehalfOf>,
     pub(crate) timeout_seconds: u64,
     pub(crate) discovery_mode: McpDiscoveryMode,
     pub(crate) pinned_ontology: Option<String>,
@@ -437,6 +440,7 @@ pub(crate) struct StreamableHttpMcpTraceContext {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct StreamableHttpSessionPoolKey {
     endpoint: String,
+    person: Option<String>,
     has_bearer: bool,
     bearer_fingerprint: [u8; 32],
     pinned_addrs: Vec<SocketAddr>,
@@ -446,11 +450,11 @@ struct StreamableHttpSessionPoolKey {
 impl StreamableHttpSessionPoolKey {
     fn new(
         endpoint: &Url,
-        bearer_token: Option<&str>,
+        identity: &McpIdentity<'_>,
         pinned_addrs: Vec<SocketAddr>,
         timeout_seconds: u64,
     ) -> Self {
-        let normalized_token = bearer_token.map(str::trim).filter(|t| !t.is_empty());
+        let normalized_token = identity.bearer().map(str::trim).filter(|t| !t.is_empty());
         let mut hasher = Sha256::new();
         if let Some(token) = normalized_token {
             hasher.update(token.as_bytes());
@@ -460,6 +464,7 @@ impl StreamableHttpSessionPoolKey {
         bearer_fingerprint.copy_from_slice(&digest);
         Self {
             endpoint: endpoint.to_string(),
+            person: identity.subject().map(str::to_owned),
             has_bearer: normalized_token.is_some(),
             bearer_fingerprint,
             pinned_addrs,
@@ -619,6 +624,11 @@ impl StreamableHttpMcpServerConfig {
             }
         };
 
+        let on_behalf_of = map
+            .get("on_behalf_of")
+            .map(|value| crate::mcp_identity::OnBehalfOf::parse(value, auth_secret_ref.as_deref()))
+            .transpose()?;
+
         let timeout_seconds = match map.get("timeout_seconds") {
             None | Some(Value::Null) => STREAMABLE_HTTP_DEFAULT_TIMEOUT_SECONDS,
             Some(value) => {
@@ -727,6 +737,7 @@ impl StreamableHttpMcpServerConfig {
             endpoint: parsed_endpoint.to_string(),
             health_url,
             auth_secret_ref,
+            on_behalf_of,
             timeout_seconds,
             discovery_mode,
             pinned_ontology,
@@ -1376,7 +1387,7 @@ pub(crate) fn apply_streamable_http_scope_pinning(
 }
 
 fn build_streamable_http_headers(
-    bearer_token: Option<&str>,
+    identity: &McpIdentity<'_>,
     mcp_session_id: Option<&str>,
     protocol_version: Option<&str>,
     trace: &StreamableHttpMcpTraceContext,
@@ -1392,7 +1403,7 @@ fn build_streamable_http_headers(
     {
         headers.insert(HeaderName::from_static("mcp-protocol-version"), value);
     }
-    if let Some(token) = bearer_token {
+    if let Some(token) = identity.bearer() {
         let trimmed = token.trim();
         if trimmed.is_empty() || trimmed.contains('\r') || trimmed.contains('\n') {
             return Err(AppError::forbidden(
@@ -1407,6 +1418,12 @@ fn build_streamable_http_headers(
             .with_known_execution_outcome()
         })?;
         headers.insert(AUTHORIZATION, value);
+    }
+    if let Some(assertion) = identity.assertion(chrono::Utc::now().timestamp())? {
+        let mut value = HeaderValue::from_str(&assertion)
+            .map_err(|_| AppError::forbidden("cannot build on_behalf_of header"))?;
+        value.set_sensitive(true);
+        headers.insert(ON_BEHALF_OF, value);
     }
     if let Some(session_id) = mcp_session_id
         && let Ok(value) = HeaderValue::from_str(session_id)
@@ -1673,10 +1690,22 @@ fn is_mcp_session_expired_400_detail(detail: &str) -> bool {
     lower.is_empty() || lower.contains("session") || lower.contains("mcp-session-id")
 }
 
+fn redact_assertion<'a>(
+    body: std::borrow::Cow<'a, str>,
+    assertion: Option<&HeaderValue>,
+) -> std::borrow::Cow<'a, str> {
+    if let Some(raw) = assertion.and_then(|h| h.to_str().ok())
+        && body.contains(raw)
+    {
+        return body.replace(raw, "[redacted]").into();
+    }
+    body
+}
+
 async fn post_streamable_http_jsonrpc(
     client: &reqwest::Client,
     endpoint: &Url,
-    bearer_token: Option<&str>,
+    identity: &McpIdentity<'_>,
     mcp_session_id: Option<&str>,
     protocol_version: Option<&str>,
     trace: &StreamableHttpMcpTraceContext,
@@ -1687,7 +1716,7 @@ async fn post_streamable_http_jsonrpc(
     post_streamable_http_jsonrpc_classified(
         client,
         endpoint,
-        bearer_token,
+        identity,
         mcp_session_id,
         protocol_version,
         trace,
@@ -1702,7 +1731,7 @@ async fn post_streamable_http_jsonrpc(
 async fn post_streamable_http_jsonrpc_classified(
     client: &reqwest::Client,
     endpoint: &Url,
-    bearer_token: Option<&str>,
+    identity: &McpIdentity<'_>,
     mcp_session_id: Option<&str>,
     protocol_version: Option<&str>,
     trace: &StreamableHttpMcpTraceContext,
@@ -1710,8 +1739,8 @@ async fn post_streamable_http_jsonrpc_classified(
     expected_id: Option<u64>,
     deadline: tokio::time::Instant,
 ) -> Result<(Option<Value>, Option<String>), StreamableHttpRpcError> {
-    let headers =
-        build_streamable_http_headers(bearer_token, mcp_session_id, protocol_version, trace)?;
+    let headers = build_streamable_http_headers(identity, mcp_session_id, protocol_version, trace)?;
+    let assertion = headers.get(ON_BEHALF_OF).cloned();
     let remaining = remaining_deadline(deadline).map_err(StreamableHttpRpcError::Infrastructure)?;
     let response = tokio::time::timeout(
         remaining,
@@ -1763,8 +1792,11 @@ async fn post_streamable_http_jsonrpc_classified(
             .and_then(Result::ok)
             .unwrap_or_default()
         };
-        let raw_body = String::from_utf8_lossy(&bytes);
-        let detail = sanitize_and_redact_error(&raw_body, bearer_token, 200);
+        let raw_body = redact_assertion(String::from_utf8_lossy(&bytes), assertion.as_ref());
+        if let Some(error) = crate::mcp_identity::foundry_refusal(status, &raw_body) {
+            return Err(StreamableHttpRpcError::Other(error));
+        }
+        let detail = sanitize_and_redact_error(&raw_body, identity.bearer(), 200);
         match classify_foundry_http_error(status, &response_headers, &raw_body, &detail) {
             FoundryHttpErrorClassification::Deterministic(structured) => {
                 let is_session_expired_http = mcp_session_id.is_some()
@@ -1826,6 +1858,7 @@ async fn post_streamable_http_jsonrpc_classified(
             "MCP server returned non-UTF-8 response body",
         ))
     })?;
+    let body_text = redact_assertion(body_text.into(), assertion.as_ref());
     let messages = if content_type.starts_with("text/event-stream") {
         parse_sse_jsonrpc_messages(&body_text).map_err(StreamableHttpRpcError::Infrastructure)?
     } else {
@@ -1837,14 +1870,14 @@ async fn post_streamable_http_jsonrpc_classified(
         vec![parsed]
     };
 
-    let result = extract_matching_jsonrpc_response(messages, expected_id, bearer_token)?;
+    let result = extract_matching_jsonrpc_response(messages, expected_id, identity.bearer())?;
     Ok((Some(result), returned_session_id))
 }
 
 async fn teardown_streamable_http_mcp_session(
     client: &reqwest::Client,
     endpoint: &Url,
-    bearer_token: Option<&str>,
+    identity: &McpIdentity<'_>,
     mcp_session_id: Option<&str>,
     protocol_version: &str,
     trace: &StreamableHttpMcpTraceContext,
@@ -1853,7 +1886,7 @@ async fn teardown_streamable_http_mcp_session(
         return;
     };
     let Ok(headers) =
-        build_streamable_http_headers(bearer_token, Some(sid), Some(protocol_version), trace)
+        build_streamable_http_headers(identity, Some(sid), Some(protocol_version), trace)
     else {
         return;
     };
@@ -1867,7 +1900,7 @@ async fn teardown_streamable_http_mcp_session(
 async fn initialize_streamable_http_mcp_session_classified(
     client: &reqwest::Client,
     endpoint: &Url,
-    bearer_token: Option<&str>,
+    identity: &McpIdentity<'_>,
     trace: &StreamableHttpMcpTraceContext,
     deadline: tokio::time::Instant,
 ) -> Result<(Option<String>, String), StreamableHttpRpcError> {
@@ -1887,7 +1920,7 @@ async fn initialize_streamable_http_mcp_session_classified(
     let (init_result, session_id) = post_streamable_http_jsonrpc_classified(
         client,
         endpoint,
-        bearer_token,
+        identity,
         None,
         None,
         trace,
@@ -1913,7 +1946,7 @@ async fn initialize_streamable_http_mcp_session_classified(
     match post_streamable_http_jsonrpc_classified(
         client,
         endpoint,
-        bearer_token,
+        identity,
         session_id.as_deref(),
         Some(&negotiated_version),
         trace,
@@ -1931,7 +1964,7 @@ async fn initialize_streamable_http_mcp_session_classified(
                 teardown_streamable_http_mcp_session(
                     client,
                     endpoint,
-                    bearer_token,
+                    identity,
                     session_id.as_deref(),
                     &negotiated_version,
                     trace,
@@ -1951,24 +1984,18 @@ async fn initialize_streamable_http_mcp_session_classified(
 async fn initialize_streamable_http_mcp_session(
     client: &reqwest::Client,
     endpoint: &Url,
-    bearer_token: Option<&str>,
+    identity: &McpIdentity<'_>,
     trace: &StreamableHttpMcpTraceContext,
     deadline: tokio::time::Instant,
 ) -> Result<(Option<String>, String), AppError> {
-    initialize_streamable_http_mcp_session_classified(
-        client,
-        endpoint,
-        bearer_token,
-        trace,
-        deadline,
-    )
-    .await
-    .map_err(|err| err.into_app_error().with_known_execution_outcome())
+    initialize_streamable_http_mcp_session_classified(client, endpoint, identity, trace, deadline)
+        .await
+        .map_err(|err| err.into_app_error().with_known_execution_outcome())
 }
 
 pub(crate) async fn streamable_http_mcp_health_check(
     cfg: &StreamableHttpMcpServerConfig,
-    bearer_token: Option<&str>,
+    identity: &McpIdentity<'_>,
     trace: &StreamableHttpMcpTraceContext,
 ) -> Result<(), AppError> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(cfg.timeout_seconds);
@@ -1981,10 +2008,12 @@ pub(crate) async fn streamable_http_mcp_health_check(
         .await?;
         let mut headers = HeaderMap::new();
         headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
-        if let Some(token) = bearer_token {
-            let auth_headers = build_streamable_http_headers(Some(token), None, None, trace)?;
-            if let Some(auth) = auth_headers.get(AUTHORIZATION) {
-                headers.insert(AUTHORIZATION, auth.clone());
+        if identity.bearer().is_some() {
+            let auth_headers = build_streamable_http_headers(identity, None, None, trace)?;
+            for name in ["authorization", ON_BEHALF_OF] {
+                if let Some(value) = auth_headers.get(name) {
+                    headers.insert(name, value.clone());
+                }
             }
         }
         let response = tokio::time::timeout(
@@ -2010,12 +2039,12 @@ pub(crate) async fn streamable_http_mcp_health_check(
         build_pinned_streamable_http_client(&cfg.endpoint, "config.endpoint", cfg.timeout_seconds)
             .await?;
     let (session_id, protocol_version) =
-        initialize_streamable_http_mcp_session(&client, &endpoint, bearer_token, trace, deadline)
+        initialize_streamable_http_mcp_session(&client, &endpoint, identity, trace, deadline)
             .await?;
     teardown_streamable_http_mcp_session(
         &client,
         &endpoint,
-        bearer_token,
+        identity,
         session_id.as_deref(),
         &protocol_version,
         trace,
@@ -2026,7 +2055,7 @@ pub(crate) async fn streamable_http_mcp_health_check(
 
 pub(crate) async fn discover_streamable_http_mcp_tools(
     cfg: &StreamableHttpMcpServerConfig,
-    bearer_token: Option<&str>,
+    identity: &McpIdentity<'_>,
     trace: &StreamableHttpMcpTraceContext,
 ) -> Result<Vec<McpToolDescriptor>, AppError> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(cfg.timeout_seconds);
@@ -2034,7 +2063,7 @@ pub(crate) async fn discover_streamable_http_mcp_tools(
         build_pinned_streamable_http_client(&cfg.endpoint, "config.endpoint", cfg.timeout_seconds)
             .await?;
     let (session_id, protocol_version) =
-        initialize_streamable_http_mcp_session(&client, &endpoint, bearer_token, trace, deadline)
+        initialize_streamable_http_mcp_session(&client, &endpoint, identity, trace, deadline)
             .await?;
 
     let discovery_result = async {
@@ -2059,7 +2088,7 @@ pub(crate) async fn discover_streamable_http_mcp_tools(
             let (result, _) = post_streamable_http_jsonrpc(
                 &client,
                 &endpoint,
-                bearer_token,
+                identity,
                 session_id.as_deref(),
                 Some(&protocol_version),
                 trace,
@@ -2158,7 +2187,7 @@ pub(crate) async fn discover_streamable_http_mcp_tools(
     teardown_streamable_http_mcp_session(
         &client,
         &endpoint,
-        bearer_token,
+        identity,
         session_id.as_deref(),
         &protocol_version,
         trace,
@@ -2174,6 +2203,13 @@ fn get_or_create_warm_session_slot(
     let mut pool = streamable_http_session_pool()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
+    warm_slot(&mut pool, pool_key)
+}
+
+fn warm_slot(
+    pool: &mut StreamableHttpSessionPoolState,
+    pool_key: &StreamableHttpSessionPoolKey,
+) -> (WarmSessionSlot, u64) {
     pool.slots.retain(|_, (slot, last_touched)| {
         if last_touched.elapsed() < STREAMABLE_HTTP_WARM_SESSION_MAX_AGE {
             return true;
@@ -2213,7 +2249,7 @@ async fn acquire_warm_streamable_http_session_classified(
     pool_key: &StreamableHttpSessionPoolKey,
     client: &reqwest::Client,
     endpoint: &Url,
-    bearer_token: Option<&str>,
+    identity: &McpIdentity<'_>,
     trace: &StreamableHttpMcpTraceContext,
     deadline: tokio::time::Instant,
     evict_generation: Option<u64>,
@@ -2235,11 +2271,7 @@ async fn acquire_warm_streamable_http_session_classified(
         *guard = None;
     }
     let (mcp_session_id, protocol_version) = initialize_streamable_http_mcp_session_classified(
-        client,
-        endpoint,
-        bearer_token,
-        trace,
-        deadline,
+        client, endpoint, identity, trace, deadline,
     )
     .await?;
     let generation = next_warm_session_generation();
@@ -2297,14 +2329,14 @@ pub(crate) async fn prepare_streamable_http_mcp_call(
     cfg: StreamableHttpMcpServerConfig,
     tool_name: &str,
     args: &Value,
-    bearer_token: Option<&str>,
+    identity: &McpIdentity<'_>,
     trace: &StreamableHttpMcpTraceContext,
 ) -> Result<PreparedStreamableHttpMcpCall, AppError> {
     prepare_mcp_call(
         cfg,
         tool_name,
         args,
-        bearer_token,
+        identity,
         trace,
         Some(global_warm_mcp_circuit_breaker()),
     )
@@ -2316,25 +2348,25 @@ pub(crate) async fn call_mcp_clearance_check(
     cfg: StreamableHttpMcpServerConfig,
     tool_name: &str,
     args: &Value,
-    bearer_token: Option<&str>,
+    identity: &McpIdentity<'_>,
     trace: &StreamableHttpMcpTraceContext,
 ) -> Result<McpCallResponse, AppError> {
-    let prepared = prepare_mcp_call(cfg, tool_name, args, bearer_token, trace, None).await?;
-    execute_prepared_streamable_http_mcp_call(prepared, bearer_token, trace).await
+    let prepared = prepare_mcp_call(cfg, tool_name, args, identity, trace, None).await?;
+    execute_prepared_streamable_http_mcp_call(prepared, identity, trace).await
 }
 
 async fn prepare_mcp_call(
     cfg: StreamableHttpMcpServerConfig,
     tool_name: &str,
     args: &Value,
-    bearer_token: Option<&str>,
+    identity: &McpIdentity<'_>,
     trace: &StreamableHttpMcpTraceContext,
     breaker: Option<&Arc<WarmMcpCircuitBreakerRegistry>>,
 ) -> Result<PreparedStreamableHttpMcpCall, AppError> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(cfg.timeout_seconds);
     let mut effective_args = apply_streamable_http_scope_pinning(&cfg, tool_name, args)?;
     let applied_limit = apply_graph_traversal_default_limits(tool_name, &mut effective_args)?;
-    let _ = build_streamable_http_headers(bearer_token, None, None, trace)?;
+    let _ = build_streamable_http_headers(identity, None, None, trace)?;
     let (endpoint, client, pinned_addrs) = build_pinned_streamable_http_client_with_addrs(
         &cfg.endpoint,
         "config.endpoint",
@@ -2348,20 +2380,10 @@ async fn prepare_mcp_call(
         .transpose()
         .map_err(|open_err| open_err.into_app_error())?;
 
-    let pool_key = StreamableHttpSessionPoolKey::new(
-        &endpoint,
-        bearer_token,
-        pinned_addrs,
-        cfg.timeout_seconds,
-    );
+    let pool_key =
+        StreamableHttpSessionPoolKey::new(&endpoint, identity, pinned_addrs, cfg.timeout_seconds);
     let (session, was_reused) = match acquire_warm_streamable_http_session_classified(
-        &pool_key,
-        &client,
-        &endpoint,
-        bearer_token,
-        trace,
-        deadline,
-        None,
+        &pool_key, &client, &endpoint, identity, trace, deadline, None,
     )
     .await
     {
@@ -2403,7 +2425,7 @@ async fn prepare_mcp_call(
 
 pub(crate) async fn teardown_prepared_streamable_http_mcp_call(
     mut prepared: PreparedStreamableHttpMcpCall,
-    bearer_token: Option<&str>,
+    identity: &McpIdentity<'_>,
     trace: &StreamableHttpMcpTraceContext,
 ) {
     if let Some(permit) = prepared.circuit_permit.take() {
@@ -2415,7 +2437,7 @@ pub(crate) async fn teardown_prepared_streamable_http_mcp_call(
         teardown_streamable_http_mcp_session(
             &sole_session.client,
             &sole_session.endpoint,
-            bearer_token,
+            identity,
             sole_session.mcp_session_id.as_deref(),
             &sole_session.protocol_version,
             trace,
@@ -2438,11 +2460,11 @@ pub(crate) struct StreamableHttpMcpSession {
 impl StreamableHttpMcpSession {
     pub(crate) async fn open(
         cfg: StreamableHttpMcpServerConfig,
-        bearer_token: Option<&str>,
+        identity: &McpIdentity<'_>,
         trace: &StreamableHttpMcpTraceContext,
     ) -> Result<Self, AppError> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(cfg.timeout_seconds);
-        let _ = build_streamable_http_headers(bearer_token, None, None, trace)?;
+        let _ = build_streamable_http_headers(identity, None, None, trace)?;
         let (endpoint, client) = build_pinned_streamable_http_client(
             &cfg.endpoint,
             "config.endpoint",
@@ -2455,11 +2477,7 @@ impl StreamableHttpMcpSession {
             .map_err(|open_err| open_err.into_app_error())?;
         let (mcp_session_id, protocol_version) =
             match initialize_streamable_http_mcp_session_classified(
-                &client,
-                &endpoint,
-                bearer_token,
-                trace,
-                deadline,
+                &client, &endpoint, identity, trace, deadline,
             )
             .await
             {
@@ -2505,7 +2523,7 @@ impl StreamableHttpMcpSession {
         &mut self,
         tool_name: &str,
         args: &Value,
-        bearer_token: Option<&str>,
+        identity: &McpIdentity<'_>,
         trace: &StreamableHttpMcpTraceContext,
     ) -> Result<McpCallResponse, AppError> {
         let mut effective_args = apply_streamable_http_scope_pinning(&self.cfg, tool_name, args)?;
@@ -2534,7 +2552,7 @@ impl StreamableHttpMcpSession {
             match post_streamable_http_jsonrpc_classified(
                 &self.client,
                 &self.endpoint,
-                bearer_token,
+                identity,
                 self.mcp_session_id.as_deref(),
                 Some(&self.protocol_version),
                 trace,
@@ -2548,7 +2566,7 @@ impl StreamableHttpMcpSession {
                     match extract_mcp_tool_call_result(
                         tool_name,
                         result,
-                        bearer_token,
+                        identity.bearer(),
                         applied_limit,
                     ) {
                         Ok(response) => {
@@ -2622,7 +2640,7 @@ impl StreamableHttpMcpSession {
 
     pub(crate) async fn teardown(
         mut self,
-        bearer_token: Option<&str>,
+        identity: &McpIdentity<'_>,
         trace: &StreamableHttpMcpTraceContext,
     ) {
         if let Some(permit) = self.pending_open_permit.take() {
@@ -2631,7 +2649,7 @@ impl StreamableHttpMcpSession {
         teardown_streamable_http_mcp_session(
             &self.client,
             &self.endpoint,
-            bearer_token,
+            identity,
             self.mcp_session_id.as_deref(),
             &self.protocol_version,
             trace,
@@ -2644,17 +2662,16 @@ pub(crate) async fn call_streamable_http_mcp_tool(
     cfg: StreamableHttpMcpServerConfig,
     tool_name: &str,
     args: &Value,
-    bearer_token: Option<&str>,
+    identity: &McpIdentity<'_>,
     trace: &StreamableHttpMcpTraceContext,
 ) -> Result<McpCallResponse, AppError> {
-    let prepared =
-        prepare_streamable_http_mcp_call(cfg, tool_name, args, bearer_token, trace).await?;
-    execute_prepared_streamable_http_mcp_call(prepared, bearer_token, trace).await
+    let prepared = prepare_streamable_http_mcp_call(cfg, tool_name, args, identity, trace).await?;
+    execute_prepared_streamable_http_mcp_call(prepared, identity, trace).await
 }
 
 pub(crate) async fn execute_prepared_streamable_http_mcp_call(
     mut prepared: PreparedStreamableHttpMcpCall,
-    bearer_token: Option<&str>,
+    identity: &McpIdentity<'_>,
     trace: &StreamableHttpMcpTraceContext,
 ) -> Result<McpCallResponse, AppError> {
     let mut session = prepared.session.clone();
@@ -2677,7 +2694,7 @@ pub(crate) async fn execute_prepared_streamable_http_mcp_call(
         let attempt = post_streamable_http_jsonrpc_classified(
             &session.client,
             &session.endpoint,
-            bearer_token,
+            identity,
             session.mcp_session_id.as_deref(),
             Some(&session.protocol_version),
             trace,
@@ -2714,7 +2731,7 @@ pub(crate) async fn execute_prepared_streamable_http_mcp_call(
                     .await?;
                 let refreshed_key = StreamableHttpSessionPoolKey::new(
                     &endpoint,
-                    bearer_token,
+                    identity,
                     pinned_addrs,
                     prepared.cfg.timeout_seconds,
                 );
@@ -2725,7 +2742,7 @@ pub(crate) async fn execute_prepared_streamable_http_mcp_call(
                     &refreshed_key,
                     &client,
                     &endpoint,
-                    bearer_token,
+                    identity,
                     trace,
                     prepared.deadline,
                     Some(session.generation),
@@ -2822,8 +2839,12 @@ pub(crate) async fn execute_prepared_streamable_http_mcp_call(
         }
     };
 
-    match extract_mcp_tool_call_result(&prepared.tool, result, bearer_token, prepared.applied_limit)
-    {
+    match extract_mcp_tool_call_result(
+        &prepared.tool,
+        result,
+        identity.bearer(),
+        prepared.applied_limit,
+    ) {
         Ok(response) => {
             if let Some(p) = permit.take() {
                 p.record_success();
@@ -3217,6 +3238,41 @@ mod tests {
         McpToolDescriptor, ReservedMcpGatewayClient, parse_csv,
     };
 
+    #[test]
+    fn person_specific_sessions_share_the_existing_pool_bound() {
+        let mut pool = super::StreamableHttpSessionPoolState {
+            next_generation: 1,
+            slots: Default::default(),
+        };
+        let url = super::Url::parse("https://example.invalid/mcp").unwrap();
+        let identity = super::McpIdentity::Service(Some("fixture"));
+        let mut key = super::StreamableHttpSessionPoolKey::new(&url, &identity, vec![], 15);
+        for n in 0..2 * super::STREAMABLE_HTTP_MAX_WARM_SESSIONS {
+            key.person = Some(n.to_string());
+            super::warm_slot(&mut pool, &key);
+        }
+        assert_eq!(pool.slots.len(), super::STREAMABLE_HTTP_MAX_WARM_SESSIONS);
+        assert!(pool.slots.contains_key(&key));
+    }
+
+    #[test]
+    fn service_headers_are_unchanged_without_delegation() {
+        let identity = super::McpIdentity::Service(Some("fixture"));
+        let headers = super::build_streamable_http_headers(
+            &identity,
+            Some("sid"),
+            Some("version"),
+            &Default::default(),
+        )
+        .unwrap();
+        assert_eq!(headers.len(), 5);
+        assert_eq!(headers["authorization"], "Bearer fixture");
+        assert_eq!(headers["content-type"], "application/json");
+        assert_eq!(headers["accept"], "application/json, text/event-stream");
+        assert_eq!(headers["mcp-session-id"], "sid");
+        assert_eq!(headers["mcp-protocol-version"], "version");
+    }
+
     async fn mock_mcp_health() -> Json<serde_json::Value> {
         Json(json!({"status": "ok"}))
     }
@@ -3408,6 +3464,7 @@ mod tests {
             endpoint: "http://127.0.0.1:4781/mcp".to_string(),
             health_url: None,
             auth_secret_ref: None,
+            on_behalf_of: None,
             timeout_seconds: 15,
             discovery_mode: super::McpDiscoveryMode::All,
             pinned_ontology: None,
@@ -3437,6 +3494,7 @@ mod tests {
             endpoint: "http://127.0.0.1:4781/mcp".to_string(),
             health_url: None,
             auth_secret_ref: None,
+            on_behalf_of: None,
             timeout_seconds: 15,
             discovery_mode: super::McpDiscoveryMode::All,
             pinned_ontology: Some("MondayV3".to_string()),

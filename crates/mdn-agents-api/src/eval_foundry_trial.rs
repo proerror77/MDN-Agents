@@ -776,7 +776,7 @@ pub(crate) async fn check_foundry_model_clearance(
         server_cfg,
         tool_name,
         &Value::Object(payload),
-        bearer_token,
+        &crate::mcp_identity::McpIdentity::Service(bearer_token),
         &trace,
     )
     .await?;
@@ -3070,7 +3070,7 @@ pub(crate) async fn verify_foundry_trial_receipt(
             readback_cfg,
             get_receipt_tool,
             &json!({ "receiptId": receipt_id }),
-            bearer_token,
+            &crate::mcp_identity::McpIdentity::Service(bearer_token),
             &trace,
         )
         .await
@@ -3421,7 +3421,7 @@ pub(crate) async fn execute_foundry_trial_batch(
             server_cfg.clone(),
             trial_tool,
             &payload,
-            bearer_token,
+            &crate::mcp_identity::McpIdentity::Service(bearer_token),
             &trace,
         )
         .await
@@ -4634,7 +4634,7 @@ async fn execute_standalone_foundry_function_cases(
             server_cfg.clone(),
             eval_tool,
             &Value::Object(payload),
-            bearer_token,
+            &crate::mcp_identity::McpIdentity::Service(bearer_token),
             &trace,
         )
         .await;
@@ -5675,9 +5675,14 @@ pub(crate) async fn fetch_foundry_evaluation_cases_from_set(
         session_id: None,
         tool_call_id: None,
     };
-    let response =
-        call_streamable_http_mcp_tool(server_cfg, tool_name, &payload, bearer_token, &trace)
-            .await?;
+    let response = call_streamable_http_mcp_tool(
+        server_cfg,
+        tool_name,
+        &payload,
+        &crate::mcp_identity::McpIdentity::Service(bearer_token),
+        &trace,
+    )
+    .await?;
 
     let raw_cases = if let Some(arr) = response.result.as_array() {
         arr.iter().take(limit).cloned().collect()

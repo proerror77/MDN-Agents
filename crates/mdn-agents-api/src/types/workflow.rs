@@ -112,6 +112,9 @@ pub(crate) struct UpdateWorkflowDefinition {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct WorkflowRun {
+    /// Only a named user start has a person. System and run_starter runs have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) started_by: Option<String>,
     pub(crate) id: Uuid,
     pub(crate) workflow_definition_id: Uuid,
     pub(crate) pack_installation_id: Option<Uuid>,

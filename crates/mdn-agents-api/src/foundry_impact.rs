@@ -1536,7 +1536,7 @@ pub(crate) async fn analyze_foundry_change_impact(
         server_cfg,
         FOUNDRY_TOOL_ANALYZE_CHANGE_IMPACT,
         &Value::Object(payload),
-        bearer_token,
+        &crate::mcp_identity::McpIdentity::Service(bearer_token),
         &trace,
     )
     .await?;

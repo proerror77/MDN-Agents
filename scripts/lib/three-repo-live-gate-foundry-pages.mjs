@@ -1,6 +1,7 @@
 /** Candidate Foundry event-page contract, separate from the pinned release exercises. */
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { generateKeyPairSync, randomUUID } from "node:crypto";
+import { createRequire } from "node:module";
 import { once } from "node:events";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -104,8 +105,11 @@ export async function withFoundryEventPages({ foundryDir, databaseUrl, foundryTo
       DATABASE_URL: databaseUrl, EIGOS_AUTH_MODE: "development",
       EIGOS_DEV_TOKEN: foundryToken, PUBLIC_URL: "http://127.0.0.1",
     });
+    const delegated = await delegatedFixture({
+      load, foundryDir, db, model, principal, Access, Objects, businessGrants, setGrants,
+    });
     const { app } = createHostApp(config, db, { ...runtime, projectTaskResult: (result) => result }, doc.id, async (token) => {
-      if (token !== foundryToken) throw new Error("Unauthorized");
+      if (token !== foundryToken) return delegated.verifyToken(token);
       return { ...principal, scopes: ["ontology:read", "tasks:read"] };
     });
     server = app.listen(0, "127.0.0.1");
@@ -162,7 +166,7 @@ export async function withFoundryEventPages({ foundryDir, databaseUrl, foundryTo
       return deliveries;
     };
     return await verify({
-      url, sessionId, serverId, conversationId, object, nextWindow,
+      url, sessionId, serverId, conversationId, object, nextWindow, delegated,
       ontology: doc.id,
       streams: {
         subscribe_changes: changes.id,
@@ -180,7 +184,7 @@ export async function withFoundryEventPages({ foundryDir, databaseUrl, foundryTo
   }
 }
 
-export async function verifyNativeEventPages({ apiReq, apiBaseUrl, teamId, vaultSecretPath, bridgeSubject, ...fixture }) {
+export async function verifyNativeEventPages({ apiReq, apiBaseUrl, teamId, vaultSecretPath, bridgeSubject, saveSecrets, ...fixture }) {
   const request = async (method, path, body, identity) => {
     const res = await apiReq(method, path, body, identity);
     assert.equal(res.status, 200, method + " " + path + " failed: " + (res.json?.error?.message ?? res.status));
@@ -212,7 +216,7 @@ export async function verifyNativeEventPages({ apiReq, apiBaseUrl, teamId, vault
   };
 
   return withFoundryEventPages(fixture, openSession, async ({
-    streams, sessionId, serverId, conversationId, object, push, nextWindow,
+    streams, sessionId, serverId, conversationId, object, push, nextWindow, delegated, url,
   }) => {
     const identity = { subject: bridgeSubject, roles: "admin" };
     const ingest = "/api/foundry/bridge/ingest";
@@ -320,10 +324,98 @@ export async function verifyNativeEventPages({ apiReq, apiBaseUrl, teamId, vault
     }
     assert.deepEqual(records.filter((r) => r.kind === "inbound_listeners").map((r) => r.externalId), ["valid", "invalid"]);
     return {
+      delegatedReads: await delegated.check({ request, apiReq, url, teamId, saveSecrets }),
       sessionId, cursors, sessionEvents: events.length, replayedWakes: pushedIds.length,
       pushFirstDuplicates: records.filter((r) => r.replay).length,
       dispatchedAfterReplay: wakes.filter((r) => !r.replay).length,
       unsupportedPolicyStatus: rejected.status,
     };
   });
+}
+
+// A network or authentication error cannot stand in for an authorization decision.
+export async function checkDelegatedReads(read, grantService) {
+  const visible = async () => {
+    const res = await read("reader");
+    assert.equal(res.status, 200);
+    assert.deepEqual(res.json.result.items.map((item) => item.properties.title), ["shared order"]);
+  };
+  const denied = async (who) => {
+    const { status, json } = await read(who);
+    assert.ok((status === 403 && json.code === "FORBIDDEN") ||
+      (status === 400 && /view_objects|permission denied|not permitted|forbidden/i.test(json.error)),
+    "Expected a Foundry permission refusal for a one-sided grant");
+  };
+  await visible();
+  await denied("observer");
+  await grantService(false);
+  await denied("reader");
+  await grantService(true);
+  await visible();
+}
+
+async function delegatedFixture({ load, foundryDir, db, model, principal, Access, Objects, businessGrants, setGrants }) {
+  const { jwtVerifier } = await load("apps/gateway/auth");
+  const { digest } = await load("packages/core/identity");
+  const { SignJWT } = await import(pathToFileURL(createRequire(resolve(foundryDir, "package.json")).resolve("jose")));
+  const issuer = "gate-issuer", tenant = "gate-tenant", client = "gate-delegation";
+  const owner = (sub) => digest([issuer, tenant, sub]);
+  const service = owner("service");
+  const issuerKey = generateKeyPairSync("ed25519");
+  const signer = generateKeyPairSync("ed25519");
+  const token = await new SignJWT({ tenant_id: tenant, client_id: client, scope: "ontology:read tasks:read", mcp_profile: "admin" })
+    .setProtectedHeader({ alg: "EdDSA" }).setIssuer(issuer).setSubject("service")
+    .setAudience("agents").setIssuedAt().setExpirationTime("10m").sign(issuerKey.privateKey);
+  const keys = { gate: signer.publicKey.export({ type: "spki", format: "pem" }) };
+  await db.query("INSERT INTO " + db.schema + ".on_behalf_of_clients(client_id,service_owner,keys) VALUES ($1,$2,$3)",
+    [client, service, keys]);
+  const all = businessGrants(model, true);
+  const limited = all.filter((grant) => grant.permission !== "view_objects");
+  const grantService = (yes) => setGrants(db, service, yes ? all : limited);
+  await grantService(true);
+  await setGrants(db, owner("reader"), all);
+  await setGrants(db, owner("observer"), limited);
+  const access = await Access.load(db, { ...principal, clientId: "data-setup", owner: owner("reader") });
+  await new Objects(db, model, access).create({ type: "Order", id: "shared" },
+    { id: "shared", title: "shared order", status: "open" });
+
+  return {
+    verifyToken: jwtVerifier(issuer, "agents", async () => issuerKey.publicKey),
+    async check({ request, apiReq, url, teamId, saveSecrets }) {
+      const path = await saveSecrets({ token, signing: signer.privateKey.export({ type: "pkcs8", format: "pem" }) });
+      for (const key of ["token", "signing"]) {
+        await request("POST", "/api/vault/secrets", {
+          name: "gate-delegation-" + key, path, key, scope_type: "team", scope_id: teamId,
+        });
+      }
+      const server = await request("POST", "/api/teams/" + teamId + "/mcp-servers", {
+        name: "foundry-delegation", transport: "streamable_http", tool_allowlist: ["query_ontology"],
+        config: {
+          endpoint: url + "/mcp/admin", pinned_ontology: model.document.id,
+          auth_secret_ref: "vault:" + path + "#token",
+          on_behalf_of: { signing_key_ref: "vault:" + path + "#signing", key_id: "gate" },
+        },
+      });
+      const agent = await request("POST", "/api/agents", {
+        name: "Delegated reader", team_id: teamId, kind: "worker", provider: "openai-gate-stub",
+        model: "gpt-5.5-mini", tools: ["mcp.call"], mcp_server_ids: [server.id],
+        system_prompt: "Read the test order.",
+      });
+      const sessions = new Map();
+      for (const subject of ["reader", "observer"]) {
+        const session = await request("POST", "/api/sessions", {
+          agent_id: agent.id, title: "Delegated read", mcp_server_id: server.id, target_ontology: model.document.id,
+        }, { subject });
+        sessions.set(subject, session.id);
+      }
+      await checkDelegatedReads((subject) => apiReq("POST", "/api/tools/mcp.call/execute", {
+        session_id: sessions.get(subject),
+        args: { server: server.name, tool: "query_ontology", args: { query: { type: "Order", where: { id: "shared" } } } },
+      }, { subject }), grantService);
+      const { rows } = await db.query("SELECT DISTINCT person_owner FROM " + db.schema +
+        ".on_behalf_of_audit WHERE client_id=$1 AND service_owner=$2 AND key_id=$3", [client, service, "gate"]);
+      assert.deepEqual(rows.map((row) => row.person_owner).sort(), [owner("reader"), owner("observer")].sort());
+      return { subjects: sessions.size, oneSidedGrantsRefused: 2, restoredRead: true };
+    },
+  };
 }

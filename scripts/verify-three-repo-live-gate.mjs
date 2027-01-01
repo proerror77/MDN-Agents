@@ -1617,6 +1617,15 @@ async function main() {
       await runScenario("1.6_native_foundry_event_pages", () => verifyNativeEventPages({
         foundryDir: eventDir, databaseUrl: foundryDbUrl, foundryToken,
         apiReq, apiBaseUrl, teamId, vaultSecretPath, bridgeSubject,
+        async saveSecrets(data) {
+          const path = vaultSecretPath + "-delegated";
+          const saved = await fetch(vaultAddr + "/v1/secret/data/" + path, {
+            method: "POST", headers: { "x-vault-token": vaultToken, "content-type": "application/json" },
+            body: JSON.stringify({ data }),
+          });
+          assert.ok(saved.ok, "Could not seed delegated call credentials in the disposable Vault");
+          return path;
+        },
       }));
     }
     await stopChild(apiProc, "mdn-agents-api");

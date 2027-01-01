@@ -181,6 +181,13 @@ async fn create_agent_handoff_event(
         Some(session_id),
     )
     .await?;
+    Box::pin(crate::session_person::before_instruction(
+        &state,
+        session_id,
+        &headers,
+        "/api/sessions/{id}/agent-handoffs",
+    ))
+    .await?;
     Ok(Json(
         create_agent_handoff_event_for_session(&state, session_id, input).await?,
     ))
@@ -559,12 +566,36 @@ async fn assign_agent_handoff_event_locked(
                 ));
             }
             state.ensure_session_runnable(session.id).await?;
+            Box::pin(crate::session_person::before_instruction(
+                state,
+                source_session.id,
+                headers,
+                "/api/agent-handoffs/{id}/assignment",
+            ))
+            .await?;
+            Box::pin(crate::session_person::before_instruction(
+                state,
+                session.id,
+                headers,
+                "/api/agent-handoffs/{id}/assignment",
+            ))
+            .await?;
             session
         }
         (None, None) => {
+            Box::pin(crate::session_person::before_instruction(
+                state,
+                source_session.id,
+                headers,
+                "/api/agent-handoffs/{id}/assignment",
+            ))
+            .await?;
+            // Read again after detachment. Visibility still follows the original creator.
+            let source_session = state.get_session(source_session.id).await?;
             let now = Utc::now();
             let (origin_kind, origin_ref) = SessionOrigin::handoff(source_session.id).into_parts();
             crate::Session {
+                acts_for: source_session.acts_for.clone(),
                 id: Uuid::new_v4(),
                 agent_id: handoff.target_agent_id,
                 agent_version_id: Some(expected_target_version.id),
