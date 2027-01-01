@@ -15,10 +15,10 @@ use crate::{
     AgentTeammate, AgentVersion, AppError, AppState, CreateAgentTeammate, CreateMcpServerRecord,
     CreateMembership, CreateOrganization, CreateProject, CreateProviderAccess,
     CreateProviderRecord, CreateSquad, CreateSquadMember, CreateTeam, CreateTenantInvitation,
-    CreateWorkItem, CreateWorkItemAssignment, CreateWorkItemReview, McpServerRecord, Membership,
-    Organization, Project, ProviderAccess, ProviderRecord, Role, Squad, SquadMember, Team,
-    TenantInvitation, UpdateMcpServerRecord, UpdateProviderAccess, WorkItem, WorkItemActivityEntry,
-    WorkItemAssignment, WorkItemReview,
+    CreateWorkItem, CreateWorkItemAssignment, CreateWorkItemReview, McpServerChange,
+    McpServerRecord, Membership, Organization, Project, ProviderAccess, ProviderRecord, Role,
+    Squad, SquadMember, Team, TenantInvitation, UpdateProviderAccess, WorkItem,
+    WorkItemActivityEntry, WorkItemAssignment, WorkItemReview,
 };
 
 impl AppState {
@@ -3074,80 +3074,54 @@ impl AppState {
         }
     }
 
-    pub(crate) async fn update_mcp_server_tool_allowlist(
-        &self,
-        team_id: Uuid,
-        server_id: Uuid,
-        tool_allowlist: Vec<String>,
-    ) -> Result<McpServerRecord, AppError> {
-        match &self.store {
-            StoreBackend::Memory(inner) => {
-                let mut store = inner.write().await;
-                let server = store
-                    .mcp_servers
-                    .get_mut(&server_id)
-                    .filter(|server| server.team_id == team_id)
-                    .ok_or_else(|| AppError::not_found("mcp server not found"))?;
-                server.tool_allowlist = tool_allowlist;
-                Ok(server.clone())
-            }
-            StoreBackend::Postgres(pool) => {
-                let row = sqlx::query(
-                    "UPDATE mcp_servers
-                     SET tool_allowlist = $1
-                     WHERE tenant_id = $2 AND team_id = $3 AND id = $4
-                     RETURNING id, team_id, name, transport, config, tool_allowlist, status, created_at",
-                )
-                .bind(serde_json::json!(tool_allowlist))
-                .bind(self.current_tenant_id())
-                .bind(team_id)
-                .bind(server_id)
-                .fetch_optional(pool)
-                .await?
-                .ok_or_else(|| AppError::not_found("mcp server not found"))?;
-                mcp_server_from_row(row)
-            }
-        }
-    }
-
     pub(crate) async fn update_mcp_server(
         &self,
-        team_id: Uuid,
-        server_id: Uuid,
-        input: UpdateMcpServerRecord,
+        expected: &McpServerRecord,
+        change: McpServerChange<'_>,
     ) -> Result<McpServerRecord, AppError> {
-        let current = self.get_mcp_server(team_id, server_id).await?;
-        let updated = McpServerRecord {
-            transport: input.transport.unwrap_or(current.transport),
-            config: input.config.unwrap_or(current.config),
-            tool_allowlist: input.tool_allowlist.unwrap_or(current.tool_allowlist),
-            ..current
-        };
         match &self.store {
             StoreBackend::Memory(inner) => {
                 let mut store = inner.write().await;
-                store.mcp_servers.insert(server_id, updated.clone());
-                Ok(updated)
+                let current = store
+                    .mcp_servers
+                    .get_mut(&expected.id)
+                    .filter(|server| server.team_id == expected.team_id)
+                    .ok_or_else(|| AppError::not_found("mcp server not found"))?;
+                apply_mcp_server_change(current, expected, change)?;
+                Ok(current.clone())
             }
             StoreBackend::Postgres(pool) => {
+                let mut tx = pool.begin().await?;
                 let row = sqlx::query(
-                    "UPDATE mcp_servers
-                     SET transport = $1,
-                         config = $2,
-                         tool_allowlist = $3
-                     WHERE tenant_id = $4 AND team_id = $5 AND id = $6
-                     RETURNING id, team_id, name, transport, config, tool_allowlist, status, created_at",
+                    "SELECT id, team_id, name, transport, config, tool_allowlist, status, created_at
+                     FROM mcp_servers
+                     WHERE tenant_id = $1 AND team_id = $2 AND id = $3
+                     FOR UPDATE",
                 )
-                .bind(&updated.transport)
-                .bind(&updated.config)
-                .bind(serde_json::json!(updated.tool_allowlist))
                 .bind(self.current_tenant_id())
-                .bind(team_id)
-                .bind(server_id)
-                .fetch_optional(pool)
+                .bind(expected.team_id)
+                .bind(expected.id)
+                .fetch_optional(&mut *tx)
                 .await?
                 .ok_or_else(|| AppError::not_found("mcp server not found"))?;
-                mcp_server_from_row(row)
+                let mut current = mcp_server_from_row(row)?;
+                apply_mcp_server_change(&mut current, expected, change)?;
+                sqlx::query(
+                    "UPDATE mcp_servers
+                     SET transport = $1, config = $2, tool_allowlist = $3, status = $4
+                     WHERE tenant_id = $5 AND team_id = $6 AND id = $7",
+                )
+                .bind(&current.transport)
+                .bind(&current.config)
+                .bind(serde_json::json!(current.tool_allowlist))
+                .bind(&current.status)
+                .bind(self.current_tenant_id())
+                .bind(expected.team_id)
+                .bind(expected.id)
+                .execute(&mut *tx)
+                .await?;
+                tx.commit().await?;
+                Ok(current)
             }
         }
     }
@@ -3424,4 +3398,104 @@ fn membership_role_name(role: Role) -> &'static str {
         Role::ReadonlyWake => "readonly_wake",
         Role::RunStarter => "run_starter",
     }
+}
+
+// Only probe output is independent of the caller's snapshot. Schedule settings
+// and nested rollout snapshots are part of the configuration being checked.
+fn take_mcp_health_result(config: &mut Value) -> serde_json::Map<String, Value> {
+    let mut result = serde_json::Map::new();
+    if let Some(map) = config.as_object_mut()
+        && let Some(health) = map.get_mut("health_check").and_then(Value::as_object_mut)
+    {
+        for key in [
+            "last_checked_at",
+            "last_healthy",
+            "last_status",
+            "last_issues",
+        ] {
+            if let Some(value) = health.remove(key) {
+                result.insert(key.to_owned(), value);
+            }
+        }
+        // A legacy top-level interval creates this object on the first probe.
+        if health.is_empty() {
+            map.remove("health_check");
+        }
+    }
+    result
+}
+
+fn apply_mcp_server_change(
+    current: &mut McpServerRecord,
+    expected: &McpServerRecord,
+    change: McpServerChange<'_>,
+) -> Result<(), AppError> {
+    let conflict = || {
+        AppError::conflict("MCP server changed. Read the server again and repeat the change.")
+            .with_error_code("mcp_server_changed")
+    };
+    if current.transport != expected.transport
+        || current.tool_allowlist != expected.tool_allowlist
+        || current.status != expected.status
+    {
+        return Err(conflict());
+    }
+    let concurrent_result = if current.config == expected.config {
+        None
+    } else {
+        let mut before = expected.config.clone();
+        let mut now = current.config.clone();
+        take_mcp_health_result(&mut before);
+        let result = take_mcp_health_result(&mut now);
+        if before != now {
+            return Err(conflict());
+        }
+        Some(result)
+    };
+
+    let replace_health = matches!(change, McpServerChange::ReplaceHealthCheck(_));
+    match change {
+        McpServerChange::Probe(health, checked_at) => {
+            current.config =
+                crate::mcp_server_config_with_health_result(&current.config, health, checked_at);
+            return Ok(());
+        }
+        McpServerChange::Edit(input) | McpServerChange::ReplaceHealthCheck(input) => {
+            if let Some(transport) = input.transport {
+                current.transport = transport;
+            }
+            if let Some(config) = input.config {
+                current.config = config;
+            }
+            if let Some(tools) = input.tool_allowlist {
+                current.tool_allowlist = tools;
+            }
+        }
+        McpServerChange::Rollout {
+            transport,
+            config,
+            tool_allowlist,
+            status,
+        } => {
+            current.transport = transport;
+            current.config = config;
+            current.tool_allowlist = tool_allowlist;
+            current.status = status;
+        }
+    }
+    if !replace_health && let Some(result) = concurrent_result {
+        take_mcp_health_result(&mut current.config);
+        if !result.is_empty() {
+            if let Some(health) = current
+                .config
+                .get_mut("health_check")
+                .and_then(Value::as_object_mut)
+            {
+                health.extend(result);
+            } else {
+                current.config["health_check"] = Value::Object(result);
+            }
+        }
+    }
+    Ok(())
 }

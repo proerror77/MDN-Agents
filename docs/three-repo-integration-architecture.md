@@ -157,6 +157,14 @@ Change the contract only by adding a new version, with new vectors, in all three
 }
 ```
 
+If the server changes during a PATCH, discovery, rollout request, apply or rollback, the API returns HTTP 409 (`mcp_server_changed`).
+Read the server again with `GET /api/teams/{team_id}/mcp-servers`, check the new values and repeat the change if still appropriate.
+Scheduled checks and rollouts skip the changed server and report the same code.
+A new health result alone does not block a change. An explicit `health_check` in a PATCH replaces that section.
+
+A pending rollout with `config` replaces the whole configuration on apply, including later edits, and rollback restores the snapshot taken at request time.
+The rollback controller may have acted before a conflict. A retry sends the same rollout ID again.
+
 Recommended activation workflow:
 1. Run `POST /api/teams/{team_id}/mcp-servers/{server_id}/discover` with `"discovery_mode": "read_only"` to verify MCP reachability under the fail-closed default (note: on MDN Foundry `v0.10.0` operator `/mcp`, only `execute_ontology` carries `readOnlyHint: true`, whereas `query_ontology` and `ontology_*` services omit `readOnlyHint`; verify full catalog visibility with `"discovery_mode": "all"` only during controlled onboarding, then tighten back to `"discovery_mode": "read_only"` with an explicit minimal `tool_allowlist`).
 2. Run `GET /api/teams/{team_id}/mcp-servers/{server_id}/health` to verify same-origin endpoint reachability and catalog-authorized Vault secret resolvability (secret values are never exposed).

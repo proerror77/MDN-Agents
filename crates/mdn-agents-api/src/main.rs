@@ -454,13 +454,13 @@ pub(crate) use types::eval::{
 pub(crate) use types::evolve_fleet::*;
 pub(crate) use types::github::{ProjectGitHubBinding, UpsertProjectGitHubBinding};
 pub(crate) use types::mcp::{
-    CreateMcpServerRecord, McpServerDeploymentReadiness, McpServerDeploymentValidationRun,
-    McpServerHealth, McpServerHealthRun, McpServerLatestRollout, McpServerRecord,
-    McpServerRolloutAttentionItem, McpServerRolloutDueRun, McpServerRolloutProductionOpsReadiness,
-    McpServerRolloutProductionOrchestrationReadiness, McpServerRolloutResponse,
-    McpServerRolloutRunAttentionItem, McpServerRolloutRunRecord, McpServerRolloutRunSummary,
-    McpServerRolloutSummary, McpServerScheduledHealthRun, RequestMcpServerRollout,
-    UpdateMcpServerRecord, UpdateMcpServerStatus,
+    CreateMcpServerRecord, McpServerChange, McpServerDeploymentReadiness,
+    McpServerDeploymentValidationRun, McpServerHealth, McpServerHealthRun, McpServerLatestRollout,
+    McpServerRecord, McpServerRolloutAttentionItem, McpServerRolloutDueRun,
+    McpServerRolloutProductionOpsReadiness, McpServerRolloutProductionOrchestrationReadiness,
+    McpServerRolloutResponse, McpServerRolloutRunAttentionItem, McpServerRolloutRunRecord,
+    McpServerRolloutRunSummary, McpServerRolloutSummary, McpServerScheduledHealthRun,
+    RequestMcpServerRollout, UpdateMcpServerRecord, UpdateMcpServerStatus,
 };
 pub(crate) use types::observability::{
     ObservabilityBackpressure, ObservabilityCollectorAttentionItem,

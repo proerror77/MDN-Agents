@@ -234,13 +234,12 @@ impl Fixture {
     ) -> Result<McpServerRecord, AppError> {
         self.state
             .update_mcp_server(
-                before.team_id,
-                before.id,
-                UpdateMcpServerRecord {
+                before,
+                McpServerChange::Edit(UpdateMcpServerRecord {
                     config: Some(config),
                     transport: None,
                     tool_allowlist: None,
-                },
+                }),
             )
             .await
     }
