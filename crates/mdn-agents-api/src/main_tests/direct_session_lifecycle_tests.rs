@@ -191,12 +191,9 @@ async fn check_depth(state: AppState, defined: bool) {
         ALICE,
     )
     .await;
-    let job = state
-        .list_session_loop_jobs_for_session(id)
-        .await
-        .unwrap()
-        .remove(0);
-    let turn = run_session_loop(&state, &job).await;
+    // Exercise worker settlement too. A refused turn must not end the
+    // specialist before the same assignment can be retried.
+    let (turn, denied) = run_next_session_loop_job_value(app.clone(), id, "specialist").await;
     let requested = state
         .list_events(id)
         .await
@@ -215,10 +212,9 @@ async fn check_depth(state: AppState, defined: bool) {
             .unwrap()
             .contains("task grant is required")
     );
-    let denied = turn.unwrap_err();
-    assert_eq!(denied.status, StatusCode::FORBIDDEN);
+    assert_eq!(turn, StatusCode::FORBIDDEN, "{denied}");
     assert_eq!(
-        denied.message,
+        denied["error"],
         "task grant is required for workflow session"
     );
     assert_eq!(
