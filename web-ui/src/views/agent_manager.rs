@@ -23,7 +23,10 @@ use crate::{
     status_tone,
 };
 
-fn launch_agent_label(agent: &crate::api::Agent, _enforced: bool) -> String {
+fn launch_agent_label(agent: &crate::api::Agent, enforced: bool) -> String {
+    if enforced {
+        return agent.name.clone();
+    }
     format!(
         "{} ({} / {})",
         agent.name,
@@ -300,6 +303,9 @@ pub(crate) fn AgentManagerView(props: &AgentManagerProps) -> Html {
                                             })
                                         }}
                                     >
+                                        if launch.agent_id.is_empty() {
+                                            <option value="" disabled=true selected=true>{ lang.text("Choose an agent", "请选择智能体") }</option>
+                                        }
                                         { for launch.agents.iter().map(|agent| html! {
                                             <option value={agent.id.clone()} selected={agent.id == launch.agent_id}>
                                                 { launch_agent_label(agent, launch.enforced) }

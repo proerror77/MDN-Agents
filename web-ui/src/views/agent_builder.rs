@@ -2076,7 +2076,7 @@ pub(crate) fn AgentBuilderView(props: &AgentBuilderProps) -> Html {
                                 } else if preview.enforced && preview.agent_id.is_empty() {
                                     <small class="stack-inline-note">{ lang.text("Select an agent with a released version.", "请选择有已发布版本的智能体。") }</small>
                                 } else {
-                                    if preview.enforced {
+                                    if preview.enforced || !preview_environment.is_empty() {
                                         { crate::components::session_environment_select(&preview, "preview-environment", lang, crate::state_select(preview_environment.clone())) }
                                     }
                                     <button

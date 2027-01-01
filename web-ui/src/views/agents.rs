@@ -216,6 +216,9 @@ pub(crate) fn AgentsView(props: &AgentsProps) -> Html {
                             value={launch.agent_id.to_owned()}
                             onchange={props.on_agent.clone()}
                         >
+                            if launch.agent_id.is_empty() {
+                                <option value="" disabled=true selected=true>{ lang.text("Choose an agent", "请选择智能体") }</option>
+                            }
                             { for launch.agents.iter().map(|agent| html! {
                                 <option value={agent.id.clone()} selected={agent.id == launch.agent_id}>{ format!("{} / {}", agent.name, label_or(&agent.agent_role, "agent")) }</option>
                             }) }

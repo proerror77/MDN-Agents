@@ -18,10 +18,11 @@ pub(crate) fn session_environment_select(
         <label>
             <span>{ lang.text("Environment", "运行环境") }</span>
             <select {id} name={id} value={selected.clone()} {onchange}>
+                if options.needs_environment_choice {
+                    <option value="" disabled=true selected=true>{ lang.text("Choose an environment", "请选择运行环境") }</option>
+                }
                 if !options.enforced {
-                    <option value="">{ lang.text("Default environment", "默认环境") }</option>
-                } else if options.environments.len() > 1 {
-                    <option value="" disabled=true selected={selected.is_empty()}>{ lang.text("Choose an environment", "请选择运行环境") }</option>
+                    <option value="" selected={selected.is_empty() && !options.needs_environment_choice}>{ lang.text("Default environment", "默认环境") }</option>
                 }
                 { for options.environments.iter().map(|env| html! {
                     <option value={env.id.clone()} selected={env.id == selected}>{ &env.name }</option>

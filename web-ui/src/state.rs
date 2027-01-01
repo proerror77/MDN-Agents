@@ -227,6 +227,7 @@ pub(crate) struct DirectSessionOptions<'a> {
     pub(crate) environments: Vec<&'a Environment>,
     pub(crate) agent_id: &'a str,
     pub(crate) environment_id: Option<&'a str>,
+    pub(crate) needs_environment_choice: bool,
     pub(crate) enforced: bool,
     pub(crate) allowed: bool,
     pub(crate) can_start: bool,
@@ -288,31 +289,44 @@ impl ConsoleData {
                         && matches!(agent.release_state.as_str(), "draft" | "staged"))
             })
             .collect::<Vec<_>>();
-        // The editor must never silently preview a different agent.
+        // Defaults apply only until the user has made a choice. A refresh
+        // can remove either selection while the form still contains a message.
         let agent_id = agents
             .iter()
             .find(|agent| agent.id == selected_agent)
-            .or_else(|| if preview { None } else { agents.first() })
+            .or_else(|| {
+                if !preview && selected_agent.is_empty() {
+                    agents.first()
+                } else {
+                    None
+                }
+            })
             .map(|agent| agent.id.as_str())
             .unwrap_or_default();
         let environments = self.runnable_environments().collect::<Vec<_>>();
         let environment_id = environments
             .iter()
             .find(|environment| environment.id == selected_environment)
-            .or_else(|| match (enforced, view) {
-                (true, _) if environments.len() == 1 => environments.first(),
-                (false, View::Wizard) => environments.first(),
-                _ => None,
+            .or_else(|| {
+                if selected_environment.is_empty()
+                    && ((enforced && environments.len() == 1)
+                        || (!enforced && view == View::Wizard))
+                {
+                    environments.first()
+                } else {
+                    None
+                }
             })
             .map(|environment| environment.id.as_str());
-        let can_start = allowed
-            && !agent_id.is_empty()
-            && (environment_id.is_some() || (!enforced && view != View::Wizard));
+        let needs_environment_choice = environment_id.is_none()
+            && (enforced || view == View::Wizard || !selected_environment.is_empty());
+        let can_start = allowed && !agent_id.is_empty() && !needs_environment_choice;
         DirectSessionOptions {
             agents,
             environments,
             agent_id,
             environment_id,
+            needs_environment_choice,
             enforced,
             allowed,
             can_start,
@@ -524,6 +538,7 @@ mod direct_session_tests {
             for view in views {
                 let stale = data.direct_session_options(view, "active", "other");
                 assert_eq!(stale.environment_id, None);
+                assert!(stale.needs_environment_choice);
                 assert_eq!(stale.agent_id, "active");
                 assert!(stale.request("Demo", "Keep my text").is_none());
                 let selected = data.direct_session_options(view, "active", "production");

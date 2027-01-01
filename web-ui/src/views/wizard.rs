@@ -301,7 +301,7 @@ pub(crate) fn WizardView(props: &WizardProps) -> Html {
                                 <p>{ "The first-run session is an internal smoke task. It creates no external writes and remains visible in session, worker, approval, and audit surfaces." }</p>
                             </div>
                             if pilot.allowed {
-                                if pilot.enforced {
+                                if pilot.enforced || !pilot_environment.is_empty() {
                                     { crate::components::session_environment_select(&pilot, "pilot-environment", UiLang::En, crate::state_select(pilot_environment.clone())) }
                                 }
                                 <button disabled={!pilot.can_start} onclick={start_session}>{ "Start session" }</button>
