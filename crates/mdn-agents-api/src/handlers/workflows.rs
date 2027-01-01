@@ -1206,6 +1206,18 @@ async fn start_workflow_run(
     let starter = principal.roles.contains(&Role::RunStarter);
     authorize_start_agent(&state, &principal, definition.default_agent_id).await?;
     let key = workflow_start_key(&headers, &principal, &input)?;
+    // A replay can return a run or finish its cleanup. Check the item first.
+    if let Some(work_item_id) = input.source_work_item_id {
+        let item = state.get_work_item(work_item_id).await?;
+        crate::enforce_work_item_scope(
+            &state,
+            &principal,
+            Permission::SessionsWrite,
+            item.team_id,
+            item.project_id,
+        )
+        .await?;
+    }
     if let Some(existing) = replay_workflow_start(&state, &principal, key.as_ref()).await? {
         return Ok(existing);
     }
@@ -1219,9 +1231,6 @@ async fn start_workflow_run(
         return Err(AppError::bad_request(
             "workflow run requires a released workflow definition",
         ));
-    }
-    if let Some(work_item_id) = input.source_work_item_id {
-        state.ensure_work_item_exists(work_item_id).await?;
     }
     if let Some(source_event_id) = input.source_event_id {
         ensure_session_event_exists(&state, source_event_id).await?;
