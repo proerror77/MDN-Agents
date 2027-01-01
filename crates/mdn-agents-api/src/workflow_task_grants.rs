@@ -1017,6 +1017,9 @@ pub(crate) async fn build_task_board_snapshot(
     let mut counted_work_item_ids = HashSet::new();
     let mut visible_workflow_run_ids = HashSet::new();
     for run in &runs {
+        let Some(workflow_definition_id) = run.workflow_definition_id else {
+            continue;
+        };
         let work_item = run.source_work_item_id.and_then(|work_item_id| {
             visible_work_item_ids
                 .is_none_or(|visible| visible.contains(&work_item_id))
@@ -1044,7 +1047,7 @@ pub(crate) async fn build_task_board_snapshot(
                 work_item_title: work_item.map(|item| item.title.clone()),
                 work_item_priority: work_item.map(|item| item.priority.clone()),
                 workflow_run_id: run.id,
-                workflow_definition_id: run.workflow_definition_id,
+                workflow_definition_id,
                 workflow_step_run_id: step.id,
                 step_key: step.step_key,
                 step_type: step.step_type,
@@ -1089,6 +1092,9 @@ pub(crate) async fn build_agent_inbox_snapshot(
         .collect::<HashMap<_, _>>();
     let mut entries = Vec::new();
     for run in state.list_workflow_runs().await? {
+        let Some(workflow_definition_id) = run.workflow_definition_id else {
+            continue;
+        };
         let work_item = run.source_work_item_id.and_then(|work_item_id| {
             visible_work_item_ids
                 .is_none_or(|visible| visible.contains(&work_item_id))
@@ -1102,7 +1108,7 @@ pub(crate) async fn build_agent_inbox_snapshot(
             let blockers = workflow_step_claim_blockers(&step, Some(agent_id), generated_at);
             entries.push(AgentInboxEntry {
                 workflow_run_id: run.id,
-                workflow_definition_id: run.workflow_definition_id,
+                workflow_definition_id,
                 workflow_step_run_id: step.id,
                 step_key: step.step_key.clone(),
                 step_type: step.step_type.clone(),
@@ -1204,8 +1210,11 @@ pub(crate) async fn build_workflow_run_graph_console(
     visible_agent_ids: &HashSet<Uuid>,
 ) -> Result<WorkflowRunGraphConsole, AppError> {
     let generated_at = Utc::now();
+    let workflow_definition_id = run
+        .workflow_definition_id
+        .ok_or_else(|| AppError::not_found("direct session has no workflow graph"))?;
     let definition = state
-        .get_workflow_definition(run.workflow_definition_id)
+        .get_workflow_definition(workflow_definition_id)
         .await?;
     let all_steps = state.list_workflow_step_runs(run.id).await?;
     let steps = all_steps
@@ -1382,7 +1391,7 @@ pub(crate) async fn build_workflow_run_graph_console(
     }
     Ok(WorkflowRunGraphConsole {
         workflow_run_id: run.id,
-        workflow_definition_id: run.workflow_definition_id,
+        workflow_definition_id,
         pack_installation_id: run.pack_installation_id,
         generated_at,
         status: run.status.clone(),

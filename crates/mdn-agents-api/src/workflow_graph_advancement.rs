@@ -64,6 +64,10 @@ pub(crate) async fn advance_workflow_graph_after_step_update(
     run: &WorkflowRun,
     step: &WorkflowStepRun,
 ) -> Result<(), AppError> {
+    let Some(definition_id) = run.workflow_definition_id else {
+        // Direct handoffs have a step for accounting, but no graph to advance.
+        return Ok(());
+    };
     if step.status == "failed" || step.status == "canceled" {
         advance_workflow_graph_after_step_failure(state, run, step, false).await?;
         return Ok(());
@@ -77,9 +81,7 @@ pub(crate) async fn advance_workflow_graph_after_step_update(
         return Ok(());
     }
 
-    let definition = state
-        .get_workflow_definition(run.workflow_definition_id)
-        .await?;
+    let definition = state.get_workflow_definition(definition_id).await?;
     let session = state.get_session(run.primary_session_id).await?;
     let root_task_grant_id = run
         .root_task_grant_id
@@ -279,9 +281,10 @@ pub(crate) async fn advance_workflow_graph_after_step_failure(
     step: &WorkflowStepRun,
     execution_never_started: bool,
 ) -> Result<(), AppError> {
-    let definition = state
-        .get_workflow_definition(run.workflow_definition_id)
-        .await?;
+    let Some(definition_id) = run.workflow_definition_id else {
+        return Ok(());
+    };
+    let definition = state.get_workflow_definition(definition_id).await?;
     let session = state.get_session(run.primary_session_id).await?;
     let policy = state.policy_for_session(session.id).await?;
     let root_task_grant_id = run

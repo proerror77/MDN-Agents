@@ -5267,7 +5267,7 @@ async fn postgres_r4_p1_1_lock_timeout_and_missing_ancestor_policy_fail_closed_a
     let run = admin_state
         .create_workflow_run(WorkflowRun {
             id: Uuid::new_v4(),
-            workflow_definition_id: def.id,
+            workflow_definition_id: Some(def.id),
             pack_installation_id: None,
             source_event_id: None,
             source_work_item_id: None,
@@ -5563,7 +5563,7 @@ async fn postgres_r4_p1_1_lock_timeout_and_missing_ancestor_policy_fail_closed_a
     let run_ok = admin_state
         .create_workflow_run(WorkflowRun {
             id: Uuid::new_v4(),
-            workflow_definition_id: def.id,
+            workflow_definition_id: Some(def.id),
             pack_installation_id: None,
             source_event_id: None,
             source_work_item_id: None,

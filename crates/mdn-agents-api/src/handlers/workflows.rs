@@ -1301,7 +1301,7 @@ async fn start_workflow_run(
         .insert_workflow_run(
             WorkflowRun {
                 id: Uuid::new_v4(),
-                workflow_definition_id: definition.id,
+                workflow_definition_id: Some(definition.id),
                 pack_installation_id: definition.pack_installation_id,
                 source_event_id: input.source_event_id,
                 source_work_item_id: input.source_work_item_id,
@@ -1474,14 +1474,14 @@ async fn list_workflow_transitions(
         .into_iter()
         .map(|agent| agent.id)
         .collect();
-    let definition = state
-        .get_workflow_definition(run.workflow_definition_id)
-        .await?;
-    let (defined_step_keys, agent_visible_step_keys) =
-        workflow_graph_step_keys_visible_to_agents(&definition, &visible_agent_ids)?;
-    hidden_step_keys.extend(defined_step_keys.into_iter().filter(|step_key| {
-        !agent_visible_step_keys.contains(step_key) && !visible_step_keys.contains(step_key)
-    }));
+    if let Some(definition_id) = run.workflow_definition_id {
+        let definition = state.get_workflow_definition(definition_id).await?;
+        let (defined_step_keys, agent_visible_step_keys) =
+            workflow_graph_step_keys_visible_to_agents(&definition, &visible_agent_ids)?;
+        hidden_step_keys.extend(defined_step_keys.into_iter().filter(|step_key| {
+            !agent_visible_step_keys.contains(step_key) && !visible_step_keys.contains(step_key)
+        }));
+    }
     let filter = workflow_transition_filter_from_query(query)?;
     Ok(Json(
         state
@@ -1584,9 +1584,10 @@ async fn create_workflow_step_run(
         return Err(AppError::forbidden("workflow run is not executable"));
     }
     let step_key = require_non_empty(input.step_key, "workflow step key")?;
-    let definition = state
-        .get_workflow_definition(run.workflow_definition_id)
-        .await?;
+    let definition_id = run
+        .workflow_definition_id
+        .ok_or_else(|| AppError::bad_request("direct session has no workflow definition"))?;
+    let definition = state.get_workflow_definition(definition_id).await?;
     if let Some(graph_step) = workflow_graph_step_by_key(&definition.step_graph, &step_key)? {
         let target_agent_id = workflow_graph_step_agent_id(&definition, graph_step)?;
         let isolated_handoff_context = workflow_graph_step_requires_isolated_handoff_context(

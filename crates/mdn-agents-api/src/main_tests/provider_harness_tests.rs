@@ -178,7 +178,7 @@ pub(super) async fn persisted_harness_task_grant(state: &AppState, session: &Ses
     let run = state
         .create_workflow_run(WorkflowRun {
             id: Uuid::new_v4(),
-            workflow_definition_id: definition.id,
+            workflow_definition_id: Some(definition.id),
             pack_installation_id: None,
             source_event_id: None,
             source_work_item_id: None,
@@ -1904,7 +1904,7 @@ async fn shared_workflow_completion_fixture(
     step.claim_owner_version = WORKFLOW_STEP_CLAIM_OWNER_VERSION;
     let step = state.update_workflow_step_run(step).await.unwrap();
     let mut definition = state
-        .get_workflow_definition(run.workflow_definition_id)
+        .get_workflow_definition(run.workflow_definition_id.unwrap())
         .await
         .unwrap();
     definition.step_graph = json!({"steps": [
@@ -1934,7 +1934,7 @@ async fn assert_managed_step_output(output: Option<Value>, branch_status: Option
     let (state, seed) = harness_test_session().await;
     let (template, _, _) = shared_workflow_completion_fixture(&state, &seed).await;
     let mut definition = state
-        .get_workflow_definition(template.workflow_definition_id)
+        .get_workflow_definition(template.workflow_definition_id.unwrap())
         .await
         .unwrap();
     let schema =
@@ -2361,7 +2361,7 @@ async fn assert_terminal_typed_recovery(
     let (run, root, mut parent_step) = shared_workflow_completion_fixture(&state, &primary).await;
     let schema = json!({"type":"boolean"});
     let mut definition = state
-        .get_workflow_definition(run.workflow_definition_id)
+        .get_workflow_definition(run.workflow_definition_id.unwrap())
         .await
         .unwrap();
     let (session, grant, mut step) = if child {
@@ -2776,7 +2776,7 @@ async fn operator_task_catalog_exposes_only_visible_published_capabilities() {
     let grant = persisted_harness_task_grant(&state, &session).await;
     let run = state.get_workflow_run(grant.workflow_run_id).await.unwrap();
     let visible = state
-        .get_workflow_definition(run.workflow_definition_id)
+        .get_workflow_definition(run.workflow_definition_id.unwrap())
         .await
         .unwrap();
     let mut draft = visible.clone();

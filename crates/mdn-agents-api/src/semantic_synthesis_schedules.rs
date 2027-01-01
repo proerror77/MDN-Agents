@@ -281,7 +281,7 @@ pub(crate) async fn semantic_synthesis_schedule_due_session_ids(
             .list_workflow_runs()
             .await?
             .into_iter()
-            .filter(|run| run.workflow_definition_id == workflow_definition_id)
+            .filter(|run| run.workflow_definition_id == Some(workflow_definition_id))
             .filter(|run| run.status == "completed")
             .filter(|run| {
                 run.completed_at

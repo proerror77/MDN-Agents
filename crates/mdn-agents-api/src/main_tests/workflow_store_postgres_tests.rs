@@ -25,7 +25,7 @@ pub(super) fn postgres_workflow_run(
 ) -> WorkflowRun {
     WorkflowRun {
         id: Uuid::new_v4(),
-        workflow_definition_id,
+        workflow_definition_id: Some(workflow_definition_id),
         pack_installation_id: None,
         source_event_id: None,
         source_work_item_id: None,
@@ -504,7 +504,7 @@ async fn running_due_steps_only_activates_sessions_the_caller_can_run() {
 
     let private_run = state
         .create_workflow_run(postgres_workflow_run(
-            run.workflow_definition_id,
+            run.workflow_definition_id.unwrap(),
             direct.id,
             "queued",
             due,

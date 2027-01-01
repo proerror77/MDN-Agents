@@ -3478,12 +3478,11 @@ pub(crate) async fn run_session_loop_inner(
             return Err(AppError::forbidden(reason));
         }
     }
-    let workflow_definition_for_run = match active_task_grant.as_ref() {
-        Some((run, _)) => Some(
-            state
-                .get_workflow_definition(run.workflow_definition_id)
-                .await?,
-        ),
+    let workflow_definition_for_run = match active_task_grant
+        .as_ref()
+        .and_then(|(run, _)| run.workflow_definition_id)
+    {
+        Some(id) => Some(state.get_workflow_definition(id).await?),
         None => None,
     };
     let explicit_definition_cost_budget = workflow_definition_for_run

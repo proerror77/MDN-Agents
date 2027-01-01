@@ -3031,9 +3031,10 @@ pub(crate) async fn workflow_step_keeps_session_open(
     if run.primary_session_id != session_id || run.root_task_grant_id != Some(grant_id) {
         return Ok(false);
     }
-    let definition = state
-        .get_workflow_definition(run.workflow_definition_id)
-        .await?;
+    let Some(definition_id) = run.workflow_definition_id else {
+        return Ok(false);
+    };
+    let definition = state.get_workflow_definition(definition_id).await?;
     Ok(workflow_graph_step_keys(&definition.step_graph)?.len() > 1)
 }
 

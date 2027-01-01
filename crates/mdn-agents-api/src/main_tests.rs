@@ -11362,7 +11362,7 @@ async fn workflow_pack_install_stage_and_release_are_gate_checked_and_audited() 
         .await
         .expect("workflow run persists");
     let persisted_definition = state
-        .get_workflow_definition(persisted_run.workflow_definition_id)
+        .get_workflow_definition(persisted_run.workflow_definition_id.unwrap())
         .await
         .expect("workflow definition persists");
     assert!(
@@ -13334,7 +13334,7 @@ async fn workflow_step_key_reservation_is_atomic() {
     state
         .create_workflow_run(WorkflowRun {
             id: workflow_run_id,
-            workflow_definition_id: Uuid::new_v4(),
+            workflow_definition_id: Some(Uuid::new_v4()),
             pack_installation_id: None,
             source_event_id: None,
             source_work_item_id: None,
@@ -16911,7 +16911,7 @@ async fn workflow_run_initialization_failure_is_fail_closed() {
     .await;
     let failed_run = runs
         .iter()
-        .find(|run| run.workflow_definition_id == definition.id)
+        .find(|run| run.workflow_definition_id == Some(definition.id))
         .expect("failed initialization must retain a diagnostic workflow run");
     assert_eq!(failed_run.status, "failed");
     assert_eq!(failed_run.root_task_grant_id, None);
@@ -19018,7 +19018,7 @@ async fn workflow_memory_writeback_requires_task_grant_writeback_permission() {
     let run = state
         .create_workflow_run(WorkflowRun {
             id: Uuid::new_v4(),
-            workflow_definition_id: definition.id,
+            workflow_definition_id: Some(definition.id),
             pack_installation_id: None,
             source_event_id: None,
             source_work_item_id: None,
@@ -24988,7 +24988,7 @@ async fn worker_task_board_and_execution_authorization_follow_step_session_scope
     let run = state
         .create_workflow_run(WorkflowRun {
             id: Uuid::new_v4(),
-            workflow_definition_id: definition.id,
+            workflow_definition_id: Some(definition.id),
             pack_installation_id: None,
             source_event_id: None,
             source_work_item_id: Some(hidden_work_item.id),

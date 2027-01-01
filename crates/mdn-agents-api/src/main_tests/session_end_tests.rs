@@ -2176,7 +2176,7 @@ async fn check_unknown_outcome(pg: bool) {
 async fn check_stale_graph(pg: bool, status: &str) {
     let (state, app, run, mut step) = run_with_child(pg).await;
     let definition = state
-        .get_workflow_definition(run.workflow_definition_id)
+        .get_workflow_definition(run.workflow_definition_id.unwrap())
         .await
         .unwrap();
     step.status = status.into();
