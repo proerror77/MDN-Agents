@@ -33,7 +33,7 @@ const WORKFLOW_RUN_COLUMNS: &str = "id, workflow_definition_id, pack_installatio
 
 const WORKFLOW_STEP_RUN_COLUMNS: &str = "id, workflow_run_id, step_key, step_type, agent_id, agent_version_id, session_id, thread_id, handoff_id, task_grant_id, environment_id, status, input_payload, output_payload, artifact_ids, approval_ids, tool_call_ids, claimed_by_worker, claim_owner_version, lease_expires_at, context_packet_id, external_run_ref, runtime_event_cursor, resume_after_event_seq, active_attempt_id, started_at, completed_at, scheduled_at, created_at, updated_at";
 
-// Ingress and precise revocation acquire the same rows in the same order.
+// Ingress and precise revocation lock the session before the run, like tool starts.
 pub(crate) async fn lock_wake_rows(
     conn: &mut sqlx::PgConnection,
     tenant: Uuid,
@@ -42,6 +42,10 @@ pub(crate) async fn lock_wake_rows(
     grant_id: Uuid,
 ) -> Result<(WorkflowRun, crate::Session, TaskGrant), AppError> {
     let denied = || AppError::forbidden("expected dedicated read-only wake root grant");
+    let session = crate::store_rows::session_from_row(sqlx::query(
+                    "SELECT id, agent_id, agent_version_id, environment_id, title, status, fde_mode, mcp_server_id, target_ontology, origin, origin_ref, created_by, created_at, updated_at, acts_for, acts_for_session_id
+                     FROM sessions WHERE tenant_id = $1 AND id = $2 FOR SHARE"
+                ).bind(tenant).bind(session_id).fetch_optional(&mut *conn).await?.ok_or_else(denied)?)?;
     let run = workflow_run_from_row(
         sqlx::query(&format!(
             "SELECT {WORKFLOW_RUN_COLUMNS} FROM workflow_runs
@@ -53,10 +57,6 @@ pub(crate) async fn lock_wake_rows(
         .await?
         .ok_or_else(denied)?,
     )?;
-    let session = crate::store_rows::session_from_row(sqlx::query(
-                    "SELECT id, agent_id, agent_version_id, environment_id, title, status, fde_mode, mcp_server_id, target_ontology, origin, origin_ref, created_by, created_at, updated_at, acts_for, acts_for_session_id
-                     FROM sessions WHERE tenant_id = $1 AND id = $2 FOR SHARE"
-                ).bind(tenant).bind(session_id).fetch_optional(&mut *conn).await?.ok_or_else(denied)?)?;
     let grant = task_grant_from_row(
         sqlx::query(&format!(
             "SELECT {TASK_GRANT_COLUMNS} FROM task_grants
@@ -123,6 +123,43 @@ async fn notify_if_workflow_step_ready(state: &AppState, step: &WorkflowStepRun)
         )
         .await;
     }
+}
+
+// The step and its optional grant reference the session. Take the foreign
+// key lock before locking the run, in the same order as session termination.
+async fn lock_step_creation(
+    conn: &mut sqlx::PgConnection,
+    tenant_id: Uuid,
+    step: &WorkflowStepRun,
+    grant: Option<&TaskGrant>,
+) -> Result<(), AppError> {
+    if let (Some(_), Some(id), Some(_)) = (step.handoff_id, step.session_id, grant) {
+        if lock_grant_session(conn, tenant_id, id).await?.is_terminal() {
+            return Err(AppError::conflict("specialist session is terminal"));
+        }
+    } else if let Some(id) = step
+        .session_id
+        .or_else(|| grant.and_then(|g| g.session_id.or(g.grantee_session_id)))
+    {
+        sqlx::query("SELECT 1 FROM sessions WHERE tenant_id = $1 AND id = $2 FOR KEY SHARE")
+            .bind(tenant_id)
+            .bind(id)
+            .fetch_optional(&mut *conn)
+            .await?
+            .ok_or_else(|| AppError::not_found("session not found"))?;
+    }
+    let run_status: String = sqlx::query_scalar(
+        "SELECT status FROM workflow_runs WHERE tenant_id = $1 AND id = $2 FOR UPDATE",
+    )
+    .bind(tenant_id)
+    .bind(step.workflow_run_id)
+    .fetch_optional(&mut *conn)
+    .await?
+    .ok_or_else(|| AppError::not_found("workflow run not found"))?;
+    if !crate::workflow_run_status_allows_step_creation(&run_status) {
+        return Err(AppError::forbidden("workflow run is not executable"));
+    }
+    Ok(())
 }
 
 async fn insert_workflow_step_run<'e, E>(
@@ -1543,25 +1580,42 @@ impl AppState {
             }
             StoreBackend::Postgres(pool) => {
                 let mut tx = pool.begin().await?;
+                // Match parking and cancellation. Lock only the run in this
+                // read, then recheck the attempt under the step lock.
+                let inactive = || {
+                    AppError::forbidden(
+                        "delegated step is no longer active for this bridge attempt",
+                    )
+                };
+                let run_id: Uuid = sqlx::query_scalar(
+                    "SELECT r.id FROM workflow_runs r
+                     JOIN workflow_step_runs s ON s.tenant_id = r.tenant_id AND s.workflow_run_id = r.id
+                     WHERE s.tenant_id = $1 AND s.id = $2 AND s.active_attempt_id = $3
+                     FOR NO KEY UPDATE OF r",
+                )
+                .bind(tenant_id)
+                .bind(step_id)
+                .bind(attempt_id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(inactive)?;
                 let select_sql = format!(
                     "SELECT {WORKFLOW_STEP_RUN_COLUMNS}
                      FROM workflow_step_runs
                      WHERE tenant_id = $1 AND id = $2
                        AND status IN ('running', 'waiting_approval')
                        AND active_attempt_id = $3
+                       AND workflow_run_id = $4
                      FOR UPDATE"
                 );
                 let row = sqlx::query(&select_sql)
                     .bind(tenant_id)
                     .bind(step_id)
                     .bind(attempt_id)
+                    .bind(run_id)
                     .fetch_optional(&mut *tx)
                     .await?
-                    .ok_or_else(|| {
-                        AppError::forbidden(
-                            "delegated step is no longer active for this bridge attempt",
-                        )
-                    })?;
+                    .ok_or_else(inactive)?;
                 let mut step = workflow_step_run_from_row(row)?;
                 step.status = "waiting_approval".to_string();
                 step.resume_after_event_seq = Some(
@@ -1685,12 +1739,12 @@ impl AppState {
             }
             StoreBackend::Postgres(pool) => {
                 let mut tx = pool.begin().await?;
-                // Lock the run before releasing the claim, just as in
-                // update_workflow_step_for_claim. Cancellation takes FOR UPDATE.
+                // Parking also changes the run. Take its write lock before
+                // the step so no lock upgrade is needed after releasing the claim.
                 let row = sqlx::query(
                     "SELECT s.*, r.status AS run_status FROM workflow_step_runs s
                      JOIN workflow_runs r ON r.tenant_id = s.tenant_id AND r.id = s.workflow_run_id
-                     WHERE s.tenant_id = $1 AND s.id = $2 FOR KEY SHARE OF r",
+                     WHERE s.tenant_id = $1 AND s.id = $2 FOR NO KEY UPDATE OF r",
                 )
                 .bind(tenant_id)
                 .bind(step_id)
@@ -1923,6 +1977,15 @@ impl AppState {
                     tx.commit().await?;
                     return Ok(None);
                 }
+                // Approval decisions can also requeue in the event trigger.
+                // Both writers take the run before the step, like cancellation.
+                sqlx::query(
+                    "SELECT 1 FROM workflow_runs WHERE tenant_id = $1 AND id = $2 FOR NO KEY UPDATE",
+                )
+                .bind(tenant_id)
+                .bind(run.id)
+                .fetch_one(&mut *tx)
+                .await?;
                 let sql = format!(
                     "UPDATE workflow_step_runs
                      SET status = 'queued',
@@ -2000,20 +2063,7 @@ impl AppState {
             StoreBackend::Postgres(pool) => {
                 let tenant_id = self.current_tenant_id();
                 let mut tx = pool.begin().await?;
-                let run_status: String = sqlx::query_scalar(
-                    "SELECT status
-                     FROM workflow_runs
-                     WHERE tenant_id = $1 AND id = $2
-                     FOR UPDATE",
-                )
-                .bind(tenant_id)
-                .bind(step.workflow_run_id)
-                .fetch_optional(&mut *tx)
-                .await?
-                .ok_or_else(|| AppError::not_found("workflow run not found"))?;
-                if !crate::workflow_run_status_allows_step_creation(&run_status) {
-                    return Err(AppError::forbidden("workflow run is not executable"));
-                }
+                lock_step_creation(&mut tx, tenant_id, &step, None).await?;
                 let step = insert_workflow_step_run(&mut *tx, tenant_id, step).await?;
                 tx.commit().await?;
                 notify_if_workflow_step_ready(self, &step).await;
@@ -2071,20 +2121,7 @@ impl AppState {
                 let tenant_id = self.current_tenant_id();
                 let lock_key = format!("{tenant_id}:{}:{}", step.workflow_run_id, step.step_key);
                 let mut tx = pool.begin().await?;
-                let run_status: String = sqlx::query_scalar(
-                    "SELECT status
-                     FROM workflow_runs
-                     WHERE tenant_id = $1 AND id = $2
-                     FOR UPDATE",
-                )
-                .bind(tenant_id)
-                .bind(step.workflow_run_id)
-                .fetch_optional(&mut *tx)
-                .await?
-                .ok_or_else(|| AppError::not_found("workflow run not found"))?;
-                if !crate::workflow_run_status_allows_step_creation(&run_status) {
-                    return Err(AppError::forbidden("workflow run is not executable"));
-                }
+                lock_step_creation(&mut tx, tenant_id, &step, None).await?;
                 if let Some(handoff_id) = step.handoff_id {
                     let handoff_row = sqlx::query(
                         "SELECT status, completion
@@ -2243,27 +2280,7 @@ impl AppState {
             }
             StoreBackend::Postgres(pool) => {
                 let mut tx = pool.begin().await?;
-                if let (Some(_), Some(id)) = (step.handoff_id, step.session_id)
-                    && lock_grant_session(&mut tx, self.current_tenant_id(), id)
-                        .await?
-                        .is_terminal()
-                {
-                    return Err(AppError::conflict("specialist session is terminal"));
-                }
-                let run_status: String = sqlx::query_scalar(
-                    "SELECT status
-                     FROM workflow_runs
-                     WHERE tenant_id = $1 AND id = $2
-                     FOR UPDATE",
-                )
-                .bind(self.current_tenant_id())
-                .bind(step.workflow_run_id)
-                .fetch_optional(&mut *tx)
-                .await?
-                .ok_or_else(|| AppError::not_found("workflow run not found"))?;
-                if !crate::workflow_run_status_allows_step_creation(&run_status) {
-                    return Err(AppError::forbidden("workflow run is not executable"));
-                }
+                lock_step_creation(&mut tx, self.current_tenant_id(), &step, Some(&grant)).await?;
                 if let Some(handoff_id) = step.handoff_id {
                     let handoff_row = sqlx::query(
                         "SELECT status, completion

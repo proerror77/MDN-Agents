@@ -102,6 +102,11 @@ BEGIN
                     AND session_id = NEW.session_id
                     AND status IN ('queued', 'running', 'executing', 'finalizing', 'cancel_requested', 'outcome_unknown')
               ) THEN
+                -- Cancellation and the worker requeue also lock the run before the step.
+                PERFORM 1 FROM workflow_runs
+                WHERE tenant_id = NEW.tenant_id AND id = delegated_run_id
+                FOR NO KEY UPDATE;
+
                 UPDATE workflow_step_runs
                 SET status = 'queued',
                     claimed_by_worker = NULL,
