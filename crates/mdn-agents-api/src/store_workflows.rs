@@ -71,6 +71,26 @@ pub(crate) async fn lock_wake_rows(
     Ok((run, session, grant))
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static WORKFLOW_WRITE_BARRIER: tokio::sync::mpsc::UnboundedSender<(i32, tokio::sync::oneshot::Sender<()>)>;
+}
+
+// Let a test wait for a competing request to block on this exact transaction.
+#[cfg(test)]
+async fn pause_workflow_write(conn: &mut sqlx::PgConnection) {
+    if let Ok(tx) = WORKFLOW_WRITE_BARRIER.try_with(Clone::clone) {
+        let pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(conn)
+            .await
+            .unwrap();
+        let (resume, wait) = tokio::sync::oneshot::channel();
+        if tx.send((pid, resume)).is_ok() {
+            let _ = wait.await;
+        }
+    }
+}
+
 fn respect_run_cancellation(step: &mut WorkflowStepRun, run_status: &str, now: DateTime<Utc>) {
     // Delegated adapters record their own terminal cancellation and evidence.
     if !matches!(run_status, "cancelled" | "canceled") || step.status == "cancelled" {
@@ -1364,6 +1384,8 @@ impl AppState {
                     .bind(now)
                     .fetch_one(&mut *tx)
                     .await?;
+                #[cfg(test)]
+                pause_workflow_write(&mut tx).await;
                 sqlx::query(
                     "UPDATE workflow_step_runs
                      SET status = 'cancelled',
@@ -1925,6 +1947,8 @@ impl AppState {
                     return Ok(None);
                 };
                 let rearmed = workflow_step_run_from_row(row)?;
+                #[cfg(test)]
+                pause_workflow_write(&mut tx).await;
                 sqlx::query(
                     "UPDATE workflow_runs
                      SET delegation_status = 'resumable', updated_at = $3

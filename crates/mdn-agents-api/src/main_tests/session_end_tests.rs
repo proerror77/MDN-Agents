@@ -1219,7 +1219,7 @@ async fn running_worker_keeps_its_lease_until_the_result_is_recorded() {
 
 // Hold the tool row until rejection, modification and another tool start
 // have reached their respective locks. Use real Postgres waiters as barriers.
-async fn waiter(pool: &sqlx::PgPool, blockers: &[i32], exclude: i32) -> i32 {
+pub(super) async fn waiter(pool: &sqlx::PgPool, blockers: &[i32], exclude: i32) -> i32 {
     tokio::time::timeout(std::time::Duration::from_secs(6),async {
         loop {
             let pid=sqlx::query_scalar::<_,i32>(
