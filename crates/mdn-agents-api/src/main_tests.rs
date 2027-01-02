@@ -2913,18 +2913,20 @@ async fn workflow_step_requires_action_can_resume_on_new_worker() {
 async fn workflow_step_claim_is_atomic() {
     let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
     let now = Utc::now();
-    let mut queued = test_workflow_step_run(
+    let run = workflow_store_postgres_tests::postgres_workflow_run(
         Uuid::new_v4(),
-        "atomic-claim",
-        "queued",
-        empty_json_object(),
+        Uuid::new_v4(),
+        "running",
         now,
     );
+    let mut queued =
+        test_workflow_step_run(run.id, "atomic-claim", "queued", empty_json_object(), now);
     queued.session_id = Some(Uuid::new_v4());
     let step_id = queued.id;
     let StoreBackend::Memory(inner) = &state.store else {
         panic!("test state must use memory store");
     };
+    inner.write().await.workflow_runs.insert(run.id, run);
     inner
         .write()
         .await
@@ -2957,8 +2959,14 @@ async fn workflow_step_claim_is_atomic() {
 async fn legacy_unversioned_workflow_claim_cannot_be_renewed_or_completed() {
     let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
     let now = Utc::now();
-    let mut legacy = test_workflow_step_run(
+    let run = workflow_store_postgres_tests::postgres_workflow_run(
         Uuid::new_v4(),
+        Uuid::new_v4(),
+        "running",
+        now,
+    );
+    let mut legacy = test_workflow_step_run(
+        run.id,
         "legacy-owner-collision",
         "running",
         empty_json_object(),
@@ -2969,6 +2977,7 @@ async fn legacy_unversioned_workflow_claim_cannot_be_renewed_or_completed() {
     let StoreBackend::Memory(inner) = &state.store else {
         panic!("test state must use memory store");
     };
+    inner.write().await.workflow_runs.insert(run.id, run);
     inner
         .write()
         .await
