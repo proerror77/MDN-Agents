@@ -916,6 +916,7 @@ async fn cancel_workflow_run(
         .await;
     if newly_cancelled {
         let mut remote_interrupt_state = None;
+        let mut interrupted_turns = serde_json::Map::new();
         if let Some(config) = state.codex_app_server_config.as_ref() {
             pending_turns.sort_unstable();
             pending_turns.dedup();
@@ -933,9 +934,16 @@ async fn cancel_workflow_run(
                     .await
                 {
                     Ok(response) => {
-                        remote_interrupt_state.get_or_insert_with(|| {
-                            response.status.unwrap_or_else(|| "interrupted".to_string())
-                        });
+                        let status = response.status.unwrap_or_else(|| "interrupted".to_string());
+                        if response.turn_id == turn_id
+                            && matches!(
+                                status.as_str(),
+                                "interrupted" | "cancelled" | "canceled" | "completed"
+                            )
+                        {
+                            interrupted_turns.insert(external_ref.clone(), json!(status));
+                        }
+                        remote_interrupt_state.get_or_insert(status);
                     }
                     Err(error) => {
                         // Continue with the other turns and preserve a failure in the audit.
@@ -990,6 +998,7 @@ async fn cancel_workflow_run(
                     "has_running_step": has_running_step,
                     "revoked_bridge_tokens": revoked_bridge_tokens,
                     "remote_interrupt_state": remote_interrupt_state,
+                    "interrupted_turns": interrupted_turns,
                 }),
             ))
             .await?;

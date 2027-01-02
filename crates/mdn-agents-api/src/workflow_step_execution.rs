@@ -635,13 +635,14 @@ impl RuntimeAdapter for CodexAppServerRuntimeAdapter {
                 remote_state: "no_external_run_ref".to_string(),
             });
         };
-        // The run cancellation handler interrupts every published turn,
-        // including leased ones. Do not interrupt it a second time on exit.
-        let run = state.get_workflow_run(ctx.workflow_run_id).await?;
-        if matches!(run.status.as_str(), "cancelled" | "canceled") {
+        // A missing or unreadable receipt must leave the worker free to retry.
+        if let Ok(Some(remote_state)) = state
+            .recorded_turn_interrupt(ctx.workflow_run_id, external_ref)
+            .await
+        {
             return Ok(AdapterCancelOutcome {
-                acknowledged: false,
-                remote_state: "interrupt_owned_by_run_cancellation".to_string(),
+                acknowledged: true,
+                remote_state,
             });
         }
         let turn_id = external_ref
@@ -1677,6 +1678,7 @@ pub(crate) async fn run_workflow_delegated_runtime_step(
         .await;
     }
 
+    let retry_codex_interrupt = adapter_name == "codex_app_server" && execution.is_err();
     let (next_status, external_run_ref, cursor, reason, output_payload) = match execution {
         Ok(AdapterTurnOutcome::WaitingApproval {
             external_run_ref,
@@ -1922,6 +1924,21 @@ pub(crate) async fn run_workflow_delegated_runtime_step(
     settled_step.external_run_ref = external_run_ref.or(settled_step.external_run_ref);
     settled_step.runtime_event_cursor = cursor.or(settled_step.runtime_event_cursor);
     if run_stopped {
+        // A poll can return after cancellation and fail the progress write
+        // before the adapter sees its stop signal. Recover the published turn.
+        let cancel_outcome = if retry_codex_interrupt {
+            adapter_impl
+                .cancel(
+                    state,
+                    &exec_ctx,
+                    settled_step.external_run_ref.as_deref(),
+                    &reason,
+                )
+                .await
+                .ok()
+        } else {
+            None
+        };
         return complete_delegated_runtime_cancelled(
             state,
             &run,
@@ -1936,7 +1953,7 @@ pub(crate) async fn run_workflow_delegated_runtime_step(
             settled_step.external_run_ref.clone(),
             settled_step.runtime_event_cursor.clone(),
             "workflow run cancelled before delegated step settlement".to_string(),
-            None,
+            cancel_outcome,
         )
         .await;
     }

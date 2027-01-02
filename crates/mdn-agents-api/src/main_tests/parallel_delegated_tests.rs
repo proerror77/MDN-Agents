@@ -432,6 +432,44 @@ async fn cancel_during_create(pg: bool, strategy: &str) {
     assert_eq!(interrupts, ["interrupt:turn-1", "interrupt:turn-2"]);
 }
 
+async fn cancel_during_poll(pg: bool, strategy: &str, fail: bool, release_poll: bool) {
+    let p = Parallel::new(pg, strategy, "codex_app_server", vec!["running", "running"]).await;
+    p.execute(&p.a).await;
+    let (entered, release) = p.client.poll_gate.get_or_init(Default::default);
+    if fail {
+        *p.client.fail_interrupt_once.lock().await = Some("turn-2".into());
+    }
+    let turn = p.execute(&p.b);
+    tokio::pin!(turn);
+    tokio::select! {
+        _ = entered.notified() => {}
+        response = &mut turn => panic!("turn finished before poll: {response}"),
+    }
+    p.cancel().await;
+    if release_poll {
+        // The remote poll can answer before the worker observes the stop signal.
+        release.notify_one();
+    }
+    let response = tokio::time::timeout(std::time::Duration::from_secs(10), turn)
+        .await
+        .expect("worker observes cancellation");
+    assert_eq!(response["step"]["status"], "cancelled");
+    let calls = p.client.calls.lock().await;
+    let interrupts: Vec<_> = calls
+        .iter()
+        .filter(|call| call.starts_with("interrupt:"))
+        .collect();
+    let mut expected = vec!["interrupt:turn-1", "interrupt:turn-2"];
+    if fail {
+        expected.push("interrupt:turn-2");
+    }
+    assert_eq!(interrupts, expected);
+    assert_eq!(
+        response["step"]["output_payload"]["delegated_runtime"]["cancel_acknowledged"],
+        true
+    );
+}
+
 async fn cancel_distinct(pg: bool, strategy: &str) {
     for status in ["running", "completed", "cancelled"] {
         let p = Parallel::new(pg, strategy, "codex_app_server", vec!["running", "running"]).await;
@@ -596,6 +634,9 @@ both_stores!(interrupt_all, cancel_pending, false);
 both_stores!(interrupt_with_lease, cancel_pending, true);
 both_stores!(distinct_turns, cancel_distinct);
 both_stores!(late_turn, cancel_during_create);
+both_stores!(retry_interrupt, cancel_during_poll, true, false);
+both_stores!(interrupted_once, cancel_during_poll, false, false);
+both_stores!(retry_at_poll_return, cancel_during_poll, true, true);
 both_stores!(fenced, token_fences);
 both_stores!(stopped, run_stops);
 both_stores!(terminal, terminal_run);

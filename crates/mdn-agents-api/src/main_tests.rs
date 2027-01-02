@@ -25621,17 +25621,18 @@ impl McpGatewayClient for RecordingMcpGatewayClient {
 struct RecordingCodexAppServerClient {
     calls: tokio::sync::Mutex<Vec<String>>,
     create_gate: std::sync::OnceLock<(tokio::sync::Notify, tokio::sync::Notify)>,
+    poll_gate: std::sync::OnceLock<(tokio::sync::Notify, tokio::sync::Notify)>,
+    fail_interrupt_once: tokio::sync::Mutex<Option<String>>,
     poll_statuses: tokio::sync::Mutex<Vec<String>>,
 }
 
 impl RecordingCodexAppServerClient {
     fn with_poll_statuses(statuses: Vec<&str>) -> Self {
         Self {
-            create_gate: Default::default(),
-            calls: tokio::sync::Mutex::new(Vec::new()),
             poll_statuses: tokio::sync::Mutex::new(
                 statuses.into_iter().map(str::to_string).collect(),
             ),
+            ..Default::default()
         }
     }
 }
@@ -25683,6 +25684,10 @@ impl CodexAppServerClient for RecordingCodexAppServerClient {
         turn_id: &str,
     ) -> Result<CodexTurnResponse, AppError> {
         self.calls.lock().await.push(format!("poll:{turn_id}"));
+        if let Some((entered, release)) = self.poll_gate.get() {
+            entered.notify_one();
+            release.notified().await;
+        }
         let status = {
             let mut statuses = self.poll_statuses.lock().await;
             if statuses.is_empty() {
@@ -25724,6 +25729,11 @@ impl CodexAppServerClient for RecordingCodexAppServerClient {
         turn_id: &str,
     ) -> Result<CodexInterruptResponse, AppError> {
         self.calls.lock().await.push(format!("interrupt:{turn_id}"));
+        let mut failure = self.fail_interrupt_once.lock().await;
+        if failure.as_deref() == Some(turn_id) {
+            *failure = None;
+            return Err(AppError::service_unavailable("interrupt unavailable"));
+        }
         Ok(CodexInterruptResponse {
             turn_id: turn_id.to_string(),
             status: Some("interrupted".to_string()),
