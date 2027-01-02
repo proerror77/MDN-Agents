@@ -10,6 +10,11 @@ use serde_json::json;
 use sqlx::Row;
 use uuid::Uuid;
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static FAIL_INTERRUPT_WRITE: ();
+}
+
 #[derive(Clone)]
 struct TurnTarget {
     run: Uuid,
@@ -311,6 +316,12 @@ impl AppState {
         confirmed: bool,
     ) -> Result<(), AppError> {
         let tenant = self.current_tenant_id();
+        #[cfg(test)]
+        if FAIL_INTERRUPT_WRITE.try_with(|_| ()).is_ok() {
+            return Err(AppError::internal(
+                "injected failure saving an interrupt result",
+            ));
+        }
         let audit = new_audit_log(
             Some(target.session),
             "system",

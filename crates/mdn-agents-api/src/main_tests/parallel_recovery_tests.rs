@@ -46,6 +46,46 @@ async fn repeat_cancel(pg: bool, strategy: &str) {
     p.check_retry().await;
 }
 
+async fn cancellation_audit_on_interrupt_error(pg: bool, strategy: &str) {
+    let p = Parallel::pending(pg, strategy).await;
+    let session = p.run.primary_session_id;
+    let request = json_request_with_headers(
+        "POST",
+        &format!("/api/workflow-runs/{}/cancel", p.run.id),
+        json!({"reason":"original decision"}),
+        &[
+            ("x-mdn-agents-roles", "operator"),
+            ("x-mdn-agents-subject", "original-operator"),
+        ],
+    );
+    let (status, body) = crate::store_turn_interrupts::FAIL_INTERRUPT_WRITE
+        .scope((), request_value(p.app.clone(), request))
+        .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(p.summary().await.status, "cancelled");
+    assert_eq!(p.interrupts().await, ["turn-1"]);
+    p.cancel().await;
+    let events = p.state.list_events(session).await.unwrap();
+    let logs = p.state.list_audit_logs(Some(session)).await.unwrap();
+    let decisions: Vec<_> = events
+        .iter()
+        .filter(|e| e.event_type == "workflow.run.cancelled")
+        .collect();
+    let audits: Vec<_> = logs
+        .iter()
+        .filter(|l| l.resource_id == Some(p.run.id) && l.action == "workflow.run.cancelled")
+        .collect();
+    assert_eq!((decisions.len(), audits.len()), (1, 1));
+    for record in [&decisions[0].payload, &audits[0].details] {
+        assert_eq!(record["requested_by"], "original-operator");
+        assert_eq!(record["reason"], "original decision");
+        assert_eq!(record["interrupt_reconciliation_failed"], true);
+        assert!(record["confirmed_interrupt_count"].is_null());
+        assert!(!record.to_string().contains("turn-1"));
+    }
+}
+both_stores!(interrupt_write_error, cancellation_audit_on_interrupt_error);
+
 async fn cancel_interrupted_create(pg: bool, strategy: &str, resume: bool) {
     let p = Parallel::new(pg, strategy, "codex_app_server", vec!["running"]).await;
     p.execute(&p.a).await;

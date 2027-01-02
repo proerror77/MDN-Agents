@@ -914,11 +914,12 @@ async fn cancel_workflow_run(
     let revoked_bridge_tokens = state
         .revoke_runtime_bridge_tokens_for_run(updated.id, "workflow_run_cancelled")
         .await;
-    let interrupts = state.reconcile_turn_interrupts(updated.id, None).await?;
+    let interrupts = state.reconcile_turn_interrupts(updated.id, None).await;
     if newly_cancelled {
         // Only the caller that changed the run records the decision. Record
         // it before returning any cleanup error so a retry can finish the work.
         let revoked_bridge_tokens = revoked_bridge_tokens.as_ref().ok();
+        let counts = interrupts.as_ref().ok();
         let event_type = if has_running_step
             && updated.delegation_status.as_deref() == Some("cancel_requested")
         {
@@ -926,23 +927,25 @@ async fn cancel_workflow_run(
         } else {
             "workflow.run.cancelled"
         };
+        let decision = json!({
+            "workflow_run_id": updated.id,
+            "status": updated.status,
+            "delegation_status": updated.delegation_status,
+            "reason": reason,
+            "requested_by": principal.subject_id,
+            "has_running_step": has_running_step,
+            "revoked_bridge_tokens": revoked_bridge_tokens,
+            "interrupt_count": counts.map(|items|items.total),
+            "confirmed_interrupt_count": counts.map(|items|items.confirmed),
+            "interrupt_reconciliation_failed": interrupts.is_err(),
+        });
         state
             .append_event(
                 "user",
                 Some(updated.id),
                 updated.primary_session_id,
                 event_type,
-                json!({
-                    "workflow_run_id": updated.id,
-                    "status": updated.status,
-                    "delegation_status": updated.delegation_status,
-                    "reason": reason,
-                    "requested_by": principal.subject_id,
-                    "has_running_step": has_running_step,
-                    "revoked_bridge_tokens": revoked_bridge_tokens,
-                    "interrupt_count": interrupts.total,
-                    "confirmed_interrupt_count": interrupts.confirmed,
-                }),
+                decision.clone(),
             )
             .await?;
         state
@@ -953,16 +956,7 @@ async fn cancel_workflow_run(
                 event_type,
                 "workflow_run",
                 Some(updated.id),
-                json!({
-                    "status": updated.status,
-                    "delegation_status": updated.delegation_status,
-                    "reason": reason,
-                    "requested_by": principal.subject_id,
-                    "has_running_step": has_running_step,
-                    "revoked_bridge_tokens": revoked_bridge_tokens,
-                    "interrupt_count": interrupts.total,
-                    "confirmed_interrupt_count": interrupts.confirmed,
-                }),
+                decision,
             ))
             .await?;
     }
@@ -977,6 +971,7 @@ async fn cancel_workflow_run(
         "workflow run cancelled",
     )
     .await?;
+    interrupts?;
     Ok(Json(updated))
 }
 
