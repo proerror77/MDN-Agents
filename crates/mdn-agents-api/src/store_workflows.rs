@@ -110,6 +110,16 @@ fn respect_run_cancellation(step: &mut WorkflowStepRun, run_status: &str, now: D
     }
 }
 
+fn merge_step_ids(stored: &[Uuid], incoming: &[Uuid]) -> Vec<Uuid> {
+    let mut seen = HashSet::new();
+    stored
+        .iter()
+        .chain(incoming)
+        .copied()
+        .filter(|id| seen.insert(*id))
+        .collect()
+}
+
 fn workflow_step_status_is_work_ready(status: &str) -> bool {
     matches!(status, "queued" | "ready")
 }
@@ -2868,7 +2878,7 @@ impl AppState {
                     .get(&step.workflow_run_id)
                     .ok_or_else(|| AppError::not_found("workflow run not found"))?;
                 respect_run_cancellation(&mut step, &run.status, now);
-                store
+                let current = store
                     .workflow_step_runs
                     .get(&step.id)
                     .filter(|current| current.workflow_run_id == step.workflow_run_id)
@@ -2902,6 +2912,15 @@ impl AppState {
                 {
                     return Err(AppError::not_found("session loop job not found"));
                 }
+                // A bridge request can link an approval after the worker read
+                // this attempt. Keep its links and the earliest resume point.
+                step.approval_ids = merge_step_ids(&current.approval_ids, &step.approval_ids);
+                step.tool_call_ids = merge_step_ids(&current.tool_call_ids, &step.tool_call_ids);
+                step.resume_after_event_seq = current
+                    .resume_after_event_seq
+                    .into_iter()
+                    .chain(step.resume_after_event_seq)
+                    .min();
                 store.workflow_step_runs.insert(step.id, step.clone());
                 Ok(step)
             }
@@ -2938,9 +2957,25 @@ impl AppState {
                     .ok_or_else(|| AppError::not_found("session loop job not found"))?;
                 }
                 respect_run_cancellation(&mut step, &status, now);
+                // Merge against the locked row in this write. First occurrence
+                // keeps stored links in order, followed by new worker links.
                 let sql = format!(
                     "UPDATE workflow_step_runs
-                     SET status = $3, output_payload = $4, artifact_ids = $5, approval_ids = $6, tool_call_ids = $7, claimed_by_worker = $8, lease_expires_at = $9, context_packet_id = $10, started_at = $11, completed_at = $12, scheduled_at = $13, updated_at = $14, claim_owner_version = $15, external_run_ref = $17, runtime_event_cursor = $18, resume_after_event_seq = $19, active_attempt_id = $20
+                     SET status = $3, output_payload = $4, artifact_ids = $5,
+                         approval_ids = to_jsonb(ARRAY(
+                             SELECT link::uuid FROM jsonb_array_elements_text(approval_ids || $6::jsonb)
+                             WITH ORDINALITY AS links(link, pos)
+                             GROUP BY link::uuid ORDER BY min(pos)
+                         )),
+                         tool_call_ids = to_jsonb(ARRAY(
+                             SELECT link::uuid FROM jsonb_array_elements_text(tool_call_ids || $7::jsonb)
+                             WITH ORDINALITY AS links(link, pos)
+                             GROUP BY link::uuid ORDER BY min(pos)
+                         )),
+                         claimed_by_worker = $8, lease_expires_at = $9, context_packet_id = $10,
+                         started_at = $11, completed_at = $12, scheduled_at = $13, updated_at = $14,
+                         claim_owner_version = $15, external_run_ref = $17, runtime_event_cursor = $18,
+                         resume_after_event_seq = LEAST(resume_after_event_seq, $19), active_attempt_id = $20
                      WHERE tenant_id = $1 AND id = $2 AND workflow_run_id = $21
                        AND active_attempt_id IS NOT DISTINCT FROM $20
                        AND (NOT $23 OR lease_expires_at > now())
