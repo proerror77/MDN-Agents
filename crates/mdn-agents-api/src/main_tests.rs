@@ -25622,6 +25622,8 @@ struct RecordingCodexAppServerClient {
     calls: tokio::sync::Mutex<Vec<String>>,
     create_gate: std::sync::OnceLock<(tokio::sync::Notify, tokio::sync::Notify)>,
     poll_gate: std::sync::OnceLock<(tokio::sync::Notify, tokio::sync::Notify)>,
+    interrupt_gate: std::sync::OnceLock<(String, tokio::sync::Notify, tokio::sync::Notify)>,
+    invalid_interrupt: tokio::sync::Mutex<Option<&'static str>>,
     fail_interrupt_once: tokio::sync::Mutex<Option<String>>,
     poll_statuses: tokio::sync::Mutex<Vec<String>>,
 }
@@ -25665,13 +25667,20 @@ impl CodexAppServerClient for RecordingCodexAppServerClient {
         thread_id: &str,
         request: CodexTurnRequest,
     ) -> Result<CodexTurnResponse, AppError> {
-        self.calls.lock().await.push(format!("turn:{thread_id}"));
+        let number = {
+            let mut calls = self.calls.lock().await;
+            calls.push(format!("turn:{thread_id}"));
+            calls
+                .iter()
+                .filter(|call| call.starts_with("turn:"))
+                .count()
+        };
         if let Some((entered, release)) = self.create_gate.get() {
             entered.notify_one();
             release.notified().await;
         }
         Ok(CodexTurnResponse {
-            turn_id: thread_id.replacen("thread-", "turn-", 1),
+            turn_id: format!("turn-{number}"),
             thread_id: Some(thread_id.to_string()),
             status: Some("running".to_string()),
             result: json!({"message": request.message}),
@@ -25729,6 +25738,22 @@ impl CodexAppServerClient for RecordingCodexAppServerClient {
         turn_id: &str,
     ) -> Result<CodexInterruptResponse, AppError> {
         self.calls.lock().await.push(format!("interrupt:{turn_id}"));
+        if let Some((id, entered, release)) = self.interrupt_gate.get()
+            && id == turn_id
+        {
+            entered.notify_one();
+            release.notified().await;
+        }
+        if let Some(invalid) = self.invalid_interrupt.lock().await.take() {
+            return Ok(CodexInterruptResponse {
+                turn_id: if invalid == "wrong" { "other" } else { turn_id }.to_owned(),
+                status: match invalid {
+                    "missing" => None,
+                    "wrong" => Some("interrupted".to_owned()),
+                    status => Some(status.to_owned()),
+                },
+            });
+        }
         let mut failure = self.fail_interrupt_once.lock().await;
         if failure.as_deref() == Some(turn_id) {
             *failure = None;

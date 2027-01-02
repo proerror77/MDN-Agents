@@ -16,7 +16,17 @@ fn post(uri: &str, body: Value, role: &str) -> Request<Body> {
 
 impl Parallel {
     async fn new(pg: bool, strategy: &str, adapter: &str, polls: Vec<&str>) -> Self {
-        let mut state = if pg {
+        Self::setup(pg, strategy, adapter, polls, false).await
+    }
+
+    async fn setup(
+        pg: bool,
+        strategy: &str,
+        adapter: &str,
+        polls: Vec<&str>,
+        shared: bool,
+    ) -> Self {
+        let state = if pg {
             workflow_start_tests::in_another_tenant(
                 workflow_store_postgres_tests::postgres_workflow_store_state().await,
             )
@@ -24,6 +34,16 @@ impl Parallel {
         } else {
             test_state_with_worker(Arc::new(InlineExecutionWorker))
         };
+        Self::build(state, strategy, adapter, polls, shared).await
+    }
+
+    async fn build(
+        mut state: AppState,
+        strategy: &str,
+        adapter: &str,
+        polls: Vec<&str>,
+        shared: bool,
+    ) -> Self {
         if let StoreBackend::Postgres(pool) = &state.store {
             state.execution_queue = ExecutionQueue::postgres(pool.clone(), state.tenant_id);
         }
@@ -80,6 +100,9 @@ echo '{"type":"result","subtype":"success","session_id":"bravo","result":"Done"}
                 "agent_id":alpha.id,"agent_version_id":version.id}),
             json!({"key":"b","type":"delegated_runtime","start":true}),
         ];
+        if shared {
+            steps[0] = json!({"key":"a","type":"delegated_runtime","start":true});
+        }
         if strategy == "native_steps" {
             steps.push(json!({"key":"join","type":"agent","depends_on":["a","b"]}));
         }
@@ -106,8 +129,11 @@ echo '{"type":"result","subtype":"success","session_id":"bravo","result":"Done"}
         let step = |key| steps.iter().find(|s| s.step_key == key).unwrap().clone();
         let a = step("a");
         let b = step("b");
-        assert_ne!(a.agent_id, b.agent_id);
-        assert_ne!(a.session_id.unwrap(), run.primary_session_id);
+        assert_eq!(a.agent_id == b.agent_id, shared);
+        assert_eq!(
+            a.session_id.unwrap_or(run.primary_session_id) == run.primary_session_id,
+            shared
+        );
         assert_eq!(
             b.session_id.unwrap_or(run.primary_session_id),
             run.primary_session_id
@@ -640,3 +666,6 @@ both_stores!(retry_at_poll_return, cancel_during_poll, true, true);
 both_stores!(fenced, token_fences);
 both_stores!(stopped, run_stops);
 both_stores!(terminal, terminal_run);
+
+#[path = "parallel_recovery_tests.rs"]
+mod parallel_recovery_tests;
