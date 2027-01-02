@@ -336,6 +336,9 @@ pub(crate) async fn recover_lost_delegated_worker(
     state.append_audit_log(audit).await?;
 
     let Some(step) = step else {
+        if let Some(d) = &dispatch {
+            state.reconcile_turn_interrupts(d.run, Some(d.step)).await?;
+        }
         // A previous recovery may have stopped between parking and rearming.
         if let Some(d) = dispatch
             && let Some((_, parked)) = state.delegated_runtime_step_for_session(session).await?

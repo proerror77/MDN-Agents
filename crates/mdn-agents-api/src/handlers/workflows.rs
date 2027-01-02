@@ -190,8 +190,11 @@ async fn run_workflow_step_run_inner(
     let lease_seconds = input.lease_seconds.unwrap_or(300);
     let current = state.get_workflow_step_run(id).await?;
     let run = state.get_workflow_run(current.workflow_run_id).await?;
-    if let Some(reason) = workflow_run_execution_denial(&run.status) {
-        return Err(AppError::forbidden(reason));
+    if run.stops_steps() {
+        return Err(AppError::forbidden(
+            workflow_run_execution_denial(&run.status)
+                .unwrap_or("workflow run has stopped delegation"),
+        ));
     }
     let session_id = authorize_workflow_step_session(state, headers, &current, &run).await?;
     enforce_worker_environment_binding(state, headers, session_id, current.environment_id).await?;
@@ -659,6 +662,24 @@ async fn update_workflow_definition(
     Ok(Json(updated))
 }
 
+async fn scope_run_summaries(
+    state: &AppState,
+    visible: &HashSet<Uuid>,
+    runs: &mut [WorkflowRun],
+) -> Result<(), AppError> {
+    let candidates = runs
+        .iter()
+        .filter(|run| run.external_run_ref.is_some() || run.runtime_event_cursor.is_some())
+        .map(|run| run.id)
+        .collect();
+    let hidden = state.runs_with_hidden_steps(&candidates, visible).await?;
+    for run in runs.iter_mut().filter(|run| hidden.contains(&run.id)) {
+        run.external_run_ref = None;
+        run.runtime_event_cursor = None;
+    }
+    Ok(())
+}
+
 async fn list_workflow_runs(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -667,14 +688,10 @@ async fn list_workflow_runs(
         authorize_collection_request(&state, &headers, Permission::SessionsRead, "workflow_runs")
             .await?;
     let visible_session_ids = visible_session_ids_for_principal(&state, &principal).await?;
-    Ok(Json(
-        state
-            .list_workflow_runs()
-            .await?
-            .into_iter()
-            .filter(|run| visible_session_ids.contains(&run.primary_session_id))
-            .collect(),
-    ))
+    let mut runs = state.list_workflow_runs().await?;
+    runs.retain(|run| visible_session_ids.contains(&run.primary_session_id));
+    scope_run_summaries(&state, &visible_session_ids, &mut runs).await?;
+    Ok(Json(runs))
 }
 
 async fn list_runtime_adapters(
@@ -696,8 +713,8 @@ async fn get_workflow_run(
     Path(id): Path<Uuid>,
     headers: HeaderMap,
 ) -> Result<Json<WorkflowRun>, AppError> {
-    let run = state.get_workflow_run(id).await?;
-    authorize_request(
+    let mut run = state.get_workflow_run(id).await?;
+    let principal = crate::request_auth::authorized_resource_principal(
         &state,
         &headers,
         Permission::SessionsRead,
@@ -705,6 +722,8 @@ async fn get_workflow_run(
         Some(run.primary_session_id),
     )
     .await?;
+    let visible = visible_session_ids_for_principal(&state, &principal).await?;
+    scope_run_summaries(&state, &visible, std::slice::from_mut(&mut run)).await?;
     Ok(Json(run))
 }
 
@@ -715,7 +734,7 @@ async fn get_workflow_run_delegation(
 ) -> Result<Json<WorkflowRunDelegationReadback>, AppError> {
     let principal =
         authorize_collection_request(&state, &headers, Permission::SessionsRead, "session").await?;
-    let run = state.get_workflow_run(id).await?;
+    let mut run = state.get_workflow_run(id).await?;
     let visible_session_ids = visible_session_ids_for_principal(&state, &principal).await?;
     if !visible_session_ids.contains(&run.primary_session_id) {
         return Err(AppError::forbidden(
@@ -724,9 +743,15 @@ async fn get_workflow_run_delegation(
     }
     let now = Utc::now();
 
-    let steps: Vec<WorkflowDelegationStepView> = state
-        .list_workflow_step_runs(id)
-        .await?
+    let all_steps = state.list_workflow_step_runs(id).await?;
+    if all_steps
+        .iter()
+        .any(|s| !visible_session_ids.contains(&s.session_id.unwrap_or(run.primary_session_id)))
+    {
+        run.external_run_ref = None;
+        run.runtime_event_cursor = None;
+    }
+    let steps: Vec<WorkflowDelegationStepView> = all_steps
         .into_iter()
         .filter(|step| {
             visible_session_ids.contains(&step.session_id.unwrap_or(run.primary_session_id))
@@ -906,34 +931,17 @@ async fn cancel_workflow_run(
         .and_then(|Json(body)| body.reason)
         .and_then(normalize_optional_text)
         .unwrap_or_else(|| "cancelled by operator".to_string());
-    let (updated, newly_cancelled, has_running_step) =
+    let (mut updated, newly_cancelled, has_running_step) =
         state.request_workflow_run_cancellation(id).await?;
     let revoked_bridge_tokens = state
         .revoke_runtime_bridge_tokens_for_run(updated.id, "workflow_run_cancelled")
         .await;
+    let interrupts = state.reconcile_turn_interrupts(updated.id, None).await;
     if newly_cancelled {
-        let mut remote_interrupt_state: Option<String> = None;
-        if updated.delegation_status.as_deref() == Some("cancelled")
-            && updated.runtime_adapter.as_deref() == Some("codex_app_server")
-            && let Some(external_ref) = updated.external_run_ref.as_deref()
-            && let Some(config) = state.codex_app_server_config.as_ref()
-        {
-            let turn_id = external_ref
-                .split_once(':')
-                .map(|(_, turn_id)| turn_id)
-                .unwrap_or(external_ref);
-            remote_interrupt_state = match state
-                .codex_app_server_client
-                .interrupt_turn(config, turn_id)
-                .await
-            {
-                Ok(response) => Some(response.status.unwrap_or_else(|| "interrupted".to_string())),
-                Err(error) => Some(format!("interrupt_error:{}", error.message)),
-            };
-        }
         // Only the caller that changed the run records the decision. Record
         // it before returning any cleanup error so a retry can finish the work.
         let revoked_bridge_tokens = revoked_bridge_tokens.as_ref().ok();
+        let counts = interrupts.as_ref().ok();
         let event_type = if has_running_step
             && updated.delegation_status.as_deref() == Some("cancel_requested")
         {
@@ -941,23 +949,25 @@ async fn cancel_workflow_run(
         } else {
             "workflow.run.cancelled"
         };
+        let decision = json!({
+            "workflow_run_id": updated.id,
+            "status": updated.status,
+            "delegation_status": updated.delegation_status,
+            "reason": reason,
+            "requested_by": principal.subject_id,
+            "has_running_step": has_running_step,
+            "revoked_bridge_tokens": revoked_bridge_tokens,
+            "interrupt_count": counts.map(|items|items.total),
+            "confirmed_interrupt_count": counts.map(|items|items.confirmed),
+            "interrupt_reconciliation_failed": interrupts.is_err(),
+        });
         state
             .append_event(
                 "user",
                 Some(updated.id),
                 updated.primary_session_id,
                 event_type,
-                json!({
-                    "workflow_run_id": updated.id,
-                    "status": updated.status,
-                    "delegation_status": updated.delegation_status,
-                    "external_run_ref": updated.external_run_ref,
-                    "reason": reason,
-                    "requested_by": principal.subject_id,
-                    "has_running_step": has_running_step,
-                    "revoked_bridge_tokens": revoked_bridge_tokens,
-                    "remote_interrupt_state": remote_interrupt_state,
-                }),
+                decision.clone(),
             )
             .await?;
         state
@@ -968,16 +978,7 @@ async fn cancel_workflow_run(
                 event_type,
                 "workflow_run",
                 Some(updated.id),
-                json!({
-                    "status": updated.status,
-                    "delegation_status": updated.delegation_status,
-                    "external_run_ref": updated.external_run_ref,
-                    "reason": reason,
-                    "requested_by": principal.subject_id,
-                    "has_running_step": has_running_step,
-                    "revoked_bridge_tokens": revoked_bridge_tokens,
-                    "remote_interrupt_state": remote_interrupt_state,
-                }),
+                decision,
             ))
             .await?;
     }
@@ -992,6 +993,9 @@ async fn cancel_workflow_run(
         "workflow run cancelled",
     )
     .await?;
+    interrupts?;
+    let visible = visible_session_ids_for_principal(&state, &principal).await?;
+    scope_run_summaries(&state, &visible, std::slice::from_mut(&mut updated)).await?;
     Ok(Json(updated))
 }
 

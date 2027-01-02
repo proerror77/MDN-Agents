@@ -2913,18 +2913,20 @@ async fn workflow_step_requires_action_can_resume_on_new_worker() {
 async fn workflow_step_claim_is_atomic() {
     let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
     let now = Utc::now();
-    let mut queued = test_workflow_step_run(
+    let run = workflow_store_postgres_tests::postgres_workflow_run(
         Uuid::new_v4(),
-        "atomic-claim",
-        "queued",
-        empty_json_object(),
+        Uuid::new_v4(),
+        "running",
         now,
     );
+    let mut queued =
+        test_workflow_step_run(run.id, "atomic-claim", "queued", empty_json_object(), now);
     queued.session_id = Some(Uuid::new_v4());
     let step_id = queued.id;
     let StoreBackend::Memory(inner) = &state.store else {
         panic!("test state must use memory store");
     };
+    inner.write().await.workflow_runs.insert(run.id, run);
     inner
         .write()
         .await
@@ -2957,8 +2959,14 @@ async fn workflow_step_claim_is_atomic() {
 async fn legacy_unversioned_workflow_claim_cannot_be_renewed_or_completed() {
     let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
     let now = Utc::now();
-    let mut legacy = test_workflow_step_run(
+    let run = workflow_store_postgres_tests::postgres_workflow_run(
         Uuid::new_v4(),
+        Uuid::new_v4(),
+        "running",
+        now,
+    );
+    let mut legacy = test_workflow_step_run(
+        run.id,
         "legacy-owner-collision",
         "running",
         empty_json_object(),
@@ -2969,6 +2977,7 @@ async fn legacy_unversioned_workflow_claim_cannot_be_renewed_or_completed() {
     let StoreBackend::Memory(inner) = &state.store else {
         panic!("test state must use memory store");
     };
+    inner.write().await.workflow_runs.insert(run.id, run);
     inner
         .write()
         .await
@@ -25611,16 +25620,21 @@ impl McpGatewayClient for RecordingMcpGatewayClient {
 #[derive(Default)]
 struct RecordingCodexAppServerClient {
     calls: tokio::sync::Mutex<Vec<String>>,
+    create_gate: std::sync::OnceLock<(tokio::sync::Notify, tokio::sync::Notify)>,
+    poll_gate: std::sync::OnceLock<(tokio::sync::Notify, tokio::sync::Notify)>,
+    interrupt_gate: std::sync::OnceLock<(String, tokio::sync::Notify, tokio::sync::Notify)>,
+    invalid_interrupt: tokio::sync::Mutex<Option<&'static str>>,
+    fail_interrupt_once: tokio::sync::Mutex<Option<String>>,
     poll_statuses: tokio::sync::Mutex<Vec<String>>,
 }
 
 impl RecordingCodexAppServerClient {
     fn with_poll_statuses(statuses: Vec<&str>) -> Self {
         Self {
-            calls: tokio::sync::Mutex::new(Vec::new()),
             poll_statuses: tokio::sync::Mutex::new(
                 statuses.into_iter().map(str::to_string).collect(),
             ),
+            ..Default::default()
         }
     }
 }
@@ -25637,9 +25651,11 @@ impl CodexAppServerClient for RecordingCodexAppServerClient {
         _config: &CodexAppServerConfig,
         request: CodexThreadRequest,
     ) -> Result<CodexThreadResponse, AppError> {
-        self.calls.lock().await.push("thread".to_string());
+        let mut calls = self.calls.lock().await;
+        calls.push("thread".to_string());
+        let number = calls.iter().filter(|call| *call == "thread").count();
         Ok(CodexThreadResponse {
-            thread_id: "thread-1".to_string(),
+            thread_id: format!("thread-{number}"),
             status: Some("created".to_string()),
             metadata: request.metadata,
         })
@@ -25651,9 +25667,20 @@ impl CodexAppServerClient for RecordingCodexAppServerClient {
         thread_id: &str,
         request: CodexTurnRequest,
     ) -> Result<CodexTurnResponse, AppError> {
-        self.calls.lock().await.push(format!("turn:{thread_id}"));
+        let number = {
+            let mut calls = self.calls.lock().await;
+            calls.push(format!("turn:{thread_id}"));
+            calls
+                .iter()
+                .filter(|call| call.starts_with("turn:"))
+                .count()
+        };
+        if let Some((entered, release)) = self.create_gate.get() {
+            entered.notify_one();
+            release.notified().await;
+        }
         Ok(CodexTurnResponse {
-            turn_id: "turn-1".to_string(),
+            turn_id: format!("turn-{number}"),
             thread_id: Some(thread_id.to_string()),
             status: Some("running".to_string()),
             result: json!({"message": request.message}),
@@ -25666,6 +25693,10 @@ impl CodexAppServerClient for RecordingCodexAppServerClient {
         turn_id: &str,
     ) -> Result<CodexTurnResponse, AppError> {
         self.calls.lock().await.push(format!("poll:{turn_id}"));
+        if let Some((entered, release)) = self.poll_gate.get() {
+            entered.notify_one();
+            release.notified().await;
+        }
         let status = {
             let mut statuses = self.poll_statuses.lock().await;
             if statuses.is_empty() {
@@ -25676,7 +25707,19 @@ impl CodexAppServerClient for RecordingCodexAppServerClient {
         };
         Ok(CodexTurnResponse {
             turn_id: turn_id.to_string(),
-            thread_id: Some("thread-1".to_string()),
+            thread_id: {
+                let index = turn_id
+                    .strip_prefix("turn-")
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or_default();
+                self.calls
+                    .lock()
+                    .await
+                    .iter()
+                    .filter_map(|s| s.strip_prefix("turn:"))
+                    .nth(index.saturating_sub(1))
+                    .map(str::to_owned)
+            },
             status: Some(status.clone()),
             result: if status == "completed" {
                 json!({
@@ -25707,6 +25750,27 @@ impl CodexAppServerClient for RecordingCodexAppServerClient {
         turn_id: &str,
     ) -> Result<CodexInterruptResponse, AppError> {
         self.calls.lock().await.push(format!("interrupt:{turn_id}"));
+        if let Some((id, entered, release)) = self.interrupt_gate.get()
+            && id == turn_id
+        {
+            entered.notify_one();
+            release.notified().await;
+        }
+        if let Some(invalid) = self.invalid_interrupt.lock().await.take() {
+            return Ok(CodexInterruptResponse {
+                turn_id: if invalid == "wrong" { "other" } else { turn_id }.to_owned(),
+                status: match invalid {
+                    "missing" => None,
+                    "wrong" => Some("interrupted".to_owned()),
+                    status => Some(status.to_owned()),
+                },
+            });
+        }
+        let mut failure = self.fail_interrupt_once.lock().await;
+        if failure.as_deref() == Some(turn_id) {
+            *failure = None;
+            return Err(AppError::service_unavailable("interrupt unavailable"));
+        }
         Ok(CodexInterruptResponse {
             turn_id: turn_id.to_string(),
             status: Some("interrupted".to_string()),

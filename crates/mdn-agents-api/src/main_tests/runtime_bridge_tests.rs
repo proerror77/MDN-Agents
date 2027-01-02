@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "parallel_delegated_tests.rs"]
+mod parallel_delegated_tests;
+
 struct BridgeFixture {
     state: AppState,
     app: Router,
@@ -122,6 +125,27 @@ async fn setup_active_bridge_fixture_with_state(
     .await;
     let step_id = Uuid::parse_str(steps[0]["id"].as_str().expect("step id")).expect("uuid");
 
+    claim_bridge(
+        state,
+        app,
+        run_id,
+        step_id,
+        session_id,
+        agent.id,
+        "claude_code",
+    )
+    .await
+}
+
+async fn claim_bridge(
+    state: AppState,
+    app: Router,
+    run_id: Uuid,
+    step_id: Uuid,
+    session_id: Uuid,
+    agent_id: Uuid,
+    adapter: &str,
+) -> BridgeFixture {
     let worker_id = "bridge-test-worker".to_string();
     let claimed: Value = request_json(
         app.clone(),
@@ -129,7 +153,7 @@ async fn setup_active_bridge_fixture_with_state(
             "POST",
             &format!("/api/workflow-step-runs/{step_id}/claim"),
             json!({
-                "agent_id": agent.id,
+                "agent_id": agent_id,
                 "worker_id": worker_id,
                 "lease_seconds": 600
             }),
@@ -176,7 +200,7 @@ async fn setup_active_bridge_fixture_with_state(
             parent_bridge_token_id: None,
             attempt_id,
             worker_id: actual_owner.clone(),
-            adapter_name: "claude_code".to_string(),
+            adapter_name: adapter.to_string(),
             allowed_surface: "mcp_bridge".to_string(),
             ttl_seconds: 600,
         })

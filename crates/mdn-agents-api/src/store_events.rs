@@ -750,6 +750,15 @@ impl AppState {
         event_type: &str,
         payload: Value,
     ) -> Result<(SessionEvent, bool), AppError> {
+        let ordinary_input = actor_type == "user"
+            && matches!(
+                event_type,
+                "user.message"
+                    | "user.custom_tool_result"
+                    | "session.goal.created"
+                    | "session.goal.updated"
+            );
+        let stopped = || AppError::conflict("delegated session is stopping");
         let event = match &self.store {
             StoreBackend::Memory(inner) => {
                 let _claim_guard = match execution_claim.as_ref() {
@@ -780,6 +789,16 @@ impl AppState {
                         existing, actor_type, actor_id, session_id, event_type, &payload,
                     )?;
                     return Ok((existing.clone(), true));
+                }
+                if ordinary_input
+                    && let Some((run, step)) =
+                        crate::store_workflows::memory_delegated_step_for_session(
+                            &store, session_id,
+                        )?
+                    && (run.stops_steps()
+                        || matches!(step.status.as_str(), "cancelled" | "canceled"))
+                {
+                    return Err(stopped());
                 }
                 let seq = store
                     .events
@@ -858,6 +877,20 @@ impl AppState {
                         )?;
                         tx.commit().await?;
                         return Ok((event, true));
+                    }
+                }
+                if ordinary_input {
+                    // Match interaction admission: session advisory lock, then
+                    // run locks in stable order until insertion and projection commit.
+                    let blocked = sqlx::query_scalar::<_,bool>(&format!(
+                        "SELECT run.status NOT IN ('queued','running','requires_action')
+                             OR COALESCE(run.delegation_status,'') IN ('cancel_requested','cancelled','canceled','outcome_unknown')
+                             OR step.status IN ('cancelled','canceled')
+                         {} ORDER BY run.id FOR SHARE OF run",
+                        crate::store_workflows::DELEGATED_SESSION_OWNERS))
+                        .bind(tenant_id).bind(session_id).fetch_all(&mut *tx).await?;
+                    if blocked.contains(&true) {
+                        return Err(stopped());
                     }
                 }
                 let row = sqlx::query(

@@ -114,6 +114,7 @@ async fn migration_paths_include_stage2_migrations_in_order() {
     assert!(names.contains(&"0114_session_person.sql"));
     assert!(names.contains(&"0115_direct_session_run.sql"));
     assert!(names.contains(&"0116_mixed_delegated_step.sql"));
+    assert!(names.contains(&"0117_parallel_delegated_steps.sql"));
     assert!(
         names.windows(2).all(|window| window[0] <= window[1]),
         "migrations should run lexicographically: {names:?}"
@@ -212,6 +213,26 @@ fn runtime_bridge_migration_creates_rls_and_delegated_wakeup_guard() {
     assert!(migration.contains("status = 'outcome_unknown'"));
     assert!(migration.contains("AND claimed_by_worker IS NULL"));
     assert!(migration.contains("AND claim_owner_version = 0"));
+}
+
+#[test]
+fn parallel_delegated_step_migration_preserves_run_before_step_lock_order() {
+    let migration = include_str!("../../../../db/migrations/0117_parallel_delegated_steps.sql");
+    let (owner, trigger) = migration
+        .split_once("CREATE OR REPLACE FUNCTION project_session_event_to_loop_job")
+        .unwrap();
+    assert!(
+        owner.contains("s.status NOT IN ('completed','failed','skipped')")
+            && owner
+                .contains("step_status IN ('running','requires_action','cancelled','canceled')")
+    );
+    assert!(owner.contains("NOT IN ('cancel_requested','cancelled','canceled','outcome_unknown')"));
+    assert!(trigger.contains("step.status = 'queued' AND step.resume_after_event_seq IS NOT NULL"));
+    assert!(!trigger.contains("run.delegation_status = 'resumable'"));
+    assert!(
+        trigger.find("FOR NO KEY UPDATE").unwrap()
+            < trigger.find("UPDATE workflow_step_runs").unwrap()
+    );
 }
 
 #[test]
@@ -1513,6 +1534,7 @@ fn tenant_rls_migration_covers_tracked_tables() {
             "../../../../db/migrations/0108_foundry_bridge_cursors_and_worker_fairshare.sql"
         ),
         include_str!("../../../../db/migrations/0110_budget_bucket_stripes.sql"),
+        include_str!("../../../../db/migrations/0117_parallel_delegated_steps.sql"),
     ]
     .join("\n");
     assert!(migration.contains("mandoforge_current_tenant_id"));

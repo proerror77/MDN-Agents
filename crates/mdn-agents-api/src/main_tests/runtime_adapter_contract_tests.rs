@@ -735,8 +735,11 @@ async fn check_rearmed_cancel(state: AppState) {
     )
     .await;
     let id = serde_json::from_value(run["id"].clone()).unwrap();
+    let mut step = state.list_workflow_step_runs(id).await.unwrap().remove(0);
+    step.resume_after_event_seq = Some(1);
+    state.update_workflow_step_run(step).await.unwrap();
     state
-        .update_workflow_run_delegation_state(id, Some("resumable".into()), None, None)
+        .update_workflow_run_delegation_state(id, Some("running".into()), None, None)
         .await
         .unwrap();
     let (cancelled, _, _) = state.request_workflow_run_cancellation(id).await.unwrap();

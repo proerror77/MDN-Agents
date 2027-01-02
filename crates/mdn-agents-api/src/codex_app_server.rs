@@ -80,6 +80,11 @@ pub(crate) struct CodexInterruptResponse {
     pub(crate) status: Option<String>,
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static FAIL_TURN_RECEIPT: ();
+}
+
 impl AppState {
     pub(crate) async fn record_codex_app_server_run(
         &self,
@@ -90,6 +95,12 @@ impl AppState {
         request: Value,
         response: Value,
     ) -> Result<CodexAppServerRun, AppError> {
+        #[cfg(test)]
+        if operation == "delegated_runtime.turn.create"
+            && FAIL_TURN_RECEIPT.try_with(|_| ()).is_ok()
+        {
+            return Err(AppError::internal("injected create receipt failure"));
+        }
         self.insert_codex_app_server_run(CodexAppServerRun {
             id: Uuid::new_v4(),
             operation: operation.to_string(),
