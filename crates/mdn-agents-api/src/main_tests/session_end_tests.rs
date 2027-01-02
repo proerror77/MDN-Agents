@@ -609,6 +609,192 @@ async fn postgres_cancel_run_ends_waiting_child_session() {
     check_waiting_child(true).await;
 }
 
+async fn check_cancel_with_delegated_lease(pg: bool, strategy: &str, worker_in_child: bool) {
+    let (mut state, app, primary) = fixture(pg).await;
+    let child: Agent = request_json(
+        app.clone(),
+        post(
+            "/api/agents",
+            json!({
+                "name":format!("Child {}", Uuid::new_v4()), "kind":"specialist",
+                "agent_role":"specialist", "provider":"mock", "tools":["file.write"]
+            }),
+        ),
+    )
+    .await;
+    let version = state.get_agent_version(child.id, 1).await.unwrap();
+    // In the fully delegated run, dispatch depends on the strategy alone.
+    let child_type = if worker_in_child && strategy == "native_steps" {
+        "delegated_runtime"
+    } else {
+        "agent"
+    };
+    let mut graph = vec![json!({
+        "key":"child", "type":child_type, "agent_id":child.id,
+        "agent_version_id":version.id, "start":true
+    })];
+    if !worker_in_child {
+        graph.push(json!({"key":"primary", "type":"delegated_runtime", "start":true}));
+    }
+    let client = Arc::new(runtime_adapter_contract_tests::GatedPollCodexAppServerClient::default());
+    state.codex_app_server_config = Some(CodexAppServerConfig {
+        endpoint: "http://codex-app-server.test".into(),
+        timeout_seconds: 5,
+    });
+    state.codex_app_server_client = client.clone();
+    let app = build_router(state.clone());
+    let definition: WorkflowDefinition = request_json(
+        app.clone(),
+        post(
+            "/api/workflow-definitions",
+            json!({
+                "name":format!("Cancel {}", Uuid::new_v4()), "entrypoint":"cancel",
+                "release_state":"released", "default_agent_id":primary.id,
+                "execution_strategy":strategy, "runtime_adapter":"codex_app_server",
+                "step_graph":{"steps":graph}, "handoff_rules":{"root_task_grant":{
+                    "tool_scope":{"read":[],"write":["file.write"],"external_write":[]}
+                }}
+            }),
+        ),
+    )
+    .await;
+    let run: WorkflowRun = request_json(
+        app.clone(),
+        post(
+            "/api/workflow-runs",
+            json!({"workflow_definition_id":definition.id}),
+        ),
+    )
+    .await;
+    let steps = state.list_workflow_step_runs(run.id).await.unwrap();
+    let child = steps.iter().find(|s| s.step_key == "child").unwrap();
+    let child_session = child.session_id.unwrap();
+    assert_ne!(child_session, run.primary_session_id);
+    let (worker, other, waiting) = if worker_in_child {
+        (child, run.primary_session_id, None)
+    } else {
+        let invoked: Value = request_json(
+            app.clone(),
+            post(
+                "/api/tools/file.write/execute",
+                json!({
+                    "session_id":child_session, "task_grant_id":child.task_grant_id,
+                    "args":{"path":"held.txt","content":"held"}
+                }),
+            ),
+        )
+        .await;
+        let approval = state
+            .get_approval(serde_json::from_value(invoked["approval_id"].clone()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(approval.status, "pending");
+        let mut parked = child.clone();
+        parked.status = "requires_action".into();
+        parked.approval_ids = vec![approval.id];
+        parked.tool_call_ids = vec![approval.tool_call_id.unwrap()];
+        state.update_workflow_step_run(parked).await.unwrap();
+        (
+            steps.iter().find(|s| s.step_key == "primary").unwrap(),
+            child_session,
+            Some(approval),
+        )
+    };
+    let leased = worker.session_id.unwrap_or(run.primary_session_id);
+    assert_ne!(leased, other);
+    // Stop polling the worker future while both cancel requests run. Neither
+    // the adapter nor its cancellation watcher can finish cleanup early.
+    let entered = client.poll_entered.notified();
+    let mut running = Box::pin(request_json::<Value>(
+        app.clone(),
+        post(
+            &format!("/api/workflow-step-runs/{}/run", worker.id),
+            json!({"agent_id":worker.agent_id,"lease_seconds":600}),
+        ),
+    ));
+    tokio::select! {
+        _ = entered => {}
+        early = &mut running => panic!("worker finished before poll: {early}"),
+        _ = tokio::time::sleep(Duration::from_secs(10)) => panic!("worker never reached poll"),
+    }
+    for _ in 0..2 {
+        let ended: WorkflowRun = request_json(app.clone(), cancel(&run)).await;
+        assert_eq!(ended.status, "cancelled");
+        assert_eq!(ended.delegation_status.as_deref(), Some("cancel_requested"));
+        assert!(
+            !state
+                .get_session(leased)
+                .await
+                .unwrap()
+                .status
+                .is_terminal()
+        );
+        assert_eq!(
+            state.get_session(other).await.unwrap().status,
+            SessionStatus::Terminated
+        );
+        if let Some(approval) = &waiting {
+            assert_eq!(
+                state.get_approval(approval.id).await.unwrap().status,
+                "rejected"
+            );
+            assert_eq!(
+                state
+                    .get_tool_call(approval.tool_call_id.unwrap())
+                    .await
+                    .unwrap()
+                    .status,
+                "denied"
+            );
+        }
+    }
+    client.release_poll.notify_one();
+    let result = tokio::time::timeout(Duration::from_secs(10), running)
+        .await
+        .unwrap();
+    assert_eq!(result["step"]["status"], "cancelled");
+    assert_eq!(
+        state.get_session(leased).await.unwrap().status,
+        SessionStatus::Terminated
+    );
+    let ended = state.get_workflow_run(run.id).await.unwrap();
+    assert_eq!(ended.status, "cancelled");
+    assert_eq!(ended.delegation_status.as_deref(), Some("cancelled"));
+}
+
+#[tokio::test]
+async fn primary_delegated_lease_does_not_keep_waiting_child_open() {
+    check_cancel_with_delegated_lease(false, "native_steps", false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_primary_delegated_lease_does_not_keep_waiting_child_open() {
+    check_cancel_with_delegated_lease(true, "native_steps", false).await;
+}
+
+#[tokio::test]
+async fn child_delegated_lease_does_not_keep_primary_open() {
+    check_cancel_with_delegated_lease(false, "native_steps", true).await;
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_child_delegated_lease_does_not_keep_primary_open() {
+    check_cancel_with_delegated_lease(true, "native_steps", true).await;
+}
+
+#[tokio::test]
+async fn child_delegated_lease_in_delegated_run_does_not_keep_primary_open() {
+    check_cancel_with_delegated_lease(false, "delegated_runtime", true).await;
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_child_delegated_lease_in_delegated_run_does_not_keep_primary_open() {
+    check_cancel_with_delegated_lease(true, "delegated_runtime", true).await;
+}
+
 #[tokio::test]
 async fn repeated_cancel_repairs_interrupted_cleanup_once() {
     let (state, app, agent) = fixture(false).await;
@@ -1033,7 +1219,7 @@ async fn running_worker_keeps_its_lease_until_the_result_is_recorded() {
 
 // Hold the tool row until rejection, modification and another tool start
 // have reached their respective locks. Use real Postgres waiters as barriers.
-async fn waiter(pool: &sqlx::PgPool, blockers: &[i32], exclude: i32) -> i32 {
+pub(super) async fn waiter(pool: &sqlx::PgPool, blockers: &[i32], exclude: i32) -> i32 {
     tokio::time::timeout(std::time::Duration::from_secs(6),async {
         loop {
             let pid=sqlx::query_scalar::<_,i32>(
@@ -1043,6 +1229,96 @@ async fn waiter(pool: &sqlx::PgPool, blockers: &[i32], exclude: i32) -> i32 {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     }).await.expect("expected lock waiter")
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_session_before_run_for_wake_and_step_creation() {
+    let (state, app, agent) = fixture(true).await;
+    let run = start_run(&app, &agent, json!({})).await;
+    let other = session(&app, &agent).await;
+    let session = run.primary_session_id;
+    let root = state
+        .get_task_grant(run.root_task_grant_id.unwrap())
+        .await
+        .unwrap();
+    let StoreBackend::Postgres(pool) = &state.store else {
+        unreachable!()
+    };
+    let mut reversed = Vec::new();
+    for path in ["wake", "step", "keyed", "grant", "other_grantee"] {
+        let grantee = (path == "other_grantee").then_some(other);
+        let mut barrier = pool.begin().await.unwrap();
+        let pid: i32 =
+            sqlx::query_scalar("SELECT pg_backend_pid() FROM workflow_runs WHERE id=$1 FOR UPDATE")
+                .bind(run.id)
+                .fetch_one(&mut *barrier)
+                .await
+                .unwrap();
+        let write = async {
+            let mut step =
+                workflow_store_postgres_tests::postgres_workflow_step(run.id, path, Utc::now());
+            step.session_id = Some(session);
+            match path {
+                "wake" => {
+                    let mut tx = pool.begin().await.unwrap();
+                    crate::store_workflows::lock_wake_rows(
+                        &mut tx,
+                        state.current_tenant_id(),
+                        run.id,
+                        session,
+                        root.id,
+                    )
+                    .await
+                    .unwrap();
+                    tx.commit().await.unwrap();
+                }
+                "step" => {
+                    state.create_workflow_step_run(step).await.unwrap();
+                }
+                "keyed" => {
+                    state
+                        .create_workflow_step_run_if_key_absent(step)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                }
+                "grant" | "other_grantee" => {
+                    let grant = TaskGrant {
+                        id: Uuid::new_v4(),
+                        workflow_step_run_id: Some(step.id),
+                        parent_grant_id: Some(root.id),
+                        grantee_session_id: grantee.or(root.grantee_session_id),
+                        ..root.clone()
+                    };
+                    state
+                        .create_workflow_step_run_with_task_grant(step, grant)
+                        .await
+                        .unwrap();
+                }
+                _ => unreachable!(),
+            }
+        };
+        let probe = async {
+            waiter(pool, &[pid], 0).await;
+            // A writer waiting on the run must hold every session referenced
+            // by the step and grant, even if the grantee has its own session.
+            let unlocked =
+                sqlx::query("SELECT 1 FROM sessions WHERE id IN ($1,$2) FOR UPDATE SKIP LOCKED")
+                    .bind(session)
+                    .bind(grantee)
+                    .fetch_optional(&mut *barrier)
+                    .await
+                    .unwrap()
+                    .is_some();
+            barrier.rollback().await.unwrap();
+            if unlocked {
+                reversed.push(path);
+            }
+        };
+        tokio::join!(write, probe);
+    }
+    assert!(reversed.is_empty(), "locked the run first: {reversed:?}");
 }
 
 #[tokio::test]

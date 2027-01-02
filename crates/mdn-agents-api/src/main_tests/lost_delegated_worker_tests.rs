@@ -82,8 +82,8 @@ impl Lost {
             "lost-worker",
             &path,
             false,
-            adapter,
-            adapter,
+            (adapter, adapter),
+            "delegated_runtime",
             json!({}),
         )
         .await;

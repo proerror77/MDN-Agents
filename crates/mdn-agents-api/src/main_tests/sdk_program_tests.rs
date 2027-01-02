@@ -33,8 +33,8 @@ impl ProgramRun {
             name,
             path,
             environment,
-            "sdk_program",
-            "sdk_program",
+            ("sdk_program", "sdk_program"),
+            "delegated_runtime",
             json!({}),
         )
         .await
@@ -45,8 +45,8 @@ impl ProgramRun {
         name: &str,
         path: &Path,
         environment: bool,
-        profile_type: &str,
-        adapter: &str,
+        (profile_type, adapter): (&str, &str),
+        strategy: &str,
         step_graph: Value,
     ) -> Self {
         let app = build_router(state.clone());
@@ -85,17 +85,23 @@ impl ProgramRun {
             ),
         )
         .await;
-        let definition: WorkflowDefinition = request_json(app.clone(), post(
-            "/api/workflow-definitions", json!({
-                "name":name, "entrypoint":name, "default_agent_id":agent.id,
-                "default_environment_id":environment_id, "execution_strategy":"delegated_runtime",
-                "runtime_adapter":adapter, "release_state":"released", "step_graph":step_graph,
-                "runtime_capability_contract":{"require_native_resume":true,
-                    "require_active_cancel":true,"min_interception_mode":"mcp_bridge"},
-                "handoff_rules":{"root_task_grant":{"tool_scope":{
-                    "read":["file.read"],"write":["file.write"],"external_write":[]}}}
-            }), "admin"
-        )).await;
+        let definition: WorkflowDefinition = request_json(
+            app.clone(),
+            post(
+                "/api/workflow-definitions",
+                json!({
+                    "name":name, "entrypoint":name, "default_agent_id":agent.id,
+                    "default_environment_id":environment_id, "execution_strategy":strategy,
+                    "runtime_adapter":adapter, "release_state":"released", "step_graph":step_graph,
+                    "runtime_capability_contract":{"require_native_resume":true,
+                        "require_active_cancel":true,"min_interception_mode":"mcp_bridge"},
+                    "handoff_rules":{"root_task_grant":{"tool_scope":{
+                        "read":["file.read"],"write":["file.write"],"external_write":[]}}}
+                }),
+                "admin",
+            ),
+        )
+        .await;
         let run: WorkflowRun = request_json(
             app.clone(),
             post(
@@ -112,6 +118,50 @@ impl ProgramRun {
             .unwrap()
             .remove(0);
         Self { app, run, step }
+    }
+
+    async fn next_step(&mut self, state: &AppState, key: &str) {
+        let steps = state.list_workflow_step_runs(self.run.id).await.unwrap();
+        let mut queued = steps.into_iter().filter(|s| s.status == "queued");
+        self.step = queued.next().expect("next step");
+        assert_eq!(self.step.step_key, key);
+        assert!(queued.next().is_none());
+    }
+
+    async fn execute_native(&self, state: &AppState) -> Value {
+        // Observe Postgres projection before the explicit enqueue in the step handler.
+        let session = self.run.primary_session_id;
+        let projected = if matches!(state.store, StoreBackend::Postgres(_)) {
+            let event = state
+                .append_event(
+                    "user",
+                    None,
+                    session,
+                    "session.goal.updated",
+                    json!({"goal": self.step.step_key}),
+                )
+                .await
+                .unwrap();
+            let jobs = state
+                .list_session_loop_jobs_for_session(session)
+                .await
+                .unwrap();
+            let mut queued = jobs
+                .iter()
+                .filter(|job| job.status == SessionLoopJobStatus::Queued);
+            let job = queued.next().expect("trigger queued native job");
+            assert_eq!(job.trigger_event_id, Some(event.id));
+            assert!(queued.next().is_none());
+            Some(job.id)
+        } else {
+            None
+        };
+        let response = self.execute().await;
+        assert_eq!(response["step"]["status"], "completed", "{response}");
+        if let Some(id) = projected {
+            assert_eq!(response["session_loop_job"]["id"], json!(id));
+        }
+        response
     }
 
     async fn execute(&self) -> Value {
@@ -266,6 +316,39 @@ async fn sdk_program_removed_after_enable_cannot_start_a_pinned_version() {
 
 #[tokio::test]
 async fn sdk_program_parks_and_resumes_after_approval_or_rejection() {
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    check_program_decisions(&state, "delegated_runtime", &["approve", "reject"]).await;
+}
+
+#[tokio::test]
+async fn mixed_sdk_program_resumes_after_approval() {
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    check_program_decisions(&state, "native_steps", &["approve"]).await;
+}
+
+#[tokio::test]
+async fn mixed_sdk_program_resumes_after_rejection() {
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    check_program_decisions(&state, "native_steps", &["reject"]).await;
+}
+
+#[tokio::test]
+async fn mixed_sdk_program_resumes_after_expiry() {
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    check_program_decisions(&state, "native_steps", &["expire"]).await;
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_mixed_sdk_program_resumes_after_approval_rejection_or_expiry() {
+    let mut state = workflow_store_postgres_tests::postgres_workflow_store_state().await;
+    if let StoreBackend::Postgres(pool) = &state.store {
+        state.execution_queue = ExecutionQueue::postgres(pool.clone(), state.tenant_id);
+    }
+    check_program_decisions(&state, "native_steps", &["approve", "reject", "expire"]).await;
+}
+
+async fn check_program_decisions(state: &AppState, strategy: &str, decisions: &[&str]) {
     let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
     let _base = EnvVarGuard::remove("MDN_AGENTS_BRIDGE_BASE_URL");
     let _public = EnvVarGuard::remove("MDN_AGENTS_PUBLIC_BASE_URL");
@@ -275,10 +358,14 @@ async fn sdk_program_parks_and_resumes_after_approval_or_rejection() {
         "write.mjs",
         r#"#!/usr/bin/env node
 import {runGovernedProgram} from "__SDK__/typescript/src/index.ts";
-import {writeFileSync} from "node:fs";
+import {existsSync, writeFileSync} from "node:fs";
 await runGovernedProgram(async ({task, bridge, resume, setExternalRunRef}) => {
   if (!resume) {
     setExternalRunRef("report-17");
+    if (existsSync("hold")) {
+      writeFileSync("started", "");
+      while (existsSync("hold")) await new Promise(resolve => setTimeout(resolve, 10));
+    }
     await bridge.invokeDelegatedTool("forge_tool_file_write", {path:"report.txt", content:"accepted"});
     writeFileSync("continued", "unexpected");
     return "unexpected";
@@ -293,19 +380,109 @@ await runGovernedProgram(async ({task, bridge, resume, setExternalRunRef}) => {
 "#,
     );
     let _allow = EnvVarGuard::set(PROGRAMS, path.to_str().unwrap());
-    for decision in ["approve", "reject"] {
-        let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
-        let program = ProgramRun::new(&state, "writer", &path, false).await;
-        let workspace = state
-            .workspace_root
-            .join(program.run.primary_session_id.to_string());
-        let parked = program.execute().await;
+    let requests = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let (address, server) = wave1_budgets_and_brakes_tests::spawn_mock_openai_server(
+        requests.clone(),
+        Default::default(),
+        json!({"choices":[{"message":{"role":"assistant","tool_calls":[{
+            "id":"done","type":"function","function":{"name":"complete_task",
+            "arguments":json!({"status":"completed","summary":"done"}).to_string()}
+        }]}}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}),
+    )
+    .await;
+    let _url = EnvVarGuard::set("MDN_AGENTS_PROVIDER_BASE_URL", &format!("http://{address}"));
+    let _key = EnvVarGuard::set("MDN_AGENTS_PROVIDER_API_KEY", "local-test-only");
+    let mixed = strategy == "native_steps";
+    for &decision in decisions {
+        requests.lock().await.clear();
+        let graph = if mixed {
+            json!({"steps":[
+                {"key":"before","type":"agent","start":true},
+                {"key":"write","type":"delegated_runtime","depends_on":["before"]},
+                {"key":"after","type":"agent","depends_on":["write"]}
+            ]})
+        } else {
+            json!({})
+        };
+        let mut program = ProgramRun::with_types(
+            state,
+            &format!("writer-{}", Uuid::new_v4()),
+            &path,
+            false,
+            ("sdk_program", "sdk_program"),
+            strategy,
+            graph,
+        )
+        .await;
+        let session = program.run.primary_session_id;
+        let workspace = state.workspace_root.join(session.to_string());
+        if mixed {
+            program.execute_native(state).await;
+            assert_eq!(requests.lock().await.len(), 1);
+            program.next_step(state, "write").await;
+        }
+        let message = "Keep the receipt with the report";
+        let check_message =
+            matches!(state.store, StoreBackend::Postgres(_)) && decision == "approve";
+        let parked = if check_message {
+            fs::create_dir_all(&workspace).unwrap();
+            fs::write(workspace.join("hold"), "").unwrap();
+            let send = async {
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    while !workspace.join("started").exists() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                let event: SessionEvent = request_json(
+                    program.app.clone(),
+                    post(
+                        &format!("/api/sessions/{session}/messages"),
+                        json!({"message":message}),
+                        "operator",
+                    ),
+                )
+                .await;
+                let jobs = state
+                    .list_session_loop_jobs_for_session(session)
+                    .await
+                    .unwrap();
+                fs::remove_file(workspace.join("hold")).unwrap();
+                assert_eq!(
+                    jobs.len(),
+                    2,
+                    "a message during delegation must not queue a native turn"
+                );
+                assert!(
+                    state
+                        .list_events(session)
+                        .await
+                        .unwrap()
+                        .iter()
+                        .any(|e| e.id == event.id)
+                );
+            };
+            tokio::join!(program.execute(), send).0
+        } else {
+            program.execute().await
+        };
         assert_eq!(parked["step"]["status"], "waiting_approval");
         assert_eq!(parked["step"]["external_run_ref"], "report-17");
         assert!(!workspace.join("continued").exists());
         assert!(!workspace.join("report.txt").exists());
-        let approvals = state.list_approvals().await.unwrap();
+        let approvals: Vec<_> = state
+            .list_approvals()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|a| a.session_id == session)
+            .collect();
         assert_eq!(approvals.len(), 1);
+        let jobs = state
+            .list_session_loop_jobs_for_session(session)
+            .await
+            .unwrap();
         let _: Value = request_json(
             program.app.clone(),
             post(
@@ -315,12 +492,33 @@ await runGovernedProgram(async ({task, bridge, resume, setExternalRunRef}) => {
             ),
         )
         .await;
+        let step = state.get_workflow_step_run(program.step.id).await.unwrap();
+        let after = state
+            .list_session_loop_jobs_for_session(session)
+            .await
+            .unwrap();
+        assert_eq!(
+            (step.status.as_str(), after.len()),
+            ("queued", jobs.len()),
+            "{decision} must rearm the step without a native job"
+        );
+        assert_eq!(
+            state
+                .get_workflow_run(program.run.id)
+                .await
+                .unwrap()
+                .delegation_status
+                .as_deref(),
+            Some("resumable")
+        );
         let resumed = program.execute().await;
-        let expected = if decision == "approve" {
-            "decision approved"
-        } else {
-            "decision rejected"
+        let expected = match decision {
+            "approve" => "decision approved",
+            "reject" => "decision rejected",
+            "expire" => "decision expired",
+            _ => unreachable!(),
         };
+        assert_eq!(requests.lock().await.len(), usize::from(mixed));
         assert!(
             completed(&resumed)["stdout"]
                 .as_str()
@@ -328,15 +526,34 @@ await runGovernedProgram(async ({task, bridge, resume, setExternalRunRef}) => {
                 .contains(expected)
         );
         assert_eq!(workspace.join("report.txt").exists(), decision == "approve");
+        let calls = state.list_tool_calls(Some(session)).await.unwrap();
         assert_eq!(
-            state
-                .list_tool_calls(Some(program.run.primary_session_id))
-                .await
-                .unwrap()
-                .len(),
+            calls.iter().filter(|c| c.tool_name == "file.write").count(),
             1
         );
+        if mixed {
+            program.next_step(state, "after").await;
+            let after = program.execute_native(state).await;
+            assert_eq!(requests.lock().await.len(), 2);
+            if check_message {
+                // A native step reads the session at claim time, before appending
+                // its own worker instruction and rendering the bounded prompt.
+                assert_eq!(
+                    after["step"]["context_packet_id"],
+                    after["context_packet"]["id"]
+                );
+                assert_eq!(
+                    after["context_packet"]["task"]["last_user_message"],
+                    message
+                );
+            }
+            assert_eq!(
+                state.get_workflow_run(program.run.id).await.unwrap().status,
+                "completed"
+            );
+        }
     }
+    server.abort();
 }
 
 async fn assert_known_failure(state: &AppState, program: &ProgramRun, response: &Value) -> String {
@@ -375,8 +592,8 @@ async fn sdk_program_name_alone_cannot_delegate_a_mismatched_profile() {
             adapter,
             &path,
             false,
-            profile_type,
-            adapter,
+            (profile_type, adapter),
+            "delegated_runtime",
             json!({}),
         )
         .await;
@@ -411,8 +628,8 @@ async fn run_with_output(output: &str) -> (AppState, ProgramRun, Value) {
         "emit",
         &path,
         false,
-        "sdk_program",
-        "sdk_program",
+        ("sdk_program", "sdk_program"),
+        "delegated_runtime",
         json!({"steps": [
             {"key":"first", "type":"delegated_runtime", "start":true},
             {"key":"second", "type":"delegated_runtime", "depends_on":["first"]}
@@ -649,8 +866,8 @@ echo '{"type":"result","subtype":"success","result":"legacy input"}'
         "named-claude",
         &path,
         false,
-        "claude_code",
-        "claude_code",
+        ("claude_code", "claude_code"),
+        "delegated_runtime",
         json!({}),
     )
     .await;
@@ -660,6 +877,24 @@ echo '{"type":"result","subtype":"success","result":"legacy input"}'
 
 #[tokio::test]
 async fn sdk_program_cancel_stops_the_process_group() {
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    check_program_cancel(&state, "delegated_runtime").await;
+}
+
+#[tokio::test]
+async fn mixed_sdk_program_cancel_stops_the_process_group() {
+    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
+    check_program_cancel(&state, "native_steps").await;
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_mixed_sdk_program_cancel_stops_the_process_group() {
+    let state = workflow_store_postgres_tests::postgres_workflow_store_state().await;
+    check_program_cancel(&state, "native_steps").await;
+}
+
+async fn check_program_cancel(state: &AppState, strategy: &str) {
     let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
     let _poll = EnvVarGuard::set("MDN_AGENTS_DELEGATED_CANCEL_POLL_MS", "50");
     let dir = tempfile::tempdir().unwrap();
@@ -673,8 +908,19 @@ sleep 30
 "#,
     );
     let _allow = EnvVarGuard::set(PROGRAMS, path.to_str().unwrap());
-    let state = test_state_with_worker(Arc::new(InlineExecutionWorker));
-    let program = ProgramRun::new(&state, "waiting", &path, false).await;
+    let program = ProgramRun::with_types(
+        state,
+        &format!("waiting-{}", Uuid::new_v4()),
+        &path,
+        false,
+        ("sdk_program", "sdk_program"),
+        strategy,
+        json!({"steps":[
+            {"key":"wait","type":"delegated_runtime","start":true},
+            {"key":"after","type":"agent","depends_on":["wait"]}
+        ]}),
+    )
+    .await;
     let workspace = state
         .workspace_root
         .join(program.run.primary_session_id.to_string());
@@ -686,7 +932,7 @@ sleep 30
         })
         .await
         .unwrap();
-        let _: Value = request_json(
+        request_json::<Value>(
             program.app.clone(),
             post(
                 &format!("/api/workflow-runs/{}/cancel", program.run.id),
@@ -694,14 +940,32 @@ sleep 30
                 "operator",
             ),
         )
-        .await;
+        .await
     };
-    let (response, ()) = tokio::time::timeout(Duration::from_secs(8), async {
+    let (response, cancelled) = tokio::time::timeout(Duration::from_secs(8), async {
         tokio::join!(program.execute(), cancel)
     })
     .await
     .unwrap();
+    assert_eq!(cancelled["delegation_status"], "cancel_requested");
     assert_eq!(response["step"]["status"], "cancelled");
+    assert_eq!(
+        state
+            .get_workflow_run(program.run.id)
+            .await
+            .unwrap()
+            .delegation_status
+            .as_deref(),
+        Some("cancelled")
+    );
+    assert_eq!(
+        state
+            .list_workflow_step_runs(program.run.id)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
     tokio::time::sleep(Duration::from_millis(1100)).await;
     assert!(!workspace.join("survived").exists());
 }

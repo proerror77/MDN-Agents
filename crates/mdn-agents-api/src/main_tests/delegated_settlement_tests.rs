@@ -308,8 +308,8 @@ async fn settlement(pg: bool, poll: bool, stop: Option<&str>, graph: bool) {
             "answer",
             &path,
             false,
-            "sdk_program",
-            "sdk_program",
+            ("sdk_program", "sdk_program"),
+            "delegated_runtime",
             steps,
         )
         .await
@@ -627,9 +627,7 @@ async fn pause_dispatch(
     tokio::sync::oneshot::Sender<()>,
     impl Future<Output = (StatusCode, Value)>,
 ) {
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let mut turn = Box::pin(DELEGATED_WRITES.scope(
-        tx,
+    pause_request(
         request_value(
             program.app.clone(),
             post(
@@ -638,7 +636,20 @@ async fn pause_dispatch(
                 "operator",
             ),
         ),
-    ));
+        checkpoint,
+    )
+    .await
+}
+
+async fn pause_request(
+    request: impl Future<Output = (StatusCode, Value)>,
+    checkpoint: &str,
+) -> (
+    tokio::sync::oneshot::Sender<()>,
+    impl Future<Output = (StatusCode, Value)>,
+) {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut turn = Box::pin(DELEGATED_WRITES.scope(tx, request));
     loop {
         let (write, resume) = tokio::select! {
             result = &mut turn => panic!("missed {checkpoint}: {result:?}"),
@@ -649,6 +660,509 @@ async fn pause_dispatch(
         }
         resume.send(()).unwrap();
     }
+}
+
+async fn fail_sdk_before_link(
+    state: &AppState,
+    program: &ProgramRun,
+) -> (
+    tokio::sync::oneshot::Sender<()>,
+    impl Future<Output = (StatusCode, Value)>,
+    WorkflowStepRun,
+) {
+    // Forward the SDK's actual file.write to the bridge. Fail the transport
+    // after approval creation, keeping the in-flight handler alive for the test.
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let app = program.app.clone();
+    let proxy = Router::new().fallback(move |request: Request<Body>| {
+        let tx = tx.clone();
+        let app = app.clone();
+        async move {
+            let paused = pause_request(request_value(app, request), "before_approval_link").await;
+            assert!(tx.send(paused).is_ok());
+            StatusCode::BAD_GATEWAY
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let _url = EnvVarGuard::set("MDN_AGENTS_BRIDGE_BASE_URL", &url);
+    let server = tokio::spawn(async move { axum::serve(listener, proxy).await.unwrap() });
+    let (resume, worker) = pause_dispatch(program, "before_requires_action", 300).await;
+    server.abort();
+    let (link, bridge) = rx.try_recv().expect("SDK failed after approval creation");
+    let snapshot = state.get_workflow_step_run(program.step.id).await.unwrap();
+    assert_eq!(snapshot.status, "running");
+    assert!(snapshot.active_attempt_id.is_some());
+    assert!(snapshot.approval_ids.is_empty() && snapshot.tool_call_ids.is_empty());
+    assert_eq!(snapshot.resume_after_event_seq, None);
+
+    link.send(()).unwrap();
+    let (status, body) = bridge.await;
+    assert_eq!(status, StatusCode::OK);
+    let result = &body["result"]["structuredContent"];
+    assert_eq!(result["status"], "approval_required");
+    let linked = state.get_workflow_step_run(program.step.id).await.unwrap();
+    assert_eq!(linked.active_attempt_id, snapshot.active_attempt_id);
+    assert_eq!(linked.status, "waiting_approval");
+    assert_eq!(json!(linked.approval_ids), json!([result["approval_id"]]));
+    assert_eq!(json!(linked.tool_call_ids), json!([result["tool_call_id"]]));
+    assert!(linked.resume_after_event_seq.is_some());
+    assert_eq!(
+        json!(linked.resume_after_event_seq),
+        result["resume_after_event_seq"]
+    );
+    (resume, worker, linked)
+}
+
+async fn cancel_at_exit(pg: bool, strategy: &str, checkpoint: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = worker_test_state(pg).await;
+    state.workspace_root = dir.path().join("workspace");
+    let _base = EnvVarGuard::remove("MDN_AGENTS_BRIDGE_BASE_URL");
+    let _public = EnvVarGuard::remove("MDN_AGENTS_PUBLIC_BASE_URL");
+    let _poll = (checkpoint == "sdk_exit")
+        .then(|| EnvVarGuard::set("MDN_AGENTS_DELEGATED_CANCEL_POLL_MS", "5000"));
+    let path = match checkpoint {
+        "sdk_exit" => executable(
+            dir.path(),
+            "approve.py",
+            &PROGRAM.replace(
+                "time.sleep(30)",
+                r#"
+while not pathlib.Path("exit").exists():
+    time.sleep(0.01)
+pathlib.Path("exiting").touch()
+raise SystemExit(1)
+"#,
+            ),
+        ),
+        "before_park" | "late_bridge" => executable(dir.path(), "approve.py", PROGRAM),
+        "before_step" => answer_script(dir.path()),
+        "before_requires_action" => executable(
+            dir.path(),
+            "failed",
+            r#"#!/bin/sh
+echo '{"type":"turn.failed","message":"upstream unavailable"}'
+"#,
+        ),
+        _ => unreachable!(),
+    };
+    let _allow = EnvVarGuard::set(PROGRAMS, path.to_str().unwrap());
+    let program = ProgramRun::with_types(
+        &state,
+        "cancel-at-exit",
+        &path,
+        false,
+        ("sdk_program", "sdk_program"),
+        strategy,
+        json!({"steps":[
+            {"key":"write","type":"delegated_runtime","start":true},
+            {"key":"next","type":"agent","depends_on":["write"]}
+        ]}),
+    )
+    .await;
+    let session = program.run.primary_session_id;
+    let cancel = || {
+        request_json::<WorkflowRun>(
+            program.app.clone(),
+            post(
+                &format!("/api/workflow-runs/{}/cancel", program.run.id),
+                json!({}),
+                "operator",
+            ),
+        )
+    };
+    let cancel_live = async || {
+        let approvals = state.list_approvals_for_sessions(&[session]).await.unwrap();
+        assert_eq!(
+            approvals.len(),
+            usize::from(matches!(
+                checkpoint,
+                "before_park" | "sdk_exit" | "late_bridge"
+            ))
+        );
+        assert!(approvals.iter().all(|a| a.status == "pending"));
+        let requested = cancel().await;
+        assert_eq!(
+            requested.delegation_status.as_deref(),
+            Some("cancel_requested")
+        );
+        assert!(
+            !state
+                .get_session(session)
+                .await
+                .unwrap()
+                .status
+                .is_terminal()
+        );
+        approvals
+    };
+    let mut linked = None;
+    let (approvals, (status, body)) = if checkpoint == "late_bridge" {
+        let (resume, turn, waiting) = fail_sdk_before_link(&state, &program).await;
+        linked = Some(waiting);
+        let approvals = cancel_live().await;
+        resume.send(()).unwrap();
+        (approvals, turn.await)
+    } else if checkpoint == "sdk_exit" {
+        // The bridge has returned approval_required. Let the SDK fail after
+        // the cancel request, before the worker's next cancellation poll.
+        let workspace = state.workspace_root.join(session.to_string());
+        let turn = request_value(
+            program.app.clone(),
+            post(
+                &format!("/api/workflow-step-runs/{}/run", program.step.id),
+                json!({"agent_id":program.step.agent_id,"lease_seconds":300}),
+                "operator",
+            ),
+        );
+        tokio::pin!(turn);
+        tokio::select! {
+            result = &mut turn => panic!("SDK exited before approval: {result:?}"),
+            ready = tokio::time::timeout(Duration::from_secs(15), async {
+                while !workspace.join("started").exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }) => ready.expect("SDK received approval_required"),
+        }
+        let approvals = cancel_live().await;
+        fs::write(workspace.join("exit"), "").unwrap();
+        let response = turn.await;
+        assert!(workspace.join("exiting").exists());
+        (approvals, response)
+    } else {
+        let (resume, turn) = pause_dispatch(&program, checkpoint, 300).await;
+        let approvals = cancel_live().await;
+        resume.send(()).unwrap();
+        (approvals, turn.await)
+    };
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let reply: RunWorkflowStepRunResponse = serde_json::from_value(body).unwrap();
+    let expected = if checkpoint == "sdk_exit" {
+        "cancelled"
+    } else {
+        "canceled"
+    };
+    assert_eq!(reply.step.status, expected);
+    assert_eq!(reply.session.status, SessionStatus::Terminated);
+    assert_eq!(
+        reply.session_loop_job.status,
+        SessionLoopJobStatus::Completed
+    );
+
+    // The first request and the worker must finish cleanup without a retry.
+    let run = state.get_workflow_run(program.run.id).await.unwrap();
+    assert_eq!(run.status, "cancelled");
+    assert_eq!(run.delegation_status.as_deref(), Some("cancelled"));
+    let steps = state.list_workflow_step_runs(run.id).await.unwrap();
+    assert_eq!(steps.len(), 1);
+    assert_eq!(steps[0].status, expected);
+    assert!(steps[0].lease_expires_at.is_none());
+    assert_eq!(
+        state.get_session(session).await.unwrap().status,
+        SessionStatus::Terminated
+    );
+    for approval in approvals {
+        assert_eq!(
+            state.get_approval(approval.id).await.unwrap().status,
+            "rejected"
+        );
+    }
+    let jobs = state
+        .list_session_loop_jobs_for_session(session)
+        .await
+        .unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].status, SessionLoopJobStatus::Completed);
+    let events = state.list_events(session).await.unwrap();
+    for kind in [
+        "session.status_terminated",
+        "workflow.delegated_runtime.cancelled",
+    ] {
+        assert_eq!(
+            events.iter().filter(|e| e.event_type == kind).count(),
+            1,
+            "{kind}"
+        );
+    }
+    assert!(!events.iter().any(|e| matches!(
+        e.event_type.as_str(),
+        "workflow.delegated_runtime.waiting_approval"
+            | "workflow.delegated_runtime.requires_action"
+            | "workflow.delegated_runtime.completed"
+    )));
+    if let Some(linked) = linked {
+        for step in [&steps[0], &reply.step] {
+            assert_eq!(
+                (
+                    &step.approval_ids,
+                    &step.tool_call_ids,
+                    step.resume_after_event_seq
+                ),
+                (
+                    &linked.approval_ids,
+                    &linked.tool_call_ids,
+                    linked.resume_after_event_seq
+                )
+            );
+        }
+        return;
+    }
+    assert_eq!(json!(cancel().await), json!(run));
+    assert_eq!(
+        state.list_events(session).await.unwrap().len(),
+        events.len()
+    );
+}
+
+both_stores!(
+    cancel_at_mixed_park,
+    postgres_cancel_at_mixed_park,
+    cancel_at_exit,
+    "native_steps",
+    "before_park"
+);
+both_stores!(
+    cancel_at_delegated_park,
+    postgres_cancel_at_delegated_park,
+    cancel_at_exit,
+    "delegated_runtime",
+    "before_park"
+);
+both_stores!(
+    cancel_at_mixed_answer,
+    postgres_cancel_at_mixed_answer,
+    cancel_at_exit,
+    "native_steps",
+    "before_step"
+);
+both_stores!(
+    cancel_at_mixed_error,
+    postgres_cancel_at_mixed_error,
+    cancel_at_exit,
+    "native_steps",
+    "before_requires_action"
+);
+
+both_stores!(
+    cancel_waiting_mixed_sdk_error,
+    postgres_cancel_waiting_mixed_sdk_error,
+    cancel_at_exit,
+    "native_steps",
+    "sdk_exit"
+);
+both_stores!(
+    cancel_waiting_delegated_sdk_error,
+    postgres_cancel_waiting_delegated_sdk_error,
+    cancel_at_exit,
+    "delegated_runtime",
+    "sdk_exit"
+);
+
+both_stores!(
+    cancel_late_bridge_mixed_sdk_error,
+    postgres_cancel_late_bridge_mixed_sdk_error,
+    cancel_at_exit,
+    "native_steps",
+    "late_bridge"
+);
+both_stores!(
+    cancel_late_bridge_delegated_sdk_error,
+    postgres_cancel_late_bridge_delegated_sdk_error,
+    cancel_at_exit,
+    "delegated_runtime",
+    "late_bridge"
+);
+
+async fn merge_claimed_links(pg: bool) {
+    let lost = Lost::start(pg, false).await;
+    let mut step = lost.step;
+    let owner = step.claimed_by_worker.clone().unwrap();
+    let [a, b, c, d] = std::array::from_fn(|_| Uuid::new_v4());
+    step.approval_ids = vec![a, b];
+    step.tool_call_ids = vec![c, d];
+    step.resume_after_event_seq = Some(9);
+    let mut step = lost
+        .state
+        .update_claimed_workflow_step_run(step, &owner)
+        .await
+        .unwrap();
+    for (incoming, earliest) in [(12, 9), (4, 4)] {
+        step.approval_ids = vec![b, c, c];
+        step.tool_call_ids = vec![d, a, a];
+        step.resume_after_event_seq = Some(incoming);
+        step = lost
+            .state
+            .update_claimed_workflow_step_run(step, &owner)
+            .await
+            .unwrap();
+        assert_eq!(step.approval_ids, [a, b, c]);
+        assert_eq!(step.tool_call_ids, [c, d, a]);
+        assert_eq!(step.resume_after_event_seq, Some(earliest));
+    }
+}
+
+both_stores!(
+    claimed_step_merges_bridge_links,
+    postgres_claimed_step_merges_bridge_links,
+    merge_claimed_links
+);
+
+// Simulate an error proposed before cancellation, while a bridge approval
+// owns the stored step. Only the guarded write can observe the cancellation.
+async fn cancel_waiting_before_error_write(pg: bool) {
+    let lost = Lost::start(pg, true).await;
+    let mut step = lost.step;
+    let owner = step.claimed_by_worker.clone().unwrap();
+    step.status = "requires_action".into();
+    let run: WorkflowRun = request_json(
+        lost.program.app,
+        post(
+            &format!("/api/workflow-runs/{}/cancel", lost.program.run.id),
+            json!({}),
+            "operator",
+        ),
+    )
+    .await;
+    assert_eq!(run.delegation_status.as_deref(), Some("cancel_requested"));
+    let saved = lost
+        .state
+        .update_claimed_workflow_step_run(step, &owner)
+        .await
+        .unwrap();
+    assert_eq!(saved.status, "canceled");
+    assert!(saved.completed_at.is_some() && saved.lease_expires_at.is_none());
+    assert!(saved.claimed_by_worker.is_none());
+}
+
+both_stores!(
+    cancel_waiting_at_error_write,
+    postgres_cancel_waiting_at_error_write,
+    cancel_waiting_before_error_write
+);
+
+async fn race_workflow_writes(
+    state: &AppState,
+    first: impl Future<Output = (StatusCode, Value)>,
+    second: impl Future<Output = (StatusCode, Value)>,
+) {
+    let StoreBackend::Postgres(pool) = &state.store else {
+        unreachable!()
+    };
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let first = crate::store_workflows::WORKFLOW_WRITE_BARRIER.scope(tx, first);
+    tokio::pin!(first, second);
+    let (pid, resume) = tokio::select! {
+        result = &mut first => panic!("missed first write: {result:?}"),
+        message = rx.recv() => message.unwrap(),
+    };
+    let blockers = [pid];
+    tokio::select! {
+        result = &mut second => panic!("second request did not wait: {result:?}"),
+        _ = session_end_tests::waiter(pool, &blockers, 0) => {}
+    }
+    resume.send(()).unwrap();
+    let (a, b) = tokio::join!(first, second);
+    assert_eq!(
+        (a.0, b.0),
+        (StatusCode::OK, StatusCode::OK),
+        "{} / {}",
+        a.1,
+        b.1
+    );
+}
+
+async fn race_mixed_rejection_and_cancellation(reject_first: bool) {
+    let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = worker_test_state(true).await;
+    state.workspace_root = dir.path().join("workspace");
+    let _base = EnvVarGuard::remove("MDN_AGENTS_BRIDGE_BASE_URL");
+    let _public = EnvVarGuard::remove("MDN_AGENTS_PUBLIC_BASE_URL");
+    let path = executable(
+        dir.path(),
+        "approve.py",
+        &PROGRAM.replace("time.sleep(30)", "raise SystemExit(0)"),
+    );
+    let _allow = EnvVarGuard::set(PROGRAMS, path.to_str().unwrap());
+    let program = ProgramRun::with_types(
+        &state,
+        "mixed-rejection-order",
+        &path,
+        false,
+        ("sdk_program", "sdk_program"),
+        "native_steps",
+        json!({"steps":[
+            {"key":"write","type":"delegated_runtime","start":true},
+            {"key":"next","type":"agent","depends_on":["write"]}
+        ]}),
+    )
+    .await;
+    let session = program.run.primary_session_id;
+    let (resume, worker) = pause_dispatch(&program, "before_park", 300).await;
+    let approvals = state.list_approvals_for_sessions(&[session]).await.unwrap();
+    assert_eq!(approvals.len(), 1);
+    let reject = request_value(
+        program.app.clone(),
+        post(
+            &format!("/api/approvals/{}/reject", approvals[0].id),
+            json!({"reason":"declined"}),
+            "approver",
+        ),
+    );
+    let cancel = request_value(
+        program.app.clone(),
+        post(
+            &format!("/api/workflow-runs/{}/cancel", program.run.id),
+            json!({}),
+            "operator",
+        ),
+    );
+    if reject_first {
+        // Resolution while leased leaves the worker to requeue after parking.
+        let (status, body) = reject.await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        resume.send(()).unwrap();
+        race_workflow_writes(&state, worker, cancel).await;
+    } else {
+        // Once parked, rejection requeues in the session event trigger.
+        resume.send(()).unwrap();
+        let (status, body) = worker.await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["step"]["status"], "waiting_approval");
+        race_workflow_writes(&state, cancel, reject).await;
+    }
+    let run = state.get_workflow_run(program.run.id).await.unwrap();
+    assert_eq!(run.status, "cancelled");
+    assert_eq!(run.delegation_status.as_deref(), Some("cancelled"));
+    assert_eq!(
+        state
+            .get_workflow_step_run(program.step.id)
+            .await
+            .unwrap()
+            .status,
+        "cancelled"
+    );
+    assert_eq!(
+        state.get_approval(approvals[0].id).await.unwrap().status,
+        "rejected"
+    );
+    assert_eq!(
+        state.get_session(session).await.unwrap().status,
+        SessionStatus::Terminated
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_mixed_rearm_then_cancel() {
+    race_mixed_rejection_and_cancellation(true).await;
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_mixed_reject_during_cancel() {
+    race_mixed_rejection_and_cancellation(false).await;
 }
 
 enum DispatchOrder {
