@@ -461,18 +461,7 @@ fn memory_interaction_owner(store: &MemoryStore, session_id: Uuid) -> Interactio
         if step.status == "running" {
             return InteractionOwner::Busy;
         }
-        if crate::workflow_run_status_allows_execution(&run.status)
-            && !matches!(
-                run.delegation_status.as_deref(),
-                Some(
-                    "cancel_requested"
-                        | "cancelled"
-                        | "canceled"
-                        | "completed"
-                        | "failed"
-                        | "outcome_unknown"
-                )
-            )
+        if !run.stops_steps()
             && matches!(
                 step.status.as_str(),
                 "queued" | "scheduled" | "waiting_approval"

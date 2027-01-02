@@ -72,6 +72,30 @@ impl RuntimeEventSink for WorkflowDelegationEventSink {
     }
 }
 
+async fn publish_codex_turn(
+    state: &AppState,
+    sink: &dyn RuntimeEventSink,
+    thread_id: &str,
+    turn_id: &str,
+    cursor: &str,
+) -> Result<String, AppError> {
+    let external_run_ref = format!("{thread_id}:{turn_id}");
+    let progress = RuntimeAdapterStreamUpdate {
+        external_run_ref: Some(external_run_ref.clone()),
+        cursor: cursor.to_owned(),
+    };
+    if let Err(error) = sink.record_progress(progress).await {
+        // The turn may have been created after cancellation took its snapshot.
+        // Stop it here because no other worker can rely on seeing the handle.
+        let _ = state
+            .codex_app_server_client
+            .interrupt_turn(codex_app_server_config(state)?, turn_id)
+            .await;
+        return Err(error);
+    }
+    Ok(external_run_ref)
+}
+
 struct CodexAppServerRuntimeAdapter;
 
 #[async_trait]
@@ -165,11 +189,13 @@ impl RuntimeAdapter for CodexAppServerRuntimeAdapter {
             )
             .await?;
 
-        let external_run_ref = format!("{}:{}", thread.thread_id, turn.turn_id);
-        sink.record_progress(RuntimeAdapterStreamUpdate {
-            external_run_ref: Some(external_run_ref.clone()),
-            cursor: "turn.created".to_string(),
-        })
+        let external_run_ref = publish_codex_turn(
+            state,
+            sink,
+            &thread.thread_id,
+            &turn.turn_id,
+            "turn.created",
+        )
         .await?;
 
         if ctx
@@ -471,11 +497,13 @@ impl RuntimeAdapter for CodexAppServerRuntimeAdapter {
             .codex_app_server_client
             .create_turn(config, &existing_thread_id, turn_request.clone())
             .await?;
-        let external_run_ref = format!("{existing_thread_id}:{}", turn.turn_id);
-        sink.record_progress(RuntimeAdapterStreamUpdate {
-            external_run_ref: Some(external_run_ref.clone()),
-            cursor: "turn.resumed".to_string(),
-        })
+        let external_run_ref = publish_codex_turn(
+            state,
+            sink,
+            &existing_thread_id,
+            &turn.turn_id,
+            "turn.resumed",
+        )
         .await?;
         let polled = tokio::select! {
             biased;
@@ -597,7 +625,7 @@ impl RuntimeAdapter for CodexAppServerRuntimeAdapter {
     async fn cancel(
         &self,
         state: &AppState,
-        _ctx: &AdapterExecutionContext,
+        ctx: &AdapterExecutionContext,
         external_run_ref: Option<&str>,
         _reason: &str,
     ) -> Result<AdapterCancelOutcome, AppError> {
@@ -607,6 +635,15 @@ impl RuntimeAdapter for CodexAppServerRuntimeAdapter {
                 remote_state: "no_external_run_ref".to_string(),
             });
         };
+        // The run cancellation handler interrupts every published turn,
+        // including leased ones. Do not interrupt it a second time on exit.
+        let run = state.get_workflow_run(ctx.workflow_run_id).await?;
+        if matches!(run.status.as_str(), "cancelled" | "canceled") {
+            return Ok(AdapterCancelOutcome {
+                acknowledged: false,
+                remote_state: "interrupt_owned_by_run_cancellation".to_string(),
+            });
+        }
         let turn_id = external_ref
             .split_once(':')
             .map(|(_, turn_id)| turn_id)
@@ -900,8 +937,11 @@ pub(crate) async fn claim_workflow_step_run(
             "direct handoffs run on the session queue",
         ));
     }
-    if let Some(reason) = workflow_run_execution_denial(&run.status) {
-        return Err(AppError::forbidden(reason));
+    if run.stops_steps() {
+        return Err(AppError::forbidden(
+            workflow_run_execution_denial(&run.status)
+                .unwrap_or("workflow run has stopped delegation"),
+        ));
     }
     let principal = principal_from_request(state, headers).await?;
     let agent = state.get_agent(input.agent_id).await?;
@@ -1065,11 +1105,6 @@ pub(crate) async fn run_workflow_delegated_runtime_step(
     let attempt_id = Uuid::new_v4();
     let mut current = current;
     current.active_attempt_id = Some(attempt_id);
-    current.external_run_ref = run.external_run_ref.clone().or(current.external_run_ref);
-    current.runtime_event_cursor = run
-        .runtime_event_cursor
-        .clone()
-        .or(current.runtime_event_cursor);
     let claim = claim_workflow_step_run(
         state,
         headers,
@@ -1217,9 +1252,6 @@ pub(crate) async fn run_workflow_delegated_runtime_step(
         }
     };
 
-    let is_resume = claim_step.resume_after_event_seq.is_some()
-        || run.delegation_status.as_deref() == Some("resumable");
-
     // Revoke any stale bridge tokens from prior attempts before issuing a new attempt-fenced token.
     let _ = state
         .revoke_runtime_bridge_tokens_for_step(claim_step.id, "new_attempt_claimed")
@@ -1286,12 +1318,15 @@ pub(crate) async fn run_workflow_delegated_runtime_step(
         .filter(|profile| profile.runtime_type == adapter_name)
         .map(|profile| profile.name.as_str())
         .unwrap_or(adapter_name);
-    let interaction_cursor = is_resume.then_some(claim_step.resume_after_event_seq.unwrap_or(0));
     let message = async {
         let task = delegated_runtime_turn_message(state, &run, &claim_step).await?;
-        let (version_id, context) =
-            delegated_interaction_context(state, session_id, claim_step.id, interaction_cursor)
-                .await?;
+        let (version_id, context) = delegated_interaction_context(
+            state,
+            session_id,
+            claim_step.id,
+            claim_step.resume_after_event_seq,
+        )
+        .await?;
         Ok::<_, AppError>((task, context, version_id))
     }
     .await;
@@ -1330,17 +1365,15 @@ pub(crate) async fn run_workflow_delegated_runtime_step(
         }
     };
 
-    let (cancel_tx, cancel_rx) = watch::channel(false);
+    // The run can stop after claim, while building the adapter request.
+    let (cancel_tx, cancel_rx) =
+        watch::channel(state.get_workflow_run(run.id).await?.stops_steps());
     let execution: std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<AdapterTurnOutcome, AppError>> + Send + '_>,
-    > = if is_resume {
-        let delta_events = collect_inbound_delta_events(
-            state,
-            session_id,
-            claim_step.resume_after_event_seq.unwrap_or(0),
-            session_version_id,
-        )
-        .await?;
+    > = if let Some(resume_after) = claim_step.resume_after_event_seq {
+        let delta_events =
+            collect_inbound_delta_events(state, session_id, resume_after, session_version_id)
+                .await?;
         let native_resume = adapter_impl.capabilities().native_resume;
         if !native_resume && !capability_contract.allow_degraded_resume_rehydrate {
             let _ = state
@@ -1425,14 +1458,8 @@ pub(crate) async fn run_workflow_delegated_runtime_step(
         };
         let resume_request = AdapterResumeRequest {
             profile: profile.to_string(),
-            external_run_ref: claim_step
-                .external_run_ref
-                .clone()
-                .or_else(|| run.external_run_ref.clone()),
-            resume_cursor: claim_step
-                .runtime_event_cursor
-                .clone()
-                .or_else(|| run.runtime_event_cursor.clone()),
+            external_run_ref: claim_step.external_run_ref.clone(),
+            resume_cursor: claim_step.runtime_event_cursor.clone(),
             delta_events,
             degraded_rehydrate,
             rehydrate_prompt,
@@ -1508,11 +1535,7 @@ pub(crate) async fn run_workflow_delegated_runtime_step(
             }
             _ = cancellation_checks.tick(), if !*cancel_tx.borrow() => {
                 if let Ok(current_run) = state.get_workflow_run(run.id).await
-                    && (current_run.status == "cancelled"
-                        || matches!(
-                            current_run.delegation_status.as_deref(),
-                            Some("cancel_requested" | "cancelled")
-                        ))
+                    && current_run.stops_steps()
                 {
                     let _ = state
                         .revoke_runtime_bridge_tokens_for_attempt(
@@ -1573,17 +1596,11 @@ pub(crate) async fn run_workflow_delegated_runtime_step(
         )
         .await?;
 
-    let run_was_cancelled = state
+    let run_stopped = state
         .get_workflow_run(run.id)
         .await
-        .is_ok_and(|latest_run| {
-            latest_run.status == "cancelled"
-                || matches!(
-                    latest_run.delegation_status.as_deref(),
-                    Some("cancel_requested" | "cancelled")
-                )
-        });
-    if !run_was_cancelled
+        .is_ok_and(|latest_run| latest_run.stops_steps());
+    if !run_stopped
         && (latest_step.status == "waiting_approval"
             || matches!(execution, Ok(AdapterTurnOutcome::WaitingApproval { .. })))
     {
@@ -1695,13 +1712,7 @@ pub(crate) async fn run_workflow_delegated_runtime_step(
                 || state
                     .get_workflow_run(run.id)
                     .await
-                    .is_ok_and(|latest_run| {
-                        latest_run.status == "cancelled"
-                            || matches!(
-                                latest_run.delegation_status.as_deref(),
-                                Some("cancel_requested" | "cancelled")
-                            )
-                    });
+                    .is_ok_and(|latest_run| latest_run.stops_steps());
             if cancellation_requested {
                 let effective_ref = external_run_ref
                     .clone()
@@ -1808,11 +1819,7 @@ pub(crate) async fn run_workflow_delegated_runtime_step(
             output_payload,
         }) => {
             if let Ok(latest_run) = state.get_workflow_run(run.id).await
-                && (latest_run.status == "cancelled"
-                    || matches!(
-                        latest_run.delegation_status.as_deref(),
-                        Some("cancel_requested" | "cancelled")
-                    ))
+                && latest_run.stops_steps()
             {
                 return complete_delegated_runtime_cancelled(
                     state,
@@ -1914,7 +1921,7 @@ pub(crate) async fn run_workflow_delegated_runtime_step(
     let mut settled_step = latest_step;
     settled_step.external_run_ref = external_run_ref.or(settled_step.external_run_ref);
     settled_step.runtime_event_cursor = cursor.or(settled_step.runtime_event_cursor);
-    if run_was_cancelled {
+    if run_stopped {
         return complete_delegated_runtime_cancelled(
             state,
             &run,

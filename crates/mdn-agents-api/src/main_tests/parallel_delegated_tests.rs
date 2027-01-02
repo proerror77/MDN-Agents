@@ -83,14 +83,16 @@ echo '{"type":"result","subtype":"success","session_id":"bravo","result":"Done"}
         if strategy == "native_steps" {
             steps.push(json!({"key":"join","type":"agent","depends_on":["a","b"]}));
         }
-        let definition: WorkflowDefinition = request_json(app.clone(),post(
-            "/api/workflow-definitions",json!({
+        let definition: WorkflowDefinition = request_json(
+            app.clone(),
+            post("/api/workflow-definitions",json!({
                 "name":"Parallel", "entrypoint":"parallel", "default_agent_id":bravo.id,
                 "execution_strategy":strategy, "runtime_adapter":adapter,"release_state":"released",
                 "step_graph":{"steps":steps},
                 "handoff_rules":{"root_task_grant":{"tool_scope":{
                     "read":["file.read"],"write":["file.write"],"external_write":[]}}}
-            }),"admin")).await;
+            }), "admin"),
+        ).await;
         let run: WorkflowRun = request_json(
             app.clone(),
             post(
@@ -144,6 +146,19 @@ echo '{"type":"result","subtype":"success","session_id":"bravo","result":"Done"}
             ),
         )
         .await
+    }
+
+    async fn cancel(&self) {
+        let cancelled: WorkflowRun = request_json(
+            self.app.clone(),
+            post(
+                &format!("/api/workflow-runs/{}/cancel", self.run.id),
+                json!({}),
+                "operator",
+            ),
+        )
+        .await;
+        assert_eq!(cancelled.status, "cancelled");
     }
 
     async fn summary(&self) -> WorkflowRun {
@@ -248,9 +263,11 @@ async fn sibling_report(pg: bool, strategy: &str, report: &str, input: bool) {
         let workspace = p.state.workspace_root.join(f.session_id.to_string());
         fs::create_dir_all(&workspace).unwrap();
         fs::write(workspace.join("doc.txt"), "test").unwrap();
-        let read = f.call(&f.raw_token, json!("read"), &json!({
-            "name":"forge_tool_file_read","idempotency_key":"read","arguments":{"path":"doc.txt"}
-        })).await;
+        let read = f
+            .call(&f.raw_token, json!("read"), &json!({
+                "name":"forge_tool_file_read","idempotency_key":"read","arguments":{"path":"doc.txt"}
+            }))
+            .await;
         assert!(
             read["result"]["files"]
                 .as_array()
@@ -352,7 +369,7 @@ async fn queued_resume(pg: bool, strategy: &str) {
         .unwrap()
         .unwrap();
     assert_eq!(owner.id, p.a.id);
-    let (cancelled, _, _) = p
+    let (cancelled, _, _, _) = p
         .state
         .request_workflow_run_cancellation(p.run.id)
         .await
@@ -381,18 +398,8 @@ async fn cancel_pending(pg: bool, strategy: &str, leased: bool) {
             assert_eq!(response["step"]["status"], "running", "{response}");
         }
     }
-    for _ in 0..2 {
-        let cancelled: WorkflowRun = request_json(
-            p.app.clone(),
-            post(
-                &format!("/api/workflow-runs/{}/cancel", p.run.id),
-                json!({}),
-                "operator",
-            ),
-        )
-        .await;
-        assert_eq!(cancelled.status, "cancelled");
-    }
+    p.cancel().await;
+    p.cancel().await;
     let calls = p.client.calls.lock().await;
     let mut interrupts: Vec<_> = calls
         .iter()
@@ -402,14 +409,61 @@ async fn cancel_pending(pg: bool, strategy: &str, leased: bool) {
     assert_eq!(interrupts, ["interrupt:turn-1", "interrupt:turn-2"]);
 }
 
+async fn cancel_during_create(pg: bool, strategy: &str) {
+    let p = Parallel::new(pg, strategy, "codex_app_server", vec!["running"]).await;
+    p.execute(&p.a).await;
+    // The second worker has contacted Codex but has no durable turn ID yet.
+    let (entered, release) = p.client.create_gate.get_or_init(Default::default);
+    let turn = p.execute(&p.b);
+    tokio::pin!(turn);
+    tokio::select! {
+        _ = entered.notified() => {}
+        response = &mut turn => panic!("turn finished before create: {response}"),
+    }
+    p.cancel().await;
+    release.notify_one();
+    let response = turn.await;
+    assert_eq!(response["step"]["status"], "cancelled");
+    let calls = p.client.calls.lock().await;
+    let interrupts: Vec<_> = calls
+        .iter()
+        .filter(|call| call.starts_with("interrupt:"))
+        .collect();
+    assert_eq!(interrupts, ["interrupt:turn-1", "interrupt:turn-2"]);
+}
+
+async fn cancel_distinct(pg: bool, strategy: &str) {
+    for status in ["running", "completed", "cancelled"] {
+        let p = Parallel::new(pg, strategy, "codex_app_server", vec!["running", "running"]).await;
+        p.execute(&p.a).await;
+        p.execute(&p.b).await;
+        let mut a = p.state.get_workflow_step_run(p.a.id).await.unwrap();
+        a.status = status.into();
+        if status == "running" {
+            a.external_run_ref = Some("thread-2:turn-2".into());
+        }
+        p.state.update_workflow_step_run(a).await.unwrap();
+        p.state
+            .update_workflow_run_delegation_state(p.run.id, None, Some("stale:turn-1".into()), None)
+            .await
+            .unwrap();
+        p.cancel().await;
+        let calls = p.client.calls.lock().await;
+        let interrupts: Vec<_> = calls
+            .iter()
+            .filter(|call| call.starts_with("interrupt:"))
+            .collect();
+        assert_eq!(interrupts, ["interrupt:turn-2"], "{status}");
+    }
+}
+
 async fn denied(f: &BridgeFixture) {
     for write in [false, true] {
         let err = f
             .state
             .authenticate_runtime_bridge_token(&f.raw_token, write)
             .await
-            .err()
-            .expect("token accepted");
+            .expect_err("token accepted");
         assert_eq!(err.status, StatusCode::FORBIDDEN, "{}", err.message);
     }
 }
@@ -540,6 +594,8 @@ both_stores!(first_start, fresh_start);
 both_stores!(resume_ownership, queued_resume);
 both_stores!(interrupt_all, cancel_pending, false);
 both_stores!(interrupt_with_lease, cancel_pending, true);
+both_stores!(distinct_turns, cancel_distinct);
+both_stores!(late_turn, cancel_during_create);
 both_stores!(fenced, token_fences);
 both_stores!(stopped, run_stops);
 both_stores!(terminal, terminal_run);

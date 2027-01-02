@@ -213,7 +213,7 @@ impl AppState {
 
     /// 6-step fail-closed validation for `/api/runtime-bridge/*` requests:
     /// 1. `mf_rtb_` prefix + SHA-256 hash lookup + non-revoked + unexpired
-    /// 2. WorkflowRun is non-terminal and delegation_status is not cancelling/terminal
+    /// 2. The workflow run is active and has no run-wide stop
     /// 3. WorkflowStepRun `active_attempt_id` fencing + active worker ownership
     /// 4. TaskGrant is active, unexpired, and within budget
     /// 5. Step `waiting_approval` blocks write actions with `409 Conflict`
@@ -254,13 +254,7 @@ impl AppState {
             .map_err(|_| {
                 AppError::unauthorized("runtime bridge workflow run is no longer available")
             })?;
-        if matches!(
-            workflow_run.status.as_str(),
-            "completed" | "failed" | "cancelled"
-        ) || matches!(
-            workflow_run.delegation_status.as_deref(),
-            Some("cancel_requested" | "cancelled" | "failed" | "completed" | "outcome_unknown")
-        ) {
+        if workflow_run.stops_steps() {
             return Err(AppError::forbidden(
                 "runtime bridge token rejected: workflow run is cancelling or terminal",
             ));
@@ -278,12 +272,9 @@ impl AppState {
                 "runtime bridge token fenced: attempt_id does not match active step attempt",
             ));
         }
-        if matches!(
-            step.status.as_str(),
-            "completed" | "failed" | "cancelled" | "requires_action"
-        ) {
+        if !matches!(step.status.as_str(), "running" | "waiting_approval") {
             return Err(AppError::forbidden(format!(
-                "runtime bridge token rejected: step is in terminal status '{}'",
+                "runtime bridge token rejected: step is in inactive status '{}'",
                 step.status
             )));
         }

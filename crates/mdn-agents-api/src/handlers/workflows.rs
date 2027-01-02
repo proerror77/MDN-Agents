@@ -190,8 +190,11 @@ async fn run_workflow_step_run_inner(
     let lease_seconds = input.lease_seconds.unwrap_or(300);
     let current = state.get_workflow_step_run(id).await?;
     let run = state.get_workflow_run(current.workflow_run_id).await?;
-    if let Some(reason) = workflow_run_execution_denial(&run.status) {
-        return Err(AppError::forbidden(reason));
+    if run.stops_steps() {
+        return Err(AppError::forbidden(
+            workflow_run_execution_denial(&run.status)
+                .unwrap_or("workflow run has stopped delegation"),
+        ));
     }
     let session_id = authorize_workflow_step_session(state, headers, &current, &run).await?;
     enforce_worker_environment_binding(state, headers, session_id, current.environment_id).await?;
@@ -906,30 +909,40 @@ async fn cancel_workflow_run(
         .and_then(|Json(body)| body.reason)
         .and_then(normalize_optional_text)
         .unwrap_or_else(|| "cancelled by operator".to_string());
-    let (updated, newly_cancelled, has_running_step) =
+    let (updated, newly_cancelled, has_running_step, mut pending_turns) =
         state.request_workflow_run_cancellation(id).await?;
     let revoked_bridge_tokens = state
         .revoke_runtime_bridge_tokens_for_run(updated.id, "workflow_run_cancelled")
         .await;
     if newly_cancelled {
-        let mut remote_interrupt_state: Option<String> = None;
-        if updated.delegation_status.as_deref() == Some("cancelled")
-            && updated.runtime_adapter.as_deref() == Some("codex_app_server")
-            && let Some(external_ref) = updated.external_run_ref.as_deref()
-            && let Some(config) = state.codex_app_server_config.as_ref()
-        {
-            let turn_id = external_ref
-                .split_once(':')
-                .map(|(_, turn_id)| turn_id)
-                .unwrap_or(external_ref);
-            remote_interrupt_state = match state
-                .codex_app_server_client
-                .interrupt_turn(config, turn_id)
-                .await
+        let mut remote_interrupt_state = None;
+        if let Some(config) = state.codex_app_server_config.as_ref() {
+            pending_turns.sort_unstable();
+            pending_turns.dedup();
+            for external_ref in pending_turns
+                .iter()
+                .filter(|value| !value.trim().is_empty())
             {
-                Ok(response) => Some(response.status.unwrap_or_else(|| "interrupted".to_string())),
-                Err(error) => Some(format!("interrupt_error:{}", error.message)),
-            };
+                let turn_id = external_ref
+                    .split_once(':')
+                    .map(|(_, turn_id)| turn_id)
+                    .unwrap_or(external_ref);
+                match state
+                    .codex_app_server_client
+                    .interrupt_turn(config, turn_id)
+                    .await
+                {
+                    Ok(response) => {
+                        remote_interrupt_state.get_or_insert_with(|| {
+                            response.status.unwrap_or_else(|| "interrupted".to_string())
+                        });
+                    }
+                    Err(error) => {
+                        // Continue with the other turns and preserve a failure in the audit.
+                        remote_interrupt_state = Some(format!("interrupt_error:{}", error.message));
+                    }
+                }
+            }
         }
         // Only the caller that changed the run records the decision. Record
         // it before returning any cleanup error so a retry can finish the work.

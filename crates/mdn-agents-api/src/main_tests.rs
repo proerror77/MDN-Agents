@@ -25611,12 +25611,14 @@ impl McpGatewayClient for RecordingMcpGatewayClient {
 #[derive(Default)]
 struct RecordingCodexAppServerClient {
     calls: tokio::sync::Mutex<Vec<String>>,
+    create_gate: std::sync::OnceLock<(tokio::sync::Notify, tokio::sync::Notify)>,
     poll_statuses: tokio::sync::Mutex<Vec<String>>,
 }
 
 impl RecordingCodexAppServerClient {
     fn with_poll_statuses(statuses: Vec<&str>) -> Self {
         Self {
+            create_gate: Default::default(),
             calls: tokio::sync::Mutex::new(Vec::new()),
             poll_statuses: tokio::sync::Mutex::new(
                 statuses.into_iter().map(str::to_string).collect(),
@@ -25654,6 +25656,10 @@ impl CodexAppServerClient for RecordingCodexAppServerClient {
         request: CodexTurnRequest,
     ) -> Result<CodexTurnResponse, AppError> {
         self.calls.lock().await.push(format!("turn:{thread_id}"));
+        if let Some((entered, release)) = self.create_gate.get() {
+            entered.notify_one();
+            release.notified().await;
+        }
         Ok(CodexTurnResponse {
             turn_id: thread_id.replacen("thread-", "turn-", 1),
             thread_id: Some(thread_id.to_string()),

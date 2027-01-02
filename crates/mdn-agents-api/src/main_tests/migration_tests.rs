@@ -216,6 +216,24 @@ fn runtime_bridge_migration_creates_rls_and_delegated_wakeup_guard() {
 }
 
 #[test]
+fn parallel_delegated_step_migration_preserves_run_before_step_lock_order() {
+    let migration = include_str!("../../../../db/migrations/0117_parallel_delegated_steps.sql");
+    let (owner, trigger) = migration
+        .split_once("CREATE OR REPLACE FUNCTION project_session_event_to_loop_job")
+        .unwrap();
+    assert!(
+        owner.contains("s.status NOT IN ('completed','failed','canceled','cancelled','skipped')")
+    );
+    assert!(owner.contains("NOT IN ('cancel_requested','cancelled','canceled','outcome_unknown')"));
+    assert!(trigger.contains("step.status = 'queued' AND step.resume_after_event_seq IS NOT NULL"));
+    assert!(!trigger.contains("run.delegation_status = 'resumable'"));
+    assert!(
+        trigger.find("FOR NO KEY UPDATE").unwrap()
+            < trigger.find("UPDATE workflow_step_runs").unwrap()
+    );
+}
+
+#[test]
 fn evolve_release_identity_and_readback_migration_enforces_artifact_digest_check() {
     let migration =
         include_str!("../../../../db/migrations/0097_evolve_release_identity_and_readback.sql");

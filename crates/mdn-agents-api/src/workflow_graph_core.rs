@@ -211,6 +211,18 @@ pub(crate) fn workflow_run_status_allows_execution(status: &str) -> bool {
     matches!(status, "queued" | "running" | "requires_action")
 }
 
+impl WorkflowRun {
+    // Completed and failed delegation reports describe one step. Only a run
+    // stop or an uncertain outcome fences the other steps.
+    pub(crate) fn stops_steps(&self) -> bool {
+        !workflow_run_status_allows_execution(&self.status)
+            || matches!(
+                self.delegation_status.as_deref(),
+                Some("cancel_requested" | "cancelled" | "canceled" | "outcome_unknown")
+            )
+    }
+}
+
 pub(crate) fn workflow_run_status_allows_step_creation(status: &str) -> bool {
     status == "initializing" || workflow_run_status_allows_execution(status)
 }
