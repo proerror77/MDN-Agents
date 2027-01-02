@@ -25637,9 +25637,11 @@ impl CodexAppServerClient for RecordingCodexAppServerClient {
         _config: &CodexAppServerConfig,
         request: CodexThreadRequest,
     ) -> Result<CodexThreadResponse, AppError> {
-        self.calls.lock().await.push("thread".to_string());
+        let mut calls = self.calls.lock().await;
+        calls.push("thread".to_string());
+        let number = calls.iter().filter(|call| *call == "thread").count();
         Ok(CodexThreadResponse {
-            thread_id: "thread-1".to_string(),
+            thread_id: format!("thread-{number}"),
             status: Some("created".to_string()),
             metadata: request.metadata,
         })
@@ -25653,7 +25655,7 @@ impl CodexAppServerClient for RecordingCodexAppServerClient {
     ) -> Result<CodexTurnResponse, AppError> {
         self.calls.lock().await.push(format!("turn:{thread_id}"));
         Ok(CodexTurnResponse {
-            turn_id: "turn-1".to_string(),
+            turn_id: thread_id.replacen("thread-", "turn-", 1),
             thread_id: Some(thread_id.to_string()),
             status: Some("running".to_string()),
             result: json!({"message": request.message}),
@@ -25676,7 +25678,7 @@ impl CodexAppServerClient for RecordingCodexAppServerClient {
         };
         Ok(CodexTurnResponse {
             turn_id: turn_id.to_string(),
-            thread_id: Some("thread-1".to_string()),
+            thread_id: Some(turn_id.replacen("turn-", "thread-", 1)),
             status: Some(status.clone()),
             result: if status == "completed" {
                 json!({

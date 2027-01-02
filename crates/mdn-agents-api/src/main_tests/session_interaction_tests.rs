@@ -12,7 +12,7 @@ const VIEWER: &[(&str, &str)] = &[
     ("x-mdn-agents-roles", "viewer"),
 ];
 
-fn contract() -> Value {
+pub(super) fn contract() -> Value {
     json!({"states":["waiting","review","done"],"initial_state":"waiting",
         "context_types":{"adjustment":{"type":"object","required":["reason"],
             "properties":{"reason":{"type":"string","minLength":1}},"additionalProperties":false}},
