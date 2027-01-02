@@ -24,6 +24,9 @@ impl Parallel {
         } else {
             test_state_with_worker(Arc::new(InlineExecutionWorker))
         };
+        if let StoreBackend::Postgres(pool) = &state.store {
+            state.execution_queue = ExecutionQueue::postgres(pool.clone(), state.tenant_id);
+        }
         let dir = tempfile::tempdir().unwrap();
         state.workspace_root = dir.path().join("workspace");
         let client = Arc::new(RecordingCodexAppServerClient::with_poll_statuses(polls));
@@ -269,9 +272,15 @@ async fn sibling_report(pg: bool, strategy: &str, report: &str, input: bool) {
     }
 }
 
-async fn resume_own_conversation(pg: bool, strategy: &str) {
+async fn resume_own_conversation(pg: bool, strategy: &str, missing: bool) {
     let p = Parallel::new(pg, strategy, "claude_code", vec![]).await;
     let approval = p.park_a().await;
+    if missing {
+        let mut a = p.state.get_workflow_step_run(p.a.id).await.unwrap();
+        a.external_run_ref = None;
+        a.runtime_event_cursor = None;
+        p.state.update_workflow_step_run(a).await.unwrap();
+    }
     let response = p.execute(&p.b).await;
     assert_eq!(response["step"]["status"], "completed", "{response}");
     let run = p.summary().await;
@@ -280,7 +289,14 @@ async fn resume_own_conversation(pg: bool, strategy: &str) {
     p.approve(approval).await;
     let response = p.execute(&p.a).await;
     assert_eq!(response["step"]["status"], "completed", "{response}");
-    assert_eq!(p.received(&p.a), "resume|alpha|cursor-a");
+    assert_eq!(
+        p.received(&p.a),
+        if missing {
+            "resume||"
+        } else {
+            "resume|alpha|cursor-a"
+        }
+    );
 }
 
 async fn fresh_start(pg: bool, strategy: &str) {
@@ -344,11 +360,26 @@ async fn queued_resume(pg: bool, strategy: &str) {
     assert_eq!(cancelled.delegation_status.as_deref(), Some("cancelled"));
 }
 
-async fn cancel_pending(pg: bool, strategy: &str) {
+async fn cancel_pending(pg: bool, strategy: &str, leased: bool) {
     let p = Parallel::new(pg, strategy, "codex_app_server", vec!["running", "running"]).await;
     for step in [&p.a, &p.b] {
-        let response = p.execute(step).await;
-        assert_eq!(response["step"]["status"], "running", "{response}");
+        if leased && step.id == p.b.id {
+            let f = p.bridge(step).await;
+            p.state
+                .update_workflow_step_delegation_state(
+                    f.step_id,
+                    &f.worker_id,
+                    Some(f.attempt_id),
+                    Some("thread-2:turn-2".into()),
+                    Some("turn.created".into()),
+                    None,
+                )
+                .await
+                .unwrap();
+        } else {
+            let response = p.execute(step).await;
+            assert_eq!(response["step"]["status"], "running", "{response}");
+        }
     }
     for _ in 0..2 {
         let cancelled: WorkflowRun = request_json(
@@ -386,6 +417,10 @@ async fn denied(f: &BridgeFixture) {
 async fn token_fences(pg: bool, strategy: &str) {
     let p = Parallel::new(pg, strategy, "codex_app_server", vec![]).await;
     let f = p.bridge(&p.a).await;
+    p.state
+        .authenticate_runtime_bridge_token(&f.raw_token, true)
+        .await
+        .unwrap();
     let mut step = p.state.get_workflow_step_run(f.step_id).await.unwrap();
     step.active_attempt_id = Some(Uuid::new_v4());
     p.state
@@ -394,7 +429,14 @@ async fn token_fences(pg: bool, strategy: &str) {
         .unwrap();
     denied(&f).await;
     step.active_attempt_id = Some(f.attempt_id);
-    for status in ["completed", "failed", "cancelled", "canceled", "skipped"] {
+    for status in [
+        "queued",
+        "completed",
+        "failed",
+        "cancelled",
+        "canceled",
+        "skipped",
+    ] {
         step.status = status.into();
         p.state
             .update_workflow_step_run(step.clone())
@@ -442,61 +484,62 @@ async fn run_stops(pg: bool, strategy: &str) {
     }
 }
 
+async fn terminal_run(pg: bool, strategy: &str) {
+    for status in ["completed", "failed", "cancelled"] {
+        let p = Parallel::new(pg, strategy, "codex_app_server", vec![]).await;
+        let f = p.bridge(&p.a).await;
+        let run = p
+            .state
+            .update_workflow_run_status(p.run.id, status.into(), None, Some(Utc::now()))
+            .await
+            .unwrap();
+        assert_eq!(run.status, status);
+        denied(&f).await;
+        assert_eq!(p.submit().await.0, StatusCode::CONFLICT);
+    }
+}
+
 macro_rules! both_stores {
-    ($name:ident, $pg:ident, $case:ident $(, $arg:expr)*) => {
-        #[tokio::test]
-        async fn $name() {
-            let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
-            for strategy in ["delegated_runtime","native_steps"] {
-                $case(false,strategy $(,$arg)*).await;
+    ($name:ident, $case:ident $(, $arg:expr)*) => {
+        mod $name {
+            use super::*;
+
+            #[tokio::test]
+            async fn delegated() {
+                let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+                $case(false, "delegated_runtime" $(, $arg)*).await;
             }
-        }
-        #[tokio::test]
-        #[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
-        async fn $pg() {
-            let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
-            for strategy in ["delegated_runtime","native_steps"] {
-                $case(true,strategy $(,$arg)*).await;
+            #[tokio::test]
+            async fn mixed() {
+                let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+                $case(false, "native_steps" $(, $arg)*).await;
+            }
+            #[tokio::test]
+            #[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+            async fn postgres_delegated() {
+                let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+                $case(true, "delegated_runtime" $(, $arg)*).await;
+            }
+            #[tokio::test]
+            #[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+            async fn postgres_mixed() {
+                let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+                $case(true, "native_steps" $(, $arg)*).await;
             }
         }
     }
 }
 
-both_stores!(
-    completed_bridge,
-    postgres_completed_bridge,
-    sibling_report,
-    "completed",
-    false
-);
-both_stores!(
-    failed_bridge,
-    postgres_failed_bridge,
-    sibling_report,
-    "failed",
-    false
-);
-both_stores!(
-    completed_input,
-    postgres_completed_input,
-    sibling_report,
-    "completed",
-    true
-);
-both_stores!(
-    failed_input,
-    postgres_failed_input,
-    sibling_report,
-    "failed",
-    true
-);
-both_stores!(
-    own_conversation,
-    postgres_own_conversation,
-    resume_own_conversation
-);
-both_stores!(first_start, postgres_first_start, fresh_start);
-both_stores!(resume_ownership, postgres_resume_ownership, queued_resume);
-both_stores!(interrupt_all, postgres_interrupt_all, cancel_pending);
-both_stores!(fenced, postgres_fenced, token_fences);
-both_stores!(stopped, postgres_stopped, run_stops);
+both_stores!(completed_bridge, sibling_report, "completed", false);
+both_stores!(failed_bridge, sibling_report, "failed", false);
+both_stores!(completed_input, sibling_report, "completed", true);
+both_stores!(failed_input, sibling_report, "failed", true);
+both_stores!(own_conversation, resume_own_conversation, false);
+both_stores!(missing_handle, resume_own_conversation, true);
+both_stores!(first_start, fresh_start);
+both_stores!(resume_ownership, queued_resume);
+both_stores!(interrupt_all, cancel_pending, false);
+both_stores!(interrupt_with_lease, cancel_pending, true);
+both_stores!(fenced, token_fences);
+both_stores!(stopped, run_stops);
+both_stores!(terminal, terminal_run);
