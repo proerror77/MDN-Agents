@@ -60,6 +60,8 @@ impl Parallel {
             let path = dir.path().join("claude");
             fs::write(&path, r#"#!/bin/sh
 printf '%s|%s|%s' "${MDN_AGENTS_RESUME_DELTA_EVENTS+resume}" "${MDN_AGENTS_RESUME_EXTERNAL_REF:-}" "${MDN_AGENTS_RESUME_CURSOR:-}" > received
+printf '%s' "$MDN_AGENTS_AGENT_TASK" > received-task
+printf '%s' "$MDN_AGENTS_RESUME_DELTA_EVENTS" > received-delta
 echo '{"type":"result","subtype":"success","session_id":"bravo","result":"Done"}'
 "#).unwrap();
             #[cfg(unix)]

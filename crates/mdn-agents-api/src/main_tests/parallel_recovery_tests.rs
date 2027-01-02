@@ -504,25 +504,7 @@ async fn postgres_stopped_mixed() {
     mixed_admission(true).await;
     mixed_continuation(true).await;
 }
-async fn scoped_audit(pg: bool, strategy: &str) {
-    let p = Parallel::new(pg, strategy, "codex_app_server", vec!["running", "running"]).await;
-    p.execute(&p.b).await;
-    let (entered, _) = p.client.poll_gate.get_or_init(Default::default);
-    let mut worker = Box::pin(p.execute(&p.a));
-    tokio::select! {
-        _=entered.notified()=>{},
-        response=&mut worker=>panic!("missed child poll: {response}"),
-    }
-    let child = p.state.get_workflow_step_run(p.a.id).await.unwrap();
-    // The latest run summary contains a child identifier. It must not be echoed in the primary audit.
-    p.fail_b_once().await;
-    p.cancel().await;
-    // The child worker, not a repeat request, must record the retry.
-    assert_eq!(
-        worker.await["step"]["output_payload"]["delegated_runtime"]["cancel_acknowledged"],
-        true
-    );
-    p.check_retry().await;
+async fn scope_readers(p: &Parallel) {
     let org = p
         .state
         .create_organization(
@@ -567,7 +549,7 @@ async fn scoped_audit(pg: bool, strategy: &str) {
                     user_id: name.into(),
                     team_id: Some(team.id),
                     project_id: Some(project.id),
-                    role: "viewer".into(),
+                    role: "operator".into(),
                 },
             )
             .await
@@ -593,6 +575,75 @@ async fn scoped_audit(pg: bool, strategy: &str) {
             }
         }
     }
+}
+async fn check_scoped_readback(p: &Parallel) {
+    let base = format!("/api/workflow-runs/{}", p.run.id);
+    let full = p.summary().await;
+    assert_eq!(full.external_run_ref.as_deref(), Some("thread-2:turn-2"));
+    assert!(full.runtime_event_cursor.is_some());
+    let mut leaked = Vec::new();
+    for uri in [
+        "/api/workflow-runs".to_string(),
+        base.clone(),
+        format!("{base}/delegation"),
+        format!("{base}/cancel"),
+    ] {
+        let request = if uri.ends_with("/cancel") {
+            json_request_with_headers(
+                "POST",
+                &uri,
+                json!({}),
+                &[
+                    ("x-mdn-agents-subject", "primary"),
+                    ("x-mdn-agents-roles", "operator"),
+                ],
+            )
+        } else {
+            Request::builder()
+                .uri(&uri)
+                .header("x-mdn-agents-subject", "primary")
+                .header("x-mdn-agents-roles", "viewer")
+                .body(Body::empty())
+                .unwrap()
+        };
+        let (status, body) = request_value(p.app.clone(), request).await;
+        assert_eq!(status, StatusCode::OK, "{uri} {body}");
+        let row = if let Some(rows) = body.as_array() {
+            rows.iter().find(|v| v["id"] == json!(p.run.id)).unwrap()
+        } else {
+            &body
+        };
+        if !row["external_run_ref"].is_null()
+            || !row["runtime_event_cursor"].is_null()
+            || row.to_string().contains("thread-2:turn-2")
+        {
+            leaked.push(uri);
+        }
+    }
+    assert!(leaked.is_empty(), "hidden child summary on {leaked:?}");
+}
+
+async fn scoped_audit(pg: bool, strategy: &str) {
+    let p = Parallel::new(pg, strategy, "codex_app_server", vec!["running", "running"]).await;
+    p.execute(&p.b).await;
+    let (entered, _) = p.client.poll_gate.get_or_init(Default::default);
+    let mut worker = Box::pin(p.execute(&p.a));
+    tokio::select! {
+        _=entered.notified()=>{},
+        response=&mut worker=>panic!("missed child poll: {response}"),
+    }
+    let child = p.state.get_workflow_step_run(p.a.id).await.unwrap();
+    // The latest run summary contains a child identifier. It must not be echoed in the primary audit.
+    p.fail_b_once().await;
+    p.cancel().await;
+    // The child worker, not a repeat request, must record the retry.
+    assert_eq!(
+        worker.await["step"]["output_payload"]["delegated_runtime"]["cancel_acknowledged"],
+        true
+    );
+    p.check_retry().await;
+    scope_readers(&p).await;
+    check_scoped_readback(&p).await;
     let read = |name: &str| {
         request_json::<Vec<AuditLog>>(
             p.app.clone(),
@@ -689,6 +740,8 @@ async fn check_upgrade(pool: &sqlx::PgPool) {
             false,
         )
     };
+    let stopped = make().await;
+    parallel_stop_tests::legacy_stop(&stopped).await;
     let p = make().await;
     let r = make().await;
     let missing = make().await;
@@ -748,6 +801,7 @@ async fn check_upgrade(pool: &sqlx::PgPool) {
     state.append_event("worker",Some(queued.id),session,"workflow.delegated_runtime.waiting_approval",
         json!({"workflow_run_id":r.run.id,"workflow_step_run_id":queued.id,"resume_after_event_seq":1})).await.unwrap();
     run_migrations(pool).await.unwrap();
+    parallel_stop_tests::check_legacy_stop(&stopped).await;
     let unchanged = state.get_workflow_step_run(solo.id).await.unwrap();
     assert_eq!(unchanged.external_run_ref, solo.external_run_ref);
     assert_eq!(unchanged.runtime_event_cursor, solo.runtime_event_cursor);
@@ -837,3 +891,6 @@ async fn check_upgrade(pool: &sqlx::PgPool) {
         ["turn:thread-9", "turn:thread-1"]
     );
 }
+
+#[path = "parallel_stop_tests.rs"]
+mod parallel_stop_tests;
