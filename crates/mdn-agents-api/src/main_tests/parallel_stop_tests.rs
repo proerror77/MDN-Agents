@@ -62,7 +62,12 @@ async fn live_lease(pg: bool, strategy: &str) {
 }
 both_stores!(leased_session, live_lease);
 
-pub(super) async fn legacy_stop(p: &Parallel) {
+pub(super) async fn legacy_stop(p: &Parallel, decision: &str) {
+    let status = if decision == "outcome_unknown" {
+        "queued"
+    } else {
+        "cancelled"
+    };
     for (source, n) in [(&p.a, 1), (&p.b, 2)] {
         let mut step = claim(source.clone());
         let thread = format!("legacy-thread-{n}");
@@ -71,32 +76,69 @@ pub(super) async fn legacy_stop(p: &Parallel) {
         step.external_run_ref = Some(reference.clone());
         step.runtime_event_cursor = Some("turn.poll:running".to_string());
         step.output_payload = json!({"delegated_runtime":{"external_run_ref":reference,"poll":{"turn_id":turn,"status":"running"}}});
-        if n == 1 {
+        if n == 1 || decision == "cancelled" {
             step.status = "cancelled".into();
             step.claimed_by_worker = None;
             step.claim_owner_version = 0;
             step.lease_expires_at = None;
-            step.output_payload["delegated_runtime"]["cancel_acknowledged"] = json!(true);
+            if n == 1 && decision != "cancelled" {
+                step.output_payload["delegated_runtime"]["cancel_acknowledged"] = json!(true);
+            }
         }
-        p.state.record_codex_app_server_run("delegated_runtime.turn.create",Some(thread.clone()),Some(turn.clone()),None,
-            json!({"metadata":{"workflow_run_id":p.run.id,"workflow_step_run_id":source.id,"attempt_id":step.active_attempt_id}}),
-            json!({"thread_id":thread,"turn_id":turn,"status":"running"})).await.unwrap();
+        p.state
+            .record_codex_app_server_run(
+                "delegated_runtime.turn.create",
+                Some(thread.clone()),
+                Some(turn.clone()),
+                None,
+                json!({"metadata":{
+                    "workflow_run_id":p.run.id, "workflow_step_run_id":source.id,
+                    "attempt_id":step.active_attempt_id
+                }}),
+                json!({"thread_id":thread,"turn_id":turn,"status":"running"}),
+            )
+            .await
+            .unwrap();
         p.state.update_workflow_step_run(step).await.unwrap();
+    }
+    if decision == "cancelled" {
+        p.state
+            .append_event(
+                "user",
+                Some(p.run.id),
+                p.run.primary_session_id,
+                "workflow.run.cancelled",
+                json!({
+                    "workflow_run_id":p.run.id,"external_run_ref":"legacy-thread-1:legacy-turn-1",
+                    "remote_interrupt_state":"interrupted"
+                }),
+            )
+            .await
+            .unwrap();
     }
     match &p.state.store {
         StoreBackend::Memory(inner) => {
             let mut store = inner.write().await;
             let run = store.workflow_runs.get_mut(&p.run.id).unwrap();
-            run.status = "cancelled".into();
-            run.delegation_status = Some("cancel_requested".into());
+            run.status = status.into();
+            run.delegation_status = Some(decision.into());
         }
         StoreBackend::Postgres(pool) => {
-            sqlx::query("UPDATE workflow_runs SET status='cancelled', delegation_status='cancel_requested' WHERE tenant_id=$1 AND id=$2")
-            .bind(p.state.tenant_id).bind(p.run.id).execute(pool).await.unwrap();
+            sqlx::query("UPDATE workflow_runs SET status=$3, delegation_status=$4 WHERE tenant_id=$1 AND id=$2")
+                .bind(p.state.tenant_id).bind(p.run.id).bind(status).bind(decision)
+                .execute(pool).await.unwrap();
         }
     }
 }
 pub(super) async fn check_legacy_stop(p: &Parallel) {
+    // A takeover must find the old confirmation without replaying delivery.
+    let confirmed = p
+        .state
+        .reconcile_turn_interrupts(p.run.id, Some(p.a.id))
+        .await
+        .unwrap();
+    assert!(confirmed.acknowledged());
+    assert!(p.interrupts().await.is_empty());
     *p.client.fail_interrupt_once.lock().await = Some("legacy-turn-2".into());
     p.cancel().await;
     assert_eq!(p.interrupts().await, ["legacy-turn-2"]);
@@ -112,9 +154,11 @@ pub(super) async fn check_legacy_stop(p: &Parallel) {
 #[tokio::test]
 async fn restored_stop() {
     let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let p = Parallel::new(false, "native_steps", "codex_app_server", vec![]).await;
-    legacy_stop(&p).await;
-    check_legacy_stop(&p).await;
+    for decision in ["cancel_requested", "cancelled", "outcome_unknown"] {
+        let p = Parallel::new(false, "native_steps", "codex_app_server", vec![]).await;
+        legacy_stop(&p, decision).await;
+        check_legacy_stop(&p).await;
+    }
 }
 
 async fn assert_stopped(p: &Parallel, expected: &str) {
@@ -217,7 +261,10 @@ async fn execution_unknown(pg: bool, strategy: &str, finalizing: bool) {
     }
     *p.client.fail_interrupt_once.lock().await = Some("turn-1".into());
     // The event is evidence only. It precedes the authoritative queue transition.
-    let e=p.state.append_event("worker",Some(job.id),f.session_id,"execution.outcome_unknown",json!({"execution_job_id":job.id,"approval_id":approval_id,"tool_call_id":tool_call_id})).await.unwrap();
+    let e = p.state.append_event(
+        "worker", Some(job.id), f.session_id, "execution.outcome_unknown",
+        json!({"execution_job_id":job.id,"approval_id":approval_id,"tool_call_id":tool_call_id}),
+    ).await.unwrap();
     project_session_event_to_loop(&p.state, &e).await.unwrap();
     assert!(!p.summary().await.stops_steps());
     let settled = if finalizing {
@@ -229,10 +276,23 @@ async fn execution_unknown(pg: bool, strategy: &str, finalizing: bool) {
             .await
             .unwrap()
     };
+    if pg {
+        // The database transaction fences new claims before post-commit delivery.
+        assert_eq!(
+            p.summary().await.delegation_status.as_deref(),
+            Some("outcome_unknown")
+        );
+        assert!(p.interrupts().await.is_empty());
+    }
     crate::execution::settle_ended_session_job(&p.state, settled)
         .await
         .unwrap();
     assert_stopped(&p, "outcome_unknown").await;
+    p.cancel().await;
+    assert_eq!(
+        p.summary().await.delegation_status.as_deref(),
+        Some("outcome_unknown")
+    );
 }
 both_stores!(unknown_started, execution_unknown, false);
 both_stores!(unknown_finalizing, execution_unknown, true);

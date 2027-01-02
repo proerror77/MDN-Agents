@@ -581,6 +581,17 @@ async fn check_scoped_readback(p: &Parallel) {
     let full = p.summary().await;
     assert_eq!(full.external_run_ref.as_deref(), Some("thread-2:turn-2"));
     assert!(full.runtime_event_cursor.is_some());
+    let unrestricted: WorkflowRun = request_json(
+        p.app.clone(),
+        Request::builder()
+            .uri(&base)
+            .header("x-mdn-agents-roles", "admin")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(unrestricted.external_run_ref, full.external_run_ref);
+    assert_eq!(unrestricted.runtime_event_cursor, full.runtime_event_cursor);
     let mut leaked = Vec::new();
     for uri in [
         "/api/workflow-runs".to_string(),
@@ -740,8 +751,12 @@ async fn check_upgrade(pool: &sqlx::PgPool) {
             false,
         )
     };
-    let stopped = make().await;
-    parallel_stop_tests::legacy_stop(&stopped).await;
+    let mut stopped = Vec::new();
+    for decision in ["cancel_requested", "cancelled", "outcome_unknown"] {
+        let fixture = make().await;
+        parallel_stop_tests::legacy_stop(&fixture, decision).await;
+        stopped.push(fixture);
+    }
     let p = make().await;
     let r = make().await;
     let missing = make().await;
@@ -801,7 +816,9 @@ async fn check_upgrade(pool: &sqlx::PgPool) {
     state.append_event("worker",Some(queued.id),session,"workflow.delegated_runtime.waiting_approval",
         json!({"workflow_run_id":r.run.id,"workflow_step_run_id":queued.id,"resume_after_event_seq":1})).await.unwrap();
     run_migrations(pool).await.unwrap();
-    parallel_stop_tests::check_legacy_stop(&stopped).await;
+    for fixture in &stopped {
+        parallel_stop_tests::check_legacy_stop(fixture).await;
+    }
     let unchanged = state.get_workflow_step_run(solo.id).await.unwrap();
     assert_eq!(unchanged.external_run_ref, solo.external_run_ref);
     assert_eq!(unchanged.runtime_event_cursor, solo.runtime_event_cursor);

@@ -499,7 +499,23 @@ pub(crate) async fn ensure_postgres_parent_lineage_allows_subgrant(
     Ok(Ok((parent, parent_defaults)))
 }
 
-fn memory_delegated_step_for_session(
+// Keep this predicate in sync with project_session_event_to_loop_job in 0117.
+// A stopped worker may still hold the lease while it settles the session.
+pub(crate) const DELEGATED_SESSION_OWNERS: &str = "
+    FROM workflow_step_runs AS step
+    JOIN workflow_runs AS run
+      ON run.tenant_id=step.tenant_id AND run.id=step.workflow_run_id
+    WHERE step.tenant_id=$1 AND COALESCE(step.session_id,run.primary_session_id)=$2
+      AND (run.execution_strategy='delegated_runtime' OR step.step_type='delegated_runtime')
+      AND (step.status IN ('running','waiting_approval','cancelled','canceled')
+           OR (step.status='queued' AND step.resume_after_event_seq IS NOT NULL)
+           OR (step.status='requires_action' AND step.output_payload->>'reconciliation_required'='unverified_delegated_turn')
+           OR run.status IN ('cancelled','canceled','failed','skipped')
+           OR (run.status<>'completed' AND run.delegation_status IN ('cancel_requested','cancelled','canceled'))
+           OR (run.status<>'completed' AND run.delegation_status='outcome_unknown'
+               AND (step.status<>'requires_action' OR step.lease_expires_at IS NOT NULL)))";
+
+pub(crate) fn memory_delegated_step_for_session(
     store: &crate::store_backend::MemoryStore,
     session_id: Uuid,
 ) -> Result<Option<(&WorkflowRun, &WorkflowStepRun)>, AppError> {
@@ -513,10 +529,19 @@ fn memory_delegated_step_for_session(
         let stopped = matches!(step.status.as_str(), "cancelled" | "canceled")
             || (step.status == "requires_action"
                 && step.output_payload["reconciliation_required"] == "unverified_delegated_turn");
+        // A settled requires_action step can explicitly hand the session
+        // back to a person after worker loss, without reopening delegation.
+        let handed_off = step.status == "requires_action"
+            && step.lease_expires_at.is_none()
+            && crate::workflow_run_status_allows_execution(&run.status)
+            && run.delegation_status.as_deref() == Some("outcome_unknown");
         let owned = stopped
-            || (!crate::workflow_step_status_terminal(&run.status)
-                && (matches!(step.status.as_str(), "running" | "waiting_approval")
-                    || (step.status == "queued" && step.resume_after_event_seq.is_some())));
+            || matches!(step.status.as_str(), "running" | "waiting_approval")
+            || (step.status == "queued" && step.resume_after_event_seq.is_some())
+            || (run.status != "completed"
+                && run.status != "initializing"
+                && run.stops_steps()
+                && !handed_off);
         owned.then_some((run, step))
     });
     let owner = owners.next();
@@ -1011,6 +1036,43 @@ impl AppState {
         }
     }
 
+    // The latest reporter is not stored with the run summary. If any step
+    // session is hidden, the source cannot safely be inferred from the pair.
+    pub(crate) async fn runs_with_hidden_steps(
+        &self,
+        runs: &HashSet<Uuid>,
+        visible: &HashSet<Uuid>,
+    ) -> Result<HashSet<Uuid>, AppError> {
+        if runs.is_empty() {
+            return Ok(HashSet::new());
+        }
+        match &self.store {
+            StoreBackend::Memory(inner) => {
+                let store = inner.read().await;
+                Ok(store
+                    .workflow_step_runs
+                    .values()
+                    .filter(|s| {
+                        runs.contains(&s.workflow_run_id)
+                            && s.session_id.is_some_and(|id| !visible.contains(&id))
+                    })
+                    .map(|s| s.workflow_run_id)
+                    .collect())
+            }
+            StoreBackend::Postgres(pool) => Ok(sqlx::query_scalar(
+                "SELECT DISTINCT workflow_run_id FROM workflow_step_runs
+                 WHERE tenant_id=$1 AND workflow_run_id=ANY($2) AND session_id<>ALL($3)",
+            )
+            .bind(self.current_tenant_id())
+            .bind(runs.iter().copied().collect::<Vec<_>>())
+            .bind(visible.iter().copied().collect::<Vec<_>>())
+            .fetch_all(pool)
+            .await?
+            .into_iter()
+            .collect()),
+        }
+    }
+
     // Workflow lists and scheduler sweeps never enumerate direct conversations.
     pub(crate) async fn list_workflow_runs(&self) -> Result<Vec<WorkflowRun>, AppError> {
         match &self.store {
@@ -1168,7 +1230,7 @@ impl AppState {
         only_initializing: bool,
         audit: Option<crate::AuditLog>,
     ) -> Result<Option<WorkflowRun>, AppError> {
-        match &self.store {
+        let updated = match &self.store {
             StoreBackend::Memory(inner) => {
                 let mut store = inner.write().await;
                 let run = store
@@ -1186,6 +1248,13 @@ impl AppState {
                 run.completed_at = completed_at;
                 run.updated_at = chrono::Utc::now();
                 let saved = run.clone();
+                if crate::workflow_step_status_terminal(&saved.status) {
+                    crate::store_turn_interrupts::capture(
+                        self.current_tenant_id(),
+                        &mut store,
+                        &saved,
+                    );
+                }
                 if let Some(audit) = audit {
                     store.audit_logs.insert(audit.id, audit);
                 }
@@ -1224,7 +1293,13 @@ impl AppState {
                 };
                 row.map(workflow_run_from_row).transpose()
             }
+        }?;
+        if let Some(run) = &updated
+            && crate::workflow_step_status_terminal(&run.status)
+        {
+            self.reconcile_stopped_turns(run).await?;
         }
+        Ok(updated)
     }
 
     pub(crate) async fn update_workflow_run_delegation_state(
@@ -1235,7 +1310,10 @@ impl AppState {
         runtime_event_cursor: Option<String>,
     ) -> Result<WorkflowRun, AppError> {
         let now = chrono::Utc::now();
-        let unknown = delegation_status.as_deref() == Some("outcome_unknown");
+        let stopping = matches!(
+            delegation_status.as_deref(),
+            Some("cancel_requested" | "cancelled" | "canceled" | "outcome_unknown")
+        );
         let updated = match &self.store {
             StoreBackend::Memory(inner) => {
                 let mut store = inner.write().await;
@@ -1247,6 +1325,7 @@ impl AppState {
                 if let Some(next_status) = delegation_status {
                     // A late report from a sibling must never reopen a stopped run.
                     let finish_cancel = next_status == "cancelled"
+                        && run.delegation_status.as_deref() != Some("outcome_unknown")
                         && (matches!(run.status.as_str(), "cancelled" | "canceled")
                             || run.delegation_status.as_deref() == Some("cancel_requested"));
                     if !run.stops_steps() || finish_cancel {
@@ -1274,7 +1353,7 @@ impl AppState {
                 let sql = format!(
                     "UPDATE workflow_runs
                      SET delegation_status = CASE
-                             WHEN $3::text IS NULL THEN delegation_status
+                             WHEN $3::text IS NULL OR delegation_status='outcome_unknown' THEN delegation_status
                              WHEN $3 = 'cancelled' AND (status IN ('cancelled', 'canceled') OR delegation_status = 'cancel_requested') THEN $3
                              WHEN status NOT IN ('queued', 'running', 'requires_action')
                                OR delegation_status IN ('cancel_requested', 'cancelled', 'canceled', 'outcome_unknown') THEN delegation_status
@@ -1299,8 +1378,8 @@ impl AppState {
                 workflow_run_from_row(row)?
             }
         };
-        if unknown && updated.delegation_status.as_deref() == Some("outcome_unknown") {
-            self.reconcile_turn_interrupts(id, None).await?;
+        if stopping && updated.stops_steps() {
+            self.reconcile_stopped_turns(&updated).await?;
         }
         Ok(updated)
     }
@@ -1347,7 +1426,9 @@ impl AppState {
                 if run.execution_strategy == "delegated_runtime" {
                     delegated_lease = Some(has_active_running_step);
                 }
-                if let Some(leased) = delegated_lease {
+                if let Some(leased) = delegated_lease
+                    && run.delegation_status.as_deref() != Some("outcome_unknown")
+                {
                     run.delegation_status = Some(if leased {
                         "cancel_requested".to_string()
                     } else {
@@ -1425,7 +1506,9 @@ impl AppState {
                 if current.execution_strategy == "delegated_runtime" {
                     delegated_lease = Some(has_active_running_step);
                 }
-                let next_delegation_status = if let Some(leased) = delegated_lease {
+                let next_delegation_status = if let Some(leased) = delegated_lease
+                    && current.delegation_status.as_deref() != Some("outcome_unknown")
+                {
                     Some(if leased {
                         "cancel_requested".to_string()
                     } else {
@@ -1862,6 +1945,76 @@ impl AppState {
         }
     }
 
+    // Both links identify the owner even if a sibling shares the session
+    // or is re-armed as the execution settles.
+    pub(crate) async fn delegated_runs_for_execution(
+        &self,
+        job: &crate::execution_queue::ExecutionJob,
+    ) -> Result<HashSet<Uuid>, AppError> {
+        match &self.store {
+            StoreBackend::Memory(inner) => {
+                let store = inner.read().await;
+                Ok(store
+                    .workflow_step_runs
+                    .values()
+                    .filter_map(|step| {
+                        let run = store.workflow_runs.get(&step.workflow_run_id)?;
+                        ((run.execution_strategy == "delegated_runtime"
+                            || step.step_type == "delegated_runtime")
+                            && step.session_id.unwrap_or(run.primary_session_id) == job.session_id
+                            && matches!(
+                                step.status.as_str(),
+                                "running" | "waiting_approval" | "queued" | "requires_action"
+                            )
+                            && step.approval_ids.contains(&job.approval_id)
+                            && step.tool_call_ids.contains(&job.tool_call_id))
+                        .then_some(run.id)
+                    })
+                    .collect())
+            }
+            StoreBackend::Postgres(pool) => Ok(sqlx::query_scalar(
+                "SELECT * FROM delegated_runs_for_execution($1,$2,$3,$4)",
+            )
+            .bind(self.current_tenant_id())
+            .bind(job.session_id)
+            .bind(job.approval_id)
+            .bind(job.tool_call_id)
+            .fetch_all(pool)
+            .await?
+            .into_iter()
+            .collect()),
+        }
+    }
+
+    // Legacy interactions have no step tag. Count historical owners too:
+    // completing one sibling must not give another access to its inputs.
+    pub(crate) async fn sole_delegated_step_for_session(
+        &self,
+        session: Uuid,
+        step: Uuid,
+    ) -> Result<bool, AppError> {
+        match &self.store {
+            StoreBackend::Memory(inner) => {
+                let store = inner.read().await;
+                let mut owners = store.workflow_step_runs.values().filter_map(|s| {
+                    let run = store.workflow_runs.get(&s.workflow_run_id)?;
+                    let delegated = run.execution_strategy == "delegated_runtime"
+                        || s.step_type == "delegated_runtime";
+                    (delegated && s.session_id.unwrap_or(run.primary_session_id) == session)
+                        .then_some(s.id)
+                });
+                Ok(owners.next() == Some(step) && owners.next().is_none())
+            }
+            StoreBackend::Postgres(pool) => Ok(sqlx::query_scalar(
+                "SELECT count(*)=1 AND bool_and(s.id=$3)
+                 FROM workflow_step_runs s JOIN workflow_runs r
+                   ON r.tenant_id=s.tenant_id AND r.id=s.workflow_run_id
+                 WHERE s.tenant_id=$1 AND COALESCE(s.session_id,r.primary_session_id)=$2
+                   AND (r.execution_strategy='delegated_runtime' OR s.step_type='delegated_runtime')"
+            ).bind(self.current_tenant_id()).bind(session).bind(step).fetch_one(pool).await?),
+        }
+    }
+
     pub(crate) async fn delegated_runtime_step_for_session(
         &self,
         session_id: uuid::Uuid,
@@ -1874,21 +2027,8 @@ impl AppState {
                     .map(|(run, step)| (run.clone(), step.clone())))
             }
             StoreBackend::Postgres(pool) => {
-                let step_sql = "SELECT step.id, step.workflow_run_id, step.step_key, step.step_type, step.agent_id, step.agent_version_id, step.session_id, step.thread_id, step.handoff_id, step.task_grant_id, step.environment_id, step.status, step.input_payload, step.output_payload, step.artifact_ids, step.approval_ids, step.tool_call_ids, step.claimed_by_worker, step.claim_owner_version, step.lease_expires_at, step.context_packet_id, step.external_run_ref, step.runtime_event_cursor, step.resume_after_event_seq, step.active_attempt_id, step.started_at, step.completed_at, step.scheduled_at, step.created_at, step.updated_at
-                     FROM workflow_step_runs AS step
-                     JOIN workflow_runs AS run
-                       ON run.tenant_id = step.tenant_id
-                      AND run.id = step.workflow_run_id
-                     WHERE step.tenant_id = $1
-                       AND COALESCE(step.session_id, run.primary_session_id) = $2
-                       AND (run.execution_strategy = 'delegated_runtime' OR step.step_type = 'delegated_runtime')
-                       AND (step.status IN ('cancelled','canceled')
-                           OR (step.status='requires_action' AND step.output_payload->>'reconciliation_required'='unverified_delegated_turn')
-                           OR (run.status NOT IN ('completed', 'failed', 'cancelled', 'canceled', 'skipped')
-                              AND (step.status IN ('running', 'waiting_approval')
-                                  OR (step.status = 'queued' AND step.resume_after_event_seq IS NOT NULL))))
-                     LIMIT 2";
-                let mut rows = sqlx::query(step_sql)
+                let step_sql = format!("SELECT step.* {DELEGATED_SESSION_OWNERS} LIMIT 2");
+                let mut rows = sqlx::query(&step_sql)
                     .bind(tenant_id)
                     .bind(session_id)
                     .fetch_all(pool)
@@ -1921,24 +2061,24 @@ impl AppState {
         }
         if run.stops_steps() {
             if run.delegation_status.as_deref() == Some("outcome_unknown") {
-                self.reconcile_turn_interrupts(run.id, None).await?;
+                self.reconcile_stopped_turns(&run).await?;
             }
             return Ok(None);
         }
 
         let execution_jobs = self.execution_queue.list_for_session(session_id).await?;
-        if execution_jobs
-            .iter()
-            .any(|job| job.status == crate::ExecutionJobStatus::OutcomeUnknown)
-        {
-            let _ = self
-                .update_workflow_run_delegation_state(
-                    run.id,
-                    Some("outcome_unknown".to_string()),
-                    None,
-                    None,
-                )
-                .await;
+        if execution_jobs.iter().any(|job| {
+            job.status == crate::ExecutionJobStatus::OutcomeUnknown
+                && step.approval_ids.contains(&job.approval_id)
+                && step.tool_call_ids.contains(&job.tool_call_id)
+        }) {
+            self.update_workflow_run_delegation_state(
+                run.id,
+                Some("outcome_unknown".to_string()),
+                None,
+                None,
+            )
+            .await?;
             return Ok(None);
         }
         if execution_jobs.iter().any(|job| {

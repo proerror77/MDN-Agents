@@ -2266,7 +2266,7 @@ async fn delegated_interaction_context(
         Some(last),
     )
     .await?;
-    events.retain(|event| interaction_matches_step(event, step_id));
+    filter_step_interactions(state, session_id, step_id, &mut events).await?;
     if events.is_empty() {
         return Ok((version_id, None));
     }
@@ -2284,11 +2284,40 @@ async fn delegated_interaction_context(
     ))
 }
 
-fn interaction_matches_step(event: &SessionEvent, step: Uuid) -> bool {
-    event
-        .payload
-        .get("workflow_step_run_id")
-        .is_none_or(|id| *id == json!(step))
+async fn filter_step_interactions(
+    state: &AppState,
+    session: Uuid,
+    step: Uuid,
+    events: &mut Vec<SessionEvent>,
+) -> Result<(), AppError> {
+    let legacy = events.iter().any(|e| {
+        e.event_type == "session.interaction.applied"
+            && e.payload.get("workflow_step_run_id").is_none()
+    }) && state.sole_delegated_step_for_session(session, step).await?;
+    let expected = json!(step);
+    events.retain(|event| {
+        event.event_type != "session.interaction.applied"
+            || event
+                .payload
+                .get("workflow_step_run_id")
+                .map_or(legacy, |id| id == &expected)
+    });
+    Ok(())
+}
+
+fn execution_matches_step(event: &SessionEvent, step: &WorkflowStepRun) -> bool {
+    [
+        ("approval_id", &step.approval_ids),
+        ("tool_call_id", &step.tool_call_ids),
+    ]
+    .into_iter()
+    .all(|(key, ids)| {
+        event.payload.get(key).is_none_or(|id| {
+            id.as_str()
+                .and_then(|v| Uuid::parse_str(v).ok())
+                .is_some_and(|id| ids.contains(&id))
+        })
+    })
 }
 
 #[cfg(test)]
@@ -2319,6 +2348,9 @@ pub(crate) async fn step_delta_events(
     )
     .await;
     events.retain(|event| event.seq > after_seq);
+    if let Some(step) = step {
+        filter_step_interactions(state, session_id, step.id, &mut events).await?;
+    }
     let mut delta = Vec::new();
     for event in events {
         match event.event_type.as_str() {
@@ -2401,7 +2433,6 @@ pub(crate) async fn step_delta_events(
             }
             "session.interaction.applied"
                 if event.actor_type == "user"
-                    && step.is_none_or(|s| interaction_matches_step(&event, s.id))
                     && session_version_id.is_some()
                     && event.payload["agent_version_id"] == json!(session_version_id) =>
             {
@@ -2410,6 +2441,11 @@ pub(crate) async fn step_delta_events(
                     event_type: event.event_type,
                     payload: event.payload,
                 });
+            }
+            "execution.completed" | "execution.failed"
+                if step.is_some_and(|s| !execution_matches_step(&event, s)) =>
+            {
+                continue;
             }
             "execution.completed"
             | "execution.failed"
@@ -2503,11 +2539,6 @@ async fn complete_delegated_runtime_cancelled(
     reason: String,
     cancel_outcome: Option<AdapterCancelOutcome>,
 ) -> Result<Json<RunWorkflowStepRunResponse>, AppError> {
-    let cancel_outcome = if adapter == "codex_app_server" && cancel_outcome.is_none() {
-        Some(reconcile_codex_step(state, run.id, step.id).await?)
-    } else {
-        cancel_outcome
-    };
     let session = end_cancelled_delegation(
         state,
         run.id,
@@ -2516,6 +2547,12 @@ async fn complete_delegated_runtime_cancelled(
         cursor.clone(),
     )
     .await?;
+    // A provider-originated stop has no targets until the run transition commits.
+    let cancel_outcome = if adapter == "codex_app_server" && cancel_outcome.is_none() {
+        Some(reconcile_codex_step(state, run.id, step.id).await?)
+    } else {
+        cancel_outcome
+    };
     let previous_status = step.status.clone();
     let now = Utc::now();
     let mut cancelled_step = step.clone();

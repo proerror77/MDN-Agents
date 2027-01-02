@@ -1665,6 +1665,21 @@ pub(crate) async fn settle_ended_session_job(
     state: &AppState,
     job: ExecutionJob,
 ) -> Result<ExecutionJob, AppError> {
+    // The evidence event precedes the durable job decision. Propagate only
+    // committed uncertainty, scoped to the step that owns both links. PG has
+    // already captured the targets in the job transaction. Deliver after commit.
+    if job.status == crate::ExecutionJobStatus::OutcomeUnknown {
+        for run in state.delegated_runs_for_execution(&job).await? {
+            state
+                .update_workflow_run_delegation_state(
+                    run,
+                    Some("outcome_unknown".into()),
+                    None,
+                    None,
+                )
+                .await?;
+        }
+    }
     if state
         .get_session(job.session_id)
         .await?

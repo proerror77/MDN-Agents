@@ -662,6 +662,24 @@ async fn update_workflow_definition(
     Ok(Json(updated))
 }
 
+async fn scope_run_summaries(
+    state: &AppState,
+    visible: &HashSet<Uuid>,
+    runs: &mut [WorkflowRun],
+) -> Result<(), AppError> {
+    let candidates = runs
+        .iter()
+        .filter(|run| run.external_run_ref.is_some() || run.runtime_event_cursor.is_some())
+        .map(|run| run.id)
+        .collect();
+    let hidden = state.runs_with_hidden_steps(&candidates, visible).await?;
+    for run in runs.iter_mut().filter(|run| hidden.contains(&run.id)) {
+        run.external_run_ref = None;
+        run.runtime_event_cursor = None;
+    }
+    Ok(())
+}
+
 async fn list_workflow_runs(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -670,14 +688,10 @@ async fn list_workflow_runs(
         authorize_collection_request(&state, &headers, Permission::SessionsRead, "workflow_runs")
             .await?;
     let visible_session_ids = visible_session_ids_for_principal(&state, &principal).await?;
-    Ok(Json(
-        state
-            .list_workflow_runs()
-            .await?
-            .into_iter()
-            .filter(|run| visible_session_ids.contains(&run.primary_session_id))
-            .collect(),
-    ))
+    let mut runs = state.list_workflow_runs().await?;
+    runs.retain(|run| visible_session_ids.contains(&run.primary_session_id));
+    scope_run_summaries(&state, &visible_session_ids, &mut runs).await?;
+    Ok(Json(runs))
 }
 
 async fn list_runtime_adapters(
@@ -699,8 +713,8 @@ async fn get_workflow_run(
     Path(id): Path<Uuid>,
     headers: HeaderMap,
 ) -> Result<Json<WorkflowRun>, AppError> {
-    let run = state.get_workflow_run(id).await?;
-    authorize_request(
+    let mut run = state.get_workflow_run(id).await?;
+    let principal = crate::request_auth::authorized_resource_principal(
         &state,
         &headers,
         Permission::SessionsRead,
@@ -708,6 +722,8 @@ async fn get_workflow_run(
         Some(run.primary_session_id),
     )
     .await?;
+    let visible = visible_session_ids_for_principal(&state, &principal).await?;
+    scope_run_summaries(&state, &visible, std::slice::from_mut(&mut run)).await?;
     Ok(Json(run))
 }
 
@@ -718,7 +734,7 @@ async fn get_workflow_run_delegation(
 ) -> Result<Json<WorkflowRunDelegationReadback>, AppError> {
     let principal =
         authorize_collection_request(&state, &headers, Permission::SessionsRead, "session").await?;
-    let run = state.get_workflow_run(id).await?;
+    let mut run = state.get_workflow_run(id).await?;
     let visible_session_ids = visible_session_ids_for_principal(&state, &principal).await?;
     if !visible_session_ids.contains(&run.primary_session_id) {
         return Err(AppError::forbidden(
@@ -727,9 +743,15 @@ async fn get_workflow_run_delegation(
     }
     let now = Utc::now();
 
-    let steps: Vec<WorkflowDelegationStepView> = state
-        .list_workflow_step_runs(id)
-        .await?
+    let all_steps = state.list_workflow_step_runs(id).await?;
+    if all_steps
+        .iter()
+        .any(|s| !visible_session_ids.contains(&s.session_id.unwrap_or(run.primary_session_id)))
+    {
+        run.external_run_ref = None;
+        run.runtime_event_cursor = None;
+    }
+    let steps: Vec<WorkflowDelegationStepView> = all_steps
         .into_iter()
         .filter(|step| {
             visible_session_ids.contains(&step.session_id.unwrap_or(run.primary_session_id))
@@ -909,7 +931,7 @@ async fn cancel_workflow_run(
         .and_then(|Json(body)| body.reason)
         .and_then(normalize_optional_text)
         .unwrap_or_else(|| "cancelled by operator".to_string());
-    let (updated, newly_cancelled, has_running_step) =
+    let (mut updated, newly_cancelled, has_running_step) =
         state.request_workflow_run_cancellation(id).await?;
     let revoked_bridge_tokens = state
         .revoke_runtime_bridge_tokens_for_run(updated.id, "workflow_run_cancelled")
@@ -972,6 +994,8 @@ async fn cancel_workflow_run(
     )
     .await?;
     interrupts?;
+    let visible = visible_session_ids_for_principal(&state, &principal).await?;
+    scope_run_summaries(&state, &visible, std::slice::from_mut(&mut updated)).await?;
     Ok(Json(updated))
 }
 
