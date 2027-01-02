@@ -1535,6 +1535,8 @@ impl AppState {
         approval_id: uuid::Uuid,
         tool_call_id: Option<uuid::Uuid>,
     ) -> Result<WorkflowStepRun, AppError> {
+        #[cfg(test)]
+        crate::delegated_write_completed("before_approval_link").await;
         let now = chrono::Utc::now();
         let tenant_id = self.current_tenant_id();
         match &self.store {

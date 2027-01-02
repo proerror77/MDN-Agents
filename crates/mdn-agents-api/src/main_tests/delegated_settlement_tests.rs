@@ -627,9 +627,7 @@ async fn pause_dispatch(
     tokio::sync::oneshot::Sender<()>,
     impl Future<Output = (StatusCode, Value)>,
 ) {
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let mut turn = Box::pin(DELEGATED_WRITES.scope(
-        tx,
+    pause_request(
         request_value(
             program.app.clone(),
             post(
@@ -638,7 +636,20 @@ async fn pause_dispatch(
                 "operator",
             ),
         ),
-    ));
+        checkpoint,
+    )
+    .await
+}
+
+async fn pause_request(
+    request: impl Future<Output = (StatusCode, Value)>,
+    checkpoint: &str,
+) -> (
+    tokio::sync::oneshot::Sender<()>,
+    impl Future<Output = (StatusCode, Value)>,
+) {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut turn = Box::pin(DELEGATED_WRITES.scope(tx, request));
     loop {
         let (write, resume) = tokio::select! {
             result = &mut turn => panic!("missed {checkpoint}: {result:?}"),
@@ -649,6 +660,58 @@ async fn pause_dispatch(
         }
         resume.send(()).unwrap();
     }
+}
+
+async fn fail_sdk_before_link(
+    state: &AppState,
+    program: &ProgramRun,
+) -> (
+    tokio::sync::oneshot::Sender<()>,
+    impl Future<Output = (StatusCode, Value)>,
+    WorkflowStepRun,
+) {
+    // Forward the SDK's actual file.write to the bridge. Fail the transport
+    // after approval creation, keeping the in-flight handler alive for the test.
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let app = program.app.clone();
+    let proxy = Router::new().fallback(move |request: Request<Body>| {
+        let tx = tx.clone();
+        let app = app.clone();
+        async move {
+            let paused = pause_request(request_value(app, request), "before_approval_link").await;
+            assert!(tx.send(paused).is_ok());
+            StatusCode::BAD_GATEWAY
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let _url = EnvVarGuard::set("MDN_AGENTS_BRIDGE_BASE_URL", &url);
+    let server = tokio::spawn(async move { axum::serve(listener, proxy).await.unwrap() });
+    let (resume, worker) = pause_dispatch(program, "before_requires_action", 300).await;
+    server.abort();
+    let (link, bridge) = rx.try_recv().expect("SDK failed after approval creation");
+    let snapshot = state.get_workflow_step_run(program.step.id).await.unwrap();
+    assert_eq!(snapshot.status, "running");
+    assert!(snapshot.active_attempt_id.is_some());
+    assert!(snapshot.approval_ids.is_empty() && snapshot.tool_call_ids.is_empty());
+    assert_eq!(snapshot.resume_after_event_seq, None);
+
+    link.send(()).unwrap();
+    let (status, body) = bridge.await;
+    assert_eq!(status, StatusCode::OK);
+    let result = &body["result"]["structuredContent"];
+    assert_eq!(result["status"], "approval_required");
+    let linked = state.get_workflow_step_run(program.step.id).await.unwrap();
+    assert_eq!(linked.active_attempt_id, snapshot.active_attempt_id);
+    assert_eq!(linked.status, "waiting_approval");
+    assert_eq!(json!(linked.approval_ids), json!([result["approval_id"]]));
+    assert_eq!(json!(linked.tool_call_ids), json!([result["tool_call_id"]]));
+    assert!(linked.resume_after_event_seq.is_some());
+    assert_eq!(
+        json!(linked.resume_after_event_seq),
+        result["resume_after_event_seq"]
+    );
+    (resume, worker, linked)
 }
 
 async fn cancel_at_exit(pg: bool, strategy: &str, checkpoint: &str) {
@@ -673,7 +736,7 @@ raise SystemExit(1)
 "#,
             ),
         ),
-        "before_park" => executable(dir.path(), "approve.py", PROGRAM),
+        "before_park" | "late_bridge" => executable(dir.path(), "approve.py", PROGRAM),
         "before_step" => answer_script(dir.path()),
         "before_requires_action" => executable(
             dir.path(),
@@ -713,7 +776,10 @@ echo '{"type":"turn.failed","message":"upstream unavailable"}'
         let approvals = state.list_approvals_for_sessions(&[session]).await.unwrap();
         assert_eq!(
             approvals.len(),
-            usize::from(matches!(checkpoint, "before_park" | "sdk_exit"))
+            usize::from(matches!(
+                checkpoint,
+                "before_park" | "sdk_exit" | "late_bridge"
+            ))
         );
         assert!(approvals.iter().all(|a| a.status == "pending"));
         let requested = cancel().await;
@@ -731,7 +797,14 @@ echo '{"type":"turn.failed","message":"upstream unavailable"}'
         );
         approvals
     };
-    let (approvals, (status, body)) = if checkpoint == "sdk_exit" {
+    let mut linked = None;
+    let (approvals, (status, body)) = if checkpoint == "late_bridge" {
+        let (resume, turn, waiting) = fail_sdk_before_link(&state, &program).await;
+        linked = Some(waiting);
+        let approvals = cancel_live().await;
+        resume.send(()).unwrap();
+        (approvals, turn.await)
+    } else if checkpoint == "sdk_exit" {
         // The bridge has returned approval_required. Let the SDK fail after
         // the cancel request, before the worker's next cancellation poll.
         let workspace = state.workspace_root.join(session.to_string());
@@ -818,6 +891,23 @@ echo '{"type":"turn.failed","message":"upstream unavailable"}'
             | "workflow.delegated_runtime.requires_action"
             | "workflow.delegated_runtime.completed"
     )));
+    if let Some(linked) = linked {
+        for step in [&steps[0], &reply.step] {
+            assert_eq!(
+                (
+                    &step.approval_ids,
+                    &step.tool_call_ids,
+                    step.resume_after_event_seq
+                ),
+                (
+                    &linked.approval_ids,
+                    &linked.tool_call_ids,
+                    linked.resume_after_event_seq
+                )
+            );
+        }
+        return;
+    }
     assert_eq!(json!(cancel().await), json!(run));
     assert_eq!(
         state.list_events(session).await.unwrap().len(),
@@ -867,6 +957,55 @@ both_stores!(
     cancel_at_exit,
     "delegated_runtime",
     "sdk_exit"
+);
+
+both_stores!(
+    cancel_late_bridge_mixed_sdk_error,
+    postgres_cancel_late_bridge_mixed_sdk_error,
+    cancel_at_exit,
+    "native_steps",
+    "late_bridge"
+);
+both_stores!(
+    cancel_late_bridge_delegated_sdk_error,
+    postgres_cancel_late_bridge_delegated_sdk_error,
+    cancel_at_exit,
+    "delegated_runtime",
+    "late_bridge"
+);
+
+async fn merge_claimed_links(pg: bool) {
+    let lost = Lost::start(pg, false).await;
+    let mut step = lost.step;
+    let owner = step.claimed_by_worker.clone().unwrap();
+    let [a, b, c, d] = std::array::from_fn(|_| Uuid::new_v4());
+    step.approval_ids = vec![a, b];
+    step.tool_call_ids = vec![c, d];
+    step.resume_after_event_seq = Some(9);
+    let mut step = lost
+        .state
+        .update_claimed_workflow_step_run(step, &owner)
+        .await
+        .unwrap();
+    for (incoming, earliest) in [(12, 9), (4, 4)] {
+        step.approval_ids = vec![b, c, c];
+        step.tool_call_ids = vec![d, a, a];
+        step.resume_after_event_seq = Some(incoming);
+        step = lost
+            .state
+            .update_claimed_workflow_step_run(step, &owner)
+            .await
+            .unwrap();
+        assert_eq!(step.approval_ids, [a, b, c]);
+        assert_eq!(step.tool_call_ids, [c, d, a]);
+        assert_eq!(step.resume_after_event_seq, Some(earliest));
+    }
+}
+
+both_stores!(
+    claimed_step_merges_bridge_links,
+    postgres_claimed_step_merges_bridge_links,
+    merge_claimed_links
 );
 
 // Simulate an error proposed before cancellation, while a bridge approval

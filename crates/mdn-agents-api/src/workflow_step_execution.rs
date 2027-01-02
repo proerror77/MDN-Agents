@@ -22,7 +22,7 @@ tokio::task_local! {
 }
 
 #[cfg(test)]
-async fn delegated_write_completed(write: &'static str) {
+pub(crate) async fn delegated_write_completed(write: &'static str) {
     if let Ok(tx) = DELEGATED_WRITES.try_with(Clone::clone) {
         let (resume, wait) = tokio::sync::oneshot::channel();
         if tx.send((write, resume)).is_ok() {
