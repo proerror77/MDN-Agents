@@ -2827,7 +2827,12 @@ impl AppState {
         {
             return Err(AppError::not_found("workflow step run not found"));
         }
-        if delegated && matches!(step.status.as_str(), "requires_action" | "cancelled") {
+        if delegated
+            && matches!(
+                step.status.as_str(),
+                "requires_action" | "canceled" | "cancelled"
+            )
+        {
             step.claimed_by_worker = None;
             step.claim_owner_version = 0;
             step.lease_expires_at = None;
@@ -2836,6 +2841,11 @@ impl AppState {
         let updated = match &self.store {
             StoreBackend::Memory(inner) => {
                 let mut store = inner.write().await;
+                let run = store
+                    .workflow_runs
+                    .get(&step.workflow_run_id)
+                    .ok_or_else(|| AppError::not_found("workflow run not found"))?;
+                respect_run_cancellation(&mut step, &run.status, now);
                 store
                     .workflow_step_runs
                     .get(&step.id)
@@ -2849,7 +2859,7 @@ impl AppState {
                         }
                         let cancelling = delegated
                             && current.status == "waiting_approval"
-                            && step.status == "cancelled";
+                            && matches!(step.status.as_str(), "canceled" | "cancelled");
                         (current.status == "running" || cancelling)
                             && (!delegated
                                 || current.lease_expires_at.is_some_and(|lease| lease > now))
@@ -2858,10 +2868,6 @@ impl AppState {
                                 == crate::WORKFLOW_STEP_CLAIM_OWNER_VERSION
                     })
                     .ok_or_else(|| AppError::not_found("workflow step run not found"))?;
-                let run = store
-                    .workflow_runs
-                    .get(&step.workflow_run_id)
-                    .ok_or_else(|| AppError::not_found("workflow run not found"))?;
                 if let Some(job) = continuation
                     && !store.session_loop_jobs.get(&job.id).is_some_and(|current| {
                         current.session_id == step.session_id.unwrap_or(run.primary_session_id)
@@ -2874,14 +2880,12 @@ impl AppState {
                 {
                     return Err(AppError::not_found("session loop job not found"));
                 }
-                respect_run_cancellation(&mut step, &run.status, now);
                 store.workflow_step_runs.insert(step.id, step.clone());
                 Ok(step)
             }
             StoreBackend::Postgres(pool) => {
-                // Cancellation takes FOR UPDATE. KEY SHARE waits for it but allows
-                // the bridge, trigger and rearm to update non-key fields of the
-                // run while holding the step that this worker needs next.
+                // This path only reads the run. KEY SHARE waits for cancellation
+                // without serializing ordinary step results on the same run.
                 let mut tx = pool.begin().await?;
                 let status = sqlx::query_scalar::<_, String>(
                     "SELECT status FROM workflow_runs WHERE tenant_id = $1 AND id = $2 FOR KEY SHARE",
@@ -2918,7 +2922,7 @@ impl AppState {
                      WHERE tenant_id = $1 AND id = $2 AND workflow_run_id = $21
                        AND active_attempt_id IS NOT DISTINCT FROM $20
                        AND (NOT $23 OR lease_expires_at > now())
-                       AND (((status = 'running' OR (status = 'waiting_approval' AND $3 = 'cancelled' AND $23))
+                       AND (((status = 'running' OR (status = 'waiting_approval' AND $3 IN ('canceled', 'cancelled') AND $23))
                               AND claimed_by_worker = $16 AND claim_owner_version = $22)
                          OR (status = 'requires_action' AND NOT $23 AND (lease_expires_at IS NULL OR lease_expires_at <= now())))
                      RETURNING {WORKFLOW_STEP_RUN_COLUMNS}"

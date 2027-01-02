@@ -1660,7 +1660,7 @@ pub(crate) async fn run_workflow_delegated_runtime_step(
         .await;
     }
 
-    match execution {
+    let (next_status, external_run_ref, cursor, reason, output_payload) = match execution {
         Ok(AdapterTurnOutcome::WaitingApproval {
             external_run_ref,
             cursor,
@@ -1668,7 +1668,7 @@ pub(crate) async fn run_workflow_delegated_runtime_step(
             reason,
             ..
         }) => {
-            complete_delegated_runtime_waiting_approval(
+            return complete_delegated_runtime_waiting_approval(
                 state,
                 &run,
                 &latest_step,
@@ -1684,7 +1684,7 @@ pub(crate) async fn run_workflow_delegated_runtime_step(
                 cursor,
                 reason,
             )
-            .await
+            .await;
         }
         Ok(AdapterTurnOutcome::Running {
             external_run_ref,
@@ -1760,13 +1760,13 @@ pub(crate) async fn run_workflow_delegated_runtime_step(
                 finish_saved_delegated_step(state, &run, &pending_step, &running_job, &worker_id)
                     .await?;
             let session = state.get_session(session_id).await?;
-            Ok(Json(RunWorkflowStepRunResponse {
+            return Ok(Json(RunWorkflowStepRunResponse {
                 step: pending_step,
                 task_grant: claim.task_grant,
                 context_packet: claim.context_packet,
                 session,
                 session_loop_job: completed_job,
-            }))
+            }));
         }
         Ok(AdapterTurnOutcome::Cancelled {
             external_run_ref,
@@ -1784,7 +1784,7 @@ pub(crate) async fn run_workflow_delegated_runtime_step(
             } else {
                 None
             };
-            complete_delegated_runtime_cancelled(
+            return complete_delegated_runtime_cancelled(
                 state,
                 &run,
                 &latest_step,
@@ -1800,7 +1800,7 @@ pub(crate) async fn run_workflow_delegated_runtime_step(
                 reason,
                 cancel_outcome,
             )
-            .await
+            .await;
         }
         Ok(AdapterTurnOutcome::Completed {
             external_run_ref,
@@ -1867,112 +1867,94 @@ pub(crate) async fn run_workflow_delegated_runtime_step(
                 finish_saved_delegated_step(state, &run, &completed_step, &running_job, &worker_id)
                     .await?;
             let session = state.get_session(session_id).await?;
-            Ok(Json(RunWorkflowStepRunResponse {
+            return Ok(Json(RunWorkflowStepRunResponse {
                 step: completed_step,
                 task_grant: claim.task_grant,
                 context_packet: claim.context_packet,
                 session,
                 session_loop_job: completed_job,
-            }))
+            }));
         }
         Ok(AdapterTurnOutcome::Failed {
             external_run_ref,
             cursor,
             reason,
             output_payload,
-        }) => {
-            let mut settled_step = latest_step.clone();
-            settled_step.external_run_ref = external_run_ref.or(settled_step.external_run_ref);
-            settled_step.runtime_event_cursor = cursor.or(settled_step.runtime_event_cursor);
-            settled_step.active_attempt_id = Some(attempt_id);
-            state
-                .update_workflow_run_delegation_state(
-                    run.id,
-                    Some(DelegationStatus::Failed.as_str().to_string()),
-                    settled_step.external_run_ref.clone(),
-                    settled_step.runtime_event_cursor.clone(),
-                )
-                .await?;
-            complete_delegated_runtime_requires_action(
-                state,
-                &run,
-                &settled_step,
-                claim.task_grant,
-                claim.context_packet,
-                running_job,
-                &worker_id,
-                session_id,
-                adapter_name,
-                reason,
-                output_payload,
-            )
-            .await
-        }
+        }) => (
+            DelegationStatus::Failed,
+            external_run_ref,
+            cursor,
+            reason,
+            output_payload,
+        ),
         Ok(AdapterTurnOutcome::OutcomeUnknown {
             external_run_ref,
             cursor,
             reason,
             output_payload,
-        }) => {
-            let mut settled_step = latest_step.clone();
-            settled_step.external_run_ref = external_run_ref.or(settled_step.external_run_ref);
-            settled_step.runtime_event_cursor = cursor.or(settled_step.runtime_event_cursor);
-            settled_step.active_attempt_id = Some(attempt_id);
-            state
-                .update_workflow_run_delegation_state(
-                    run.id,
-                    Some(DelegationStatus::OutcomeUnknown.as_str().to_string()),
-                    settled_step.external_run_ref.clone(),
-                    settled_step.runtime_event_cursor.clone(),
-                )
-                .await?;
-            complete_delegated_runtime_requires_action(
-                state,
-                &run,
-                &settled_step,
-                claim.task_grant,
-                claim.context_packet,
-                running_job,
-                &worker_id,
-                session_id,
-                adapter_name,
-                reason,
-                output_payload,
-            )
-            .await
-        }
+        }) => (
+            DelegationStatus::OutcomeUnknown,
+            external_run_ref,
+            cursor,
+            reason,
+            output_payload,
+        ),
         Err(error) => {
-            let next_status = if error.execution_outcome_known {
+            let status = if error.execution_outcome_known {
                 DelegationStatus::Failed
             } else {
                 DelegationStatus::OutcomeUnknown
             };
-            let mut settled_step = latest_step.clone();
-            settled_step.active_attempt_id = Some(attempt_id);
-            state
-                .update_workflow_run_delegation_state(
-                    run.id,
-                    Some(next_status.as_str().to_string()),
-                    settled_step.external_run_ref.clone(),
-                    settled_step.runtime_event_cursor.clone(),
-                )
-                .await?;
-            complete_delegated_runtime_requires_action(
-                state,
-                &run,
-                &settled_step,
-                claim.task_grant,
-                claim.context_packet,
-                running_job,
-                &worker_id,
-                session_id,
-                adapter_name,
-                error.message,
-                None,
-            )
-            .await
+            (status, None, None, error.message, None)
         }
+    };
+
+    // An SDK can fail after requesting approval but before its next cancel poll.
+    // Keep the last adapter references without publishing a failure over cancellation.
+    let mut settled_step = latest_step;
+    settled_step.external_run_ref = external_run_ref.or(settled_step.external_run_ref);
+    settled_step.runtime_event_cursor = cursor.or(settled_step.runtime_event_cursor);
+    if run_was_cancelled {
+        return complete_delegated_runtime_cancelled(
+            state,
+            &run,
+            &settled_step,
+            claim.task_grant,
+            claim.context_packet,
+            running_job,
+            &worker_id,
+            session_id,
+            adapter_name,
+            attempt_id,
+            settled_step.external_run_ref.clone(),
+            settled_step.runtime_event_cursor.clone(),
+            "workflow run cancelled before delegated step settlement".to_string(),
+            None,
+        )
+        .await;
     }
+    state
+        .update_workflow_run_delegation_state(
+            run.id,
+            Some(next_status.as_str().to_string()),
+            settled_step.external_run_ref.clone(),
+            settled_step.runtime_event_cursor.clone(),
+        )
+        .await?;
+    complete_delegated_runtime_requires_action(
+        state,
+        &run,
+        &settled_step,
+        claim.task_grant,
+        claim.context_packet,
+        running_job,
+        &worker_id,
+        session_id,
+        adapter_name,
+        reason,
+        output_payload,
+    )
+    .await
 }
 
 // The step is the durable answer (or poll checkpoint). Until the job closes,
