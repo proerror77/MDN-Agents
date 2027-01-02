@@ -1236,6 +1236,7 @@ pub(super) async fn waiter(pool: &sqlx::PgPool, blockers: &[i32], exclude: i32) 
 async fn postgres_session_before_run_for_wake_and_step_creation() {
     let (state, app, agent) = fixture(true).await;
     let run = start_run(&app, &agent, json!({})).await;
+    let other = session(&app, &agent).await;
     let session = run.primary_session_id;
     let root = state
         .get_task_grant(run.root_task_grant_id.unwrap())
@@ -1245,7 +1246,8 @@ async fn postgres_session_before_run_for_wake_and_step_creation() {
         unreachable!()
     };
     let mut reversed = Vec::new();
-    for path in ["wake", "step", "keyed", "grant"] {
+    for path in ["wake", "step", "keyed", "grant", "other_grantee"] {
+        let grantee = (path == "other_grantee").then_some(other);
         let mut barrier = pool.begin().await.unwrap();
         let pid: i32 =
             sqlx::query_scalar("SELECT pg_backend_pid() FROM workflow_runs WHERE id=$1 FOR UPDATE")
@@ -1281,11 +1283,12 @@ async fn postgres_session_before_run_for_wake_and_step_creation() {
                         .unwrap()
                         .unwrap();
                 }
-                "grant" => {
+                "grant" | "other_grantee" => {
                     let grant = TaskGrant {
                         id: Uuid::new_v4(),
                         workflow_step_run_id: Some(step.id),
                         parent_grant_id: Some(root.id),
+                        grantee_session_id: grantee.or(root.grantee_session_id),
                         ..root.clone()
                     };
                     state
@@ -1298,14 +1301,16 @@ async fn postgres_session_before_run_for_wake_and_step_creation() {
         };
         let probe = async {
             waiter(pool, &[pid], 0).await;
-            // A writer waiting on the run must already hold the session,
-            // including the key-share lock needed by a step's foreign key.
-            let unlocked = sqlx::query("SELECT 1 FROM sessions WHERE id=$1 FOR UPDATE SKIP LOCKED")
-                .bind(session)
-                .fetch_optional(&mut *barrier)
-                .await
-                .unwrap()
-                .is_some();
+            // A writer waiting on the run must hold every session referenced
+            // by the step and grant, even if the grantee has its own session.
+            let unlocked =
+                sqlx::query("SELECT 1 FROM sessions WHERE id IN ($1,$2) FOR UPDATE SKIP LOCKED")
+                    .bind(session)
+                    .bind(grantee)
+                    .fetch_optional(&mut *barrier)
+                    .await
+                    .unwrap()
+                    .is_some();
             barrier.rollback().await.unwrap();
             if unlocked {
                 reversed.push(path);
