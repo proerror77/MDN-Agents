@@ -125,28 +125,31 @@ async fn notify_if_workflow_step_ready(state: &AppState, step: &WorkflowStepRun)
     }
 }
 
-// The step and its optional grant reference the session. Take the foreign
-// key lock before locking the run, in the same order as session termination.
+// Lock every session referenced by the step and grant in ID order before
+// locking the run, in the same order as session termination.
 async fn lock_step_creation(
     conn: &mut sqlx::PgConnection,
     tenant_id: Uuid,
     step: &WorkflowStepRun,
     grant: Option<&TaskGrant>,
 ) -> Result<(), AppError> {
-    if let (Some(_), Some(id), Some(_)) = (step.handoff_id, step.session_id, grant) {
-        if lock_grant_session(conn, tenant_id, id).await?.is_terminal() {
-            return Err(AppError::conflict("specialist session is terminal"));
+    let mut sessions = std::collections::BTreeSet::from([step.session_id]);
+    if let Some(grant) = grant {
+        sessions.extend([grant.session_id, grant.grantee_session_id]);
+    }
+    for id in sessions.into_iter().flatten() {
+        if step.handoff_id.is_some() && step.session_id == Some(id) && grant.is_some() {
+            if lock_grant_session(conn, tenant_id, id).await?.is_terminal() {
+                return Err(AppError::conflict("specialist session is terminal"));
+            }
+        } else {
+            sqlx::query("SELECT 1 FROM sessions WHERE tenant_id = $1 AND id = $2 FOR KEY SHARE")
+                .bind(tenant_id)
+                .bind(id)
+                .fetch_optional(&mut *conn)
+                .await?
+                .ok_or_else(|| AppError::not_found("session not found"))?;
         }
-    } else if let Some(id) = step
-        .session_id
-        .or_else(|| grant.and_then(|g| g.session_id.or(g.grantee_session_id)))
-    {
-        sqlx::query("SELECT 1 FROM sessions WHERE tenant_id = $1 AND id = $2 FOR KEY SHARE")
-            .bind(tenant_id)
-            .bind(id)
-            .fetch_optional(&mut *conn)
-            .await?
-            .ok_or_else(|| AppError::not_found("session not found"))?;
     }
     let run_status: String = sqlx::query_scalar(
         "SELECT status FROM workflow_runs WHERE tenant_id = $1 AND id = $2 FOR UPDATE",
