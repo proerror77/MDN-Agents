@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 use uuid::Uuid;
 
-use crate::*;
+use crate::{codex_app_server::CodexTurnResponse, *};
 
 mod lost_worker;
 pub(crate) use lost_worker::recover_lost_delegated_worker;
@@ -74,26 +74,68 @@ impl RuntimeEventSink for WorkflowDelegationEventSink {
 
 async fn publish_codex_turn(
     state: &AppState,
+    ctx: &AdapterExecutionContext,
     sink: &dyn RuntimeEventSink,
     thread_id: &str,
-    turn_id: &str,
+    turn: &CodexTurnResponse,
+    request: &CodexTurnRequest,
     cursor: &str,
 ) -> Result<String, AppError> {
-    let external_run_ref = format!("{thread_id}:{turn_id}");
-    let progress = RuntimeAdapterStreamUpdate {
-        external_run_ref: Some(external_run_ref.clone()),
-        cursor: cursor.to_owned(),
-    };
-    if let Err(error) = sink.record_progress(progress).await {
-        // The turn may have been created after cancellation took its snapshot.
-        // Stop it here because no other worker can rely on seeing the handle.
-        let _ = state
+    let created_thread = turn.thread_id.as_deref().unwrap_or(thread_id);
+    let reference = format!("{created_thread}:{}", turn.turn_id);
+    // This is the only place that knows the actual new ID until progress is
+    // committed. A resumed turn must never fall back to its predecessor.
+    if let Err(error) = state.register_created_turn(ctx, &reference).await {
+        if error.status.is_client_error() {
+            return Err(error);
+        }
+        // A store outage can prevent even registration. Stop the remote turn
+        // immediately and retry registration for an unconfirmed interrupt.
+        let response = state
             .codex_app_server_client
-            .interrupt_turn(codex_app_server_config(state)?, turn_id)
+            .interrupt_turn(codex_app_server_config(state)?, &turn.turn_id)
             .await;
+        if !crate::store_turn_interrupts::confirmed(&turn.turn_id, response) {
+            state.register_created_turn(ctx, &reference).await?;
+            state
+                .finish_turn_publication(ctx, &reference, false)
+                .await?;
+        }
         return Err(error);
     }
-    Ok(external_run_ref)
+    let published = async {
+        if thread_id != created_thread {
+            return Err(AppError::conflict(
+                "Codex created a turn on a different thread",
+            ));
+        }
+        state
+            .record_codex_app_server_run(
+                "delegated_runtime.turn.create",
+                Some(thread_id.to_owned()),
+                Some(turn.turn_id.clone()),
+                None,
+                serde_json::to_value(request)?,
+                serde_json::to_value(turn)?,
+            )
+            .await?;
+        sink.record_progress(RuntimeAdapterStreamUpdate {
+            external_run_ref: Some(reference.clone()),
+            cursor: cursor.to_owned(),
+        })
+        .await
+    }
+    .await;
+    state
+        .finish_turn_publication(ctx, &reference, published.is_ok())
+        .await?;
+    if let Err(error) = published {
+        state
+            .reconcile_turn_interrupts(ctx.workflow_run_id, Some(ctx.workflow_step_run_id))
+            .await?;
+        return Err(error);
+    }
+    Ok(reference)
 }
 
 struct CodexAppServerRuntimeAdapter;
@@ -116,7 +158,7 @@ impl RuntimeAdapter for CodexAppServerRuntimeAdapter {
         ctx: &AdapterExecutionContext,
         req: AdapterStartRequest,
         sink: &dyn RuntimeEventSink,
-        mut cancel_rx: watch::Receiver<bool>,
+        cancel_rx: watch::Receiver<bool>,
     ) -> Result<AdapterTurnOutcome, AppError> {
         if *cancel_rx.borrow() {
             return Ok(AdapterTurnOutcome::Cancelled {
@@ -178,22 +220,13 @@ impl RuntimeAdapter for CodexAppServerRuntimeAdapter {
             .codex_app_server_client
             .create_turn(config, &thread.thread_id, turn_request.clone())
             .await?;
-        state
-            .record_codex_app_server_run(
-                "delegated_runtime.turn.create",
-                Some(thread.thread_id.clone()),
-                Some(turn.turn_id.clone()),
-                None,
-                serde_json::to_value(&turn_request)?,
-                serde_json::to_value(&turn)?,
-            )
-            .await?;
-
         let external_run_ref = publish_codex_turn(
             state,
+            ctx,
             sink,
             &thread.thread_id,
-            &turn.turn_id,
+            &turn,
+            &turn_request,
             "turn.created",
         )
         .await?;
@@ -221,204 +254,15 @@ impl RuntimeAdapter for CodexAppServerRuntimeAdapter {
                 .await?;
         }
 
-        if *cancel_rx.borrow() {
-            return Ok(AdapterTurnOutcome::Cancelled {
-                external_run_ref: Some(external_run_ref),
-                cursor: Some("turn.cancelled".to_string()),
-                reason: "delegated Codex App Server turn cancelled".to_string(),
-            });
-        }
-
-        let polled = tokio::select! {
-            biased;
-            _ = async {
-                loop {
-                    if *cancel_rx.borrow() {
-                        break;
-                    }
-                    if cancel_rx.changed().await.is_err() {
-                        std::future::pending::<()>().await;
-                    }
-                }
-            } => {
-                return Ok(AdapterTurnOutcome::Cancelled {
-                    external_run_ref: Some(external_run_ref),
-                    cursor: Some("turn.cancelled".to_string()),
-                    reason: "delegated Codex App Server turn cancelled while polling".to_string(),
-                });
-            }
-            polled = state
-                .codex_app_server_client
-                .get_turn_status(config, &turn.turn_id) => polled?,
-        };
-        state
-            .record_codex_app_server_run(
-                "delegated_runtime.turn.poll",
-                Some(thread.thread_id.clone()),
-                Some(polled.turn_id.clone()),
-                None,
-                json!({"turn_id": turn.turn_id}),
-                serde_json::to_value(&polled)?,
-            )
-            .await?;
-
-        let status = polled.status.as_deref().unwrap_or("unknown");
-        let cursor = format!("turn.poll:{status}");
-        sink.record_progress(RuntimeAdapterStreamUpdate {
-            external_run_ref: Some(external_run_ref.clone()),
-            cursor: cursor.clone(),
-        })
-        .await?;
-
-        if ctx.event_ingestion_policy.records_raw_events() {
-            state
-                .append_event(
-                    "runtime_adapter",
-                    Some(ctx.workflow_step_run_id),
-                    ctx.session_id,
-                    "runtime_adapter.event",
-                    json!({
-                        "profile": "codex-app-server",
-                        "runtime_type": "codex_app_server",
-                        "log_mode": RuntimeAdapterLogMode::Stdout.as_str(),
-                        "adapter_event_type": "turn.poll",
-                        "event_index": 0,
-                        "event": {
-                            "thread_id": thread.thread_id,
-                            "turn_id": polled.turn_id,
-                            "status": status,
-                        }
-                    }),
-                )
-                .await?;
-        }
-        if ctx
-            .event_ingestion_policy
-            .records_normalized_turn_metadata()
-        {
-            state
-                .append_event(
-                    "runtime_adapter",
-                    Some(ctx.workflow_step_run_id),
-                    ctx.session_id,
-                    "runtime.item",
-                    json!({
-                        "profile": "codex-app-server",
-                        "runtime_type": "codex_app_server",
-                        "source": "delegated_runtime",
-                        "thread_id": thread.thread_id,
-                        "turn_id": polled.turn_id,
-                        "status": status,
-                    }),
-                )
-                .await?;
-            if !delegated_runtime_status_is_nonterminal(status) {
-                if let Some(usage) = crate::execution::runtime_adapter_usage(&polled.result) {
-                    let (ledger_entry_id, inserted_new) =
-                        crate::budget_ledger_runtime::record_external_runtime_usage_in_ledger(
-                            state,
-                            ctx.session_id,
-                            "codex-app-server",
-                            "codex_app_server",
-                            Some(&polled.turn_id),
-                            Some(ctx.workflow_step_run_id),
-                            0,
-                            &usage,
-                        )
-                        .await?;
-                    if inserted_new {
-                        state
-                            .append_event(
-                                "runtime_adapter",
-                                Some(ctx.workflow_step_run_id),
-                                ctx.session_id,
-                                "runtime.usage",
-                                json!({
-                                    "profile": "codex-app-server",
-                                    "runtime_type": "codex_app_server",
-                                    "source": "delegated_runtime",
-                                    "thread_id": thread.thread_id,
-                                    "turn_id": polled.turn_id,
-                                    "usage": usage,
-                                    "ledger_entry_id": ledger_entry_id,
-                                }),
-                            )
-                            .await?;
-                    }
-                }
-                state
-                    .append_event(
-                        "runtime_adapter",
-                        Some(ctx.workflow_step_run_id),
-                        ctx.session_id,
-                        "runtime.turn.completed",
-                        json!({
-                            "profile": "codex-app-server",
-                            "runtime_type": "codex_app_server",
-                            "source": "delegated_runtime",
-                            "thread_id": thread.thread_id,
-                            "turn_id": polled.turn_id,
-                            "status": status,
-                        }),
-                    )
-                    .await?;
-            }
-        }
-
-        let output_payload = json!({
-            "status": status,
-            "runtime_adapter": "codex_app_server",
-            "runtime_mode": ctx.runtime_mode,
-            "external_run_ref": external_run_ref,
-            "runtime_event_cursor": cursor,
-            "thread": thread,
-            "turn": turn,
-            "poll": polled
-        });
-
-        if matches!(status, "cancelled" | "canceled" | "interrupted") {
-            return Ok(AdapterTurnOutcome::Cancelled {
-                external_run_ref: Some(external_run_ref),
-                cursor: Some(cursor),
-                reason: format!("Codex App Server delegated runtime returned {status}"),
-            });
-        }
-        if matches!(status, "failed" | "error") {
-            return Ok(AdapterTurnOutcome::Failed {
-                external_run_ref: Some(external_run_ref),
-                cursor: Some(cursor),
-                reason: format!("Codex App Server delegated runtime returned {status}"),
-                output_payload: Some(output_payload),
-            });
-        }
-        if delegated_runtime_status_is_nonterminal(status) {
-            if *cancel_rx.borrow() {
-                return Ok(AdapterTurnOutcome::Cancelled {
-                    external_run_ref: Some(external_run_ref),
-                    cursor: Some(cursor),
-                    reason: "delegated Codex App Server turn cancelled during status poll"
-                        .to_string(),
-                });
-            }
-            return Ok(AdapterTurnOutcome::Running {
-                external_run_ref: Some(external_run_ref),
-                cursor: Some(cursor),
-                output_payload,
-            });
-        }
-        if delegated_runtime_status_is_terminal_success(status) {
-            return Ok(AdapterTurnOutcome::Completed {
-                external_run_ref: Some(external_run_ref),
-                cursor: Some(cursor),
-                output_payload,
-            });
-        }
-        Ok(AdapterTurnOutcome::OutcomeUnknown {
-            external_run_ref: Some(external_run_ref),
-            cursor: Some(cursor),
-            reason: format!("Codex App Server delegated runtime returned unknown status {status}"),
-            output_payload: Some(output_payload),
-        })
+        poll_codex_turn(
+            state,
+            ctx,
+            sink,
+            cancel_rx,
+            external_run_ref,
+            json!({"thread":thread,"turn":turn}),
+        )
+        .await
     }
 
     async fn resume(
@@ -427,7 +271,7 @@ impl RuntimeAdapter for CodexAppServerRuntimeAdapter {
         ctx: &AdapterExecutionContext,
         req: AdapterResumeRequest,
         sink: &dyn RuntimeEventSink,
-        mut cancel_rx: watch::Receiver<bool>,
+        cancel_rx: watch::Receiver<bool>,
     ) -> Result<AdapterTurnOutcome, AppError> {
         if *cancel_rx.borrow() {
             return Ok(AdapterTurnOutcome::Cancelled {
@@ -499,169 +343,277 @@ impl RuntimeAdapter for CodexAppServerRuntimeAdapter {
             .await?;
         let external_run_ref = publish_codex_turn(
             state,
+            ctx,
             sink,
             &existing_thread_id,
-            &turn.turn_id,
+            &turn,
+            &turn_request,
             "turn.resumed",
         )
         .await?;
-        let polled = tokio::select! {
-            biased;
-            _ = async {
-                loop {
-                    if *cancel_rx.borrow() {
-                        break;
-                    }
-                    if cancel_rx.changed().await.is_err() {
-                        std::future::pending::<()>().await;
-                    }
-                }
-            } => {
-                return Ok(AdapterTurnOutcome::Cancelled {
-                    external_run_ref: Some(external_run_ref),
-                    cursor: Some("turn.cancelled".to_string()),
-                    reason: "delegated Codex App Server resumed turn cancelled".to_string(),
-                });
-            }
-            polled = state
-                .codex_app_server_client
-                .get_turn_status(config, &turn.turn_id) => polled?,
-        };
-        let status = polled.status.as_deref().unwrap_or("unknown");
-        if !delegated_runtime_status_is_nonterminal(status)
-            && let Some(usage) = crate::execution::runtime_adapter_usage(&polled.result)
-        {
-            let (ledger_entry_id, inserted_new) =
-                crate::budget_ledger_runtime::record_external_runtime_usage_in_ledger(
-                    state,
-                    ctx.session_id,
-                    "codex-app-server",
-                    "codex_app_server",
-                    Some(&polled.turn_id),
-                    Some(ctx.workflow_step_run_id),
-                    0,
-                    &usage,
-                )
-                .await?;
-            if inserted_new {
-                state
-                    .append_event(
-                        "runtime_adapter",
-                        Some(ctx.workflow_step_run_id),
-                        ctx.session_id,
-                        "runtime.usage",
-                        json!({
-                            "profile": "codex-app-server",
-                            "runtime_type": "codex_app_server",
-                            "source": "delegated_runtime",
-                            "turn_id": polled.turn_id,
-                            "usage": usage,
-                            "ledger_entry_id": ledger_entry_id,
-                        }),
-                    )
-                    .await?;
-            }
-        }
-        let cursor = format!("turn.resume_poll:{status}");
-        sink.record_progress(RuntimeAdapterStreamUpdate {
-            external_run_ref: Some(external_run_ref.clone()),
-            cursor: cursor.clone(),
-        })
-        .await?;
-        let output_payload = json!({
-            "status": status,
-            "runtime_adapter": "codex_app_server",
-            "runtime_mode": ctx.runtime_mode,
-            "resumed": true,
-            "external_run_ref": external_run_ref,
-            "runtime_event_cursor": cursor,
-            "turn": turn,
-            "poll": polled
-        });
-        if matches!(status, "cancelled" | "canceled" | "interrupted") {
-            return Ok(AdapterTurnOutcome::Cancelled {
-                external_run_ref: Some(external_run_ref),
-                cursor: Some(cursor),
-                reason: format!("Codex App Server resumed turn returned {status}"),
-            });
-        }
-        if matches!(status, "failed" | "error") {
-            return Ok(AdapterTurnOutcome::Failed {
-                external_run_ref: Some(external_run_ref),
-                cursor: Some(cursor),
-                reason: format!("Codex App Server resumed turn returned {status}"),
-                output_payload: Some(output_payload),
-            });
-        }
-        if delegated_runtime_status_is_nonterminal(status) {
-            if *cancel_rx.borrow() {
-                return Ok(AdapterTurnOutcome::Cancelled {
-                    external_run_ref: Some(external_run_ref),
-                    cursor: Some(cursor),
-                    reason: "delegated Codex App Server resumed turn cancelled".to_string(),
-                });
-            }
-            return Ok(AdapterTurnOutcome::Running {
-                external_run_ref: Some(external_run_ref),
-                cursor: Some(cursor),
-                output_payload,
-            });
-        }
-        if delegated_runtime_status_is_terminal_success(status) {
-            return Ok(AdapterTurnOutcome::Completed {
-                external_run_ref: Some(external_run_ref),
-                cursor: Some(cursor),
-                output_payload,
-            });
-        }
-        Ok(AdapterTurnOutcome::OutcomeUnknown {
-            external_run_ref: Some(external_run_ref),
-            cursor: Some(cursor),
-            reason: format!("Codex App Server resumed turn returned unknown status {status}"),
-            output_payload: Some(output_payload),
-        })
+        poll_codex_turn(
+            state,
+            ctx,
+            sink,
+            cancel_rx,
+            external_run_ref,
+            json!({"turn":turn,"resumed":true}),
+        )
+        .await
     }
 
     async fn cancel(
         &self,
         state: &AppState,
         ctx: &AdapterExecutionContext,
-        external_run_ref: Option<&str>,
+        _external_run_ref: Option<&str>,
         _reason: &str,
     ) -> Result<AdapterCancelOutcome, AppError> {
-        let Some(external_ref) = external_run_ref else {
-            return Ok(AdapterCancelOutcome {
-                acknowledged: false,
-                remote_state: "no_external_run_ref".to_string(),
-            });
-        };
-        // A missing or unreadable receipt must leave the worker free to retry.
-        if let Ok(Some(remote_state)) = state
-            .recorded_turn_interrupt(ctx.workflow_run_id, external_ref)
-            .await
-        {
-            return Ok(AdapterCancelOutcome {
-                acknowledged: true,
-                remote_state,
+        reconcile_codex_step(state, ctx.workflow_run_id, ctx.workflow_step_run_id).await
+    }
+}
+
+async fn reconcile_codex_step(
+    state: &AppState,
+    run: Uuid,
+    step: Uuid,
+) -> Result<AdapterCancelOutcome, AppError> {
+    let result = state.reconcile_turn_interrupts(run, Some(step)).await?;
+    Ok(AdapterCancelOutcome {
+        acknowledged: result.acknowledged(),
+        remote_state: if result.acknowledged() {
+            "interrupted"
+        } else {
+            "unconfirmed"
+        }
+        .to_string(),
+    })
+}
+
+async fn poll_codex_turn(
+    state: &AppState,
+    ctx: &AdapterExecutionContext,
+    sink: &dyn RuntimeEventSink,
+    mut cancel_rx: watch::Receiver<bool>,
+    external_run_ref: String,
+    previous: Value,
+) -> Result<AdapterTurnOutcome, AppError> {
+    let config = codex_app_server_config(state)?;
+    let (thread_id, turn_id) = external_run_ref
+        .split_once(':')
+        .filter(|(thread, turn)| !thread.is_empty() && !turn.is_empty())
+        .ok_or_else(|| AppError::conflict("pending Codex turn has no usable reference"))?;
+    let polled = tokio::select! {
+        biased;
+        _ = async {
+            loop {
+                if *cancel_rx.borrow() {
+                    break;
+                }
+                if cancel_rx.changed().await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            }
+        } => {
+            return Ok(AdapterTurnOutcome::Cancelled {
+                external_run_ref: Some(external_run_ref),
+                cursor: Some("turn.cancelled".to_string()),
+                reason: "delegated Codex App Server turn cancelled while polling".to_string(),
             });
         }
-        let turn_id = external_ref
-            .split_once(':')
-            .map(|(_, turn_id)| turn_id)
-            .unwrap_or(external_ref);
-        let config = codex_app_server_config(state)?;
-        let interrupted = state
+        polled = state
             .codex_app_server_client
-            .interrupt_turn(config, turn_id)
-            .await?;
-        let remote_state = interrupted
-            .status
-            .unwrap_or_else(|| "interrupted".to_string());
-        Ok(AdapterCancelOutcome {
-            acknowledged: true,
-            remote_state,
-        })
+            .get_turn_status(config, turn_id) => polled?,
+    };
+    if polled.turn_id != turn_id
+        || polled
+            .thread_id
+            .as_deref()
+            .is_some_and(|id| id != thread_id)
+    {
+        return Err(AppError::conflict(
+            "Codex returned a different turn during poll",
+        ));
     }
+    state
+        .record_codex_app_server_run(
+            "delegated_runtime.turn.poll",
+            Some(thread_id.to_owned()),
+            Some(polled.turn_id.clone()),
+            None,
+            json!({"turn_id": turn_id}),
+            serde_json::to_value(&polled)?,
+        )
+        .await?;
+
+    let status = polled.status.as_deref().unwrap_or("unknown");
+    let resumed = previous["resumed"] == true;
+    let cursor = if resumed {
+        format!("turn.resume_poll:{status}")
+    } else {
+        format!("turn.poll:{status}")
+    };
+    sink.record_progress(RuntimeAdapterStreamUpdate {
+        external_run_ref: Some(external_run_ref.clone()),
+        cursor: cursor.clone(),
+    })
+    .await?;
+
+    if !delegated_runtime_status_is_nonterminal(status)
+        && let Some(usage) = crate::execution::runtime_adapter_usage(&polled.result)
+    {
+        let (ledger_entry_id, inserted_new) =
+            crate::budget_ledger_runtime::record_external_runtime_usage_in_ledger(
+                state,
+                ctx.session_id,
+                "codex-app-server",
+                "codex_app_server",
+                Some(&polled.turn_id),
+                Some(ctx.workflow_step_run_id),
+                0,
+                &usage,
+            )
+            .await?;
+        if inserted_new
+            && ctx
+                .event_ingestion_policy
+                .records_normalized_turn_metadata()
+        {
+            state
+                .append_event(
+                    "runtime_adapter",
+                    Some(ctx.workflow_step_run_id),
+                    ctx.session_id,
+                    "runtime.usage",
+                    json!({
+                        "profile": "codex-app-server",
+                        "runtime_type": "codex_app_server",
+                        "source": "delegated_runtime",
+                        "thread_id": thread_id,
+                        "turn_id": polled.turn_id,
+                        "usage": usage,
+                        "ledger_entry_id": ledger_entry_id,
+                    }),
+                )
+                .await?;
+        }
+    }
+    if ctx.event_ingestion_policy.records_raw_events() {
+        state
+            .append_event(
+                "runtime_adapter",
+                Some(ctx.workflow_step_run_id),
+                ctx.session_id,
+                "runtime_adapter.event",
+                json!({
+                    "profile": "codex-app-server",
+                    "runtime_type": "codex_app_server",
+                    "log_mode": RuntimeAdapterLogMode::Stdout.as_str(),
+                    "adapter_event_type": "turn.poll",
+                    "event_index": 0,
+                    "event": {
+                        "thread_id": thread_id,
+                        "turn_id": polled.turn_id,
+                        "status": status,
+                    }
+                }),
+            )
+            .await?;
+    }
+    if ctx
+        .event_ingestion_policy
+        .records_normalized_turn_metadata()
+    {
+        state
+            .append_event(
+                "runtime_adapter",
+                Some(ctx.workflow_step_run_id),
+                ctx.session_id,
+                "runtime.item",
+                json!({
+                    "profile": "codex-app-server",
+                    "runtime_type": "codex_app_server",
+                    "source": "delegated_runtime",
+                    "thread_id": thread_id,
+                    "turn_id": polled.turn_id,
+                    "status": status,
+                }),
+            )
+            .await?;
+        if !delegated_runtime_status_is_nonterminal(status) {
+            state
+                .append_event(
+                    "runtime_adapter",
+                    Some(ctx.workflow_step_run_id),
+                    ctx.session_id,
+                    "runtime.turn.completed",
+                    json!({
+                        "profile": "codex-app-server",
+                        "runtime_type": "codex_app_server",
+                        "source": "delegated_runtime",
+                        "thread_id": thread_id,
+                        "turn_id": polled.turn_id,
+                        "status": status,
+                    }),
+                )
+                .await?;
+        }
+    }
+
+    let output_payload = json!({
+        "status": status,
+        "runtime_adapter": "codex_app_server",
+        "runtime_mode": ctx.runtime_mode,
+        "external_run_ref": external_run_ref,
+        "runtime_event_cursor": cursor,
+        "thread": previous["thread"],
+        "turn": previous["turn"],
+        "resumed": resumed,
+        "poll": polled
+    });
+
+    if matches!(status, "cancelled" | "canceled" | "interrupted") {
+        return Ok(AdapterTurnOutcome::Cancelled {
+            external_run_ref: Some(external_run_ref),
+            cursor: Some(cursor),
+            reason: format!("Codex App Server delegated runtime returned {status}"),
+        });
+    }
+    if matches!(status, "failed" | "error") {
+        return Ok(AdapterTurnOutcome::Failed {
+            external_run_ref: Some(external_run_ref),
+            cursor: Some(cursor),
+            reason: format!("Codex App Server delegated runtime returned {status}"),
+            output_payload: Some(output_payload),
+        });
+    }
+    if delegated_runtime_status_is_nonterminal(status) {
+        if *cancel_rx.borrow() {
+            return Ok(AdapterTurnOutcome::Cancelled {
+                external_run_ref: Some(external_run_ref),
+                cursor: Some(cursor),
+                reason: "delegated Codex App Server turn cancelled during status poll".to_string(),
+            });
+        }
+        return Ok(AdapterTurnOutcome::Running {
+            external_run_ref: Some(external_run_ref),
+            cursor: Some(cursor),
+            output_payload,
+        });
+    }
+    if delegated_runtime_status_is_terminal_success(status) {
+        return Ok(AdapterTurnOutcome::Completed {
+            external_run_ref: Some(external_run_ref),
+            cursor: Some(cursor),
+            output_payload,
+        });
+    }
+    Ok(AdapterTurnOutcome::OutcomeUnknown {
+        external_run_ref: Some(external_run_ref),
+        cursor: Some(cursor),
+        reason: format!("Codex App Server delegated runtime returned unknown status {status}"),
+        output_payload: Some(output_payload),
+    })
 }
 
 pub(crate) fn bridge_env_vars_for_context(ctx: &AdapterExecutionContext) -> Vec<(String, String)> {
@@ -1017,11 +969,6 @@ pub(crate) async fn claim_workflow_step_run(
     let worker_id = workflow_step_execution_owner(&principal, headers)?;
 
     let context_packet = generate_and_persist_context_packet(state, session_id).await?;
-    let task_grant = state
-        .update_task_grant_context_packet(grant.id, context_packet.id)
-        .await?;
-    record_task_grant_checked(state, &task_grant, session_id, "agent_inbox.claim").await?;
-
     let mut next = current;
     next.status = "running".to_string();
     next.claimed_by_worker = Some(worker_id.clone());
@@ -1029,10 +976,14 @@ pub(crate) async fn claim_workflow_step_run(
     next.lease_expires_at = Some(now + ChronoDuration::seconds(lease_seconds));
     next.context_packet_id = Some(context_packet.id);
     next.started_at = next.started_at.or(Some(now));
-    next.updated_at = now;
     let step = state
         .claim_workflow_step_run_if_available(next, now)
         .await?;
+    let task_grant = state
+        .update_task_grant_context_packet(grant.id, context_packet.id)
+        .await?;
+    record_task_grant_checked(state, &task_grant, session_id, "agent_inbox.claim").await?;
+
     record_agent_inbox_claimed(
         state,
         &run,
@@ -1104,6 +1055,8 @@ pub(crate) async fn run_workflow_delegated_runtime_step(
     // Persist the identity in the claim and its dispatch before the queue
     // lease can expire. A worker name can be reused by later attempts.
     let attempt_id = Uuid::new_v4();
+    let pending_poll =
+        current.status == "running" && run.runtime_adapter.as_deref() == Some("codex_app_server");
     let mut current = current;
     current.active_attempt_id = Some(attempt_id);
     let claim = claim_workflow_step_run(
@@ -1371,10 +1324,24 @@ pub(crate) async fn run_workflow_delegated_runtime_step(
         watch::channel(state.get_workflow_run(run.id).await?.stops_steps());
     let execution: std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<AdapterTurnOutcome, AppError>> + Send + '_>,
-    > = if let Some(resume_after) = claim_step.resume_after_event_seq {
-        let delta_events =
-            collect_inbound_delta_events(state, session_id, resume_after, session_version_id)
-                .await?;
+    > = if pending_poll {
+        Box::pin(poll_codex_turn(
+            state,
+            &exec_ctx,
+            &sink,
+            cancel_rx,
+            claim_step.external_run_ref.clone().unwrap_or_default(),
+            claim_step.output_payload["delegated_runtime"].clone(),
+        ))
+    } else if let Some(resume_after) = claim_step.resume_after_event_seq {
+        let delta_events = step_delta_events(
+            state,
+            session_id,
+            resume_after,
+            session_version_id,
+            Some(&claim_step),
+        )
+        .await?;
         let native_resume = adapter_impl.capabilities().native_resume;
         if !native_resume && !capability_contract.allow_degraded_resume_rehydrate {
             let _ = state
@@ -2292,13 +2259,14 @@ async fn delegated_interaction_context(
         }
         None => 1,
     };
-    let events = crate::session_interaction_view::worker_interaction_events(
+    let mut events = crate::session_interaction_view::worker_interaction_events(
         state,
         session_id,
         Some(first),
         Some(last),
     )
     .await?;
+    events.retain(|event| interaction_matches_step(event, step_id));
     if events.is_empty() {
         return Ok((version_id, None));
     }
@@ -2316,11 +2284,29 @@ async fn delegated_interaction_context(
     ))
 }
 
+fn interaction_matches_step(event: &SessionEvent, step: Uuid) -> bool {
+    event
+        .payload
+        .get("workflow_step_run_id")
+        .is_none_or(|id| *id == json!(step))
+}
+
+#[cfg(test)]
 pub(crate) async fn collect_inbound_delta_events(
     state: &AppState,
     session_id: Uuid,
     after_seq: i64,
     session_version_id: Option<Uuid>,
+) -> Result<Vec<InboundRuntimeEvent>, AppError> {
+    step_delta_events(state, session_id, after_seq, session_version_id, None).await
+}
+
+pub(crate) async fn step_delta_events(
+    state: &AppState,
+    session_id: Uuid,
+    after_seq: i64,
+    session_version_id: Option<Uuid>,
+    step: Option<&WorkflowStepRun>,
 ) -> Result<Vec<InboundRuntimeEvent>, AppError> {
     let mut events = state.list_events(session_id).await?;
     let policy = state.policy_for_session(session_id).await?;
@@ -2349,6 +2335,9 @@ pub(crate) async fn collect_inbound_delta_events(
                     .get("tool_call_id")
                     .and_then(Value::as_str)
                     .and_then(|value| Uuid::parse_str(value).ok());
+                if step.is_some_and(|s| !s.approval_ids.contains(&approval_id)) {
+                    continue;
+                }
                 let decision = event
                     .payload
                     .get("decision")
@@ -2376,6 +2365,9 @@ pub(crate) async fn collect_inbound_delta_events(
                     .and_then(|value| Uuid::parse_str(value).ok())
                     .or(event.actor_id)
                     .unwrap_or_else(Uuid::nil);
+                if step.is_some_and(|s| !s.tool_call_ids.contains(&tool_call_id)) {
+                    continue;
+                }
                 let tool_name = event
                     .payload
                     .get("tool")
@@ -2409,6 +2401,7 @@ pub(crate) async fn collect_inbound_delta_events(
             }
             "session.interaction.applied"
                 if event.actor_type == "user"
+                    && step.is_none_or(|s| interaction_matches_step(&event, s.id))
                     && session_version_id.is_some()
                     && event.payload["agent_version_id"] == json!(session_version_id) =>
             {
@@ -2443,6 +2436,11 @@ async fn finish_cancelled_delegated_step(
     owner: &str,
     previous_status: &str,
 ) -> Result<(Session, SessionLoopJob), AppError> {
+    if run.runtime_adapter.as_deref() == Some("codex_app_server") {
+        state
+            .reconcile_turn_interrupts(run.id, Some(step.id))
+            .await?;
+    }
     let session = end_cancelled_delegation(
         state,
         run.id,
@@ -2505,6 +2503,11 @@ async fn complete_delegated_runtime_cancelled(
     reason: String,
     cancel_outcome: Option<AdapterCancelOutcome>,
 ) -> Result<Json<RunWorkflowStepRunResponse>, AppError> {
+    let cancel_outcome = if adapter == "codex_app_server" && cancel_outcome.is_none() {
+        Some(reconcile_codex_step(state, run.id, step.id).await?)
+    } else {
+        cancel_outcome
+    };
     let session = end_cancelled_delegation(
         state,
         run.id,
@@ -2943,7 +2946,6 @@ pub(crate) async fn run_workflow_compensation_adapter_step(
     running_step.lease_expires_at = Some(now + ChronoDuration::seconds(lease_seconds));
     running_step.context_packet_id = Some(context_packet.id);
     running_step.started_at = running_step.started_at.or(Some(now));
-    running_step.updated_at = now;
     let running_step = state
         .claim_workflow_step_run_if_available(running_step, now)
         .await?;

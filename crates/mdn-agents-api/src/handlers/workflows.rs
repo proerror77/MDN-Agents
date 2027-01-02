@@ -909,49 +909,13 @@ async fn cancel_workflow_run(
         .and_then(|Json(body)| body.reason)
         .and_then(normalize_optional_text)
         .unwrap_or_else(|| "cancelled by operator".to_string());
-    let (updated, newly_cancelled, has_running_step, mut pending_turns) =
+    let (updated, newly_cancelled, has_running_step) =
         state.request_workflow_run_cancellation(id).await?;
     let revoked_bridge_tokens = state
         .revoke_runtime_bridge_tokens_for_run(updated.id, "workflow_run_cancelled")
         .await;
+    let interrupts = state.reconcile_turn_interrupts(updated.id, None).await?;
     if newly_cancelled {
-        let mut remote_interrupt_state = None;
-        let mut interrupted_turns = serde_json::Map::new();
-        if let Some(config) = state.codex_app_server_config.as_ref() {
-            pending_turns.sort_unstable();
-            pending_turns.dedup();
-            for external_ref in pending_turns
-                .iter()
-                .filter(|value| !value.trim().is_empty())
-            {
-                let turn_id = external_ref
-                    .split_once(':')
-                    .map(|(_, turn_id)| turn_id)
-                    .unwrap_or(external_ref);
-                match state
-                    .codex_app_server_client
-                    .interrupt_turn(config, turn_id)
-                    .await
-                {
-                    Ok(response) => {
-                        let status = response.status.unwrap_or_else(|| "interrupted".to_string());
-                        if response.turn_id == turn_id
-                            && matches!(
-                                status.as_str(),
-                                "interrupted" | "cancelled" | "canceled" | "completed"
-                            )
-                        {
-                            interrupted_turns.insert(external_ref.clone(), json!(status));
-                        }
-                        remote_interrupt_state.get_or_insert(status);
-                    }
-                    Err(error) => {
-                        // Continue with the other turns and preserve a failure in the audit.
-                        remote_interrupt_state = Some(format!("interrupt_error:{}", error.message));
-                    }
-                }
-            }
-        }
         // Only the caller that changed the run records the decision. Record
         // it before returning any cleanup error so a retry can finish the work.
         let revoked_bridge_tokens = revoked_bridge_tokens.as_ref().ok();
@@ -972,12 +936,12 @@ async fn cancel_workflow_run(
                     "workflow_run_id": updated.id,
                     "status": updated.status,
                     "delegation_status": updated.delegation_status,
-                    "external_run_ref": updated.external_run_ref,
                     "reason": reason,
                     "requested_by": principal.subject_id,
                     "has_running_step": has_running_step,
                     "revoked_bridge_tokens": revoked_bridge_tokens,
-                    "remote_interrupt_state": remote_interrupt_state,
+                    "interrupt_count": interrupts.total,
+                    "confirmed_interrupt_count": interrupts.confirmed,
                 }),
             )
             .await?;
@@ -992,13 +956,12 @@ async fn cancel_workflow_run(
                 json!({
                     "status": updated.status,
                     "delegation_status": updated.delegation_status,
-                    "external_run_ref": updated.external_run_ref,
                     "reason": reason,
                     "requested_by": principal.subject_id,
                     "has_running_step": has_running_step,
                     "revoked_bridge_tokens": revoked_bridge_tokens,
-                    "remote_interrupt_state": remote_interrupt_state,
-                    "interrupted_turns": interrupted_turns,
+                    "interrupt_count": interrupts.total,
+                    "confirmed_interrupt_count": interrupts.confirmed,
                 }),
             ))
             .await?;

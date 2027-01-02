@@ -222,7 +222,9 @@ fn parallel_delegated_step_migration_preserves_run_before_step_lock_order() {
         .split_once("CREATE OR REPLACE FUNCTION project_session_event_to_loop_job")
         .unwrap();
     assert!(
-        owner.contains("s.status NOT IN ('completed','failed','canceled','cancelled','skipped')")
+        owner.contains("s.status NOT IN ('completed','failed','skipped')")
+            && owner
+                .contains("step_status IN ('running','requires_action','cancelled','canceled')")
     );
     assert!(owner.contains("NOT IN ('cancel_requested','cancelled','canceled','outcome_unknown')"));
     assert!(trigger.contains("step.status = 'queued' AND step.resume_after_event_seq IS NOT NULL"));
@@ -1532,6 +1534,7 @@ fn tenant_rls_migration_covers_tracked_tables() {
             "../../../../db/migrations/0108_foundry_bridge_cursors_and_worker_fairshare.sql"
         ),
         include_str!("../../../../db/migrations/0110_budget_bucket_stripes.sql"),
+        include_str!("../../../../db/migrations/0117_parallel_delegated_steps.sql"),
     ]
     .join("\n");
     assert!(migration.contains("mandoforge_current_tenant_id"));

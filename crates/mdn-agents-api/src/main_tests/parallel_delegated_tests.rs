@@ -395,7 +395,7 @@ async fn queued_resume(pg: bool, strategy: &str) {
         .unwrap()
         .unwrap();
     assert_eq!(owner.id, p.a.id);
-    let (cancelled, _, _, _) = p
+    let (cancelled, _, _) = p
         .state
         .request_workflow_run_cancellation(p.run.id)
         .await

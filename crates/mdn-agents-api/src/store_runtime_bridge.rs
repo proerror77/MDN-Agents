@@ -279,7 +279,10 @@ impl AppState {
             )));
         }
         if step.status == "running"
-            && step.claimed_by_worker.as_deref() != Some(token.worker_id.as_str())
+            && (step.claimed_by_worker.as_deref() != Some(token.worker_id.as_str())
+                || step
+                    .lease_expires_at
+                    .is_none_or(|expiry| expiry <= Utc::now()))
         {
             return Err(AppError::forbidden(
                 "runtime bridge token fenced: step lease is owned by a different worker",
@@ -530,6 +533,16 @@ impl AppState {
         &self,
         action: RuntimeDelegatedAction,
     ) -> Result<(RuntimeDelegatedAction, bool), AppError> {
+        let replay = |existing: RuntimeDelegatedAction| {
+            if existing.workflow_run_id != action.workflow_run_id
+                || existing.workflow_step_run_id != action.workflow_step_run_id
+            {
+                return Err(AppError::conflict(
+                    "action key belongs to a different workflow step",
+                ));
+            }
+            Ok((existing, false))
+        };
         let tenant_id = self.current_tenant_id();
         match &self.store {
             StoreBackend::Memory(inner) => {
@@ -539,7 +552,7 @@ impl AppState {
                         && item.session_id == action.session_id
                         && item.idempotency_key == action.idempotency_key
                 }) {
-                    return Ok((existing.clone(), false));
+                    return replay(existing.clone());
                 }
                 let mut action = action;
                 if let Some(max_created) = store
@@ -600,7 +613,7 @@ impl AppState {
                     .bind(&action.idempotency_key)
                     .fetch_one(pool)
                     .await?;
-                Ok((runtime_delegated_action_from_row(row)?, false))
+                replay(runtime_delegated_action_from_row(row)?)
             }
         }
     }

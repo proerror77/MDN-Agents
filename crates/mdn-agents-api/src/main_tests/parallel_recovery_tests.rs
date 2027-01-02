@@ -99,6 +99,28 @@ async fn cancel_interrupted_create(pg: bool, strategy: &str, resume: bool) {
         && l.details["confirmed"] == true));
 }
 
+async fn create_receipt_failure(pg: bool, strategy: &str) {
+    let p = Parallel::new(pg, strategy, "codex_app_server", vec!["running"]).await;
+    let (entered, release) = p.client.create_gate.get_or_init(Default::default);
+    *p.client.fail_interrupt_once.lock().await = Some("turn-1".into());
+    let mut worker =
+        Box::pin(crate::codex_app_server::FAIL_TURN_RECEIPT.scope((), p.execute(&p.a)));
+    tokio::select! {
+        _=entered.notified()=>{},
+        response=&mut worker=>panic!("missing create: {response}"),
+    }
+    p.cancel().await;
+    release.notify_one();
+    assert_eq!(worker.await["step"]["status"], "cancelled");
+    p.cancel().await;
+    assert_eq!(p.interrupts().await, ["turn-1", "turn-1"]);
+    let logs = p.state.list_audit_logs(p.a.session_id).await.unwrap();
+    assert!(logs.iter().any(|log| log.resource_id == Some(p.a.id)
+        && log.details["external_run_ref"] == "thread-1:turn-1"
+        && log.details["confirmed"] == true));
+}
+both_stores!(receipt_failure, create_receipt_failure);
+
 async fn cancel_at_write(pg: bool, strategy: &str, takeover: bool) {
     let p = Parallel::new(pg, strategy, "codex_app_server", vec!["running", "running"]).await;
     p.execute(&p.a).await;
@@ -330,15 +352,52 @@ async fn expired_token(pg: bool, strategy: &str) {
     p.state.update_workflow_step_run(a).await.unwrap();
     denied(&f).await;
     let current = p.state.get_workflow_step_run(p.a.id).await.unwrap();
-    p.state
-        .claim_workflow_step_run_if_available(claim(current), Utc::now())
+    let mut reclaim = claim(current);
+    reclaim.active_attempt_id = Some(f.attempt_id);
+    reclaim.claimed_by_worker = Some(f.worker_id.clone());
+    let replacement = p
+        .state
+        .claim_workflow_step_run_if_available(reclaim, Utc::now())
         .await
         .unwrap();
+    assert_ne!(replacement.active_attempt_id, Some(f.attempt_id));
+    denied(&f).await;
 }
 
 async fn shared_session(pg: bool, strategy: &str) {
     let p = Parallel::setup(pg, strategy, "claude_code", vec![], true).await;
-    p.approve(p.park_a().await).await;
+    assert_eq!(
+        p.submit().await.0,
+        StatusCode::CONFLICT,
+        "two fresh owners are ambiguous"
+    );
+    let approval = p.park_a().await;
+    p.approve(approval).await;
+    let (status, body) = p.submit().await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let session = p.run.primary_session_id;
+    let events = p.state.interaction_events(session, None, 10).await.unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].payload["workflow_step_run_id"], json!(p.a.id));
+    let a = p.state.get_workflow_step_run(p.a.id).await.unwrap();
+    let version = p.state.get_session(session).await.unwrap().agent_version_id;
+    let call = a.tool_call_ids[0];
+    for step in [&a, &p.b] {
+        let delta = crate::workflow_step_execution::step_delta_events(
+            &p.state,
+            session,
+            0,
+            version,
+            Some(step),
+        )
+        .await
+        .unwrap();
+        let owns = step.id == p.a.id;
+        assert_eq!(delta.iter().any(|event|matches!(event,InboundRuntimeEvent::ApprovalDecision{approval_id,..} if *approval_id==approval)),owns);
+        assert_eq!(delta.iter().any(|event|matches!(event,InboundRuntimeEvent::ToolResult{tool_call_id,..} if *tool_call_id==call)),owns);
+        assert_eq!(delta.iter().any(|event|matches!(event,InboundRuntimeEvent::BusinessEvent{event_type,..} if event_type=="session.interaction.applied")),owns);
+    }
+
     let result = p
         .state
         .claim_workflow_step_run_if_available(claim(p.b.clone()), Utc::now())
@@ -408,12 +467,22 @@ async fn postgres_stopped_mixed() {
 async fn scoped_audit(pg: bool, strategy: &str) {
     let p = Parallel::new(pg, strategy, "codex_app_server", vec!["running", "running"]).await;
     p.execute(&p.b).await;
-    p.execute(&p.a).await;
+    let (entered, _) = p.client.poll_gate.get_or_init(Default::default);
+    let mut worker = Box::pin(p.execute(&p.a));
+    tokio::select! {
+        _=entered.notified()=>{},
+        response=&mut worker=>panic!("missed child poll: {response}"),
+    }
     let child = p.state.get_workflow_step_run(p.a.id).await.unwrap();
     // The latest run summary contains a child identifier. It must not be echoed in the primary audit.
     p.fail_b_once().await;
     p.cancel().await;
-    p.cancel().await;
+    // The child worker, not a repeat request, must record the retry.
+    assert_eq!(
+        worker.await["step"]["output_payload"]["delegated_runtime"]["cancel_acknowledged"],
+        true
+    );
+    p.check_retry().await;
     let org = p
         .state
         .create_organization(
@@ -583,6 +652,19 @@ async fn check_upgrade(pool: &sqlx::PgPool) {
     let p = make().await;
     let r = make().await;
     let missing = make().await;
+    let single = make().await;
+    sqlx::query("UPDATE workflow_step_runs SET step_type='agent' WHERE tenant_id=$1 AND id=$2")
+        .bind(state.tenant_id)
+        .bind(single.b.id)
+        .execute(pool)
+        .await
+        .unwrap();
+    let mut solo = single.a.clone();
+    solo.active_attempt_id = Some(Uuid::new_v4());
+    solo.external_run_ref = Some("sole:turn".into());
+    solo.runtime_event_cursor = Some("sole-cursor".into());
+    solo.resume_after_event_seq = Some(2);
+    state.update_workflow_step_run(solo.clone()).await.unwrap();
     let mut good = p.b.clone();
     good.status = "running".into();
     good.active_attempt_id = Some(Uuid::new_v4());
@@ -602,7 +684,8 @@ async fn check_upgrade(pool: &sqlx::PgPool) {
     let mut queued = r.a.clone();
     queued.active_attempt_id = Some(Uuid::new_v4());
     queued.external_run_ref = Some("thread-9:turn-9".into());
-    queued.runtime_event_cursor = Some("turn.created".into());
+    // The thread and turn belong to this step, but the cursor came from a sibling.
+    queued.runtime_event_cursor = good.runtime_event_cursor.clone();
     state
         .update_workflow_step_run(queued.clone())
         .await
@@ -625,9 +708,38 @@ async fn check_upgrade(pool: &sqlx::PgPool) {
     state.append_event("worker",Some(queued.id),session,"workflow.delegated_runtime.waiting_approval",
         json!({"workflow_run_id":r.run.id,"workflow_step_run_id":queued.id,"resume_after_event_seq":1})).await.unwrap();
     run_migrations(pool).await.unwrap();
+    let unchanged = state.get_workflow_step_run(solo.id).await.unwrap();
+    assert_eq!(unchanged.external_run_ref, solo.external_run_ref);
+    assert_eq!(unchanged.runtime_event_cursor, solo.runtime_event_cursor);
+    assert_eq!(unchanged.status, solo.status);
+    let recovered = state.get_workflow_step_run(queued.id).await.unwrap();
+    assert_eq!(recovered.external_run_ref, queued.external_run_ref);
+    assert!(recovered.runtime_event_cursor.is_none());
     let a = state.get_workflow_step_run(p.a.id).await.unwrap();
     assert_eq!(a.status, "requires_action");
     assert!(a.external_run_ref.is_none() && a.runtime_event_cursor.is_none());
+    let held_session = a.session_id.unwrap();
+    state
+        .append_event(
+            "user",
+            None,
+            held_session,
+            "user.message",
+            json!({"message":"continue"}),
+        )
+        .await
+        .unwrap();
+    assert!(
+        state
+            .list_session_loop_jobs_for_session(held_session)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        state.get_workflow_step_run(a.id).await.unwrap().status,
+        "requires_action"
+    );
     let valid = state.get_workflow_step_run(p.b.id).await.unwrap();
     assert_eq!(valid.external_run_ref, good.external_run_ref);
     assert_eq!(valid.runtime_event_cursor, good.runtime_event_cursor);

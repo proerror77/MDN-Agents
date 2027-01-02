@@ -25707,7 +25707,19 @@ impl CodexAppServerClient for RecordingCodexAppServerClient {
         };
         Ok(CodexTurnResponse {
             turn_id: turn_id.to_string(),
-            thread_id: Some(turn_id.replacen("turn-", "thread-", 1)),
+            thread_id: {
+                let index = turn_id
+                    .strip_prefix("turn-")
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or_default();
+                self.calls
+                    .lock()
+                    .await
+                    .iter()
+                    .filter_map(|s| s.strip_prefix("turn:"))
+                    .nth(index.saturating_sub(1))
+                    .map(str::to_owned)
+            },
             status: Some(status.clone()),
             result: if status == "completed" {
                 json!({

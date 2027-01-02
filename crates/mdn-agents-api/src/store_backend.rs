@@ -25,6 +25,8 @@ use crate::{
 
 #[derive(Default)]
 pub(crate) struct MemoryStore {
+    pub(crate) turn_interrupts:
+        HashMap<(Uuid, Uuid, String), crate::store_turn_interrupts::InterruptRecord>,
     pub(crate) agents: HashMap<Uuid, Agent>,
     pub(crate) agent_runtime_profiles: HashMap<Uuid, AgentRuntimeProfile>,
     pub(crate) environments: HashMap<Uuid, Environment>,

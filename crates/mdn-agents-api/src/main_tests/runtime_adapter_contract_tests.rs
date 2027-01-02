@@ -742,7 +742,7 @@ async fn check_rearmed_cancel(state: AppState) {
         .update_workflow_run_delegation_state(id, Some("running".into()), None, None)
         .await
         .unwrap();
-    let (cancelled, _, _, _) = state.request_workflow_run_cancellation(id).await.unwrap();
+    let (cancelled, _, _) = state.request_workflow_run_cancellation(id).await.unwrap();
     assert_eq!(cancelled.delegation_status.as_deref(), Some("cancelled"));
 }
 

@@ -140,48 +140,6 @@ impl AppState {
         Ok(audit_log)
     }
 
-    /// A run can have partial success. Only the receipt for this exact turn
-    /// permits a leased worker to skip its own interrupt.
-    pub(crate) async fn recorded_turn_interrupt(
-        &self,
-        run_id: Uuid,
-        external_ref: &str,
-    ) -> Result<Option<String>, AppError> {
-        match &self.store {
-            StoreBackend::Memory(inner) => Ok(inner
-                .read()
-                .await
-                .audit_logs
-                .values()
-                .filter(|log| {
-                    log.resource_type == "workflow_run"
-                        && log.resource_id == Some(run_id)
-                        && matches!(
-                            log.action.as_str(),
-                            "workflow.run.cancel_requested" | "workflow.run.cancelled"
-                        )
-                })
-                .find_map(|log| {
-                    log.details["interrupted_turns"][external_ref]
-                        .as_str()
-                        .map(str::to_owned)
-                })),
-            StoreBackend::Postgres(pool) => Ok(sqlx::query_scalar(
-                "SELECT details->'interrupted_turns'->>($3::text)
-                 FROM audit_logs
-                 WHERE tenant_id = $1 AND resource_type = 'workflow_run' AND resource_id = $2
-                   AND action IN ('workflow.run.cancel_requested', 'workflow.run.cancelled')
-                   AND details->'interrupted_turns' ? $3::text
-                 LIMIT 1",
-            )
-            .bind(self.current_tenant_id())
-            .bind(run_id)
-            .bind(external_ref)
-            .fetch_optional(pool)
-            .await?),
-        }
-    }
-
     pub(crate) async fn list_audit_logs(
         &self,
         session_id: Option<Uuid>,
