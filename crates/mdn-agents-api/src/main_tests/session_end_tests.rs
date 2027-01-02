@@ -1233,6 +1233,91 @@ pub(super) async fn waiter(pool: &sqlx::PgPool, blockers: &[i32], exclude: i32) 
 
 #[tokio::test]
 #[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
+async fn postgres_session_before_run_for_wake_and_step_creation() {
+    let (state, app, agent) = fixture(true).await;
+    let run = start_run(&app, &agent, json!({})).await;
+    let session = run.primary_session_id;
+    let root = state
+        .get_task_grant(run.root_task_grant_id.unwrap())
+        .await
+        .unwrap();
+    let StoreBackend::Postgres(pool) = &state.store else {
+        unreachable!()
+    };
+    let mut reversed = Vec::new();
+    for path in ["wake", "step", "keyed", "grant"] {
+        let mut barrier = pool.begin().await.unwrap();
+        let pid: i32 =
+            sqlx::query_scalar("SELECT pg_backend_pid() FROM workflow_runs WHERE id=$1 FOR UPDATE")
+                .bind(run.id)
+                .fetch_one(&mut *barrier)
+                .await
+                .unwrap();
+        let write = async {
+            let mut step =
+                workflow_store_postgres_tests::postgres_workflow_step(run.id, path, Utc::now());
+            step.session_id = Some(session);
+            match path {
+                "wake" => {
+                    let mut tx = pool.begin().await.unwrap();
+                    crate::store_workflows::lock_wake_rows(
+                        &mut tx,
+                        state.current_tenant_id(),
+                        run.id,
+                        session,
+                        root.id,
+                    )
+                    .await
+                    .unwrap();
+                    tx.commit().await.unwrap();
+                }
+                "step" => {
+                    state.create_workflow_step_run(step).await.unwrap();
+                }
+                "keyed" => {
+                    state
+                        .create_workflow_step_run_if_key_absent(step)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                }
+                "grant" => {
+                    let grant = TaskGrant {
+                        id: Uuid::new_v4(),
+                        workflow_step_run_id: Some(step.id),
+                        parent_grant_id: Some(root.id),
+                        ..root.clone()
+                    };
+                    state
+                        .create_workflow_step_run_with_task_grant(step, grant)
+                        .await
+                        .unwrap();
+                }
+                _ => unreachable!(),
+            }
+        };
+        let probe = async {
+            waiter(pool, &[pid], 0).await;
+            // A writer waiting on the run must already hold the session,
+            // including the key-share lock needed by a step's foreign key.
+            let unlocked = sqlx::query("SELECT 1 FROM sessions WHERE id=$1 FOR UPDATE SKIP LOCKED")
+                .bind(session)
+                .fetch_optional(&mut *barrier)
+                .await
+                .unwrap()
+                .is_some();
+            barrier.rollback().await.unwrap();
+            if unlocked {
+                reversed.push(path);
+            }
+        };
+        tokio::join!(write, probe);
+    }
+    assert!(reversed.is_empty(), "locked the run first: {reversed:?}");
+}
+
+#[tokio::test]
+#[ignore = "requires MDN_AGENTS_TEST_POSTGRES_URL"]
 async fn postgres_decline_modify_and_tool_start_share_a_lock_order() {
     let (state, app, agent) = fixture(true).await;
     let id = session(&app, &agent).await;
